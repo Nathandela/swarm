@@ -2,6 +2,7 @@ package skeleton
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +14,117 @@ import (
 	"github.com/Nathandela/swarm/internal/protocol"
 	"github.com/Nathandela/swarm/internal/schedule"
 	"github.com/Nathandela/swarm/internal/scheduledexec"
+	"github.com/Nathandela/swarm/internal/status"
 )
+
+func TestScheduleReapRedrivesOnlyItsOwnUnconfirmedStop(t *testing.T) {
+	d := &Daemon{}
+	const local = "worker"
+	lost := d.withSessionStopFence(local, false, scheduleReapReason, func() error {
+		return errors.Join(errAuthRecycleObligationRetained, errScheduleStopUnconfirmed)
+	})
+	if !errors.Is(lost, errScheduleStopUnconfirmed) || d.composerRecycleRefusal(local) != scheduleReapReason {
+		t.Fatalf("unconfirmed signal lost its input embargo: %v", lost)
+	}
+	if d.scheduledReapRedrive(local, false) || !d.scheduledReapRedrive(local, true) {
+		t.Fatal("retry did not require the durable scheduled stop intent")
+	}
+	recovered := &Daemon{}
+	recovered.restoreSessionStop(local, scheduleReapReason)
+	if !recovered.scheduledReapRedrive(local, true) {
+		t.Fatal("daemon recovery failed to restore the scheduled claim")
+	}
+	if err := recovered.withSessionStopFence(local, true, scheduleReapReason, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if recovered.scheduledReapRedrive(local, true) {
+		t.Fatal("verified stop allowed another signal")
+	}
+	other := &Daemon{}
+	other.restoreSessionStop(local, managerRetireReason)
+	if other.scheduledReapRedrive(local, true) {
+		t.Fatal("scheduled stop acquired another lifecycle's claim")
+	}
+}
+
+func TestScheduleReapRetiresTheLaneOnEitherSideOfStopConfirmation(t *testing.T) {
+	for _, during := range []bool{true, false} {
+		d := &Daemon{}
+		const local = "worker"
+		lane := d.composerLaneFor(local)
+		if err := d.withSessionStopFence(local, false, scheduleReapReason, func() error {
+			if during {
+				d.retireComposerLane(local)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !during {
+			d.retireComposerLane(local)
+		}
+		if _, retained := d.composerLanes.Load(local); retained || !lane.recyclingNow() {
+			t.Fatal("retirement retained a lane or dropped its in-flight embargo")
+		}
+		if err := d.withOwnerSessionEnd(local, func() error { return nil }); err != nil {
+			t.Fatalf("ended worker still embargoes owner lifecycle: %v", err)
+		}
+	}
+}
+
+func TestScheduleReapPreservesExitEvidenceUntilRelease(t *testing.T) {
+	api := &coreAPI{endpointID: "fixture", scheduleStateDir: t.TempDir()}
+	store, err := schedule.Open(api.scheduleStateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	job, err := store.CreateJob(schedule.JobSpec{
+		Name: "Review", Prompt: "Review the fixture", Directory: t.TempDir(), Workspace: schedule.WorkspaceDirectory,
+		Authority: schedule.AuthorityAgentDefault, Agents: []string{schedule.RouteCodex},
+		Calendar: schedule.Calendar{Kind: schedule.CalendarDaily, Time: "00:00", TimeZone: "UTC"},
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := store.ClaimManualWithID(job.ID, schedule.NewID(now), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := persist.Meta{ID: "worker", ScheduleAttempt: schedule.NewID(now)}
+	if _, err := store.UpdateOccurrence(run.ID, func(occurrence *schedule.Occurrence) error {
+		occurrence.State = schedule.OccurrenceWorking
+		occurrence.Attempts = []schedule.Attempt{{ID: m.ScheduleAttempt}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.requireScheduledRelease(m); err == nil {
+		t.Fatal("deletion could race launch binding and the first completion receipt")
+	}
+	if _, err := store.UpdateOccurrence(run.ID, func(occurrence *schedule.Occurrence) error {
+		occurrence.State = schedule.OccurrenceReady
+		occurrence.Attempts[0].SessionID = protocol.NamespacedID(api.endpointID, m.ID)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, claimed := range []bool{false, true} {
+		m.ScheduleReapRequested = claimed
+		if err := api.requireScheduledRelease(m); err == nil {
+			t.Fatalf("deletion could erase the exit proof before release (reap requested: %v)", claimed)
+		}
+	}
+	if _, err := store.UpdateOccurrence(run.ID, func(occurrence *schedule.Occurrence) error {
+		occurrence.ReleasedAt = now
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.requireScheduledRelease(m); err != nil {
+		t.Fatalf("durably released worker embargoes deletion: %v", err)
+	}
+}
 
 type scheduledShimFixture struct {
 	scheduledexec.Backend
@@ -37,6 +148,14 @@ func (f *scheduledShimFixture) Launch(request scheduledexec.Launch) (string, err
 		return "", err
 	}
 	return protocol.NamespacedID(f.api.endpointID, m.ID), nil
+}
+
+func (f *scheduledShimFixture) ClosingMessage(sessionID, attemptID, summary string) bool {
+	return (scheduleBackend{api: f.api}).ClosingMessage(sessionID, attemptID, summary)
+}
+
+func (f *scheduledShimFixture) ReapCompleted(sessionID, attemptID string) error {
+	return (scheduleBackend{api: f.api}).ReapCompleted(sessionID, attemptID)
 }
 
 func TestScheduleNativeQuotaFallbackAfterVerifiedShimStop(t *testing.T) {
@@ -132,6 +251,40 @@ func TestScheduleNativeQuotaFallbackAfterVerifiedShimStop(t *testing.T) {
 		f.attempts[1].Workspace != f.attempts[0].Workspace || !reopened.ScheduledExit(local, attempt.ID) {
 		t.Fatalf("successor did not start after verified stop in the saved workspace: attempts=%d", len(f.attempts))
 	}
+	run, err = store.Occurrence(id)
+	if err != nil || len(run.Attempts) != 2 {
+		t.Fatalf("missing fallback attempt: %v", err)
+	}
+	finished := run.Attempts[1]
+	_, finishedLocal, _ := protocol.ParseID(finished.SessionID)
+	if err := reopened.SetStatus(finishedLocal, status.Status{Turn: status.TurnIdle, Interaction: status.InteractionNone}); err != nil {
+		t.Fatal(err)
+	}
+	api.history = func(string, string, int) ([]protocol.JournalRecord, bool, protocol.ErrorCode, error) {
+		return []protocol.JournalRecord{{Type: "interaction", Item: json.RawMessage(`{"kind":"agent_message","item_id":"final","status":"completed","text":"Fixture reviewed"}`)}}, false, "", nil
+	}
+	if err := engine.Complete(id, finished.ID, finished.SessionID, f.attempts[1].Token, schedule.Completion{Summary: "Fixture reviewed"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	api.core, err = daemon.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.history = nil // Live interaction evidence was lost with the daemon.
+	recovered := &Daemon{api: api, core: api.core}
+	api.scheduleReap = recovered.reapScheduledWorker
+	engine = scheduledexec.New(store, state, f)
+	next := now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+	if err := engine.Tick(next); err != nil {
+		t.Fatal(err)
+	}
+	run, err = store.Occurrence(id)
+	if err != nil || run.ReleasedAt.IsZero() || !api.core.ScheduledExit(finishedLocal, finished.ID) || len(f.attempts) != 3 {
+		t.Fatalf("recovered Ready worker did not free the next slot: attempts=%d run=%+v (%v)", len(f.attempts), run, err)
+	}
 }
 
 func TestScheduleClosingMessageOnlyMatchesLatestCompletedAssistant(t *testing.T) {
@@ -151,5 +304,22 @@ func TestScheduleClosingMessageOnlyMatchesLatestCompletedAssistant(t *testing.T)
 	}
 	if !closingMessageInHistory(history, "Correction: Build failed.") {
 		t.Fatal("latest assistant message lost its streamed prefix")
+	}
+	history = append(history, row("new-user", "user_message", "completed", "Follow-up work"), history[3])
+	if closingMessageInHistory(history, "Correction: Build failed.") {
+		t.Fatal("a replayed final satisfied a later user turn")
+	}
+	history = append(history, row("new-final", "agent_message", "in_progress", "Correction: Build failed."))
+	if closingMessageInHistory(history, "Correction: Build failed.") {
+		t.Fatal("a partial final satisfied completion")
+	}
+	for _, boundary := range []protocol.JournalRecord{
+		row("newer-user", "user_message", "completed", "Follow-up"),
+		{Type: "structured_gap"},
+	} {
+		late := []protocol.JournalRecord{row("old", "agent_message", "in_progress", "Build "), boundary, row("old", "agent_message", "completed", "passed.")}
+		if closingMessageInHistory(late, "Build passed.") {
+			t.Fatal("an unfinished item completed across the history boundary")
+		}
 	}
 }

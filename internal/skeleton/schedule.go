@@ -23,6 +23,7 @@ import (
 	"github.com/Nathandela/swarm/internal/engine"
 	"github.com/Nathandela/swarm/internal/hookclient"
 	"github.com/Nathandela/swarm/internal/idempotency"
+	"github.com/Nathandela/swarm/internal/persist"
 	"github.com/Nathandela/swarm/internal/protocol"
 	"github.com/Nathandela/swarm/internal/protocol/schema"
 	"github.com/Nathandela/swarm/internal/schedule"
@@ -31,6 +32,10 @@ import (
 )
 
 type scheduleBackend struct{ api *coreAPI }
+
+const scheduleReapReason = "is stopping a completed scheduled worker"
+
+var errScheduleStopUnconfirmed = errors.New("scheduled worker has not yet recorded its exit")
 
 func (b scheduleBackend) Launch(request scheduledexec.Launch) (string, error) {
 	if err := scheduledexec.ValidateRoute(request.Agent, request.Authority); err != nil {
@@ -264,6 +269,99 @@ func (b scheduleBackend) Stop(sessionID, attemptID string) error {
 	return b.api.Kill(local)
 }
 
+func (b scheduleBackend) ReapCompleted(sessionID, attemptID string) error {
+	if b.api.scheduleReap == nil {
+		return nil
+	}
+	return b.api.scheduleReap(sessionID, attemptID)
+}
+
+// The scheduler passes only exact Ready attempts. Ready already durably
+// attests the closing message, even if the live journal later loses its tail.
+func (d *Daemon) reapScheduledWorker(sessionID, attemptID string) error {
+	endpoint, local, valid := protocol.ParseID(sessionID)
+	if !valid || endpoint != d.api.endpointID || attemptID == "" {
+		return nil
+	}
+	meta, found := d.core.Get(local)
+	if !found || meta.ScheduleAttempt != attemptID {
+		return nil
+	}
+	redrive := d.scheduledReapRedrive(local, meta.ScheduleReapRequested)
+	err := d.withSessionStopFence(local, redrive, scheduleReapReason, func() error {
+		if d.anyControlled(local) || d.directInputUnresolved(local) || d.contextGuardCompactionInFlight(local) || d.composerOutcomeUnresolved(local) {
+			return daemon.ErrScheduledWorkerNotIdle
+		}
+		d.itemMu.Lock()
+		active := d.turnIDs[local] != ""
+		d.itemMu.Unlock()
+		if active {
+			return daemon.ErrScheduledWorkerNotIdle
+		}
+		claimed, err := d.core.ReapScheduledWorker(meta, attemptID)
+		if !claimed {
+			return err
+		}
+		if err != nil {
+			return errors.Join(errAuthRecycleObligationRetained, err)
+		}
+		// Hold the input fence on an unconfirmed signal. If exit is still
+		// unproven at claim time, normal overlap protection applies.
+		deadline := time.Now().Add(2 * time.Second)
+		for !d.core.ScheduledExit(local, attemptID) {
+			if time.Now().After(deadline) {
+				return errors.Join(errAuthRecycleObligationRetained, errScheduleStopUnconfirmed)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		return nil
+	})
+	if errors.Is(err, daemon.ErrScheduledWorkerNotIdle) || errors.Is(err, errAuthRecycleUnsafe) || errors.Is(err, errAuthOwnerEnding) {
+		return nil
+	}
+	if errors.Is(err, errScheduleStopUnconfirmed) {
+		return errScheduleStopUnconfirmed
+	}
+	return err
+}
+
+func (d *Daemon) scheduledReapRedrive(local string, durable bool) bool {
+	if !durable {
+		return false
+	}
+	lane := d.composerLaneFor(local)
+	lane.mu.Lock()
+	defer lane.mu.Unlock()
+	return lane.recycleRestored && lane.recycleReason == scheduleReapReason
+}
+
+// A recurring attempt owns its exit evidence while it reserves the slot.
+// Protect it even if completion races the owner's Delete preflight.
+func (a *coreAPI) requireScheduledRelease(m persist.Meta) error {
+	if m.ScheduleAttempt == "" {
+		return nil
+	}
+	store, err := schedule.Open(a.scheduleStateDir)
+	if err != nil {
+		return err
+	}
+	runs, err := store.ActiveOccurrences()
+	if err != nil {
+		return err
+	}
+	session := protocol.NamespacedID(a.endpointID, m.ID)
+	for _, run := range runs {
+		if run.Spec.Calendar.Kind == schedule.CalendarOnce || !run.ReleasedAt.IsZero() || len(run.Attempts) == 0 {
+			continue
+		}
+		attempt := run.Attempts[len(run.Attempts)-1]
+		if attempt.ID == m.ScheduleAttempt && (attempt.SessionID == "" || attempt.SessionID == session) {
+			return errors.New("delete: recurring worker still owns its reservation; stop it and let the scheduler record its exit before deleting")
+		}
+	}
+	return nil
+}
+
 func (b scheduleBackend) ProjectCompletion(sessionID, attemptID string) error {
 	_, local, _ := protocol.ParseID(sessionID)
 	if err := b.api.core.ProjectScheduledCompletion(local, attemptID); err != nil {
@@ -325,22 +423,46 @@ func (a *coreAPI) scheduledAgyHistory(session, beforeItem string) ([]protocol.Jo
 
 func closingMessageInHistory(items []protocol.JournalRecord, summary string) bool {
 	texts := make(map[string]string)
-	var latest string
+	completed := make(map[string]bool)
+	var latest, turnID string
+	boundary := func() {
+		latest = ""
+		for id := range texts {
+			completed[id] = true
+		}
+		clear(texts)
+	}
 	for _, row := range items {
+		if row.Type == "structured_gap" {
+			boundary()
+			turnID = ""
+		}
 		if row.Type != "interaction" {
 			continue
 		}
 		var message struct {
 			ID     string `json:"item_id"`
+			TurnID string `json:"turn_id"`
 			Kind   string `json:"kind"`
 			Status string `json:"status"`
 			Text   string `json:"text"`
 		}
-		if json.Unmarshal(row.Item, &message) != nil || message.Kind != "agent_message" || message.ID == "" {
+		if json.Unmarshal(row.Item, &message) != nil || message.ID == "" || completed[message.ID] {
+			continue
+		}
+		if message.Kind == "user_message" {
+			boundary()
+			turnID = message.TurnID
+			completed[message.ID] = true
+			continue
+		}
+		if message.Kind != "agent_message" || turnID != "" && message.TurnID != "" && turnID != message.TurnID {
 			continue
 		}
 		texts[message.ID] += message.Text
+		latest = ""
 		if message.Status == "completed" {
+			completed[message.ID] = true
 			latest = texts[message.ID]
 		}
 	}
