@@ -338,7 +338,7 @@ func (d *Daemon) scheduledReapRedrive(local string, durable bool) bool {
 // Keep the exact exit receipt until the scheduler has durably relinquished its
 // reservation. A stopped row no longer needs the input lane to enforce this.
 func (a *coreAPI) requireScheduledRelease(m persist.Meta) error {
-	if !m.ScheduleReapRequested {
+	if m.ScheduleAttempt == "" {
 		return nil
 	}
 	store, err := schedule.Open(a.scheduleStateDir)
@@ -351,7 +351,8 @@ func (a *coreAPI) requireScheduledRelease(m persist.Meta) error {
 	}
 	session := protocol.NamespacedID(a.endpointID, m.ID)
 	for _, run := range runs {
-		if run.State != schedule.OccurrenceReady || !run.ReleasedAt.IsZero() || len(run.Attempts) == 0 {
+		if run.Spec.Calendar.Kind == schedule.CalendarOnce || !run.ReleasedAt.IsZero() || len(run.Attempts) == 0 ||
+			(run.State != schedule.OccurrenceReady && run.Completion == nil) {
 			continue
 		}
 		attempt := run.Attempts[len(run.Attempts)-1]

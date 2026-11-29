@@ -14,6 +14,7 @@ import (
 	"github.com/Nathandela/swarm/internal/protocol"
 	"github.com/Nathandela/swarm/internal/schedule"
 	"github.com/Nathandela/swarm/internal/scheduledexec"
+	"github.com/Nathandela/swarm/internal/status"
 )
 
 func TestScheduleReapRedrivesOnlyItsOwnUnconfirmedStop(t *testing.T) {
@@ -90,7 +91,7 @@ func TestScheduleReapPreservesExitEvidenceUntilRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := persist.Meta{ID: "worker", ScheduleAttempt: schedule.NewID(now), ScheduleReapRequested: true}
+	m := persist.Meta{ID: "worker", ScheduleAttempt: schedule.NewID(now)}
 	if _, err := store.UpdateOccurrence(run.ID, func(occurrence *schedule.Occurrence) error {
 		occurrence.State = schedule.OccurrenceReady
 		occurrence.Attempts = []schedule.Attempt{{ID: m.ScheduleAttempt, SessionID: protocol.NamespacedID(api.endpointID, m.ID)}}
@@ -98,8 +99,11 @@ func TestScheduleReapPreservesExitEvidenceUntilRelease(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := api.requireScheduledRelease(m); err == nil {
-		t.Fatal("deletion could erase the exit proof before release")
+	for _, claimed := range []bool{false, true} {
+		m.ScheduleReapRequested = claimed
+		if err := api.requireScheduledRelease(m); err == nil {
+			t.Fatalf("deletion could erase the exit proof before release (reap requested: %v)", claimed)
+		}
 	}
 	if _, err := store.UpdateOccurrence(run.ID, func(occurrence *schedule.Occurrence) error {
 		occurrence.ReleasedAt = now
@@ -134,6 +138,14 @@ func (f *scheduledShimFixture) Launch(request scheduledexec.Launch) (string, err
 		return "", err
 	}
 	return protocol.NamespacedID(f.api.endpointID, m.ID), nil
+}
+
+func (f *scheduledShimFixture) ClosingMessage(sessionID, attemptID, summary string) bool {
+	return (scheduleBackend{api: f.api}).ClosingMessage(sessionID, attemptID, summary)
+}
+
+func (f *scheduledShimFixture) ReapCompleted(sessionID, attemptID string) error {
+	return (scheduleBackend{api: f.api}).ReapCompleted(sessionID, attemptID)
 }
 
 func TestScheduleNativeQuotaFallbackAfterVerifiedShimStop(t *testing.T) {
@@ -228,6 +240,40 @@ func TestScheduleNativeQuotaFallbackAfterVerifiedShimStop(t *testing.T) {
 	if len(f.attempts) != 2 || f.attempts[1].Agent != schedule.RouteClaude ||
 		f.attempts[1].Workspace != f.attempts[0].Workspace || !reopened.ScheduledExit(local, attempt.ID) {
 		t.Fatalf("successor did not start after verified stop in the saved workspace: attempts=%d", len(f.attempts))
+	}
+	run, err = store.Occurrence(id)
+	if err != nil || len(run.Attempts) != 2 {
+		t.Fatalf("missing fallback attempt: %v", err)
+	}
+	finished := run.Attempts[1]
+	_, finishedLocal, _ := protocol.ParseID(finished.SessionID)
+	if err := reopened.SetStatus(finishedLocal, status.Status{Turn: status.TurnIdle, Interaction: status.InteractionNone}); err != nil {
+		t.Fatal(err)
+	}
+	api.history = func(string, string, int) ([]protocol.JournalRecord, bool, protocol.ErrorCode, error) {
+		return []protocol.JournalRecord{{Type: "interaction", Item: json.RawMessage(`{"kind":"agent_message","item_id":"final","status":"completed","text":"Fixture reviewed"}`)}}, false, "", nil
+	}
+	if err := engine.Complete(id, finished.ID, finished.SessionID, f.attempts[1].Token, schedule.Completion{Summary: "Fixture reviewed"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	api.core, err = daemon.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.history = nil // Live interaction evidence was lost with the daemon.
+	recovered := &Daemon{api: api, core: api.core}
+	api.scheduleReap = recovered.reapScheduledWorker
+	engine = scheduledexec.New(store, state, f)
+	next := now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+	if err := engine.Tick(next); err != nil {
+		t.Fatal(err)
+	}
+	run, err = store.Occurrence(id)
+	if err != nil || run.ReleasedAt.IsZero() || !api.core.ScheduledExit(finishedLocal, finished.ID) || len(f.attempts) != 3 {
+		t.Fatalf("recovered Ready worker did not free the next slot: attempts=%d run=%+v (%v)", len(f.attempts), run, err)
 	}
 }
 
