@@ -3,8 +3,10 @@ package daemon
 import (
 	"errors"
 	"fmt"
+	"net"
 
 	"github.com/Nathandela/swarm/internal/persist"
+	"github.com/Nathandela/swarm/internal/shimwire"
 	"github.com/Nathandela/swarm/internal/status"
 	"github.com/Nathandela/swarm/internal/worktree"
 )
@@ -20,6 +22,7 @@ const (
 
 var ErrScheduledWorkspaceBusy = errors.New("scheduled workspace is owned by a running or unconfirmed Swarm session")
 var ErrScheduledWorkspaceInvalid = errors.New("invalid scheduled workspace")
+var ErrScheduledWorkerNotIdle = errors.New("scheduled worker is not verifiably idle")
 
 type ScheduledLaunch struct {
 	AttemptID        string
@@ -43,11 +46,34 @@ func (d *Daemon) scheduledEnvironment(launch *ScheduledLaunch, id string) []stri
 // and backend join. A lost shim alone cannot establish that its worker stopped.
 func (d *Daemon) ScheduledExit(id, attempt string) bool {
 	m, ok := d.Get(id)
-	if !ok || m.ScheduleAttempt != attempt || m.ShimPID <= 0 || m.HermesNative || d.shimIdentityMatches(m) {
+	if !ok || attempt == "" || m.ScheduleAttempt != attempt || m.ShimPID <= 0 || m.HermesNative || retirementShimMayLive(m) {
 		return false
 	}
-	_, hasExit := readExitSideFile(d.sessionDir(id))
-	return hasExit
+	exit, hasExit := readExitSideFile(d.sessionDir(id))
+	return hasExit && !exit.FinishedAt.IsZero() && !exit.FinishedAt.Before(m.CreatedAt)
+}
+
+// ReapScheduledWorker is called under the assembly's input and lifecycle fences.
+func (d *Daemon) ReapScheduledWorker(id, attempt string) error {
+	unlock, err := d.lockComposerCustody()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	m, ok := d.Get(id)
+	if !ok || attempt == "" || m.ScheduleAttempt != attempt || !m.ScheduleProjected || m.Role == "manager" || m.WorkerDiscussion != "" || m.HermesNative ||
+		m.Status.Process != status.ProcessRunning || m.Status.Turn != status.TurnIdle || m.Status.Interaction != status.InteractionNone ||
+		m.Status.Attention || m.Status.NativeWorkUnknown || d.UnobservedSemanticExecution(id, "") || !d.shimIdentityMatches(m) {
+		return ErrScheduledWorkerNotIdle
+	}
+	return signalShimChecked(shimSocketPath(d.cfg.StateDir, id), shimwire.SigTerm, func(conn net.Conn) bool {
+		unixConn, ok := conn.(*net.UnixConn)
+		if !ok {
+			return false
+		}
+		peer, err := retirementPeerPID(unixConn)
+		return err == nil && peer == m.ShimPID && d.shimIdentityMatches(m)
+	})
 }
 
 func (d *Daemon) MarkScheduledExhaustion(id string, exhausted bool) error {

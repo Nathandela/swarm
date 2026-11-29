@@ -264,6 +264,45 @@ func (b scheduleBackend) Stop(sessionID, attemptID string) error {
 	return b.api.Kill(local)
 }
 
+func (b scheduleBackend) ReapCompleted(sessionID, attemptID, summary string) error {
+	if b.api.scheduleReap == nil {
+		return nil
+	}
+	return b.api.scheduleReap(sessionID, attemptID, summary)
+}
+
+func (d *Daemon) reapScheduledWorker(sessionID, attemptID, summary string) error {
+	endpoint, local, valid := protocol.ParseID(sessionID)
+	if !valid || endpoint != d.api.endpointID || attemptID == "" || strings.TrimSpace(summary) == "" {
+		return nil
+	}
+	err := d.withSessionStopFence(local, false, "is stopping a completed scheduled worker", func() error {
+		if d.anyControlled(local) || d.directInputUnresolved(local) || d.contextGuardCompactionInFlight(local) || d.composerOutcomeUnresolved(local) {
+			return daemon.ErrScheduledWorkerNotIdle
+		}
+		d.itemMu.Lock()
+		active := d.turnIDs[local] != ""
+		d.itemMu.Unlock()
+		if active || !(scheduleBackend{api: d.api}).ClosingMessage(sessionID, attemptID, summary) {
+			return daemon.ErrScheduledWorkerNotIdle
+		}
+		return d.core.ReapScheduledWorker(local, attemptID)
+	})
+	if errors.Is(err, daemon.ErrScheduledWorkerNotIdle) || errors.Is(err, errAuthRecycleUnsafe) || errors.Is(err, errAuthOwnerEnding) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// A signal is not exit evidence. Give the shim a short chance to join
+	// before this tick claims its slots. A later tick handles a slower exit.
+	deadline := time.Now().Add(2 * time.Second)
+	for !d.core.ScheduledExit(local, attemptID) && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	return nil
+}
+
 func (b scheduleBackend) ProjectCompletion(sessionID, attemptID string) error {
 	_, local, _ := protocol.ParseID(sessionID)
 	if err := b.api.core.ProjectScheduledCompletion(local, attemptID); err != nil {
@@ -325,8 +364,12 @@ func (a *coreAPI) scheduledAgyHistory(session, beforeItem string) ([]protocol.Jo
 
 func closingMessageInHistory(items []protocol.JournalRecord, summary string) bool {
 	texts := make(map[string]string)
+	completed := make(map[string]bool)
 	var latest string
 	for _, row := range items {
+		if row.Type == "structured_gap" {
+			latest = ""
+		}
 		if row.Type != "interaction" {
 			continue
 		}
@@ -336,11 +379,21 @@ func closingMessageInHistory(items []protocol.JournalRecord, summary string) boo
 			Status string `json:"status"`
 			Text   string `json:"text"`
 		}
-		if json.Unmarshal(row.Item, &message) != nil || message.Kind != "agent_message" || message.ID == "" {
+		if json.Unmarshal(row.Item, &message) != nil || message.ID == "" || completed[message.ID] {
+			continue
+		}
+		if message.Kind == "user_message" {
+			latest = ""
+			completed[message.ID] = true
+			continue
+		}
+		if message.Kind != "agent_message" {
 			continue
 		}
 		texts[message.ID] += message.Text
+		latest = ""
 		if message.Status == "completed" {
+			completed[message.ID] = true
 			latest = texts[message.ID]
 		}
 	}

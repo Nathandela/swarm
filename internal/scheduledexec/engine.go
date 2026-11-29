@@ -1,7 +1,6 @@
 package scheduledexec
 
 import (
-	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -49,6 +48,9 @@ type promptBackend interface {
 type closingMessageBackend interface {
 	ClosingMessage(sessionID, attemptID, summary string) bool
 }
+type completedWorkerBackend interface {
+	ReapCompleted(sessionID, attemptID, summary string) error
+}
 
 type Engine struct {
 	store    *schedule.Store
@@ -64,17 +66,27 @@ func New(store *schedule.Store, stateDir string, backend Backend) *Engine {
 func (e *Engine) Tick(now time.Time) error {
 	e.dispatch.Lock()
 	defer e.dispatch.Unlock()
-	if _, err := e.store.ClaimDue(now); err != nil {
-		return err
-	}
 	runs, err := e.store.ActiveOccurrences()
 	if err != nil {
 		return err
 	}
-	slices.SortFunc(runs, func(a, b schedule.Occurrence) int {
-		return cmp.Or(a.DueAt.Compare(b.DueAt), cmp.Compare(a.ID, b.ID))
-	})
 	var failures []error
+	// Overlap is decided when the slot is claimed. Reconcile completed
+	// reservations first so a proven stop can free this very slot.
+	for _, run := range runs {
+		if run.State == schedule.OccurrenceReady {
+			if err := e.reapCompleted(run); err != nil && !errors.Is(err, errStateChanged) {
+				failures = append(failures, fmt.Errorf("run %s: %w", run.ID, err))
+			}
+		}
+	}
+	if _, err := e.store.ClaimDue(now); err != nil {
+		return errors.Join(append(failures, err)...)
+	}
+	runs, err = e.store.ActiveOccurrences()
+	if err != nil {
+		return errors.Join(append(failures, err)...)
+	}
 	for _, run := range runs {
 		if err := e.advance(run, now); err != nil && !errors.Is(err, errStateChanged) {
 			failures = append(failures, fmt.Errorf("run %s: %w", run.ID, err))
@@ -104,8 +116,6 @@ func (e *Engine) Run(jobID, operationID string, now time.Time) (string, error) {
 
 func (e *Engine) advance(run schedule.Occurrence, now time.Time) error {
 	switch run.State {
-	case schedule.OccurrenceReady:
-		return e.project(run)
 	case schedule.OccurrenceAttention:
 		return e.recoverUnknown(run, now)
 	case schedule.OccurrenceWorking, schedule.OccurrenceNeedsInput:
@@ -605,6 +615,9 @@ func (e *Engine) project(run schedule.Occurrence) error {
 		}
 	}
 	_, err := e.store.UpdateOccurrence(run.ID, func(current *schedule.Occurrence) error {
+		if current.State != schedule.OccurrenceReady || len(current.Attempts) != len(run.Attempts) || current.Attempts[len(current.Attempts)-1].ID != a.ID {
+			return errStateChanged
+		}
 		if projected && current.ProjectedAt.IsZero() {
 			current.ProjectedAt = time.Now().UTC()
 		}
@@ -614,4 +627,35 @@ func (e *Engine) project(run schedule.Occurrence) error {
 		return nil
 	})
 	return err
+}
+
+func (e *Engine) reapCompleted(run schedule.Occurrence) error {
+	if err := e.project(run); err != nil {
+		return err
+	}
+	backend, supported := e.backend.(completedWorkerBackend)
+	if !supported || run.Spec.Calendar.Kind == schedule.CalendarOnce || run.Completion == nil || strings.TrimSpace(run.Completion.Summary) == "" ||
+		run.CompletedAt.IsZero() || !run.ReleasedAt.IsZero() {
+		return nil
+	}
+	// Re-read after projection and any concurrently recorded completion.
+	current, err := e.store.Occurrence(run.ID)
+	if err != nil {
+		return err
+	}
+	if current.State != schedule.OccurrenceReady || current.ProjectedAt.IsZero() || !current.ReleasedAt.IsZero() || len(current.Attempts) != len(run.Attempts) {
+		return nil
+	}
+	a := current.Attempts[len(current.Attempts)-1]
+	if a.State != schedule.AttemptComplete || a.SessionID == "" {
+		return nil
+	}
+	session, found := e.backend.Session(a.SessionID, a.ID)
+	if !found || !session.Running || session.Stopped || session.NeedsInput {
+		return nil
+	}
+	if err := backend.ReapCompleted(a.SessionID, a.ID, current.Completion.Summary); err != nil {
+		return err
+	}
+	return e.project(current)
 }

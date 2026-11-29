@@ -54,6 +54,7 @@ type coreAPI struct {
 	scheduler            *scheduledexec.Engine
 	scheduleStateDir     string
 	scheduleSocket       string
+	scheduleReap         func(session, attempt, summary string) error
 	workerParentInstance func(string) (string, bool)
 	matchResumeInstance  func(persist.Meta, string) bool
 	managerRetire        func(context.Context, string, protocol.ManagerRetireReq, persist.ManagerRetirement) (bool, error)

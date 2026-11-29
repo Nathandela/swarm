@@ -585,6 +585,7 @@ func Serve(cfg Config) (*Daemon, error) {
 	// end fence. Authwatch receives the raw core actions below; every protocol
 	// caller reaches these owner-aware wrappers through coreAPI.
 	d.api.scheduleStateDir = cfg.StateDir
+	d.api.scheduleReap = d.reapScheduledWorker
 	d.startScheduleCompletionSocket(cfg.SocketPath, epID)
 	d.api.killFn = d.ownerKill
 	d.api.deleteFn = d.ownerDelete

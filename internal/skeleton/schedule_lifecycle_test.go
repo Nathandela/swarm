@@ -152,4 +152,12 @@ func TestScheduleClosingMessageOnlyMatchesLatestCompletedAssistant(t *testing.T)
 	if !closingMessageInHistory(history, "Correction: Build failed.") {
 		t.Fatal("latest assistant message lost its streamed prefix")
 	}
+	history = append(history, row("new-user", "user_message", "completed", "Follow-up work"), history[3])
+	if closingMessageInHistory(history, "Correction: Build failed.") {
+		t.Fatal("a replayed final satisfied a later user turn")
+	}
+	history = append(history, row("new-final", "agent_message", "in_progress", "Correction: Build failed."))
+	if closingMessageInHistory(history, "Correction: Build failed.") {
+		t.Fatal("a partial final satisfied completion")
+	}
 }

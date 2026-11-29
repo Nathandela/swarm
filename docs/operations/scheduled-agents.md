@@ -88,6 +88,8 @@ After the receipt is stored, Swarm checks for its summary in a completed assista
 
 For a Ready run, **Recent assistant messages** shows the retained final chat in run detail. Choose **Open native chat** to attach to the worker or continue the ended conversation in its saved workspace. The provider may require its own checkout trust before reopening.
 
+On timer ticks, Swarm stops an idle worker from a recurring job after verifying its saved completion and closing chat. Overlap protection remains in effect until the worker's exit is verified. A held controller, active turn, or unconfirmed input delays the stop. The workspace, chat history, and completion receipt stay available for review.
+
 In the TUI, open Automations to inspect job detail and run history; run detail shows outcome, workspace, agent order, detail text, completion summary, and links. CLI equivalents are:
 
 ```sh
