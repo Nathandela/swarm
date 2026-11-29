@@ -335,8 +335,8 @@ func (d *Daemon) scheduledReapRedrive(local string, durable bool) bool {
 	return lane.recycleRestored && lane.recycleReason == scheduleReapReason
 }
 
-// Keep the exact exit receipt until the scheduler has durably relinquished its
-// reservation. A stopped row no longer needs the input lane to enforce this.
+// A recurring attempt owns its exit evidence while it reserves the slot.
+// Protect it even if completion races the owner's Delete preflight.
 func (a *coreAPI) requireScheduledRelease(m persist.Meta) error {
 	if m.ScheduleAttempt == "" {
 		return nil
@@ -351,13 +351,12 @@ func (a *coreAPI) requireScheduledRelease(m persist.Meta) error {
 	}
 	session := protocol.NamespacedID(a.endpointID, m.ID)
 	for _, run := range runs {
-		if run.Spec.Calendar.Kind == schedule.CalendarOnce || !run.ReleasedAt.IsZero() || len(run.Attempts) == 0 ||
-			(run.State != schedule.OccurrenceReady && run.Completion == nil) {
+		if run.Spec.Calendar.Kind == schedule.CalendarOnce || !run.ReleasedAt.IsZero() || len(run.Attempts) == 0 {
 			continue
 		}
 		attempt := run.Attempts[len(run.Attempts)-1]
-		if attempt.ID == m.ScheduleAttempt && attempt.SessionID == session {
-			return errors.New("delete: scheduled worker release is still pending; retry after the scheduler records its exit")
+		if attempt.ID == m.ScheduleAttempt && (attempt.SessionID == "" || attempt.SessionID == session) {
+			return errors.New("delete: recurring worker still owns its reservation; stop it and let the scheduler record its exit before deleting")
 		}
 	}
 	return nil

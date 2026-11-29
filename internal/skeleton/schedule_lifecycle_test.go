@@ -93,8 +93,18 @@ func TestScheduleReapPreservesExitEvidenceUntilRelease(t *testing.T) {
 	}
 	m := persist.Meta{ID: "worker", ScheduleAttempt: schedule.NewID(now)}
 	if _, err := store.UpdateOccurrence(run.ID, func(occurrence *schedule.Occurrence) error {
+		occurrence.State = schedule.OccurrenceWorking
+		occurrence.Attempts = []schedule.Attempt{{ID: m.ScheduleAttempt}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.requireScheduledRelease(m); err == nil {
+		t.Fatal("deletion could race launch binding and the first completion receipt")
+	}
+	if _, err := store.UpdateOccurrence(run.ID, func(occurrence *schedule.Occurrence) error {
 		occurrence.State = schedule.OccurrenceReady
-		occurrence.Attempts = []schedule.Attempt{{ID: m.ScheduleAttempt, SessionID: protocol.NamespacedID(api.endpointID, m.ID)}}
+		occurrence.Attempts[0].SessionID = protocol.NamespacedID(api.endpointID, m.ID)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
