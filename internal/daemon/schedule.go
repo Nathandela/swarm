@@ -46,7 +46,10 @@ func (d *Daemon) scheduledEnvironment(launch *ScheduledLaunch, id string) []stri
 // and backend join. A lost shim alone cannot establish that its worker stopped.
 func (d *Daemon) ScheduledExit(id, attempt string) bool {
 	m, ok := d.Get(id)
-	if !ok || attempt == "" || m.ScheduleAttempt != attempt || m.ShimPID <= 0 || m.HermesNative || retirementShimMayLive(m) {
+	// The final registry update must also be visible to the workspace launch
+	// fence before the next occurrence can consume this stop.
+	if !ok || attempt == "" || m.ScheduleAttempt != attempt || m.ShimPID <= 0 || m.HermesNative ||
+		m.Status.Process == status.ProcessRunning || retirementShimMayLive(m) {
 		return false
 	}
 	exit, hasExit := readExitSideFile(d.sessionDir(id))

@@ -46,6 +46,72 @@ func TestScheduleReapRedrivesOnlyItsOwnUnconfirmedStop(t *testing.T) {
 	}
 }
 
+func TestScheduleReapRetiresTheLaneOnEitherSideOfStopConfirmation(t *testing.T) {
+	for _, during := range []bool{true, false} {
+		d := &Daemon{}
+		const local = "worker"
+		lane := d.composerLaneFor(local)
+		if err := d.withSessionStopFence(local, false, scheduleReapReason, func() error {
+			if during {
+				d.retireComposerLane(local)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !during {
+			d.retireComposerLane(local)
+		}
+		if _, retained := d.composerLanes.Load(local); retained || !lane.recyclingNow() {
+			t.Fatal("retirement retained a lane or dropped its in-flight embargo")
+		}
+		if err := d.withOwnerSessionEnd(local, func() error { return nil }); err != nil {
+			t.Fatalf("ended worker still embargoes owner lifecycle: %v", err)
+		}
+	}
+}
+
+func TestScheduleReapPreservesExitEvidenceUntilRelease(t *testing.T) {
+	api := &coreAPI{endpointID: "fixture", scheduleStateDir: t.TempDir()}
+	store, err := schedule.Open(api.scheduleStateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	job, err := store.CreateJob(schedule.JobSpec{
+		Name: "Review", Prompt: "Review the fixture", Directory: t.TempDir(), Workspace: schedule.WorkspaceDirectory,
+		Authority: schedule.AuthorityAgentDefault, Agents: []string{schedule.RouteCodex},
+		Calendar: schedule.Calendar{Kind: schedule.CalendarDaily, Time: "00:00", TimeZone: "UTC"},
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := store.ClaimManualWithID(job.ID, schedule.NewID(now), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := persist.Meta{ID: "worker", ScheduleAttempt: schedule.NewID(now), ScheduleReapRequested: true}
+	if _, err := store.UpdateOccurrence(run.ID, func(occurrence *schedule.Occurrence) error {
+		occurrence.State = schedule.OccurrenceReady
+		occurrence.Attempts = []schedule.Attempt{{ID: m.ScheduleAttempt, SessionID: protocol.NamespacedID(api.endpointID, m.ID)}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.requireScheduledRelease(m); err == nil {
+		t.Fatal("deletion could erase the exit proof before release")
+	}
+	if _, err := store.UpdateOccurrence(run.ID, func(occurrence *schedule.Occurrence) error {
+		occurrence.ReleasedAt = now
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.requireScheduledRelease(m); err != nil {
+		t.Fatalf("durably released worker embargoes deletion: %v", err)
+	}
+}
+
 type scheduledShimFixture struct {
 	scheduledexec.Backend
 	api      *coreAPI

@@ -49,7 +49,7 @@ type closingMessageBackend interface {
 	ClosingMessage(sessionID, attemptID, summary string) bool
 }
 type completedWorkerBackend interface {
-	ReapCompleted(sessionID, attemptID, summary string) error
+	ReapCompleted(sessionID, attemptID string) error
 }
 
 type Engine struct {
@@ -71,13 +71,16 @@ func (e *Engine) Tick(now time.Time) error {
 		return err
 	}
 	var failures []error
-	// Overlap is decided when the slot is claimed. Reconcile completed
-	// reservations first so a proven stop can free this very slot.
+	observed := make(map[string]bool)
+	// Resolve receipts and completed reservations before ClaimDue freezes
+	// overlap decisions for this slot.
 	for _, run := range runs {
-		if run.State == schedule.OccurrenceReady {
-			if err := e.reapCompleted(run); err != nil && !errors.Is(err, errStateChanged) {
-				failures = append(failures, fmt.Errorf("run %s: %w", run.ID, err))
-			}
+		if run.State != schedule.OccurrenceReady && run.Completion == nil {
+			continue
+		}
+		observed[run.ID] = true
+		if err := e.reconcileCompletion(run, now); err != nil && !errors.Is(err, errStateChanged) {
+			failures = append(failures, fmt.Errorf("run %s: %w", run.ID, err))
 		}
 	}
 	if _, err := e.store.ClaimDue(now); err != nil {
@@ -88,11 +91,31 @@ func (e *Engine) Tick(now time.Time) error {
 		return errors.Join(append(failures, err)...)
 	}
 	for _, run := range runs {
+		if observed[run.ID] {
+			continue
+		}
 		if err := e.advance(run, now); err != nil && !errors.Is(err, errStateChanged) {
 			failures = append(failures, fmt.Errorf("run %s: %w", run.ID, err))
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func (e *Engine) reconcileCompletion(run schedule.Occurrence, now time.Time) error {
+	if run.State != schedule.OccurrenceReady {
+		if err := e.advance(run, now); err != nil {
+			return err
+		}
+		var err error
+		run, err = e.store.Occurrence(run.ID)
+		if err != nil {
+			return err
+		}
+	}
+	if run.State == schedule.OccurrenceReady {
+		return e.reapCompleted(run)
+	}
+	return nil
 }
 
 func (e *Engine) Run(jobID, operationID string, now time.Time) (string, error) {
@@ -654,7 +677,7 @@ func (e *Engine) reapCompleted(run schedule.Occurrence) error {
 	if !found || !session.Running || session.Stopped || session.NeedsInput {
 		return nil
 	}
-	if err := backend.ReapCompleted(a.SessionID, a.ID, current.Completion.Summary); err != nil {
+	if err := backend.ReapCompleted(a.SessionID, a.ID); err != nil {
 		return err
 	}
 	return e.project(current)

@@ -1,14 +1,52 @@
 package daemon
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/Nathandela/swarm/internal/persist"
+	"github.com/Nathandela/swarm/internal/shim"
 	"github.com/Nathandela/swarm/internal/status"
 )
+
+func TestScheduledExitWaitsForRegistryTerminality(t *testing.T) {
+	d := openDaemon(t, daemonConfig(t))
+	m := persist.Meta{ID: "abcdefghijklmnop", ScheduleAttempt: "attempt", ShimPID: 1 << 30,
+		CreatedAt: time.Now().Add(-time.Minute), Status: status.Status{Process: status.ProcessRunning}}
+	if err := d.saveMeta(m); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(d.sessionDir(m.ID), shim.ExitFile)
+	writeExit := func(finished time.Time) {
+		t.Helper()
+		raw, err := json.Marshal(shim.ExitInfo{FinishedAt: finished})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeExit(time.Now())
+	if d.ScheduledExit(m.ID, m.ScheduleAttempt) {
+		t.Fatal("exit was published while launch still sees the workspace as occupied")
+	}
+	m.Status.Process = status.ProcessExited
+	if err := d.saveMeta(m); err != nil {
+		t.Fatal(err)
+	}
+	if !d.ScheduledExit(m.ID, m.ScheduleAttempt) {
+		t.Fatal("registry terminality did not publish the verified exit")
+	}
+	writeExit(m.CreatedAt.Add(-time.Second))
+	if d.ScheduledExit(m.ID, m.ScheduleAttempt) {
+		t.Fatal("stale exit report released a newer session")
+	}
+}
 
 func TestReapScheduledWorkerFencesActivityAndKeepsHistory(t *testing.T) {
 	d := openDaemon(t, daemonConfig(t))

@@ -19,7 +19,7 @@ type recurringWorkerFixture struct {
 
 func (b *recurringWorkerFixture) ClosingMessage(_, _, _ string) bool { return b.closed }
 
-func (b *recurringWorkerFixture) ReapCompleted(session, attempt, _ string) error {
+func (b *recurringWorkerFixture) ReapCompleted(session, attempt string) error {
 	if session != attempt {
 		return errors.New("worker identity changed")
 	}
@@ -50,6 +50,7 @@ func TestRecurringCompletionUnblocksTheNextClaimAfterRecovery(t *testing.T) {
 	}
 	// Recovery sees the durable Ready row. An attempted signal is still not exit proof.
 	e = New(store, e.stateDir, backend)
+	backend.closed = false // The live transcript cache is gone after restart.
 	backend.stopErr = errors.New("synthetic lost stop reply")
 	if err := e.Tick(completedAt.Add(time.Minute)); !errors.Is(err, backend.stopErr) {
 		t.Fatalf("missing stop failure: %v", err)
@@ -59,6 +60,13 @@ func TestRecurringCompletionUnblocksTheNextClaimAfterRecovery(t *testing.T) {
 		t.Fatalf("failed stop changed durable completion: %+v (%v)", unreleased, err)
 	}
 	backend.stopErr = nil
+	if err := e.Tick(completedAt.Add(2 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	unreleased, err = store.Occurrence(a.RunID)
+	if err != nil || !reflect.DeepEqual(before, unreleased) {
+		t.Fatalf("an unconfirmed signal changed durable completion: %+v (%v)", unreleased, err)
+	}
 	backend.stopped = true
 	next := due.Add(24 * time.Hour)
 	var group sync.WaitGroup
@@ -70,7 +78,7 @@ func TestRecurringCompletionUnblocksTheNextClaimAfterRecovery(t *testing.T) {
 		})
 	}
 	group.Wait()
-	if len(backend.launches) != 2 || !reflect.DeepEqual(backend.reaps, []string{a.AttemptID, a.AttemptID}) {
+	if len(backend.launches) != 2 || !reflect.DeepEqual(backend.reaps, []string{a.AttemptID, a.AttemptID, a.AttemptID}) {
 		t.Fatalf("expected one verified reap and one successor after retry: launches=%d reaps=%v", len(backend.launches), backend.reaps)
 	}
 	after, err := store.Occurrence(a.RunID)
@@ -109,6 +117,30 @@ func TestRecurringCompletionRetainsAnUnverifiedReservation(t *testing.T) {
 	if err != nil || len(history) != 2 || len(backend.reaps) != 0 || history[0].State != schedule.OccurrenceBlocked ||
 		len(history[0].Attempts) != 0 || history[1].Completion == nil || !history[1].CompletedAt.IsZero() || !history[1].ReleasedAt.IsZero() {
 		t.Fatalf("unverified final did not protect overlap: reaps=%v history=%+v (%v)", backend.reaps, history, err)
+	}
+}
+
+func TestRecurringClosingMessageAtDueIsReconciledBeforeClaim(t *testing.T) {
+	e, store, worker, job, now := lifecycleFixture(t)
+	backend := &recurringWorkerFixture{lifecycleBackend: worker, stopped: true}
+	e.backend = backend
+	due := now.Truncate(24 * time.Hour).Add(32 * time.Hour)
+	if err := e.Tick(due); err != nil || len(backend.launches) != 1 {
+		t.Fatalf("initial slot: launches=%d err=%v", len(backend.launches), err)
+	}
+	a := backend.launches[0]
+	next := due.Add(24 * time.Hour)
+	if err := e.Complete(a.RunID, a.AttemptID, a.AttemptID, a.Token, schedule.Completion{Summary: "Synthetic completion"}, next.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	backend.closed = true
+	if err := e.Tick(next); err != nil {
+		t.Fatal(err)
+	}
+	history, err := store.History(job.ID)
+	if err != nil || len(history) != 2 || len(backend.reaps) != 1 || history[0].State != schedule.OccurrenceWorking ||
+		len(history[0].Attempts) != 1 || history[1].ReleasedAt.IsZero() {
+		t.Fatalf("the closing message did not release the due slot: reaps=%v history=%+v (%v)", backend.reaps, history, err)
 	}
 }
 

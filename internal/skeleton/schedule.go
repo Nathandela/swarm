@@ -23,6 +23,7 @@ import (
 	"github.com/Nathandela/swarm/internal/engine"
 	"github.com/Nathandela/swarm/internal/hookclient"
 	"github.com/Nathandela/swarm/internal/idempotency"
+	"github.com/Nathandela/swarm/internal/persist"
 	"github.com/Nathandela/swarm/internal/protocol"
 	"github.com/Nathandela/swarm/internal/protocol/schema"
 	"github.com/Nathandela/swarm/internal/schedule"
@@ -268,16 +269,18 @@ func (b scheduleBackend) Stop(sessionID, attemptID string) error {
 	return b.api.Kill(local)
 }
 
-func (b scheduleBackend) ReapCompleted(sessionID, attemptID, summary string) error {
+func (b scheduleBackend) ReapCompleted(sessionID, attemptID string) error {
 	if b.api.scheduleReap == nil {
 		return nil
 	}
-	return b.api.scheduleReap(sessionID, attemptID, summary)
+	return b.api.scheduleReap(sessionID, attemptID)
 }
 
-func (d *Daemon) reapScheduledWorker(sessionID, attemptID, summary string) error {
+// The scheduler passes only exact Ready attempts. Ready already durably
+// attests the closing message, even if the live journal later loses its tail.
+func (d *Daemon) reapScheduledWorker(sessionID, attemptID string) error {
 	endpoint, local, valid := protocol.ParseID(sessionID)
-	if !valid || endpoint != d.api.endpointID || attemptID == "" || strings.TrimSpace(summary) == "" {
+	if !valid || endpoint != d.api.endpointID || attemptID == "" {
 		return nil
 	}
 	meta, found := d.core.Get(local)
@@ -287,9 +290,6 @@ func (d *Daemon) reapScheduledWorker(sessionID, attemptID, summary string) error
 	redrive := d.scheduledReapRedrive(local, meta.ScheduleReapRequested)
 	err := d.withSessionStopFence(local, redrive, scheduleReapReason, func() error {
 		if d.anyControlled(local) || d.directInputUnresolved(local) || d.contextGuardCompactionInFlight(local) || d.composerOutcomeUnresolved(local) {
-			return daemon.ErrScheduledWorkerNotIdle
-		}
-		if !(scheduleBackend{api: d.api}).ClosingMessage(sessionID, attemptID, summary) {
 			return daemon.ErrScheduledWorkerNotIdle
 		}
 		d.itemMu.Lock()
@@ -305,8 +305,8 @@ func (d *Daemon) reapScheduledWorker(sessionID, attemptID, summary string) error
 		if err != nil {
 			return errors.Join(errAuthRecycleObligationRetained, err)
 		}
-		// Delivery to the socket alone does not commit the stop fence. Keep
-		// input fenced and allow this attempt to redrive an unconfirmed signal.
+		// Hold the input fence on an unconfirmed signal. If exit is still
+		// unproven at claim time, normal overlap protection applies.
 		deadline := time.Now().Add(2 * time.Second)
 		for !d.core.ScheduledExit(local, attemptID) {
 			if time.Now().After(deadline) {
@@ -316,9 +316,11 @@ func (d *Daemon) reapScheduledWorker(sessionID, attemptID, summary string) error
 		}
 		return nil
 	})
-	if errors.Is(err, daemon.ErrScheduledWorkerNotIdle) || errors.Is(err, errAuthRecycleUnsafe) ||
-		errors.Is(err, errAuthOwnerEnding) || errors.Is(err, errScheduleStopUnconfirmed) {
+	if errors.Is(err, daemon.ErrScheduledWorkerNotIdle) || errors.Is(err, errAuthRecycleUnsafe) || errors.Is(err, errAuthOwnerEnding) {
 		return nil
+	}
+	if errors.Is(err, errScheduleStopUnconfirmed) {
+		return errScheduleStopUnconfirmed
 	}
 	return err
 }
@@ -331,6 +333,33 @@ func (d *Daemon) scheduledReapRedrive(local string, durable bool) bool {
 	lane.mu.Lock()
 	defer lane.mu.Unlock()
 	return lane.recycleRestored && lane.recycleReason == scheduleReapReason
+}
+
+// Keep the exact exit receipt until the scheduler has durably relinquished its
+// reservation. A stopped row no longer needs the input lane to enforce this.
+func (a *coreAPI) requireScheduledRelease(m persist.Meta) error {
+	if !m.ScheduleReapRequested {
+		return nil
+	}
+	store, err := schedule.Open(a.scheduleStateDir)
+	if err != nil {
+		return err
+	}
+	runs, err := store.ActiveOccurrences()
+	if err != nil {
+		return err
+	}
+	session := protocol.NamespacedID(a.endpointID, m.ID)
+	for _, run := range runs {
+		if run.State != schedule.OccurrenceReady || !run.ReleasedAt.IsZero() || len(run.Attempts) == 0 {
+			continue
+		}
+		attempt := run.Attempts[len(run.Attempts)-1]
+		if attempt.ID == m.ScheduleAttempt && attempt.SessionID == session {
+			return errors.New("delete: scheduled worker release is still pending; retry after the scheduler records its exit")
+		}
+	}
+	return nil
 }
 
 func (b scheduleBackend) ProjectCompletion(sessionID, attemptID string) error {

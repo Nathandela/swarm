@@ -445,9 +445,9 @@ func (d *Daemon) retireComposerLane(local string) {
 	lane := value.(*composerLane)
 	lane.mu.Lock()
 	lane.retired = true
-	// Only an auth recycle owes a replacement after exit. A manager's
-	// checkpoint remains on disk without retaining its old input lane.
-	retain := (lane.recycling && lane.recycleReason != managerRetireReason) || lane.ownerActive
+	// Only an auth recycle owes a replacement after exit. Manager and scheduled
+	// claims keep their disk evidence without retaining the old input lane.
+	retain := (lane.recycling && lane.recycleReason != managerRetireReason && lane.recycleReason != scheduleReapReason) || lane.ownerActive
 	lane.mu.Unlock()
 	if !retain {
 		d.composerLanes.CompareAndDelete(local, lane)
