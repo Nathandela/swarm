@@ -13,6 +13,7 @@ import (
 func TestReapScheduledWorkerFencesActivityAndKeepsHistory(t *testing.T) {
 	d := openDaemon(t, daemonConfig(t))
 	spec := announceSpec(t, filepath.Join(t.TempDir(), "agent.pid"))
+	spec.OperationID, spec.OwnerLaunchHash = "scheduled-launch", "exact-scheduled-attempt"
 	spec.Scheduled = &ScheduledLaunch{AttemptID: "exact-scheduled-attempt"}
 	m, err := d.Launch(spec)
 	if err != nil {
@@ -24,7 +25,7 @@ func TestReapScheduledWorkerFencesActivityAndKeepsHistory(t *testing.T) {
 	}
 	refuse := func(attempt string) {
 		t.Helper()
-		if err := d.ReapScheduledWorker(m.ID, attempt); !errors.Is(err, ErrScheduledWorkerNotIdle) {
+		if claimed, err := d.ReapScheduledWorker(m, attempt); claimed || !errors.Is(err, ErrScheduledWorkerNotIdle) {
 			t.Fatalf("ineligible stop: %v", err)
 		}
 		if d.ScheduledExit(m.ID, m.ScheduleAttempt) || !d.shimIdentityMatches(m) {
@@ -40,6 +41,11 @@ func TestReapScheduledWorkerFencesActivityAndKeepsHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	refuse("different-attempt")
+	replaced := m
+	replaced.ShimStartTime++
+	if claimed, err := d.ReapScheduledWorker(replaced, m.ScheduleAttempt); claimed || !errors.Is(err, ErrScheduledWorkerNotIdle) {
+		t.Fatalf("changed shim identity acquired a stop claim: %v, %v", claimed, err)
+	}
 	active := idle
 	active.Turn = status.TurnActive
 	if err := d.SetStatus(m.ID, active); err != nil {
@@ -60,7 +66,7 @@ func TestReapScheduledWorkerFencesActivityAndKeepsHistory(t *testing.T) {
 	if err := d.CommitComposerOperation(op, []byte(`{"ok":true}`), true); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.ReapScheduledWorker(m.ID, m.ScheduleAttempt); err != nil {
+	if claimed, err := d.ReapScheduledWorker(m, m.ScheduleAttempt); !claimed || err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(pollTimeout)
@@ -70,11 +76,11 @@ func TestReapScheduledWorkerFencesActivityAndKeepsHistory(t *testing.T) {
 	if !d.ScheduledExit(m.ID, m.ScheduleAttempt) || d.ScheduledExit(m.ID, "different-attempt") {
 		t.Fatal("exact exit was not proved")
 	}
-	if err := d.ReapScheduledWorker(m.ID, m.ScheduleAttempt); !errors.Is(err, ErrScheduledWorkerNotIdle) {
+	if claimed, err := d.ReapScheduledWorker(m, m.ScheduleAttempt); claimed || !errors.Is(err, ErrScheduledWorkerNotIdle) {
 		t.Fatalf("replayed stop was not a no-op: %v", err)
 	}
 	retained, ok := d.Get(m.ID)
-	if raw, err := os.ReadFile(marker); err != nil || string(raw) != "retained review" || !ok || !retained.ScheduleProjected || retained.ScheduleAttempt != m.ScheduleAttempt {
+	if raw, err := os.ReadFile(marker); err != nil || string(raw) != "retained review" || !ok || !retained.ScheduleProjected || !retained.ScheduleReapRequested || retained.ScheduleAttempt != m.ScheduleAttempt {
 		t.Fatalf("stop changed saved work or its session binding: %v", err)
 	}
 }

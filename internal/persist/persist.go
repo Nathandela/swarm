@@ -64,6 +64,7 @@ type Meta struct {
 	ScheduleAttempt        string `json:"schedule_attempt,omitempty"`
 	ScheduledCompleted     bool   `json:"scheduled_completed,omitempty"`
 	ScheduleProjected      bool   `json:"schedule_projected,omitempty"`
+	ScheduleReapRequested  bool   `json:"schedule_reap_requested,omitempty"`
 	ScheduleExhausted      bool   `json:"schedule_exhausted,omitempty"`
 	Role                   string `json:"role,omitempty"`
 	ManagerConversationID  string `json:"manager_conversation_id,omitempty"`

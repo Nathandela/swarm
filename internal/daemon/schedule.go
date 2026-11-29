@@ -54,19 +54,35 @@ func (d *Daemon) ScheduledExit(id, attempt string) bool {
 }
 
 // ReapScheduledWorker is called under the assembly's input and lifecycle fences.
-func (d *Daemon) ReapScheduledWorker(id, attempt string) error {
+func (d *Daemon) ReapScheduledWorker(target persist.Meta, attempt string) (bool, error) {
 	unlock, err := d.lockComposerCustody()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer unlock()
+	id := target.ID
 	m, ok := d.Get(id)
 	if !ok || attempt == "" || m.ScheduleAttempt != attempt || !m.ScheduleProjected || m.Role == "manager" || m.WorkerDiscussion != "" || m.HermesNative ||
+		m.ShimPID != target.ShimPID || m.ShimStartTime != target.ShimStartTime || m.ConversationID != target.ConversationID ||
 		m.Status.Process != status.ProcessRunning || m.Status.Turn != status.TurnIdle || m.Status.Interaction != status.InteractionNone ||
 		m.Status.Attention || m.Status.NativeWorkUnknown || d.UnobservedSemanticExecution(id, "") || !d.shimIdentityMatches(m) {
-		return ErrScheduledWorkerNotIdle
+		return false, ErrScheduledWorkerNotIdle
 	}
-	return signalShimChecked(shimSocketPath(d.cfg.StateDir, id), shimwire.SigTerm, func(conn net.Conn) bool {
+	if !m.ScheduleReapRequested {
+		m.ScheduleReapRequested = true
+		written, err := d.saveMetaLocked(&m)
+		if err != nil {
+			return written, err
+		}
+		if !written {
+			return false, ErrScheduledWorkerNotIdle
+		}
+	}
+	// Recover the write embargo even if the daemon dies before the signal.
+	if err := syncLaunchDirectories(d.sessionDir(id)); err != nil {
+		return true, err
+	}
+	return true, signalShimChecked(shimSocketPath(d.cfg.StateDir, id), shimwire.SigTerm, func(conn net.Conn) bool {
 		unixConn, ok := conn.(*net.UnixConn)
 		if !ok {
 			return false

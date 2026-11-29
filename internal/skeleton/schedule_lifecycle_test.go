@@ -2,6 +2,7 @@ package skeleton
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,36 @@ import (
 	"github.com/Nathandela/swarm/internal/schedule"
 	"github.com/Nathandela/swarm/internal/scheduledexec"
 )
+
+func TestScheduleReapRedrivesOnlyItsOwnUnconfirmedStop(t *testing.T) {
+	d := &Daemon{}
+	const local = "worker"
+	lost := d.withSessionStopFence(local, false, scheduleReapReason, func() error {
+		return errors.Join(errAuthRecycleObligationRetained, errScheduleStopUnconfirmed)
+	})
+	if !errors.Is(lost, errScheduleStopUnconfirmed) || d.composerRecycleRefusal(local) != scheduleReapReason {
+		t.Fatalf("unconfirmed signal lost its input embargo: %v", lost)
+	}
+	if d.scheduledReapRedrive(local, false) || !d.scheduledReapRedrive(local, true) {
+		t.Fatal("retry did not require the durable scheduled stop intent")
+	}
+	recovered := &Daemon{}
+	recovered.restoreSessionStop(local, scheduleReapReason)
+	if !recovered.scheduledReapRedrive(local, true) {
+		t.Fatal("daemon recovery failed to restore the scheduled claim")
+	}
+	if err := recovered.withSessionStopFence(local, true, scheduleReapReason, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if recovered.scheduledReapRedrive(local, true) {
+		t.Fatal("verified stop allowed another signal")
+	}
+	other := &Daemon{}
+	other.restoreSessionStop(local, managerRetireReason)
+	if other.scheduledReapRedrive(local, true) {
+		t.Fatal("scheduled stop acquired another lifecycle's claim")
+	}
+}
 
 type scheduledShimFixture struct {
 	scheduledexec.Backend
@@ -159,5 +190,14 @@ func TestScheduleClosingMessageOnlyMatchesLatestCompletedAssistant(t *testing.T)
 	history = append(history, row("new-final", "agent_message", "in_progress", "Correction: Build failed."))
 	if closingMessageInHistory(history, "Correction: Build failed.") {
 		t.Fatal("a partial final satisfied completion")
+	}
+	for _, boundary := range []protocol.JournalRecord{
+		row("newer-user", "user_message", "completed", "Follow-up"),
+		{Type: "structured_gap"},
+	} {
+		late := []protocol.JournalRecord{row("old", "agent_message", "in_progress", "Build "), boundary, row("old", "agent_message", "completed", "passed.")}
+		if closingMessageInHistory(late, "Build passed.") {
+			t.Fatal("an unfinished item completed across the history boundary")
+		}
 	}
 }

@@ -32,6 +32,10 @@ import (
 
 type scheduleBackend struct{ api *coreAPI }
 
+const scheduleReapReason = "is stopping a completed scheduled worker"
+
+var errScheduleStopUnconfirmed = errors.New("scheduled worker has not yet recorded its exit")
+
 func (b scheduleBackend) Launch(request scheduledexec.Launch) (string, error) {
 	if err := scheduledexec.ValidateRoute(request.Agent, request.Authority); err != nil {
 		return "", errors.Join(scheduledexec.ErrAdmission, err)
@@ -276,31 +280,57 @@ func (d *Daemon) reapScheduledWorker(sessionID, attemptID, summary string) error
 	if !valid || endpoint != d.api.endpointID || attemptID == "" || strings.TrimSpace(summary) == "" {
 		return nil
 	}
-	err := d.withSessionStopFence(local, false, "is stopping a completed scheduled worker", func() error {
+	meta, found := d.core.Get(local)
+	if !found || meta.ScheduleAttempt != attemptID {
+		return nil
+	}
+	redrive := d.scheduledReapRedrive(local, meta.ScheduleReapRequested)
+	err := d.withSessionStopFence(local, redrive, scheduleReapReason, func() error {
 		if d.anyControlled(local) || d.directInputUnresolved(local) || d.contextGuardCompactionInFlight(local) || d.composerOutcomeUnresolved(local) {
+			return daemon.ErrScheduledWorkerNotIdle
+		}
+		if !(scheduleBackend{api: d.api}).ClosingMessage(sessionID, attemptID, summary) {
 			return daemon.ErrScheduledWorkerNotIdle
 		}
 		d.itemMu.Lock()
 		active := d.turnIDs[local] != ""
 		d.itemMu.Unlock()
-		if active || !(scheduleBackend{api: d.api}).ClosingMessage(sessionID, attemptID, summary) {
+		if active {
 			return daemon.ErrScheduledWorkerNotIdle
 		}
-		return d.core.ReapScheduledWorker(local, attemptID)
+		claimed, err := d.core.ReapScheduledWorker(meta, attemptID)
+		if !claimed {
+			return err
+		}
+		if err != nil {
+			return errors.Join(errAuthRecycleObligationRetained, err)
+		}
+		// Delivery to the socket alone does not commit the stop fence. Keep
+		// input fenced and allow this attempt to redrive an unconfirmed signal.
+		deadline := time.Now().Add(2 * time.Second)
+		for !d.core.ScheduledExit(local, attemptID) {
+			if time.Now().After(deadline) {
+				return errors.Join(errAuthRecycleObligationRetained, errScheduleStopUnconfirmed)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		return nil
 	})
-	if errors.Is(err, daemon.ErrScheduledWorkerNotIdle) || errors.Is(err, errAuthRecycleUnsafe) || errors.Is(err, errAuthOwnerEnding) {
+	if errors.Is(err, daemon.ErrScheduledWorkerNotIdle) || errors.Is(err, errAuthRecycleUnsafe) ||
+		errors.Is(err, errAuthOwnerEnding) || errors.Is(err, errScheduleStopUnconfirmed) {
 		return nil
 	}
-	if err != nil {
-		return err
+	return err
+}
+
+func (d *Daemon) scheduledReapRedrive(local string, durable bool) bool {
+	if !durable {
+		return false
 	}
-	// A signal is not exit evidence. Give the shim a short chance to join
-	// before this tick claims its slots. A later tick handles a slower exit.
-	deadline := time.Now().Add(2 * time.Second)
-	for !d.core.ScheduledExit(local, attemptID) && time.Now().Before(deadline) {
-		time.Sleep(25 * time.Millisecond)
-	}
-	return nil
+	lane := d.composerLaneFor(local)
+	lane.mu.Lock()
+	defer lane.mu.Unlock()
+	return lane.recycleRestored && lane.recycleReason == scheduleReapReason
 }
 
 func (b scheduleBackend) ProjectCompletion(sessionID, attemptID string) error {
@@ -365,16 +395,25 @@ func (a *coreAPI) scheduledAgyHistory(session, beforeItem string) ([]protocol.Jo
 func closingMessageInHistory(items []protocol.JournalRecord, summary string) bool {
 	texts := make(map[string]string)
 	completed := make(map[string]bool)
-	var latest string
+	var latest, turnID string
+	boundary := func() {
+		latest = ""
+		for id := range texts {
+			completed[id] = true
+		}
+		clear(texts)
+	}
 	for _, row := range items {
 		if row.Type == "structured_gap" {
-			latest = ""
+			boundary()
+			turnID = ""
 		}
 		if row.Type != "interaction" {
 			continue
 		}
 		var message struct {
 			ID     string `json:"item_id"`
+			TurnID string `json:"turn_id"`
 			Kind   string `json:"kind"`
 			Status string `json:"status"`
 			Text   string `json:"text"`
@@ -383,11 +422,12 @@ func closingMessageInHistory(items []protocol.JournalRecord, summary string) boo
 			continue
 		}
 		if message.Kind == "user_message" {
-			latest = ""
+			boundary()
+			turnID = message.TurnID
 			completed[message.ID] = true
 			continue
 		}
-		if message.Kind != "agent_message" {
+		if message.Kind != "agent_message" || turnID != "" && message.TurnID != "" && turnID != message.TurnID {
 			continue
 		}
 		texts[message.ID] += message.Text

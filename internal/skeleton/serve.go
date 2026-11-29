@@ -383,8 +383,12 @@ func Serve(cfg Config) (*Daemon, error) {
 	locals := make([]string, 0, len(core.List()))
 	for _, m := range core.List() {
 		locals = append(locals, m.ID)
-		if m.Status.Process == status.ProcessRunning && m.ManagerRetirement.OperationID != "" {
-			d.restoreSessionStop(m.ID, managerRetireReason)
+		if m.Status.Process == status.ProcessRunning {
+			if m.ManagerRetirement.OperationID != "" {
+				d.restoreSessionStop(m.ID, managerRetireReason)
+			} else if m.ScheduleReapRequested {
+				d.restoreSessionStop(m.ID, scheduleReapReason)
+			}
 		}
 	}
 	d.restoreDirectInputState(locals)
