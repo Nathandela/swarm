@@ -800,6 +800,9 @@ func runTeammateConnected(parent context.Context, s *Service, c *DiscordClient, 
 		return err
 	}
 	tasks.Go(func() { failures <- t.run(ctx) })
+	if sup := s.Config.Supervisor; sup != nil && s.Config.Mode != "personal" {
+		tasks.Go(func() { t.watchScheduleRuns(ctx, sup.StateDir) })
+	}
 	select {
 	case <-ctx.Done():
 		return nil
