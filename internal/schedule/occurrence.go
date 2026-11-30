@@ -302,6 +302,11 @@ func (o Occurrence) reservesWorkspace() bool {
 	return false
 }
 
+// RetriesWorkspace reports a blocked run that will start once its workspace is free.
+func (o Occurrence) RetriesWorkspace() bool {
+	return o.State == OccurrenceBlocked && o.Spec.AllowOverlap && len(o.Attempts) > 0 && o.Attempts[len(o.Attempts)-1].State == AttemptDeferred
+}
+
 func putOccurrence(tx *bolt.Tx, o Occurrence, isNew bool) error {
 	if err := putRecord(tx, runsBucket, o.ID, o); err != nil {
 		return err
@@ -312,8 +317,7 @@ func putOccurrence(tx *bolt.Tx, o Occurrence, isNew bool) error {
 		}
 	}
 	active := tx.Bucket([]byte(activeBucket))
-	retryWorkspace := o.State == OccurrenceBlocked && o.Spec.AllowOverlap && len(o.Attempts) > 0 && o.Attempts[len(o.Attempts)-1].State == AttemptDeferred
-	if o.reservesWorkspace() || retryWorkspace || (o.State == OccurrenceReady && o.ProjectedAt.IsZero()) {
+	if o.reservesWorkspace() || o.RetriesWorkspace() || (o.State == OccurrenceReady && o.ProjectedAt.IsZero()) {
 		return active.Put([]byte(o.ID), []byte{1})
 	}
 	return active.Delete([]byte(o.ID))

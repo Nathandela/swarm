@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -84,6 +85,9 @@ type JobSpec struct {
 	Calendar     Calendar      `json:"calendar"`
 	Grace        time.Duration `json:"grace"`
 	AllowOverlap bool          `json:"allow_overlap"`
+	// DiscordChannel opts the job into a run-result notice in this guild text
+	// channel, posted by a teammate-mode Discord connector on the same host.
+	DiscordChannel string `json:"discord_channel,omitempty"`
 }
 
 type Job struct {
@@ -190,6 +194,10 @@ func PrepareJob(spec JobSpec) (JobSpec, error) {
 	}
 	if spec.Grace < 0 {
 		return spec, fmt.Errorf("catch-up grace must be nonnegative")
+	}
+	if id, err := strconv.ParseUint(spec.DiscordChannel, 10, 64); spec.DiscordChannel != "" &&
+		(err != nil || id == 0 || strconv.FormatUint(id, 10) != spec.DiscordChannel) {
+		return spec, fmt.Errorf("discord channel must be a channel ID")
 	}
 	if _, err := spec.Calendar.compile(); err != nil {
 		return spec, err

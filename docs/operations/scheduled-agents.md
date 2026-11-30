@@ -103,6 +103,22 @@ swarm schedule archive <job-id>
 
 Archiving prevents future calendar and manual runs while retaining the job and history. It does not delete sessions or worktrees. The current store has no automatic schedule-history or workspace retention cleanup; records and retained worktrees can grow over time. Review disk usage and remove artifacts only after you have verified they are no longer needed. Do not treat timer uninstall as an archive or data deletion operation.
 
+## Discord run notices
+
+A job can post one notice per run result to a Discord text channel. Add the channel ID to the job specification and save it with `swarm schedule edit <job-id> --spec-file <file>`:
+
+```json
+"discord_channel": "1574743806006268047"
+```
+
+A teammate-mode Discord connector on the same host posts the notice; personal mode never does. The channel must be a text or announcement channel in one of the connector's guilds, and the bot needs send and read-history permission there. The connector only posts to it: the channel is not added to the channels it reads.
+
+- A Ready run posts the job name, its completion summary and up to five web links.
+- An Incomplete, Exhausted, Blocked, Missed or Attention run posts its state and Swarm's detail line. A blocked run that waits to retry its workspace posts nothing until it ends.
+- Each notice ends with the run ID and due time. Mentions are disabled. Nothing from the worker's chat, prompt or tool output is relayed beyond the completion summary it chose to write.
+- Each run state posts at most once, across connector restarts. After a failed or unanswered post, the connector first looks for the notice in the channel's recent history and only then posts again with the same nonce. A notice not delivered within 24 hours is dropped.
+- Only runs claimed after the channel was saved carry it, so adding it never posts earlier history. Removing it stops notices for later runs.
+
 ## Diagnostics and rollback
 
 Start with read-only inspection:
