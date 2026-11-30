@@ -123,6 +123,8 @@ type fakeNotifyDiscord struct {
 	reject    int // permanent rejection status
 	channel   string
 	histories int
+	onTarget  func() // runs when the target channel is fetched
+	targetErr int    // answer the target fetch with this status
 }
 
 func (f *fakeNotifyDiscord) handler(w http.ResponseWriter, r *http.Request) {
@@ -130,6 +132,13 @@ func (f *fakeNotifyDiscord) handler(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	switch {
 	case r.URL.Path == "/channels/"+notifyChannel && r.Method == http.MethodGet:
+		if f.onTarget != nil {
+			f.onTarget()
+		}
+		if f.targetErr != 0 {
+			w.WriteHeader(f.targetErr)
+			return
+		}
 		_, _ = fmt.Fprint(w, f.channel)
 	case r.URL.Path == "/channels/"+notifyChannel+"/messages" && r.Method == http.MethodGet:
 		f.histories++
@@ -395,5 +404,66 @@ func TestRefusedRetryAfterUnconfirmedPostIsHeld(t *testing.T) {
 	status, err := h.c.service.localStatus(context.Background())
 	if err != nil || len(status.ScheduleNotices) != 1 || status.ScheduleNotices[0].Status != "held" {
 		t.Fatalf("discord status %+v: %v", status.ScheduleNotices, err)
+	}
+}
+
+// A slow target check can carry a retry past the nonce window; the retry is
+// then held without posting.
+func TestSlowTargetCheckDoesNotRetryPastNonceWindow(t *testing.T) {
+	h := newNotifyHarness(t, &fakeNotifyDiscord{lose: 1}, notifyInstall)
+	h.pass(notifyRun(schedule.OccurrenceReady))
+	h.restart(20 * time.Second)
+	h.f.onTarget = func() { h.clock = h.clock.Add(2 * time.Minute) }
+	h.pass(notifyRun(schedule.OccurrenceReady))
+	issues := h.issues()
+	if len(h.f.posts) != 1 || len(issues) != 1 || issues[0].Status != "held" {
+		t.Fatalf("%d posts, issues %+v", len(h.f.posts), issues)
+	}
+}
+
+// A first attempt opens its nonce window after the target check, however long that took.
+func TestSlowTargetCheckStillAllowsTheFirstPost(t *testing.T) {
+	h := newNotifyHarness(t, &fakeNotifyDiscord{}, notifyInstall)
+	h.f.onTarget = func() { h.clock = h.clock.Add(2 * time.Minute) }
+	h.pass(notifyRun(schedule.OccurrenceReady))
+	if len(h.f.messages) != 1 || len(h.issues()) != 0 {
+		t.Fatalf("%d messages, issues %+v", len(h.f.messages), h.issues())
+	}
+}
+
+// After downtime the scheduler query no longer returns the run, but the
+// ledger still settles what it started.
+func TestLedgerSettlesNoticesPastTheScanCutoff(t *testing.T) {
+	h := newNotifyHarness(t, &fakeNotifyDiscord{lose: 1}, notifyInstall)
+	h.pass(notifyRun(schedule.OccurrenceReady))
+	h.restart(25 * time.Hour)
+	h.pass() // RecentOutcomes returns nothing this late
+	if issues := h.issues(); len(h.f.posts) != 1 || len(issues) != 1 || issues[0].Status != "held" {
+		t.Fatalf("sending: %d posts, issues %+v", len(h.f.posts), issues)
+	}
+	h = newNotifyHarness(t, &fakeNotifyDiscord{limited: 8}, notifyInstall)
+	h.pass(notifyRun(schedule.OccurrenceReady))
+	h.restart(25 * time.Hour)
+	h.pass()
+	if issues := h.issues(); len(h.f.messages) != 0 || len(issues) != 1 || issues[0].Status != "expired" {
+		t.Fatalf("pending: %d messages, issues %+v", len(h.f.messages), issues)
+	}
+}
+
+// A refused or changed target after an unconfirmed post says nothing about
+// that post, so the notice is held, not failed, and nothing is sent.
+func TestTargetRejectionDuringRecoveryHolds(t *testing.T) {
+	for name, change := range map[string]func(*fakeNotifyDiscord){
+		"forbidden": func(f *fakeNotifyDiscord) { f.targetErr = 403 },
+		"moved":     func(f *fakeNotifyDiscord) { f.channel = `{"id":"555","guild_id":"11","type":0}` },
+	} {
+		h := newNotifyHarness(t, &fakeNotifyDiscord{lose: 1}, notifyInstall)
+		h.pass(notifyRun(schedule.OccurrenceReady))
+		change(h.f)
+		h.restart(20 * time.Second)
+		h.pass(notifyRun(schedule.OccurrenceReady))
+		if issues := h.issues(); len(h.f.posts) != 1 || len(issues) != 1 || issues[0].Status != "held" {
+			t.Errorf("%s: %d posts, issues %+v", name, len(h.f.posts), issues)
+		}
 	}
 }

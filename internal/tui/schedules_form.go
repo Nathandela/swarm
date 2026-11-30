@@ -31,7 +31,7 @@ type scheduleDraft struct {
 	agents                                                 []string
 	primary                                                string
 	jobID, revision                                        string
-	discordChannel                                         string
+	discordInstallation, discordChannel                    string
 	state                                                  schedule.JobState
 	grace                                                  time.Duration
 	advanced                                               bool
@@ -52,7 +52,7 @@ func newScheduleDraft(spec schedule.JobSpec) scheduleDraft {
 		kind: spec.Calendar.Kind, day: spec.Calendar.Weekday, zone: spec.Calendar.TimeZone,
 		workspace: spec.Workspace, authority: spec.Authority,
 		missed: "skip", overlap: "off", grace: spec.Grace, agents: slices.Clone(spec.Agents),
-		discordChannel: spec.DiscordChannel,
+		discordInstallation: spec.DiscordInstallation, discordChannel: spec.DiscordChannel,
 	}
 	if len(d.agents) != 0 {
 		d.primary = d.agents[0]
@@ -97,7 +97,8 @@ func (d scheduleDraft) spec() schedule.JobSpec {
 	return schedule.JobSpec{
 		Name: strings.TrimSpace(d.name.text), Prompt: d.prompt.text, Directory: strings.TrimSpace(d.directory.text),
 		Workspace: d.workspace, Authority: d.authority, Agents: slices.Clone(d.agents),
-		Calendar: calendar, Grace: grace, AllowOverlap: d.overlap == "on", DiscordChannel: d.discordChannel,
+		Calendar: calendar, Grace: grace, AllowOverlap: d.overlap == "on",
+		DiscordInstallation: d.discordInstallation, DiscordChannel: d.discordChannel,
 	}
 }
 

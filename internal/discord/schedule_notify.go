@@ -116,11 +116,6 @@ func (s *Store) scheduleNoticePrepare(key []byte, fresh scheduleNotice) (n sched
 	return n, err
 }
 
-func (s *Store) scheduleNoticeLookup(key []byte) (n scheduleNotice, err error) {
-	err = s.db.View(func(tx *bolt.Tx) error { return teammateGet(tx.Bucket([]byte(scheduleNoticeBucket)), key, &n) })
-	return n, err
-}
-
 func (s *Store) scheduleNoticeSave(key []byte, n scheduleNotice) error {
 	return s.db.Update(func(tx *bolt.Tx) error { return putJSON(tx, scheduleNoticeBucket, key, n) })
 }
@@ -165,23 +160,47 @@ func (t *teammateConnector) notifyScheduleRuns(ctx context.Context, runs []sched
 	install := t.service.Config.InstallationID
 	for _, o := range runs {
 		body, ok := scheduleNoticeBody(o)
-		if !ok || o.Spec.DiscordInstallation != install || ctx.Err() != nil {
-			continue
-		}
 		key := scheduleNoticeKey(install, o)
-		n, err := t.service.Store.scheduleNoticeLookup(key)
-		if errors.Is(err, ErrNotFound) {
-			if t.service.Now().Sub(o.OutcomeAt()) > scheduleNoticeExpiry {
-				continue // discovered too late; never backfilled
-			}
-			sum := sha256.Sum256(key)
-			n, err = t.service.Store.scheduleNoticePrepare(key, scheduleNotice{Run: o.ID, State: string(o.State), Channel: o.Spec.DiscordChannel,
-				Body: body, Nonce: hex.EncodeToString(sum[:])[:25], OutcomeAt: o.OutcomeAt(), Status: noticePending})
+		if !ok || o.Spec.DiscordInstallation != install || t.service.Now().Sub(o.OutcomeAt()) > scheduleNoticeExpiry {
+			continue // discovered too late; never backfilled
 		}
-		if err == nil && t.advanceScheduleNotice(ctx, key, &n) {
-			_ = t.service.Store.scheduleNoticeSave(key, n)
+		sum := sha256.Sum256(key)
+		_, _ = t.service.Store.scheduleNoticePrepare(key, scheduleNotice{Run: o.ID, State: string(o.State), Channel: o.Spec.DiscordChannel,
+			Body: body, Nonce: hex.EncodeToString(sum[:])[:25], OutcomeAt: o.OutcomeAt(), Status: noticePending})
+	}
+	// Advance every unsettled notice from the ledger alone, including runs the
+	// scheduler query no longer returns after downtime.
+	open, err := t.service.Store.scheduleNoticesOpen(install)
+	if err != nil {
+		return
+	}
+	for key, n := range open {
+		if ctx.Err() != nil {
+			return
+		}
+		if t.advanceScheduleNotice(ctx, []byte(key), &n) {
+			_ = t.service.Store.scheduleNoticeSave([]byte(key), n)
 		}
 	}
+}
+
+func (s *Store) scheduleNoticesOpen(install string) (map[string]scheduleNotice, error) {
+	open := map[string]scheduleNotice{}
+	prefix := install + "\x00"
+	err := s.db.View(func(tx *bolt.Tx) error {
+		c := tx.Bucket([]byte(scheduleNoticeBucket)).Cursor()
+		for k, v := c.Seek([]byte(prefix)); k != nil && strings.HasPrefix(string(k), prefix); k, v = c.Next() {
+			var n scheduleNotice
+			if err := json.Unmarshal(v, &n); err != nil {
+				return err
+			}
+			if n.Status == noticePending || n.Status == noticeSending {
+				open[string(k)] = n
+			}
+		}
+		return nil
+	})
+	return open, err
 }
 
 // advanceScheduleNotice moves a notice one step and reports whether it changed.
@@ -204,27 +223,46 @@ func (t *teammateConnector) advanceScheduleNotice(ctx context.Context, key []byt
 	var channel discordgo.Channel
 	err := t.client.REST(ctx, http.MethodGet, "/channels/"+n.Channel, nil, &channel)
 	var status discordAPIError
+	refused := ""
 	switch {
 	case errors.As(err, &status) && status >= 400 && status < 500:
-		n.Status, n.Reason = noticeFailed, fmt.Sprintf("Discord refused the target channel (status %d).", int(status))
-		return true
+		refused = fmt.Sprintf("Discord refused the target channel (status %d).", int(status))
 	case err != nil:
-		n.NextAttempt = now.Add(scheduleNoticeBackoff)
+		n.NextAttempt = now.Add(scheduleNoticeRetry)
 		return true
 	case channel.ID != n.Channel || !containsID(t.service.Config.GuildIDs, channel.GuildID) ||
 		channel.Type != discordgo.ChannelTypeGuildText && channel.Type != discordgo.ChannelTypeGuildNews:
-		n.Status, n.Reason = noticeFailed, "The target is not a text channel in this connector's guilds."
+		refused = "The target is not a text channel in this connector's guilds."
+	}
+	if refused != "" && n.Status == noticeSending {
+		// This says nothing about the earlier unconfirmed post.
+		n.Status, n.Reason = noticeHeld, refused+" An earlier post was not confirmed; check the channel."
 		return true
 	}
+	if refused != "" {
+		n.Status, n.Reason = noticeFailed, refused
+		return true
+	}
+	// The target check may be slow: the window opens, and is checked, after it.
 	first := n.Status == noticePending
 	if first {
-		n.Status, n.WindowStart = noticeSending, now
+		n.Status, n.WindowStart = noticeSending, t.service.Now()
 	}
 	// The attempt is durable before Discord sees it.
 	if t.service.Store.scheduleNoticeSave(key, *n) != nil {
 		return false
 	}
-	postCtx, cancel := context.WithTimeout(ctx, n.WindowStart.Add(teammateNonceWindow).Sub(now))
+	now = t.service.Now()
+	remaining := n.WindowStart.Add(teammateNonceWindow).Sub(now)
+	if remaining <= 0 {
+		if first {
+			n.Status, n.NextAttempt = noticePending, now // nothing was posted
+		} else {
+			n.Status, n.Reason = noticeHeld, "Discord did not confirm the post. Check the channel before posting it yourself."
+		}
+		return true
+	}
+	postCtx, cancel := context.WithTimeout(ctx, remaining)
 	m, err := t.client.postMessageWithFiles(postCtx, Outbound{Route: Route{GuildID: channel.GuildID, ChannelID: n.Channel}, Text: n.Body, Nonce: n.Nonce}, "", nil, nil)
 	cancel()
 	if err == nil && (m.ChannelID != n.Channel || m.Author == nil || m.Author.ID != t.service.botUserID() || !snowflake(m.ID)) {

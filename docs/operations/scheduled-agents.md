@@ -118,7 +118,7 @@ Only the teammate-mode connector with that installation ID posts, so a second co
 - Incomplete, Exhausted, Blocked and Missed runs post a fixed sentence for that outcome. Swarm's own detail text and worker errors are never posted.
 - A run in Attention posts nothing, because it can still recover. A blocked run that waits to retry its workspace also posts nothing until it ends.
 - Each notice fits Discord's 2000-character limit and ends with the run ID, its due time and the `swarm schedule history` command for the job. Mentions are disabled.
-- Each outcome posts at most once, across connector restarts. The connector records each attempt before posting and retries an unconfirmed post only with the same nonce, within Discord's nonce window. After that window it holds the notice instead of risking a duplicate. A post that Discord refused with a rate limit is retried later.
+- Each outcome posts at most once, across connector restarts. The connector records each attempt before posting and retries an unconfirmed post only with the same nonce, within Discord's nonce window. After that window it holds the notice instead of risking a duplicate, and it also holds it if the channel check fails while a post is unconfirmed. A post that Discord refused with a rate limit is retried later.
 - Only runs claimed after the target was saved carry it, and only outcomes from the last 24 hours are posted, so saving a target or restarting after downtime never posts old history.
 
 `swarm discord status` lists notices that need an operator under `schedule_notices`:
