@@ -50,6 +50,8 @@ type LocalStatus struct {
 	Workers        []LocalWorker   `json:"workers"`
 	Mode           string          `json:"mode,omitempty"`
 	Teammate       *TeammateStatus `json:"teammate,omitempty"`
+	// ScheduleNotices lists scheduled-run notices that are held, failed or expired.
+	ScheduleNotices []ScheduleNoticeIssue `json:"schedule_notices,omitempty"`
 }
 type LocalReply struct {
 	Ref  string `json:"ref"`
@@ -177,6 +179,9 @@ func (s *Service) localStatus(ctx context.Context) (LocalStatus, error) {
 		}
 		teammate, err := s.Store.teammateStatus(s.Config.InstallationID, native)
 		status.Teammate = &teammate
+		if err == nil {
+			status.ScheduleNotices, err = s.Store.scheduleNoticeIssues(s.Config.InstallationID)
+		}
 		return status, err
 	}
 	rows, err := s.Workers.Roster(ctx)

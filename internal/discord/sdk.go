@@ -69,6 +69,11 @@ type discordAPIError int
 
 func (e discordAPIError) Error() string { return fmt.Sprintf("discord: API status %d", e) }
 
+// discordRateLimited means every try was answered 429, so nothing was created.
+type discordRateLimited string
+
+func (e discordRateLimited) Error() string { return string(e) }
+
 func (c *DiscordClient) REST(ctx context.Context, method, path string, payload, out any) error {
 	return c.rest(ctx, method, path, nil, payload, out)
 }
@@ -169,7 +174,7 @@ func (c *DiscordClient) restBody(ctx context.Context, method, path string, query
 				Global     bool    `json:"global"`
 			}
 			if json.Unmarshal(data, &rate) != nil || rate.RetryAfter <= 0 || rate.RetryAfter > 60 {
-				return errors.New("discord: invalid rate limit")
+				return discordRateLimited("discord: invalid rate limit")
 			}
 			rateReset := time.Now().Add(time.Duration(rate.RetryAfter * float64(time.Second)))
 			if reset.Before(rateReset) {
@@ -194,7 +199,7 @@ func (c *DiscordClient) restBody(ctx context.Context, method, path string, query
 		}
 		return nil
 	}
-	return errors.New("discord: rate limit retries exhausted")
+	return discordRateLimited("discord: rate limit retries exhausted")
 }
 func (c *DiscordClient) Open(ctx context.Context) error {
 	c.mu.Lock()

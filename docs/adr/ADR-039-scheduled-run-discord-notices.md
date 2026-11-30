@@ -14,12 +14,13 @@ A scheduled run records its result only in the schedule store. Since v0.29.24 a 
 
 ## Decision
 
-1. A job opts in with an optional `discord_channel` (a channel ID) in its specification. Each occurrence keeps the specification it was claimed with, so saving the field never notifies earlier runs. An unset field leaves the occurrence request hash unchanged.
-2. The teammate-mode Discord connector on the same host reads the schedule store read-only every 30 seconds and posts one notice per occurrence and terminal state. Personal mode never posts.
-3. Targets are limited to text or announcement channels of the connector's configured guilds. The connector does not read the target channel; ingress scope is unchanged.
-4. A notice carries the job name, the worker's completion summary and web links for a Ready run, or the state and Swarm's detail line otherwise, plus run ID and due time. Mentions are disabled.
-5. The connector store fixes the body and a nonce before the first post and records the attempt before calling Discord. After any earlier attempt it searches the channel's history since preparation for the exact body from the bot before posting again with the same nonce. Undelivered notices are dropped after 24 hours.
+1. A job opts in with `discord_installation` and `discord_channel` in its specification; both are required together. Each occurrence keeps the specification it was claimed with, so saving the target never notifies earlier runs. Unset fields leave the occurrence request hash unchanged.
+2. Only the teammate-mode Discord connector whose installation ID matches posts. Every 30 seconds it reads the schedule store without writing, through a query limited to outcomes from the last 24 hours. Personal mode never posts.
+3. Targets are limited to text or announcement channels of the connector's configured guilds. The connector never reads the target channel; ingress scope is unchanged.
+4. Notices cover Ready, Incomplete, Exhausted, Blocked and Missed outcomes. Attention is excluded because it can recover to Ready. A Ready notice carries the worker's completion summary and web links. Other outcomes use fixed text and never relay scheduler detail or worker errors. Every notice fits 2000 UTF-16 units, keeps its run ID, due time and history-command footer, and disables mentions.
+5. The connector's ledger fixes body and nonce when an outcome is first seen and records each attempt before calling Discord. An unconfirmed post is retried only with the same nonce inside the enforce_nonce window; past it the notice is held. A refused first post (429 or another 4xx) proves non-delivery: a rate limit is retried later and other refusals fail. The connector never reads channel history. Held, failed and expired notices appear in `swarm discord status`.
+6. Staleness is anchored to the run's outcome time. An outcome first seen more than 24 hours late is never posted, and an undelivered notice expires 24 hours after its outcome.
 
 ## Consequences
 
-Two teammate connectors on one host in the same guild would each post. A human deleting a notice before a lost-response retry can cause one repost. The schedule daemon and its completion contract are unchanged.
+A held notice needs an operator to check the channel. The schedule daemon and its completion contract are unchanged.

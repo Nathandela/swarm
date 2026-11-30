@@ -105,19 +105,29 @@ Archiving prevents future calendar and manual runs while retaining the job and h
 
 ## Discord run notices
 
-A job can post one notice per run result to a Discord text channel. Add the channel ID to the job specification and save it with `swarm schedule edit <job-id> --spec-file <file>`:
+A job can post one notice per run outcome to a Discord text channel. Add the Discord connector's installation ID (`swarm discord status` shows it) and the channel ID to the job specification, then save it with `swarm schedule edit <job-id> --spec-file <file>`:
 
 ```json
+"discord_installation": "0c468a8da9d20ec67ed10cc57dfa8cfc",
 "discord_channel": "1574743806006268047"
 ```
 
-A teammate-mode Discord connector on the same host posts the notice; personal mode never does. The channel must be a text or announcement channel in one of the connector's guilds, and the bot needs send and read-history permission there. The connector only posts to it: the channel is not added to the channels it reads.
+Only the teammate-mode connector with that installation ID posts, so a second connector in the same guild never duplicates a notice. The channel must be a text or announcement channel in one of that connector's guilds, and the bot needs permission to send there. The connector only posts to the channel; it never reads it or adds it to its request channels.
 
-- A Ready run posts the job name, its completion summary and up to five web links.
-- An Incomplete, Exhausted, Blocked, Missed or Attention run posts its state and Swarm's detail line. A blocked run that waits to retry its workspace posts nothing until it ends.
-- Each notice ends with the run ID and due time. Mentions are disabled. Nothing from the worker's chat, prompt or tool output is relayed beyond the completion summary it chose to write.
-- Each run state posts at most once, across connector restarts. After a failed or unanswered post, the connector first looks for the notice in the channel's recent history and only then posts again with the same nonce. A notice not delivered within 24 hours is dropped.
-- Only runs claimed after the channel was saved carry it, so adding it never posts earlier history. Removing it stops notices for later runs.
+- A Ready run posts the job name, the worker's completion summary and up to five web links.
+- Incomplete, Exhausted, Blocked and Missed runs post a fixed sentence for that outcome. Swarm's own detail text and worker errors are never posted.
+- A run in Attention posts nothing, because it can still recover. A blocked run that waits to retry its workspace also posts nothing until it ends.
+- Each notice fits Discord's 2000-character limit and ends with the run ID, its due time and the `swarm schedule history` command for the job. Mentions are disabled.
+- Each outcome posts at most once, across connector restarts. The connector records each attempt before posting and retries an unconfirmed post only with the same nonce, within Discord's nonce window. After that window it holds the notice instead of risking a duplicate. A post that Discord refused with a rate limit is retried later.
+- Only runs claimed after the target was saved carry it, and only outcomes from the last 24 hours are posted, so saving a target or restarting after downtime never posts old history.
+
+`swarm discord status` lists notices that need an operator under `schedule_notices`:
+
+- `held`: Discord did not confirm the post. Check the channel before posting by hand.
+- `failed`: Discord refused the channel or the post, for example after a permission change.
+- `expired`: the notice was not delivered within a day of the run's outcome.
+
+To stop notices, remove both fields from the job specification.
 
 ## Diagnostics and rollback
 

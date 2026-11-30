@@ -75,6 +75,22 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
+// OpenExisting opens an existing catalog for reads without creating anything.
+func OpenExisting(path string) (*Store, error) {
+	dir, err := filepath.Abs(filepath.Join(path, "schedules"))
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("schedule state directory must be private: %s", dir)
+	}
+	return &Store{dir: dir, hostZone: systemHostZone}, nil
+}
+
 func (s *Store) database(write bool, fn func(*bolt.DB) error) error {
 	// Use a per-user lock so local contenders block in the kernel instead
 	// of polling for bbolt's lock. Closing after each transaction also lets

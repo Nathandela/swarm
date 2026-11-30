@@ -302,6 +302,37 @@ func (o Occurrence) reservesWorkspace() bool {
 	return false
 }
 
+// OutcomeAt is the latest time recorded for the run's current state.
+func (o Occurrence) OutcomeAt() time.Time {
+	at := o.DueAt
+	for _, t := range []time.Time{o.ClaimedAt, o.CompletedAt} {
+		if t.After(at) {
+			at = t
+		}
+	}
+	for _, a := range o.Attempts {
+		if a.UpdatedAt.After(at) {
+			at = a.UpdatedAt
+		}
+	}
+	return at
+}
+
+// RecentOutcomes reads, without writing, the runs whose outcome is at or after since.
+func (s *Store) RecentOutcomes(since time.Time) ([]Occurrence, error) {
+	var list []Occurrence
+	err := s.view(func(tx *bolt.Tx) error {
+		return eachRecord(tx, runsBucket, func(o Occurrence) error {
+			if !o.OutcomeAt().Before(since) {
+				list = append(list, o)
+			}
+			return nil
+		})
+	})
+	slices.SortFunc(list, func(a, b Occurrence) int { return a.OutcomeAt().Compare(b.OutcomeAt()) })
+	return list, err
+}
+
 // RetriesWorkspace reports a blocked run that will start once its workspace is free.
 func (o Occurrence) RetriesWorkspace() bool {
 	return o.State == OccurrenceBlocked && o.Spec.AllowOverlap && len(o.Attempts) > 0 && o.Attempts[len(o.Attempts)-1].State == AttemptDeferred

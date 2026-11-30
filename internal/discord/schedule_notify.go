@@ -4,11 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -17,76 +17,97 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-// Scheduled jobs that name a Discord channel get one notice per run state.
-// The connector only posts there; the channel is never added to its ingress.
+// A scheduled job bound to this installation and a channel gets one notice
+// per run outcome. The connector only posts there and never reads it.
 const (
 	scheduleNoticeBucket   = "schedule_notices"
 	scheduleNoticeInterval = 30 * time.Second
-	scheduleNoticeRetry    = time.Minute
 	scheduleNoticeExpiry   = 24 * time.Hour
+	scheduleNoticeRetry    = 10 * time.Second // inside the nonce window
+	scheduleNoticeBackoff  = time.Minute      // after a proven non-delivery
+	scheduleNoticeLimit    = 2000             // Discord message length, in UTF-16 units
 )
 
+const (
+	noticePending = "pending" // not posted, or proven not delivered
+	noticeSending = "sending" // a post with this nonce may have reached Discord
+	noticeSent    = "sent"
+	noticeHeld    = "held"    // outcome unknown beyond the nonce window
+	noticeFailed  = "failed"  // Discord rejected the target or the post
+	noticeExpired = "expired" // not delivered within a day of the outcome
+)
+
+var scheduleNoticeText = map[schedule.OccurrenceState]string{
+	schedule.OccurrenceReady:      "finished.",
+	schedule.OccurrenceIncomplete: "did not finish: the worker stopped without recording a result.",
+	schedule.OccurrenceExhausted:  "did not run: none of its agents could start.",
+	schedule.OccurrenceBlocked:    "did not run: its workspace was in use by another run or session.",
+	schedule.OccurrenceMissed:     "did not run: its scheduled time passed while Swarm was not running.",
+}
+
 type scheduleNotice struct {
+	Run         string    `json:"run"`
+	State       string    `json:"state"`
+	Channel     string    `json:"channel"`
+	Body        string    `json:"body"`
+	Nonce       string    `json:"nonce"`
+	OutcomeAt   time.Time `json:"outcome_at"`
+	Status      string    `json:"status"`
+	WindowStart time.Time `json:"window_start,omitzero"`
+	NextAttempt time.Time `json:"next_attempt,omitzero"`
+	MessageID   string    `json:"message_id,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+}
+
+// ScheduleNoticeIssue is a notice that needs an operator: held, failed or expired.
+type ScheduleNoticeIssue struct {
+	Run       string    `json:"run"`
+	State     string    `json:"state"`
 	Channel   string    `json:"channel"`
-	Body      string    `json:"body"`
-	Nonce     string    `json:"nonce"`
-	Prepared  time.Time `json:"prepared"`
-	Attempted time.Time `json:"attempted,omitzero"`
-	MessageID string    `json:"message_id,omitempty"`
-	Abandoned bool      `json:"abandoned,omitempty"`
-	Error     string    `json:"error,omitempty"`
+	Status    string    `json:"status"`
+	Reason    string    `json:"reason"`
+	OutcomeAt time.Time `json:"outcome_at"`
 }
 
-var scheduleNoticeStates = map[schedule.OccurrenceState]bool{
-	schedule.OccurrenceReady: true, schedule.OccurrenceIncomplete: true, schedule.OccurrenceExhausted: true,
-	schedule.OccurrenceBlocked: true, schedule.OccurrenceMissed: true, schedule.OccurrenceAttention: true,
-}
-
-// scheduleNoticeBody relays only the worker's completion summary and web links,
-// or Swarm's own detail for a run that did not finish.
+// scheduleNoticeBody uses fixed text per outcome. Only a Ready run adds the
+// worker's completion summary and web links. The footer is always kept.
 func scheduleNoticeBody(o schedule.Occurrence) (string, bool) {
-	if o.Spec.DiscordChannel == "" || !scheduleNoticeStates[o.State] || o.RetriesWorkspace() {
+	text, ok := scheduleNoticeText[o.State]
+	if !ok || o.Spec.DiscordChannel == "" || o.Spec.DiscordInstallation == "" || o.RetriesWorkspace() {
 		return "", false
 	}
-	var b strings.Builder
-	if o.State == schedule.OccurrenceReady {
-		fmt.Fprintf(&b, "Scheduled job **%s** finished.\n", o.Spec.Name)
-		if c := o.Completion; c != nil {
-			b.WriteString(clipRunes(strings.TrimSpace(c.Summary), 1400) + "\n")
-			for i, link := range c.Links {
-				if u, err := url.Parse(link); i < 5 && err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && len(link) <= 200 && !strings.ContainsAny(link, " \n") {
-					b.WriteString(link + "\n")
-				}
+	head := "Scheduled job **" + clipUTF16(o.Spec.Name, 100) + "** " + text
+	footer := fmt.Sprintf("\nRun %s, due %s UTC. Details: swarm schedule history %s",
+		o.ID[:min(12, len(o.ID))], o.DueAt.UTC().Format("2006-01-02 15:04"), clipUTF16(o.JobID, 64))
+	var links string
+	if c := o.Completion; o.State == schedule.OccurrenceReady && c != nil {
+		count := 0
+		for _, link := range c.Links {
+			u, err := url.Parse(link)
+			if count < 5 && err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && len(link) <= 200 && !strings.ContainsAny(link, " \t\r\n") {
+				links += "\n" + link
+				count++
 			}
 		}
-	} else {
-		fmt.Fprintf(&b, "Scheduled job **%s** did not finish: %s.\n%s\n", o.Spec.Name, o.State, clipRunes(o.Detail, 200))
+		room := scheduleNoticeLimit - lengthUTF16(head+links+footer) - 1
+		if summary := strings.TrimSpace(c.Summary); summary != "" && room > 3 {
+			if clipped := clipUTF16(summary, room); clipped != summary {
+				summary = clipUTF16(summary, room-3) + "..."
+			}
+			head += "\n" + summary
+		}
 	}
-	fmt.Fprintf(&b, "Run %s, due %s UTC", o.ID[:min(12, len(o.ID))], o.DueAt.UTC().Format("2006-01-02 15:04"))
-	return b.String(), true
-}
-
-func clipRunes(s string, n int) string {
-	if r := []rune(s); len(r) > n {
-		return string(r[:n-3]) + "..."
-	}
-	return s
+	return head + links + footer, true
 }
 
 func scheduleNoticeKey(install string, o schedule.Occurrence) []byte {
 	return []byte(install + "\x00" + o.ID + "\x00" + string(o.State))
 }
 
-func (s *Store) scheduleNotice(key []byte) (n scheduleNotice, err error) {
-	err = s.db.View(func(tx *bolt.Tx) error { return teammateGet(tx.Bucket([]byte(scheduleNoticeBucket)), key, &n) })
-	return n, err
-}
-
-// prepareScheduleNotice fixes the body and nonce the first time a run state is seen.
-func (s *Store) prepareScheduleNotice(key []byte, fresh scheduleNotice) (n scheduleNotice, err error) {
+// scheduleNoticePrepare returns the stored notice, creating it the first time.
+func (s *Store) scheduleNoticePrepare(key []byte, fresh scheduleNotice) (n scheduleNotice, err error) {
 	err = s.db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte(scheduleNoticeBucket))
-		if err := teammateGet(b, key, &n); !errors.Is(err, ErrNotFound) {
+		if err := teammateGet(tx.Bucket([]byte(scheduleNoticeBucket)), key, &n); !errors.Is(err, ErrNotFound) {
 			return err
 		}
 		n = fresh
@@ -95,16 +116,40 @@ func (s *Store) prepareScheduleNotice(key []byte, fresh scheduleNotice) (n sched
 	return n, err
 }
 
-func (s *Store) saveScheduleNotice(key []byte, n scheduleNotice) error {
+func (s *Store) scheduleNoticeLookup(key []byte) (n scheduleNotice, err error) {
+	err = s.db.View(func(tx *bolt.Tx) error { return teammateGet(tx.Bucket([]byte(scheduleNoticeBucket)), key, &n) })
+	return n, err
+}
+
+func (s *Store) scheduleNoticeSave(key []byte, n scheduleNotice) error {
 	return s.db.Update(func(tx *bolt.Tx) error { return putJSON(tx, scheduleNoticeBucket, key, n) })
+}
+
+func (s *Store) scheduleNoticeIssues(install string) (issues []ScheduleNoticeIssue, err error) {
+	prefix := install + "\x00"
+	err = s.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(scheduleNoticeBucket))
+		c := b.Cursor()
+		for k, v := c.Seek([]byte(prefix)); k != nil && strings.HasPrefix(string(k), prefix); k, v = c.Next() {
+			var n scheduleNotice
+			if err := json.Unmarshal(v, &n); err != nil {
+				return err
+			}
+			if n.Status == noticeHeld || n.Status == noticeFailed || n.Status == noticeExpired {
+				issues = append(issues, ScheduleNoticeIssue{n.Run, n.State, n.Channel, n.Status, n.Reason, n.OutcomeAt})
+			}
+		}
+		return nil
+	})
+	return issues, err
 }
 
 func (t *teammateConnector) watchScheduleRuns(ctx context.Context, stateDir string) {
 	tick := time.NewTicker(scheduleNoticeInterval)
 	defer tick.Stop()
 	for {
-		if store, err := schedule.Open(stateDir); err == nil {
-			if runs, err := store.History(""); err == nil {
+		if store, err := schedule.OpenExisting(stateDir); err == nil {
+			if runs, err := store.RecentOutcomes(t.service.Now().Add(-scheduleNoticeExpiry)); err == nil {
 				t.notifyScheduleRuns(ctx, runs)
 			}
 		}
@@ -117,63 +162,85 @@ func (t *teammateConnector) watchScheduleRuns(ctx context.Context, stateDir stri
 }
 
 func (t *teammateConnector) notifyScheduleRuns(ctx context.Context, runs []schedule.Occurrence) {
-	store, install, now := t.service.Store, t.service.Config.InstallationID, t.service.Now()
+	install := t.service.Config.InstallationID
 	for _, o := range runs {
 		body, ok := scheduleNoticeBody(o)
-		if !ok || ctx.Err() != nil {
+		if !ok || o.Spec.DiscordInstallation != install || ctx.Err() != nil {
 			continue
 		}
 		key := scheduleNoticeKey(install, o)
-		sum := sha256.Sum256(key)
-		n, err := store.prepareScheduleNotice(key, scheduleNotice{Channel: o.Spec.DiscordChannel, Body: body, Nonce: hex.EncodeToString(sum[:])[:25], Prepared: now})
-		if err != nil || n.MessageID != "" || n.Abandoned || !n.Attempted.IsZero() && now.Sub(n.Attempted) < scheduleNoticeRetry {
-			continue
+		n, err := t.service.Store.scheduleNoticeLookup(key)
+		if errors.Is(err, ErrNotFound) {
+			if t.service.Now().Sub(o.OutcomeAt()) > scheduleNoticeExpiry {
+				continue // discovered too late; never backfilled
+			}
+			sum := sha256.Sum256(key)
+			n, err = t.service.Store.scheduleNoticePrepare(key, scheduleNotice{Run: o.ID, State: string(o.State), Channel: o.Spec.DiscordChannel,
+				Body: body, Nonce: hex.EncodeToString(sum[:])[:25], OutcomeAt: o.OutcomeAt(), Status: noticePending})
 		}
-		if now.Sub(n.Prepared) > scheduleNoticeExpiry {
-			n.Abandoned = true
-		} else {
-			n.MessageID, n.Error = t.deliverScheduleNotice(ctx, key, &n)
+		if err == nil && t.advanceScheduleNotice(ctx, key, &n) {
+			_ = t.service.Store.scheduleNoticeSave(key, n)
 		}
-		_ = store.saveScheduleNotice(key, n)
 	}
 }
 
-// deliverScheduleNotice posts once. After any earlier attempt it first looks
-// for that post in the channel, since a lost response may hide a delivery.
-func (t *teammateConnector) deliverScheduleNotice(ctx context.Context, key []byte, n *scheduleNotice) (string, string) {
+// advanceScheduleNotice moves a notice one step and reports whether it changed.
+// A nonce is reused only inside its enforce_nonce window; past it, an
+// unconfirmed post is held rather than risk a duplicate.
+func (t *teammateConnector) advanceScheduleNotice(ctx context.Context, key []byte, n *scheduleNotice) bool {
+	now := t.service.Now()
+	switch {
+	case n.Status != noticePending && n.Status != noticeSending:
+		return false
+	case n.Status == noticeSending && now.Sub(n.WindowStart) >= teammateNonceWindow:
+		n.Status, n.Reason = noticeHeld, "Discord did not confirm the post. Check the channel before posting it yourself."
+		return true
+	case n.Status == noticePending && now.Sub(n.OutcomeAt) > scheduleNoticeExpiry:
+		n.Status, n.Reason = noticeExpired, "Not delivered within a day of the run's outcome."
+		return true
+	case now.Before(n.NextAttempt) || !snowflake(n.Channel):
+		return false
+	}
 	var channel discordgo.Channel
 	err := t.client.REST(ctx, http.MethodGet, "/channels/"+n.Channel, nil, &channel)
-	if err == nil && (channel.ID != n.Channel || !containsID(t.service.Config.GuildIDs, channel.GuildID) ||
-		channel.Type != discordgo.ChannelTypeGuildText && channel.Type != discordgo.ChannelTypeGuildNews) {
-		err = ErrNotAuthorized
+	var status discordAPIError
+	switch {
+	case errors.As(err, &status) && status >= 400 && status < 500:
+		n.Status, n.Reason = noticeFailed, fmt.Sprintf("Discord refused the target channel (status %d).", int(status))
+		return true
+	case err != nil:
+		n.NextAttempt = now.Add(scheduleNoticeBackoff)
+		return true
+	case channel.ID != n.Channel || !containsID(t.service.Config.GuildIDs, channel.GuildID) ||
+		channel.Type != discordgo.ChannelTypeGuildText && channel.Type != discordgo.ChannelTypeGuildNews:
+		n.Status, n.Reason = noticeFailed, "The target is not a text channel in this connector's guilds."
+		return true
 	}
-	if err != nil {
-		return "", err.Error()
+	first := n.Status == noticePending
+	if first {
+		n.Status, n.WindowStart = noticeSending, now
 	}
-	bot := t.service.botUserID()
-	if !n.Attempted.IsZero() {
-		var history []discordgo.Message
-		after := strconv.FormatInt((n.Prepared.Add(-time.Minute).UnixMilli()-1420070400000)<<22, 10)
-		query := url.Values{"limit": {"100"}, "after": {after}}
-		if err := t.client.rest(ctx, http.MethodGet, "/channels/"+n.Channel+"/messages", query, nil, &history); err != nil {
-			return "", err.Error()
-		}
-		for _, m := range history {
-			if m.Author != nil && m.Author.ID == bot && m.Content == n.Body {
-				return m.ID, ""
-			}
-		}
+	// The attempt is durable before Discord sees it.
+	if t.service.Store.scheduleNoticeSave(key, *n) != nil {
+		return false
 	}
-	n.Attempted = t.service.Now()
-	if err := t.service.Store.saveScheduleNotice(key, *n); err != nil {
-		return "", err.Error()
-	}
-	m, err := t.client.postMessageWithFiles(ctx, Outbound{Route: Route{GuildID: channel.GuildID, ChannelID: n.Channel}, Text: n.Body, Nonce: n.Nonce}, "", nil, nil)
-	if err == nil && (m.ChannelID != n.Channel || m.Author == nil || m.Author.ID != bot || !snowflake(m.ID)) {
+	postCtx, cancel := context.WithTimeout(ctx, n.WindowStart.Add(teammateNonceWindow).Sub(now))
+	m, err := t.client.postMessageWithFiles(postCtx, Outbound{Route: Route{GuildID: channel.GuildID, ChannelID: n.Channel}, Text: n.Body, Nonce: n.Nonce}, "", nil, nil)
+	cancel()
+	if err == nil && (m.ChannelID != n.Channel || m.Author == nil || m.Author.ID != t.service.botUserID() || !snowflake(m.ID)) {
 		err = ErrConflict
 	}
-	if err != nil {
-		return "", err.Error()
+	var limited discordRateLimited
+	switch {
+	case err == nil:
+		n.Status, n.MessageID, n.Reason = noticeSent, m.ID, ""
+	case first && errors.As(err, &limited):
+		// Only a refused first post proves nothing was delivered.
+		n.Status, n.NextAttempt, n.Reason = noticePending, now.Add(scheduleNoticeBackoff), "Discord rate limited the post."
+	case first && errors.As(err, &status) && status >= 400 && status < 500:
+		n.Status, n.Reason = noticeFailed, fmt.Sprintf("Discord rejected the post (status %d).", int(status))
+	default:
+		n.NextAttempt, n.Reason = now.Add(scheduleNoticeRetry), "Discord has not confirmed the post."
 	}
-	return m.ID, ""
+	return true
 }
