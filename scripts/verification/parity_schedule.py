@@ -138,7 +138,17 @@ def verify(candidate, provider, probe_timeout=False, reap_recovery=False):
         fake.write_text(LAUNCHCTL if sys.platform == "darwin" else SYSTEMCTL)
         fake.chmod(0o700)
 
-        guard = fixtures.guard(root)
+        if sys.platform.startswith("linux") and os.environ.get("SWARM_NATIVE_FIXTURE_OS_ISOLATED") == "1":
+            import native_fixture_sandbox
+
+            # A single namespace lets the shim survive killing only the supervisor.
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                native_fixture_sandbox.check_guards(root, [listener.getsockname()[1]])
+            guard = []
+        else:
+            guard = fixtures.guard(root)
         env = fixtures.environment(root)
         executable = root / "bin/swarm"
         owner = Path(env["SWARM_DAEMON_SOCK"])
@@ -273,7 +283,7 @@ def verify(candidate, provider, probe_timeout=False, reap_recovery=False):
                 if reap_recovery:
                     viewer.close()
             if reap_recovery:
-                # Reproduce a supervisor crash after the shim's durable claim and before the signal.
+                # Crash the supervisor, then seed the recoverable pre-signal intent.
                 daemon.kill()
                 daemon.wait(timeout=5)
                 observation = json.loads(obs_path.read_text())
