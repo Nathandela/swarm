@@ -1032,6 +1032,31 @@ mod registry_tests {
     }
 
     #[test]
+    fn trusted_webhook_config_accepts_ids_and_rejects_the_connectors_application() {
+        let mut cfg = Config(json!({"version":1,"enabled":true,"mode":"personal",
+            "name":"Fixture","installation_id":"fixture","manager_cli":"codex",
+            "owner_id":"10","application_id":"20","dm_channel_id":"30",
+            "token_file":"/tmp/token","daemon_socket":"/tmp/swarm.sock","work_dir":"/tmp",
+            "trusted_webhook_ids":["99"]}));
+        cfg.validate().unwrap();
+        assert!(!super::super::team_thread::trusted_webhook(
+            &cfg,
+            &json!({
+                "author":{"id":"99","bot":true},"webhook_id":"99","type":0
+            })
+        ));
+        cfg.0["trusted_webhook_ids"] = json!(["20"]);
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("own application")
+        );
+        cfg.0["trusted_webhook_ids"] = json!(["not-a-snowflake"]);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
     fn two_enrollments_survive_selection_changes_and_refuse_aliases() {
         let dir =
             std::env::temp_dir().join(format!("swarm-places-{}", runtime::random_id().unwrap()));

@@ -422,7 +422,7 @@ pub(super) fn revision(source: &Value) -> io::Result<String> {
             })
             .collect::<Vec<_>>()
     });
-    let original = hash(&json!([
+    let mut original = hash(&json!([
         source["id"],
         source["channel_id"],
         source["author"]["id"],
@@ -430,6 +430,9 @@ pub(super) fn revision(source: &Value) -> io::Result<String> {
         source["edited_timestamp"],
         attachments
     ]))?;
+    if !source["webhook_id"].is_null() {
+        original = hash(&json!([original, source["webhook_id"]]))?;
+    }
     if source["message_reference"]["type"] == 1 {
         return hash(&json!([
             original,

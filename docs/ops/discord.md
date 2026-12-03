@@ -38,6 +38,8 @@ Use `swarm discord stop-call` with the same state-dir selection as the connector
 
 Each connection belongs to one local Swarm place and uses its own Discord app identity. Choose personal mode for an owner-only direct message or teammate mode for a bot that joins server discussions on demand. Existing configurations can still use legacy directory mode.
 
+In teammate mode, `trusted_webhook_ids` lists incoming Discord webhooks that may address the teammate. The list defaults to empty. An ordinary mention from a listed webhook can start a discussion, and its later posts in that discussion can continue it. Everyone with the webhook URL can speak for that integration. Discord interaction follow-ups and messages followed in from another channel are excluded. Keep reply-mirroring integrations off that list to avoid a loop.
+
 The main board groups managers under **DISPATCHER**. Dispatched workers get the **DSP** tag by default. Select a dispatcher and press **Ctrl+X**, then **Y**, to stop a running session or delete an ended one. The connector remains available for future messages.
 
 ## Native Rust connector
