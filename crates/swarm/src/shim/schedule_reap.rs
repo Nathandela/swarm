@@ -1,5 +1,5 @@
 //! Claim an idle scheduled worker's stop under the same lock as its inputs.
-use super::{State, codex_backend, codex_receipt, field, runtime, terminate};
+use super::{ProviderObservation, State, codex_backend, codex_receipt, field, runtime, terminate};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -38,6 +38,20 @@ pub(super) fn request(state: &State, request: &Value) -> io::Result<()> {
     claim(state, request, true)
 }
 
+fn idle_status(status: &Value) -> bool {
+    status["Process"] == "running"
+        && status["Turn"] == "idle"
+        && status["Interaction"] == "none"
+        && ["Attention", "ObservationGap", "NativeWorkUnknown"]
+            .iter()
+            .all(|flag| status.get(flag).is_none_or(|value| value == false))
+}
+
+fn claude_observation_matches(observed: &ProviderObservation, saved: &Value) -> bool {
+    observed.conversation.as_deref() == saved["conversation_id"].as_str()
+        && observed.state.status() == saved["status"]
+}
+
 pub(super) fn claim(state: &State, request: &Value, native_idle: bool) -> io::Result<()> {
     let busy = || {
         io::Error::new(
@@ -58,8 +72,8 @@ pub(super) fn claim(state: &State, request: &Value, native_idle: bool) -> io::Re
     {
         return Err(busy());
     }
-    // Hold the hook observation lock through the claim on Claude.
-    let _claude = (state.provider == "claude").then(|| state.observations.lock().unwrap());
+    // A failed observation write can leave an older idle row on disk.
+    let claude = (state.provider == "claude").then(|| state.observations.lock().unwrap());
     let meta = runtime::read_json(&state.dir.join("session.json"))?;
     let prompt = runtime::read_json(&state.dir.join("schedule-prompt.json"))?;
     let observation = runtime::read_json(&state.dir.join("observation.json"))?;
@@ -81,13 +95,16 @@ pub(super) fn claim(state: &State, request: &Value, native_idle: bool) -> io::Re
         || state.provider == "claude"
             && state.dir.join("claude-thread-changed.json").try_exists()?
         || observation["token"] != state.token
-        || status["Process"] != "running"
-        || status["Turn"] != "idle"
-        || status["Interaction"] != "none"
-        || status["Attention"] == true
-        || status["ObservationGap"] == true
-        || status["NativeWorkUnknown"] == true
-        || state.provider == "agy" && state.screen.lock().unwrap().agy_pending.is_some()
+        || !idle_status(status)
+        || claude
+            .as_deref()
+            .is_some_and(|live| !claude_observation_matches(live, &observation))
+        || state.provider == "agy"
+            && (observation["phase"] != "finished"
+                || observation["attempt"] != binding.attempt_id
+                || !prompt["operation"].is_string()
+                || observation["operation"] != prompt["operation"]
+                || state.screen.lock().unwrap().agy_pending.is_some())
     {
         return Err(busy());
     }
@@ -113,4 +130,29 @@ pub(super) fn claim(state: &State, request: &Value, native_idle: bool) -> io::Re
         _ => return Err(io::Error::other("conflicting scheduled worker stop intent")),
     }
     terminate(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_idle_hook_records_do_not_authorize_reaping() {
+        let mut observed = ProviderObservation {
+            conversation: Some("conversation".into()),
+            ..ProviderObservation::default()
+        };
+        observed.state.apply("Stop", &json!({}));
+        let saved = json!({"conversation_id":"conversation", "status":observed.state.status()});
+        assert!(idle_status(&saved["status"]));
+        assert!(claude_observation_matches(&observed, &saved));
+        observed.state.apply("UserPromptSubmit", &json!({}));
+        assert!(!claude_observation_matches(&observed, &saved));
+
+        for flag in ["Attention", "ObservationGap", "NativeWorkUnknown"] {
+            let mut status = saved["status"].clone();
+            status[flag] = Value::Null;
+            assert!(!idle_status(&status));
+        }
+    }
 }
