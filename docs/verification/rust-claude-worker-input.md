@@ -57,3 +57,11 @@ The installed x86_64 executable SHA-256 was `a2df1f41bb00250992926420d0063f89b12
 The same Linux candidate exercised the replaced-issuer refusal with native Codex 0.172.0. The Claude manager proved its main-loop tool call, but the replacement invalidated the original issuer and the Codex worker received no follow-up. The log SHA-256 was `c4a97286aa7ace7acd2ae3ea40aa401e347fcd8d5fdec5759e4028909db591f6`.
 
 The Darwin arm64 candidate passed the personal worker and enrolled manager witnesses with installed Claude Code 2.1.329. The focused Claude unit tests also passed on both platforms. The Darwin candidate SHA-256 was `4160a548a39c0260dc20e42f77b1727bb6bc4ed6db96c82952104424cd773826`. The personal worker and enrolled manager log SHA-256 values were respectively `b5b730a7b31b398373509bc07fef2af40b580ed7a5531bc5449b03abc3006a8d` and `c8837b2d128e8decaa66748a6e4cd8772df177683f9ac4b3f2772f6f0da01451`.
+
+## Transient guard observation recovery
+
+Go v0.29.30 (`02fc87ee`) supplies the Claude guard and its lifecycle interleaving fixture. The fixture failed against the prior Rust guard because a missed ordinary observation retired the conversation. It passes with the pinned guard and the unchanged Rust sender.
+
+An ordinary worker pauses native input after an observation is lost. The same guard and sender establish fresh proof, then the guard confirms readiness in a normal heartbeat before pending prompts can continue. Old observations remain fenced, and a canceled, expired or unverifiable prompt stays dropped. Manager observation loss still retires the guard, and an explicitly retired ordinary guard requires a session refresh.
+
+Run the no-provider spike with `node crates/swarm/assets/claude/plugin_lifecycle_test.mjs crates/swarm/assets/claude/plugin.js` and the broker checks with `cargo test --locked --bin swarm providers::claude_input::tests`. These scenarios use synthetic hooks and private broker state.

@@ -39,24 +39,56 @@ struct Worker {
 
 #[derive(Default)]
 struct Joined {
-    sender: Option<(Worker, Instant)>,
+    sender: Option<Worker>,
+    sender_seen: Option<Instant>,
     guard: Option<(Worker, Instant)>,
     revoked: bool,
+    guard_observation: u64,
+    guard_recovering: bool,
+    ordinary_turn: String,
+    external_input: u64,
     proof: Option<codex_proof::Ledger>,
     manager_initial_idle: bool,
     operations: BTreeMap<String, Pending>,
 }
 
 impl Joined {
-    fn ready(&self) -> Option<&str> {
-        let (sender, heard) = self.sender.as_ref()?;
-        let (guard, guard_heard) = self.guard.as_ref()?;
-        (!self.revoked
-            && sender.native_session_id == guard.native_session_id
-            && sender.generation != guard.generation
-            && heard.elapsed() < HEARTBEAT
-            && guard_heard.elapsed() < HEARTBEAT)
-            .then_some(sender.native_session_id.as_str())
+    fn sender_is_fresh(&self) -> bool {
+        self.sender_seen
+            .is_some_and(|heard| heard.elapsed() < HEARTBEAT)
+    }
+
+    fn sender_matches_guard(&self, guard: &Worker) -> bool {
+        self.sender.as_ref().is_some_and(|sender| {
+            sender.native_session_id == guard.native_session_id
+                && sender.generation != guard.generation
+        })
+    }
+
+    fn ready(&self) -> io::Result<&str> {
+        let error = |message| Err(io::Error::other(message));
+        if self.revoked {
+            return error("Claude native input is retired; explicitly refresh this session");
+        }
+        if self.guard_recovering {
+            return error("Claude native input is waiting for fresh sender and guard proof; retry");
+        }
+        let (Some(sender), Some((guard, guard_heard))) = (&self.sender, &self.guard) else {
+            return error(
+                "Claude native input is waiting for sender and guard registration; retry after the mods load",
+            );
+        };
+        if !self.sender_matches_guard(guard) {
+            return error(
+                "Claude native input identity could not be verified; explicitly refresh this session",
+            );
+        }
+        if !self.sender_is_fresh() || guard_heard.elapsed() >= HEARTBEAT {
+            return error(
+                "Claude native input heartbeat expired; retry when the sender and guard are responsive",
+            );
+        }
+        Ok(&sender.native_session_id)
     }
 }
 
@@ -146,7 +178,7 @@ impl Broker {
                 "socket_path":socket,"token":auth.strip_prefix("Bearer "),
                 "generation":generation,"provider_version":provider_version,"sender_name":sender_name,
                 "manager_conversation_id":manager["launch"]["manager"]["conversation_id"],
-                "native_turns":!manager.is_null(),
+                "native_turns":true,
             }),
         )?;
         for (name, source) in [
@@ -211,12 +243,7 @@ impl Broker {
     }
 
     pub(crate) fn ready(&self) -> io::Result<String> {
-        self.joined
-            .lock()
-            .unwrap()
-            .ready()
-            .map(str::to_owned)
-            .ok_or_else(refused)
+        self.joined.lock().unwrap().ready().map(str::to_owned)
     }
 
     fn verify_manager_origin(&self) -> io::Result<()> {
@@ -229,7 +256,7 @@ impl Broker {
     pub(crate) fn manager_snapshot(&self) -> io::Result<Value> {
         self.verify_manager_origin()?;
         let joined = self.joined.lock().unwrap();
-        joined.ready().ok_or_else(refused)?;
+        joined.ready()?;
         let proof = joined.proof.as_ref().ok_or_else(refused)?;
         codex_proof::Ledger::snapshot(&self.dir, proof.binding())
     }
@@ -274,7 +301,7 @@ impl Broker {
             json!({"session":session,"session_instance":instance,"text":text,"origin":origin})
         };
         let mut joined = self.joined.lock().unwrap();
-        let native = joined.ready().ok_or_else(refused)?.to_owned();
+        let native = joined.ready()?.to_owned();
         if let Some(saved) = receipt::load_for(
             &self.dir,
             operation,
@@ -408,15 +435,50 @@ impl Broker {
             return Err(refused());
         }
         let mut joined = self.joined.lock().unwrap();
+        let observation = match req.get("observation") {
+            Some(value) => value.as_u64().ok_or_else(refused)?,
+            None => 0,
+        };
         if !matches!(path, "/guard" | "/exchange" | "/revoke") {
-            if self.manager.is_null()
-                || joined.revoked
+            if joined.revoked
+                || joined.guard_recovering
+                || observation != joined.guard_observation
                 || joined
                     .guard
                     .as_ref()
                     .is_none_or(|(guard, heard)| guard != &worker || heard.elapsed() >= HEARTBEAT)
             {
                 return Err(refused());
+            }
+            if self.manager.is_null() {
+                match path {
+                    "/activity" => {
+                        joined.external_input = req["external_input"]
+                            .as_u64()
+                            .filter(|value| *value > joined.external_input)
+                            .ok_or_else(refused)?;
+                    }
+                    "/turn" => {
+                        let turn = &req["turn"];
+                        let id = field(turn, "turn_id");
+                        let state = field(turn, "state");
+                        if id.len() > 128
+                            || state != "idle" && id.is_empty()
+                            || !matches!(state, "idle" | "running" | "completed")
+                            || state == "completed"
+                                && (joined.ordinary_turn != id
+                                    || !matches!(
+                                        field(turn, "reason"),
+                                        "answer" | "aborted" | "refusal" | "error"
+                                    ))
+                        {
+                            return Err(refused());
+                        }
+                        joined.ordinary_turn = id.to_owned();
+                    }
+                    _ => return Err(refused()),
+                }
+                return Ok(Value::Null);
             }
             if path == "/turn"
                 && req["turn"]["state"] == "idle"
@@ -430,7 +492,7 @@ impl Broker {
                 joined.manager_initial_idle = true;
                 return Ok(Value::Null);
             }
-            if joined.ready().is_none() {
+            if joined.ready().is_err() {
                 return Err(refused());
             }
             if path == "/manager-tool" {
@@ -464,19 +526,60 @@ impl Broker {
             let proof = joined.proof.as_mut().ok_or_else(refused)?;
             return proof.claude_guard(&self.sender_name, path, req);
         }
-        let role = if path == "/guard" {
-            &mut joined.guard
+        let is_guard = path == "/guard";
+        let existing = if is_guard {
+            joined.guard.as_ref().map(|(guard, _)| guard)
         } else {
-            &mut joined.sender
+            joined.sender.as_ref()
         };
-        if role
-            .as_ref()
-            .is_some_and(|(existing, _)| existing != &worker)
-        {
+        if existing.is_some_and(|existing| existing != &worker) {
             return Err(refused());
         }
-        *role = Some((worker, Instant::now()));
-        if path == "/revoke" || path == "/guard" && req["state"] == "revoked" {
+        let state = field(req, "state");
+        let revoked = path == "/revoke" || is_guard && state == "revoked";
+        if is_guard && !revoked {
+            if joined.revoked {
+                return Err(refused());
+            }
+            if state == "revalidate" {
+                if !self.manager.is_null()
+                    || existing.is_none()
+                    || observation == 0
+                    || observation < joined.guard_observation
+                {
+                    return Err(refused());
+                }
+                if observation > joined.guard_observation {
+                    joined.guard_observation = observation;
+                    joined.guard_recovering = true;
+                    joined.sender_seen = None;
+                    joined.ordinary_turn.clear();
+                }
+                let sender_ready = joined.sender_is_fresh() && joined.sender_matches_guard(&worker);
+                joined.guard = Some((worker, Instant::now()));
+                return Ok(json!(sender_ready));
+            }
+            if !state.is_empty() || observation != joined.guard_observation {
+                return Err(refused());
+            }
+        }
+        if is_guard {
+            let sender_ready = joined.sender_is_fresh() && joined.sender_matches_guard(&worker);
+            joined.guard = Some((worker, Instant::now()));
+            if !revoked && joined.guard_recovering {
+                if !sender_ready {
+                    return Ok(json!(false));
+                }
+                joined.guard_recovering = false;
+                return Ok(Value::Null);
+            }
+        } else {
+            joined.sender = Some(worker);
+            if field(req, "operation_id").is_empty() || !joined.guard_recovering {
+                joined.sender_seen = Some(Instant::now());
+            }
+        }
+        if revoked {
             joined.revoked = true;
             for entry in joined.operations.values_mut() {
                 entry.hold.take();
@@ -525,7 +628,7 @@ impl Broker {
             self.progress.notify_all();
             return Ok(Value::Null);
         }
-        let Some(id) = joined.ready() else {
+        let Ok(id) = joined.ready() else {
             return Ok(Value::Null);
         };
         if !self.manager.is_null() && joined.proof.is_none() {
@@ -712,19 +815,20 @@ mod tests {
             version: "2.1.329".into(),
         };
         let mut state = Joined {
-            sender: Some((sender.clone(), Instant::now())),
+            sender: Some(sender.clone()),
+            sender_seen: Some(Instant::now()),
             ..Joined::default()
         };
-        assert_eq!(state.ready(), None);
+        assert!(state.ready().is_err());
         state.guard = Some((sender.clone(), Instant::now()));
-        assert_eq!(state.ready(), None);
+        assert!(state.ready().is_err());
         sender.generation = "e39c2a76-8551-4ef2-9da3-be5ee2db0dba".into();
         state.guard = Some((sender.clone(), Instant::now() - HEARTBEAT));
-        assert_eq!(state.ready(), None);
+        assert!(state.ready().is_err());
         state.guard = Some((sender.clone(), Instant::now()));
-        assert_eq!(state.ready(), Some(sender.native_session_id.as_str()));
+        assert_eq!(state.ready().unwrap(), sender.native_session_id);
         state.revoked = true;
-        assert_eq!(state.ready(), None);
+        assert!(state.ready().is_err());
     }
 
     #[test]
@@ -765,6 +869,88 @@ mod tests {
             assert!(broker.exchange(role, &request("2.1.332")).is_err());
         }
         assert!(broker.exchange("/guard", &request("2.1.329")).is_ok());
+    }
+
+    #[test]
+    fn transient_guard_observation_needs_both_fresh_roles_and_confirmation() {
+        let temp = crate::test_temp::root().join(runtime::random_id().unwrap());
+        fs::create_dir(&temp).unwrap();
+        let broker = Arc::new(Broker {
+            dir: temp.clone(),
+            supervisor: temp.clone(),
+            owner_socket: String::new(),
+            installation: String::new(),
+            token: String::new(),
+            auth: String::new(),
+            generation: "broker".into(),
+            provider_version: "2.1.329".into(),
+            session: String::new(),
+            manager: Value::Null,
+            sender_name: SENDER.into(),
+            joined: Mutex::new(Joined::default()),
+            progress: Condvar::new(),
+        });
+        let native = "2eb27cbe-8007-4ff3-b852-c92b77bbd112";
+        let mut guard = json!({
+            "generation":broker.generation,"observation":0,
+            "worker":{"native_session_id":native,"generation":"9ee3ad51-2785-46aa-a173-9da51d2c61fd","version":"2.1.329"}
+        });
+        let mut sender = guard.clone();
+        sender["worker"]["generation"] = json!("e39c2a76-8551-4ef2-9da3-be5ee2db0dba");
+        assert!(broker.exchange("/guard", &guard).is_ok());
+        assert!(broker.exchange("/exchange", &sender).is_ok());
+        assert_eq!(broker.ready().unwrap(), native);
+        let mut activity = guard.clone();
+        activity["external_input"] = json!(1);
+        assert!(broker.exchange("/activity", &activity).is_ok());
+        let mut turn = guard.clone();
+        turn["turn"] = json!({"turn_id":"old","state":"running"});
+        assert!(broker.exchange("/turn", &turn).is_ok());
+        guard["observation"] = json!(1);
+        guard["state"] = json!("revalidate");
+        assert_eq!(broker.exchange("/guard", &guard).unwrap(), json!(false));
+        assert!(
+            broker
+                .ready()
+                .unwrap_err()
+                .to_string()
+                .contains("fresh sender and guard")
+        );
+        let mut ack = sender.clone();
+        ack["operation_id"] = json!("stale");
+        ack["state"] = json!("submitted");
+        assert!(broker.exchange("/exchange", &ack).is_err());
+        assert_eq!(broker.exchange("/guard", &guard).unwrap(), json!(false));
+        guard["state"] = json!("");
+        assert_eq!(broker.exchange("/guard", &guard).unwrap(), json!(false));
+        assert!(broker.exchange("/exchange", &sender).is_ok());
+        guard["state"] = json!("revalidate");
+        assert_eq!(broker.exchange("/guard", &guard).unwrap(), json!(true));
+        assert!(broker.ready().is_err());
+        assert!(broker.exchange("/activity", &activity).is_err());
+        guard["state"] = json!("");
+        assert_eq!(broker.exchange("/guard", &guard).unwrap(), Value::Null);
+        assert_eq!(broker.ready().unwrap(), native);
+        assert!(broker.exchange("/turn", &turn).is_err());
+        turn["observation"] = json!(1);
+        turn["turn"] = json!({"turn_id":"old","state":"completed","reason":"answer"});
+        assert!(broker.exchange("/turn", &turn).is_err());
+        turn["turn"] = json!({"turn_id":"current","state":"running"});
+        assert!(broker.exchange("/turn", &turn).is_ok());
+        activity["observation"] = json!(1);
+        assert!(broker.exchange("/activity", &activity).is_err());
+        activity["external_input"] = json!(2);
+        assert!(broker.exchange("/activity", &activity).is_ok());
+        let mut other_guard = guard.clone();
+        other_guard["worker"]["generation"] = json!("7378b719-b46f-4af0-ba50-88c4605ad632");
+        assert!(broker.exchange("/guard", &other_guard).is_err());
+        guard["state"] = json!("revoked");
+        assert!(broker.exchange("/guard", &guard).is_ok());
+        guard["state"] = json!("revalidate");
+        guard["observation"] = json!(2);
+        assert!(broker.exchange("/guard", &guard).is_err());
+        assert!(broker.ready().unwrap_err().to_string().contains("retired"));
+        fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

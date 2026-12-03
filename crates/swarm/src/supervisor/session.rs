@@ -1521,6 +1521,9 @@ impl Session {
         }
         if self.agent == "claude" {
             let ready = self.status_exchange(&json!({"type":"claude_ready"}))?;
+            if ready["type"] == "error" && !field(&ready, "error").is_empty() {
+                return Err(io::Error::other(field(&ready, "error").to_owned()));
+            }
             if ready["type"] != "ok" || ready["conversation_id"] != self.semantic_thread()? {
                 return Err(io::Error::other(
                     "Claude native input is unproven; explicitly refresh this session",

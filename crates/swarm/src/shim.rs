@@ -1366,11 +1366,12 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
             let ready = state
                 .claude_broker
                 .as_ref()
-                .and_then(|broker| broker.ready().ok());
+                .ok_or_else(|| io::Error::other("Claude native input broker is unavailable"))
+                .and_then(|broker| broker.ready());
             runtime::write_control(
                 &mut stream,
                 &ready.map_or_else(
-                    || json!({"type":"error"}),
+                    |error| json!({"type":"error","error":error.to_string()}),
                     |conversation| json!({"type":"ok","conversation_id":conversation}),
                 ),
             )
