@@ -1972,6 +1972,49 @@ mod tests {
     }
 
     #[test]
+    fn schedule_notice_target_is_optional_and_frozen_in_claimed_occurrences() {
+        let dir = Temp::new();
+        let now = ts("2026-01-01T10:00:01Z");
+        let store = Store::open(&dir.0, Path::new("/etc/localtime")).unwrap();
+        let unset = spec(&dir.0);
+        let serialized = serde_json::to_value(&unset).unwrap();
+        assert!(serialized.get("discord_installation").is_none());
+        assert!(serialized.get("discord_channel").is_none());
+        for (installation, channel, error) in [
+            ("connector", "", "channel must be"),
+            ("connector", "0", "channel must be"),
+            ("connector", "012", "channel must be"),
+            ("connector", "18446744073709551616", "channel must be"),
+            ("", "12", "installation must be"),
+            ("a b", "12", "installation must be"),
+            ("résumé", "12", "installation must be"),
+        ] {
+            let mut spec = unset.clone();
+            spec.discord_installation = installation.into();
+            spec.discord_channel = channel.into();
+            let Err(rejected) = store.create(spec, now, true) else {
+                panic!("accepted invalid target {installation:?}/{channel:?}");
+            };
+            assert!(rejected.to_string().contains(error));
+        }
+        let mut target = unset;
+        target.discord_installation = "connector".into();
+        target.discord_channel = "18446744073709551615".into();
+        let job = store.create(target, now, false).unwrap();
+        let run = store.claim_manual(&job.id, &id(now).unwrap(), now).unwrap();
+        let mut changed = job.spec.clone();
+        changed.discord_channel = "99".into();
+        store
+            .edit(&job.id, Some(&job.revision_id), changed, now)
+            .unwrap();
+        let saved = store.occurrence(&run.id).unwrap();
+        assert_eq!(saved.spec.discord_installation, "connector");
+        assert_eq!(saved.spec.discord_channel, "18446744073709551615");
+        assert_eq!(saved.hash().unwrap(), run.request_hash);
+        assert_eq!(store.job(&job.id).unwrap().spec.discord_channel, "99");
+    }
+
+    #[test]
     fn idle_claims_leave_large_archived_history_unread() {
         let dir = Temp::new();
         let store = Store::open(&dir.0, Path::new("/etc/localtime")).unwrap();

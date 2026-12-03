@@ -351,6 +351,7 @@ fn read_spec(args: &[&str]) -> Result<Spec> {
         },
         grace: values.get("catch-up").map_or(Ok(0), |s| duration(s))?,
         allow_overlap: get("allow-overlap") != "false",
+        ..Spec::default()
     })
 }
 

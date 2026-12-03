@@ -63,6 +63,10 @@ pub(crate) struct Spec {
     pub(crate) calendar: Calendar,
     pub(crate) grace: i64,
     pub(crate) allow_overlap: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) discord_installation: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) discord_channel: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -150,6 +154,24 @@ impl Spec {
         }
         if self.grace < 0 {
             return Err("catch-up grace must be nonnegative".into());
+        }
+        if !self.discord_channel.is_empty() || !self.discord_installation.is_empty() {
+            if !self
+                .discord_channel
+                .parse::<u64>()
+                .is_ok_and(|id| id != 0 && id.to_string() == self.discord_channel)
+            {
+                return Err("discord channel must be a channel ID".into());
+            }
+            if self.discord_installation.is_empty()
+                || self.discord_installation.len() > 128
+                || !self
+                    .discord_installation
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic())
+            {
+                return Err("discord installation must be the connector's installation ID".into());
+            }
         }
         calendar::Rule::compile(&self.calendar, host)?;
         self.directory = resolve_directory(&self.directory)?;
