@@ -42,6 +42,14 @@ In teammate mode, `trusted_webhook_ids` lists incoming Discord webhooks that may
 
 The main board groups managers under **DISPATCHER**. Dispatched workers get the **DSP** tag by default. Select a dispatcher and press **Ctrl+X**, then **Y**, to stop a running session or delete an ended one. The connector remains available for future messages.
 
+## Scheduled run notices
+
+Set `discord_installation` to the teammate installation ID shown by `swarm discord status` and `discord_channel` to a text or announcement channel in one of its configured guilds. Add both fields to the job's JSON specification and save it with `swarm schedule edit JOB --spec-file FILE`. Remove both fields to stop notices for future runs. Each run uses the destination saved when it was claimed.
+
+The connector sends fixed text for incomplete, exhausted, blocked or missed runs. A ready run can include its completion summary and up to five web links. A run waiting for workspace access or further attention can still recover and does not produce an outcome notice. Mentions stay disabled. The destination does not gain permission to address the teammate.
+
+`swarm discord status` reports `held`, `failed` and `expired` notices under `schedule_notices`. Check the destination before manually replacing a held notice, since Discord may already have received it. The connector reuses the same nonce only within the original retry window.
+
 ## Native Rust connector
 
 Use the [Discord migration contract](../specifications/rust-migration/discord.md) for the retained personal, guild and voice surfaces. The [qualification ledger](../verification/rust-migration.md) records which operations have been observed through a live account, installed provider, or private fixture. File pinning, manager delivery and live media have separate evidence.
