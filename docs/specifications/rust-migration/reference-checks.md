@@ -167,3 +167,5 @@ The quiet terminal comparison ran eight attach and detach cycles per arm and hos
 | Rust Darwin arm64 | `308fca02d083fcbf33ee7acb43480ddb636465c34263feb03e78bed1fa4d14a9` |
 | Go v0.29.31 Linux x86_64 | `79186a0f4fd06720d8245f1b313af4f5e572ce9f83ac4c636e428f3cd72ae0a1` |
 | Rust Linux x86_64 | `1b49bb62ad5846b9bd071269f859be23fd86399c98d5a3b54e794c1df489f8a6` |
+
+The joined Rust checkpoint `91dbfe13` passed 318 default tests on macOS arm64 and 317 on Linux x86_64, with 26 opt-ins. The suite includes the stale Claude idle observation, strict agy ACP finish proof, and notice replay regressions. Formatting, workspace build, warnings-denied Clippy, and native suite cleanup passed. The default test log SHA-256 values are `b882a5944dc497e3eea5db0761954d47176be4bc54f30fcfb3395f81e13877ce` on macOS and `3e08ca964705cd9165ebf8a5355b10d9dc9241b12175fbb5ee66eb45e4e774c4` on Linux. The Clippy log SHA-256 is `49a5b14ccc6111094afd8a5e4ec7c308ddead98f82aa7d188d04b7140cf9dc7f`.

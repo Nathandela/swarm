@@ -102,7 +102,7 @@ pub(super) fn claim(state: &State, request: &Value, native_idle: bool) -> io::Re
         || state.provider == "agy"
             && (observation["phase"] != "finished"
                 || observation["attempt"] != binding.attempt_id
-                || !prompt["operation"].is_string()
+                || field(&prompt, "operation").is_empty()
                 || observation["operation"] != prompt["operation"]
                 || state.screen.lock().unwrap().agy_pending.is_some())
     {
