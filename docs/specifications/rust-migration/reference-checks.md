@@ -124,3 +124,25 @@ Two builds in independent scratch directories on this host with Go 1.26.5 and `G
 | Calls at da7b9f2d | `683c26bf5bb4fe1e87aea76d435b47473d8f4443b67c14d2be5cf1bad9bededf` |
 
 Repeatability here covers a fixed compiler and target on one host. The published archive above uses the release toolchain, flags and stamps. [Builder and invocation](README.md#running-the-first-milestone)
+
+## v0.29.28 through v0.29.31 release reconciliation
+
+On December 3 the GitHub releases API listed v0.29.31 as latest stable, published November 30 at 08:49 UTC. The four tag commits extend v0.29.27 through v0.29.28 `fbe61d634114425e8cf6e2a6b6d1f993e448387e`, v0.29.29 `58700bed57d8b233289df6b3eb59c89209d43f54`, v0.29.30 `02fc87eeee1bac170d40b79f224ea234bc0d8c82`, and v0.29.31 `f6b0dfd514b4bf7dd08bef7202530981d984d253`. The last tag equals remote main at the checkpoint. Beads `agents-tracker-8fp1.17` tracks the refresh. [Release](https://github.com/Nathandela/swarm/releases/tag/v0.29.31) · [Exact source comparison](https://github.com/Nathandela/swarm/compare/v0.29.27...v0.29.31)
+
+The previous Ed25519 key verified the official manifest, and the same check rejected a copy with one appended byte. The archive hashes matched their signed entries. Each executable ran natively and reported `swarm 0.29.31 (go1.26.11)`. Go build metadata identifies the clean pinned source. The manifest SHA-256 is `c14e7536f405fdf0a4c761134c7814a65bb94f48588ab3cb5d2d9d76b3610a56`.
+
+| Host | Signed archive SHA-256 | Executable SHA-256 |
+|---|---|---|
+| Darwin arm64, universal archive | `fe0a044b7f0f726b3e71e0d2e738db60cb72d9714d4aa217c70b1fe751303968` | `586fe7c04bb1ad653174a78fc3f565055928c6b49711a1aaf0ee87e6abf95044` |
+| `tf_nathan` Linux x86_64 | `8a5da05ad4d2c97568cfc8f7786312ef9fdf08fb59433b26f83240955335c0eb` | `421f3f93e4f01afcae870fc051524afb05067dba3f07e32b3575ba11eb193d70` |
+
+| Go delta | Retained contract |
+|---|---|
+| [v0.29.28](https://github.com/Nathandela/swarm/releases/tag/v0.29.28) | Separately identify unresolved direct input during activation and steady-state holds. Project exact pending manager coordinates and keep repeated notices deduplicated. |
+| [v0.29.29](https://github.com/Nathandela/swarm/releases/tag/v0.29.29) | A teammate accepts opted-in ordinary webhook posts after rechecking the original message and route. Bot echoes, crossposts, interaction follow-ups and personal mode do not gain this grant. |
+| [v0.29.30](https://github.com/Nathandela/swarm/releases/tag/v0.29.30) | A transient Claude guard observation failure can recover after fresh sender and guard proof. Non-OpenCode native request inspection has an explicit unsupported result. The scheduler stops a completed recurring worker after proving idle and releases the slot after verified exit. |
+| [v0.29.31](https://github.com/Nathandela/swarm/releases/tag/v0.29.31) | A scheduled occurrence snapshots the optional Discord destination. Only its bound teammate installation can post. Attempts and acknowledgement uncertainty survive restart within the defined nonce window. |
+
+The macOS catalog spike created a plain job and a notified job in the signed v0.29.31 Go program. Rust listed both without changing database bytes, edited only the second job's prompt under the expected revision, and Go reopened the result with the exact 64-bit channel ID. No daemon or connector started. Receipt SHA-256 `18dbf67be2e44f6fb554979b6a97625d8806ed5c7c0de17e7eaf1f9e2b6510dd`.
+
+A focused Rust webhook source test first failed against `26faa673` because the opted-in source was rejected. The corrected source runs include an authenticated thread creation and restart, interaction follow-up refusal, private-thread bot access changing after source lookup, and attachment read refusal when the webhook grant is removed or the source identity changes. The first attachment regression caught a mismatch between the new admission hash and attachment recertification. Both now use the same revision calculation. The plain human revision format is preserved.

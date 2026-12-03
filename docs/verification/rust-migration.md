@@ -8,7 +8,7 @@ Nathan also approved two inline Automations corrections in the migration session
 
 ## Current Go reference
 
-The latest stable comparison is signed Go v0.29.26 at `7f67c067f153f4c1cdd13f3cb20d9610dc6ca9cf`. Both native binaries verified and ran. The release reconciliation records Rust evidence for the scheduled opening fixes, quieter Discord threads and the expanded worker file types. [v0.29.24 and v0.29.25 reconciliation](../specifications/rust-migration/reference-checks.md#v02924-and-v02925-release-reconciliation) · [v0.29.26 reference and evidence](../specifications/rust-migration/reference-checks.md#v02926-worker-attachments)
+The latest stable comparison is signed Go v0.29.31 at `f6b0dfd514b4bf7dd08bef7202530981d984d253`. Both native binaries verified and ran. The four-release comparison records the Discord activation holds, webhook admission, Claude guard recovery, recurring worker reaping, and scheduled Discord notices. [v0.29.28 through v0.29.31 reconciliation](../specifications/rust-migration/reference-checks.md#v02928-through-v02931-release-reconciliation) · [Historical reference checks](../specifications/rust-migration/reference-checks.md)
 
 ## November 26 combined implementation
 
