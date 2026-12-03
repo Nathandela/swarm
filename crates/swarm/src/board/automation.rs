@@ -1726,6 +1726,28 @@ mod pointer_tests {
     }
 
     #[test]
+    fn automation_edit_preserves_the_go_discord_destination() {
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "id":"fixture","revision_id":"revision","state":"active",
+            "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z",
+            "spec":{"name":"Nightly fixture","directory":"/fixture","prompt":"Inspect the fixture",
+                "discord_installation":"nightly-bot","discord_channel":"18446744073709551615"}
+        }))
+        .unwrap();
+        let mut draft = Draft::new(Some(&job));
+        draft.name.text.push_str(" revised");
+        for enable in [None, Some(false)] {
+            let updated = match draft.change(enable).unwrap() {
+                Change::SaveDraft { spec, .. } | Change::SaveActive { spec, .. } => spec,
+                _ => panic!("expected to save the existing job"),
+            };
+            assert_eq!(updated.name, "Nightly fixture revised");
+            assert_eq!(updated.discord_installation, job.spec.discord_installation);
+            assert_eq!(updated.discord_channel, job.spec.discord_channel);
+        }
+    }
+
+    #[test]
     fn an_inline_timer_save_requires_the_painted_confirmation_at_current_geometry() {
         let directory = crate::test_temp::root().join(format!(
             "ac-{}",
