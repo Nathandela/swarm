@@ -188,6 +188,13 @@ fn hermes_classic_launch_status_resume_and_delete() {
         peer.query(json!({"op":"semantic_target","session_id":id}))["op"],
         "error"
     );
+    let requests = peer.query(json!({"op":"native_requests","session_id":id,
+        "native_requests":{"session":id}}));
+    assert_eq!(requests["error_code"], "op_not_implemented");
+    assert_eq!(
+        requests["error"],
+        "native request inspection requires a managed OpenCode session"
+    );
     assert_eq!(peer.query(json!({"op":"kill","session_id":id}))["op"], "ok");
     eventually(|| (peer.view(id)["status"]["Process"] == "exited").then_some(()));
     let relocated = fixture.path.join("selected-workspace");

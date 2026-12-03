@@ -1572,18 +1572,14 @@ impl Session {
     }
 
     pub(super) fn native_requests(&self, session: &str, body: &Value) -> io::Result<Value> {
-        if self.agent == "hermes" {
-            return Err(io::Error::other(
-                "Hermes approvals and questions are controlled in the native viewer",
-            ));
-        }
         if self.agent == "opencode" {
             return self.opencode_exchange(&json!({
                 "type":"opencode_requests","session":session,"request_id":body["request_id"],"native_session_id":body["native_session_id"],
             }));
         }
-        Err(io::Error::other(
-            "native request inspection is available for OpenCode sessions",
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native request inspection requires a managed OpenCode session",
         ))
     }
 

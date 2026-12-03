@@ -1470,8 +1470,13 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                 {
                     return Err(io::Error::other("invalid native request read"));
                 }
-                let result=session.native_requests(id,body)?;
-                reply(&writer,state,json!({"op":"native_requests","session_id":id,"native_requests_result":result}))
+                let response = match session.native_requests(id, body) {
+                    Ok(result) => json!({"op":"native_requests","session_id":id,"native_requests_result":result}),
+                    Err(error) if error.kind() == io::ErrorKind::Unsupported =>
+                        json!({"op":"error","error_code":"op_not_implemented","error":error.to_string()}),
+                    Err(error) => json!({"op":"error","error_code":"unavailable","error":error.to_string()}),
+                };
+                reply(&writer, state, response)
             }),
             "interaction_history" if caps.contains(&"journal") => state.session(&request).and_then(|session| {
                 let history = &request["history"];
