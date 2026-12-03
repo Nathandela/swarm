@@ -68,6 +68,11 @@ pub(super) fn notify(state: &State, req: &Value) -> io::Result<Value> {
     let mut receipt =
         json!({"state":"outcome_unknown","child":id,"seq":seq,"token":state.token,"hash":hash});
     runtime::write_json(&path, &receipt)?;
+    if state.schedule.is_some() {
+        state
+            .terminal_input
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     write_input(state, text, true, true)?;
     receipt["state"] = json!("applied");
     runtime::write_json(&path, &receipt)?;

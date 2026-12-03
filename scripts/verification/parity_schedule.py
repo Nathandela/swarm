@@ -301,6 +301,8 @@ def verify(candidate, provider, probe_timeout=False, reap_recovery=False):
                     return "scheduled worker is stopping" in reply.get("error", "")
 
                 fixtures.wait_for(fence_restored, "durable direct input fence")
+                retained = owner_request(owner, session, "delete")
+                assert "still owns its reservation" in retained.get("error", ""), retained
                 assert not (session_dir / "exit.json").exists()
                 assert history()[0]["released_at"] == "0001-01-01T00:00:00Z"
 

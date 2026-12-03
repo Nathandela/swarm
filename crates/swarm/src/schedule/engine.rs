@@ -1264,8 +1264,9 @@ mod tests {
         assert_eq!(engine.store.occurrence(&run.id).unwrap().state, "working");
         drop(engine);
         let engine = Engine::open(&state, host, &backend).unwrap();
-        backend.launches.borrow_mut()[0].state = WorkerState::Stopped;
+        backend.reap_exits.set(true);
         engine.tick(next).unwrap();
+        assert_eq!(backend.reaps.get(), 1);
         assert_eq!(engine.store.occurrence(&run.id).unwrap().released_at, next);
         assert_eq!(
             backend.launches.borrow().len(),

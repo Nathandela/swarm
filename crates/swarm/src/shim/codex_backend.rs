@@ -1021,13 +1021,15 @@ pub(super) fn observe(
             match action {
                 Action::Send(action) => {
                     serial += 1;
-                    let result = submit(
-                        &mut channel.connection,
-                        &mut observation,
-                        serial,
-                        &action,
-                        &target,
-                    );
+                    let result = super::schedule_reap::require_open(&state).and_then(|()| {
+                        submit(
+                            &mut channel.connection,
+                            &mut observation,
+                            serial,
+                            &action,
+                            &target,
+                        )
+                    });
                     let _ = action.answer.send(result);
                 }
                 Action::ReapSchedule {

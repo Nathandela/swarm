@@ -2,7 +2,7 @@
 use super::{State, codex_backend, codex_receipt, field, runtime, terminate};
 use serde_json::{Value, json};
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, ErrorKind},
     sync::{atomic::Ordering, mpsc},
     time::{Duration, Instant},
@@ -11,10 +11,14 @@ use std::{
 const INTENT: &str = "schedule-reap.json";
 
 pub(super) fn require_open(state: &State) -> io::Result<()> {
-    if state.schedule.is_some() && state.dir.join(INTENT).try_exists()? {
-        return Err(io::Error::other("scheduled worker is stopping"));
+    if state.schedule.is_none() {
+        return Ok(());
     }
-    Ok(())
+    match fs::symlink_metadata(state.dir.join(INTENT)) {
+        Ok(_) => Err(io::Error::other("scheduled worker is stopping")),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 pub(super) fn request(state: &State, request: &Value) -> io::Result<()> {
