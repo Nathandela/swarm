@@ -2024,6 +2024,7 @@ mod tests {
         sends: usize,
         refusal: Value,
         input_observed: bool,
+        direct_input: bool,
         wrong_turn: bool,
         wrong_binding: bool,
         snapshot_busy: bool,
@@ -2056,6 +2057,9 @@ mod tests {
                     json!({"op":"launch","operation_id":request["operation_id"],"session":self.row})
                 }
                 "list" => json!({"op":"list","sessions":[self.row]}),
+                "manager_runtime" if self.direct_input => json!({"op":"error",
+                    "error_code":crate::shim::manager_terminal::CODE,
+                    "error":crate::shim::manager_terminal::UNRESOLVED}),
                 "manager_runtime" if self.snapshot_busy => json!({"op":"error",
                     "error_code":"temporarily_unavailable","error":"manager runtime snapshot is busy"}),
                 "manager_runtime" => {
@@ -2165,6 +2169,122 @@ mod tests {
     #[test]
     fn owner_dm_runs_through_bound_manager_and_exact_reply_once() {
         owner_dm_after_draft(ReplyFixture::Final);
+    }
+
+    #[test]
+    fn activation_direct_input_holds_the_prepared_message_and_surfaces_the_child_once() {
+        let dir =
+            crate::test_temp::root().join(format!("a-{}", &runtime::random_id().unwrap()[..12]));
+        runtime::private_dir(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let socket = dir.join("daemon.sock");
+        let digest = format!("{:x}", Sha256::digest(dir.as_os_str().as_encoded_bytes()));
+        let endpoint = format!("ep-{}", &digest[..8]);
+        let cfg = Config(
+            json!({"version":1,"enabled":true,"name":"fixture","mode":"personal",
+            "installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400",
+            "daemon_socket":socket,"work_dir":dir,"manager_cli":"codex","supervisor":{"state_dir":dir}}),
+        );
+        let listener = runtime::bind(&socket).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(Record {
+            row: Value::Null,
+            binding: Value::Null,
+            launch: Value::Null,
+            composer: Value::Null,
+            sends: 0,
+            refusal: Value::Null,
+            input_observed: false,
+            direct_input: true,
+            wrong_turn: false,
+            wrong_binding: false,
+            snapshot_busy: false,
+            completed: false,
+        }));
+        let server = {
+            let done = done.clone();
+            let state = state.clone();
+            let endpoint = endpoint.clone();
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let send = |socket: &mut _, frame: Value| {
+                        wire::write_frame(
+                            socket,
+                            wire::CONTROL,
+                            &serde_json::to_vec(&frame).unwrap(),
+                        )
+                        .unwrap();
+                    };
+                    let Ok((_, hello)) = wire::read_frame(&mut socket) else {
+                        continue;
+                    };
+                    let hello: Value = serde_json::from_slice(&hello).unwrap();
+                    assert_eq!(hello["op"], "hello");
+                    send(
+                        &mut socket,
+                        json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":super::super::manager::CAPS}),
+                    );
+                    let Ok((_, raw)) = wire::read_frame(&mut socket) else {
+                        continue;
+                    };
+                    let request = serde_json::from_slice(&raw).unwrap();
+                    let response = state.lock().unwrap().respond(&endpoint, request);
+                    send(&mut socket, response);
+                }
+            })
+        };
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("99").unwrap();
+        inbox.admit(&source(&cfg, "101")).unwrap();
+        let dispatcher = Dispatcher::open(&cfg, &dir).unwrap().unwrap();
+        let api = MockDiscord {
+            source: std::cell::Cell::new(LiveSource::Exact),
+            outcome: RefCell::new(Post::Acknowledged(Value::Null)),
+            posted: RefCell::new(Vec::new()),
+        };
+
+        dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+        dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+
+        let manager = inbox.manager();
+        assert!(
+            manager["binding"].is_null(),
+            "an activation hold must not bind the direct-input child"
+        );
+        assert_eq!(manager["session"], format!("{endpoint}/local"));
+        assert_eq!(
+            manager["pending_manager_session"],
+            format!("{endpoint}/local")
+        );
+        assert_eq!(manager["pending_manager_instance"], "incarnation");
+        assert_eq!(manager["activation_hold"]["cause"], "direct_input");
+        assert_eq!(inbox.next_prepared().unwrap()["route"]["message_id"], "101");
+        assert_eq!(state.lock().unwrap().sends, 0);
+        assert_eq!(
+            api.posted.borrow().len(),
+            1,
+            "a repeated held tick must reuse the same notice"
+        );
+        let (nonce, body) = &api.posted.borrow()[0];
+        let lower = body.to_lowercase();
+        assert!(
+            lower.contains("starting dispatcher") && lower.contains("direct terminal input"),
+            "{body}"
+        );
+        assert!(
+            !lower.contains("exit it normally") && !lower.contains("resume-manual"),
+            "{body}"
+        );
+        assert_eq!(inbox.publication(nonce)["state"], "sent");
+        assert_eq!(inbox.publication(nonce)["proof"]["kind"], "activation_hold");
+
+        done.store(true, Ordering::Relaxed);
+        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        server.join().unwrap();
+        drop(dispatcher);
+        drop(inbox);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3083,6 +3203,7 @@ mod tests {
             sends: 0,
             refusal: Value::Null,
             input_observed: false,
+            direct_input: false,
             wrong_turn: false,
             wrong_binding: false,
             snapshot_busy: false,

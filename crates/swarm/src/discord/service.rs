@@ -1642,4 +1642,78 @@ mod tests {
         assert!(!socket.exists());
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn private_runtime_projects_pending_manager_child_status() {
+        for (name, manager, state, old_session, old_instance) in [
+            (
+                "first launch",
+                json!({
+                    "generation":1,"launch_operation":"launch:1:first",
+                    "launch":{"manager":{"conversation_id":"voice-first"}},
+                    "session":"ep/child-first","binding":null,
+                    "pending_manager_session":"ep/child-first",
+                    "pending_manager_instance":"child-first-inst",
+                    "activation_hold":{"cause":"direct_input"}
+                }),
+                "starting",
+                "",
+                "",
+            ),
+            (
+                "parked wake",
+                json!({
+                    "generation":2,"launch_operation":"launch:2:wake",
+                    "launch":{"manager":{"conversation_id":"voice-parked"}},
+                    "session":"ep/child-wake","binding":null,
+                    "resume_request":{"binding":{"session":"ep/old","session_instance":"old-inst",
+                        "conversation_id":"voice-parked"}},
+                    "pending_manager_session":"ep/child-wake",
+                    "pending_manager_instance":"child-wake-inst",
+                    "activation_hold":{"cause":"direct_input"}
+                }),
+                "parked",
+                "ep/old",
+                "old-inst",
+            ),
+        ] {
+            let dir = fixture_dir();
+            let cfg = config();
+            let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+            let expected_manager = manager.clone();
+            inbox.set_manager(manager).unwrap();
+            let (mut server, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
+            write!(
+                client,
+                "GET /status HTTP/1.0\r\nHost: local\r\nContent-Length: 0\r\n\r\n"
+            )
+            .unwrap();
+            request(&mut server, &cfg, &mut inbox, 4, true, "inactive").unwrap();
+            drop(server);
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            let body = response.split_once("\r\n\r\n").unwrap().1;
+            let status: Value = serde_json::from_str(body).unwrap();
+            let native = &status["teammate"]["discussions"][0]["native"];
+            assert_eq!(native["state"], state, "{name}: {native}");
+            assert_eq!(native["manager_session"], old_session, "{name}: {native}");
+            assert_eq!(native["manager_instance"], old_instance, "{name}: {native}");
+            assert_eq!(
+                native["pending_manager_session"], expected_manager["session"],
+                "{name}: {native}"
+            );
+            assert_eq!(
+                native["pending_manager_instance"], expected_manager["pending_manager_instance"],
+                "{name}: {native}"
+            );
+            assert!(
+                native["diagnostic"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("direct terminal input")
+            );
+            drop(inbox);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
 }
