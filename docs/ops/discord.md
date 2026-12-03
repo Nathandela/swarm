@@ -58,4 +58,4 @@ The connector sends fixed text for incomplete, exhausted, blocked or missed runs
 
 Use the [Discord migration contract](../specifications/rust-migration/discord.md) for the retained personal, guild and voice surfaces. The [qualification ledger](../verification/rust-migration.md) records which operations have been observed through a live account, installed provider, or private fixture. File pinning, manager delivery and live media have separate evidence.
 
-The production Go setup, commands and recovery procedures remain available in the [pinned operator guide](https://github.com/Nathandela/swarm/blob/f26648d69086e329132ac7849954d2f29a895387/docs/ops/discord.md).
+The Go setup, commands and recovery procedures are in the [v0.29.31 operator guide](https://github.com/Nathandela/swarm/blob/f6b0dfd514b4bf7dd08bef7202530981d984d253/docs/ops/discord.md).

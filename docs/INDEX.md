@@ -27,4 +27,4 @@
 
 ## Go reference
 
-The roadmap uses the public Go release and the separately pinned Discord-call revision. The reference builder checks out exact commits into separate temporary directories. The published Go documentation and historical test evidence can be read at their original revision. [Go reference index](https://github.com/Nathandela/swarm/blob/f26648d69086e329132ac7849954d2f29a895387/docs/INDEX.md) · [Build the reference executables](../scripts/verification/build_rust_references.py)
+The latest stable comparison uses Go v0.29.31. The reference ledger also identifies the separately pinned Discord-call revision and historical controls. The reference builder checks out exact commits into separate temporary directories. [Current reference checks](specifications/rust-migration/reference-checks.md) · [Go v0.29.31 reference index](https://github.com/Nathandela/swarm/blob/f6b0dfd514b4bf7dd08bef7202530981d984d253/docs/INDEX.md) · [Build the reference executables](../scripts/verification/build_rust_references.py)
