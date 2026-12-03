@@ -334,7 +334,7 @@ pub(in crate::discord) fn run(place: &Place, id: &str, dry_run: bool) -> io::Res
         api.verify_app(cfg)?;
         api.verify_dm(cfg, None)?;
         Ok(move |row: &Publication| {
-            api.post_publication_channel(&channel, &row.nonce, &row.body, &row.files)
+            api.post_publication_channel(&channel, &row.nonce, &row.body, None, &row.files)
         })
     })
 }

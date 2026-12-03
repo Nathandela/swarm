@@ -400,9 +400,16 @@ impl Audience for ThreadAudience<'_> {
         inbox.admit_team(cfg, &self.route, source)
     }
 
-    fn post(&self, _: &Config, nonce: &str, body: &str, files: &[Captured]) -> Post {
+    fn post(
+        &self,
+        _: &Config,
+        nonce: &str,
+        body: &str,
+        recipient: Option<&str>,
+        files: &[Captured],
+    ) -> Post {
         self.api
-            .post_publication_channel(&self.route.thread, nonce, body, files)
+            .post_publication_channel(&self.route.thread, nonce, body, recipient, files)
     }
 }
 
@@ -735,7 +742,7 @@ mod tests {
             ) -> io::Result<Option<Value>> {
                 inbox.admit_team(cfg, self.route, source)
             }
-            fn post(&self, _: &Config, _: &str, _: &str, _: &[Captured]) -> Post {
+            fn post(&self, _: &Config, _: &str, _: &str, _: Option<&str>, _: &[Captured]) -> Post {
                 panic!("no effect after failed grant")
             }
         }

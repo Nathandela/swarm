@@ -357,7 +357,7 @@ impl Discord {
         body: &str,
         files: &[Captured],
     ) -> Post {
-        self.post_publication_channel(cfg.text("dm_channel_id"), nonce, body, files)
+        self.post_publication_channel(cfg.text("dm_channel_id"), nonce, body, None, files)
     }
 
     pub(super) fn post_publication_channel(
@@ -365,9 +365,10 @@ impl Discord {
         channel: &str,
         nonce: &str,
         body: &str,
+        recipient: Option<&str>,
         files: &[Captured],
     ) -> Post {
-        if !snowflake(channel) {
+        if !snowflake(channel) || recipient.is_some_and(|id| !snowflake(id)) {
             return Post::Unconfirmed;
         }
         let url = self.endpoint(&format!("/channels/{channel}/messages"));
@@ -378,7 +379,10 @@ impl Discord {
             .http_status_as_error(false)
             .build()
             .header("Authorization", &self.authorization);
-        let payload = json!({"content":body,"nonce":nonce,"enforce_nonce":true,"allowed_mentions":{"parse":[]}});
+        let mut payload = json!({"content":body,"nonce":nonce,"enforce_nonce":true,"allowed_mentions":{"parse":[]}});
+        if let Some(id) = recipient {
+            payload["allowed_mentions"]["users"] = json!([id]);
+        }
         let response = if files.is_empty() {
             request.send_json(payload)
         } else {
@@ -539,6 +543,58 @@ fn personal_channel<'a>(dm: &'a Value, owner: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directed_post_allows_only_the_verified_user_mention() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let body = "<@401> hello <@999> @everyone <@&990>";
+        let server = std::thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut headers = BufReader::new(&mut connection);
+            let mut line = String::new();
+            headers.read_line(&mut line).unwrap();
+            assert_eq!(line, "POST /channels/400/messages HTTP/1.1\r\n");
+            let mut length = 0;
+            loop {
+                line.clear();
+                assert_ne!(headers.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let payload: Value = serde_json::from_reader(headers.take(length)).unwrap();
+            assert_eq!(
+                payload,
+                json!({"content":body,"nonce":"nonce","enforce_nonce":true,
+                "allowed_mentions":{"parse":[],"users":["401"]}})
+            );
+            connection
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+        });
+        let api = Discord {
+            authorization: "Bot fixture".into(),
+            fixture_origin: Some(origin),
+            agent: ureq::Agent::config_builder()
+                .proxy(None)
+                .timeout_global(Some(Duration::from_secs(3)))
+                .build()
+                .new_agent(),
+        };
+        assert!(matches!(
+            api.post_publication_channel("400", "nonce", body, Some("401"), &[]),
+            Post::Acknowledged(_)
+        ));
+        server.join().unwrap();
+    }
 
     #[test]
     #[ignore = "requires local openssl and Node; uses only loopback TLS"]

@@ -752,8 +752,10 @@ mod tests {
             cfg: &Config,
             nonce: &str,
             text: &str,
+            recipient: Option<&str>,
             files: &[crate::supervisor::mail_files::Captured],
         ) -> super::super::rest::Post {
+            assert!(recipient.is_none());
             self.posts.borrow_mut().push((nonce.into(), text.into()));
             if text == super::super::receipt::UNVERIFIED_REPLY
                 && std::env::var_os("SWARM_CLAUDE_MANAGER_FIXTURE_MISSING_REPLY").is_some()

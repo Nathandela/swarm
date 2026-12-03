@@ -40,6 +40,10 @@ Each connection belongs to one local Swarm place and uses its own Discord app id
 
 In teammate mode, `trusted_webhook_ids` lists incoming Discord webhooks that may address the teammate. The list defaults to empty. An ordinary mention from a listed webhook can start a discussion, and its later posts in that discussion can continue it. Everyone with the webhook URL can speak for that integration. Discord interaction follow-ups and messages followed in from another channel are excluded. Keep reply-mirroring integrations off that list to avoid a loop.
 
+In a linked guild text discussion, pass `recipient_id` to `publish` to address a verified participant. Include their `recipient_message_id` if they did not start the active turn. Swarm checks the original message and the recipient's message before sending, and allows only the selected user mention. The 1,900 UTF-16 unit post limit includes the mention. Repeat the original arguments for an exact retry. If Discord has not confirmed a submitted reply, check the discussion before sending a replacement.
+
+The native manager requires known participant IDs. General discussion history lookup, `ask`, and automatic multi-post splitting remain migration gaps.
+
 The main board groups managers under **DISPATCHER**. Dispatched workers get the **DSP** tag by default. Select a dispatcher and press **Ctrl+X**, then **Y**, to stop a running session or delete an ended one. The connector remains available for future messages.
 
 ## Scheduled run notices

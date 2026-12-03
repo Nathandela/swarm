@@ -208,7 +208,7 @@ fn personal_guild_text_and_attachment() -> io::Result<()> {
             } else {
                 vec![]
             };
-            match api.post_publication_channel(&thread, &nonce, &body, &files) {
+            match api.post_publication_channel(&thread, &nonce, &body, None, &files) {
                 Post::Acknowledged(msg) => {
                     state[label]["ack"] = json!(id(&msg)?);
                     runtime::write_json(&receipt, &state)?;

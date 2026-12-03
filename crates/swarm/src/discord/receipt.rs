@@ -1,6 +1,6 @@
 //! Durable connector inbox for one enrolled personal installation.
 use super::config::{Config, invalid, snowflake};
-use crate::supervisor::runtime;
+use crate::{ipc::field, supervisor::runtime};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io;
@@ -1243,7 +1243,13 @@ pub(super) fn publication_args(args: &Value) -> bool {
         object.keys().all(|key| {
             matches!(
                 key.as_str(),
-                "output_id" | "sequence" | "text" | "final" | "file_ids"
+                "output_id"
+                    | "sequence"
+                    | "text"
+                    | "final"
+                    | "file_ids"
+                    | "recipient_id"
+                    | "recipient_message_id"
             )
         })
     }) && args["output_id"]
@@ -1253,13 +1259,28 @@ pub(super) fn publication_args(args: &Value) -> bool {
         && args["final"].is_boolean()
         && args["text"].as_str().is_some_and(|body| {
             (!body.trim().is_empty() || args.get("file_ids").is_some())
-                && body.encode_utf16().count() <= 1900
+                && publication_body(args).encode_utf16().count() <= 1900
+        })
+        && args
+            .get("recipient_id")
+            .is_none_or(|id| id.as_str().is_some_and(snowflake))
+        && args.get("recipient_message_id").is_none_or(|id| {
+            args.get("recipient_id").is_some() && id.as_str().is_some_and(snowflake)
         })
         && args.get("file_ids").is_none_or(|files| {
             files
                 .as_array()
                 .is_some_and(|ids| !ids.is_empty() && ids.len() <= 10)
         })
+}
+
+fn publication_body(args: &Value) -> String {
+    let body = field(args, "text");
+    let Some(recipient) = args["recipient_id"].as_str() else {
+        return body.to_owned();
+    };
+    let space = if body.is_empty() { "" } else { " " };
+    format!("<@{recipient}>{space}{body}")
 }
 
 pub(super) fn verify_publication(nonce: &str, entry: &Value) -> io::Result<()> {
@@ -1274,8 +1295,7 @@ pub(super) fn verify_publication(nonce: &str, entry: &Value) -> io::Result<()> {
     canonical.sort_all_objects();
     let staged_files = &proof["file_source"];
     let valid_files = if staged_files.is_null() {
-        args.as_object()
-            .is_some_and(|fields| fields.len() == 4 && !fields.contains_key("file_ids"))
+        args.get("file_ids").is_none()
     } else {
         let manifest = staged_files["files"].as_array();
         let ids = args["file_ids"].as_array();
@@ -1283,15 +1303,18 @@ pub(super) fn verify_publication(nonce: &str, entry: &Value) -> io::Result<()> {
             if !manifest.is_empty() && manifest.len() <= 10 && manifest.len()==ids.len()
                 && manifest.iter().zip(ids).all(|(file,id)| file["id"] == *id && id.as_str().is_some_and(|id|
                     id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))))
-            && args.as_object().is_some_and(|fields| fields.len() == 5)
             && staged_files["id"].as_str().is_some_and(|id| !id.is_empty())
             && staged_files["binding"].is_object()
     };
     if entry["proof_digest"] != hash(proof)?
         || publication_nonce(proof)? != nonce
-        || entry["body"] != proof["body"]
+        || entry["body"] != publication_body(args)
         || !valid_files
         || !publication_args(args)
+        || (!args["recipient_id"].is_null()
+            && ["guild_id", "thread_id"]
+                .iter()
+                .any(|key| !proof["audience"][*key].as_str().is_some_and(snowflake)))
         || args["output_id"] != proof["output_id"]
         || args["text"] != proof["body"]
         || proof["arguments_hash"] != hash(&canonical)?
@@ -1579,7 +1602,8 @@ impl Inbox {
         manager: Value,
     ) -> io::Result<()> {
         let entry_new = json!({
-            "proof":proof, "proof_digest":hash(&proof)?, "body":proof["body"], "state":"prepared"
+            "proof":proof, "proof_digest":hash(&proof)?,
+            "body":publication_body(&proof["arguments"]), "state":"prepared"
         });
         verify_publication(nonce, &entry_new)?;
         if self.data["outbox"]

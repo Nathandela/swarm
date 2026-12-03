@@ -122,7 +122,7 @@ pub(super) fn send_gap_notice(
         return Ok(());
     }
     inbox.team_gap_attempt(&notice.nonce, None)?;
-    match thread.post(cfg, &notice.nonce, TEAM_GAP_NOTICE, &[]) {
+    match thread.post(cfg, &notice.nonce, TEAM_GAP_NOTICE, None, &[]) {
         Post::Acknowledged(message) => {
             inbox.observe_team_gap(&message, &notice.parent, Observation::Rest)
         }
@@ -228,7 +228,7 @@ mod tests {
                 assert_eq!(inbox.team_cursor(), Some("20"));
                 Err(io::Error::other("fixture stopped before admission"))
             }
-            fn post(&self, _: &Config, _: &str, _: &str, _: &[Captured]) -> Post {
+            fn post(&self, _: &Config, _: &str, _: &str, _: Option<&str>, _: &[Captured]) -> Post {
                 panic!("history repair should stage the notice")
             }
         }
@@ -309,7 +309,7 @@ mod tests {
             ) -> io::Result<Option<Value>> {
                 inbox.admit_team(cfg, self.route, row)
             }
-            fn post(&self, _: &Config, _: &str, _: &str, _: &[Captured]) -> Post {
+            fn post(&self, _: &Config, _: &str, _: &str, _: Option<&str>, _: &[Captured]) -> Post {
                 panic!("repair does not post")
             }
         }

@@ -26,7 +26,14 @@ pub(super) trait Audience {
     fn admit(&self, _: &Config, inbox: &mut Inbox, source: &Value) -> io::Result<Option<Value>> {
         inbox.admit(source)
     }
-    fn post(&self, cfg: &Config, nonce: &str, body: &str, files: &[Captured]) -> Post;
+    fn post(
+        &self,
+        cfg: &Config,
+        nonce: &str,
+        body: &str,
+        recipient: Option<&str>,
+        files: &[Captured],
+    ) -> Post;
 }
 
 impl Audience for Discord {
@@ -38,7 +45,17 @@ impl Audience for Discord {
         self.verify_dm(cfg, None).map(|_| ())
     }
 
-    fn post(&self, cfg: &Config, nonce: &str, body: &str, files: &[Captured]) -> Post {
+    fn post(
+        &self,
+        cfg: &Config,
+        nonce: &str,
+        body: &str,
+        recipient: Option<&str>,
+        files: &[Captured],
+    ) -> Post {
+        if recipient.is_some() {
+            return Post::Unconfirmed;
+        }
         self.post_publication(cfg, nonce, body, files)
     }
 }
@@ -880,6 +897,42 @@ impl Dispatcher {
         Ok(observation)
     }
 
+    fn publication_recipient(
+        cfg: &Config,
+        api: &impl Audience,
+        input: &Value,
+        proof: &Value,
+    ) -> io::Result<()> {
+        let args = &proof["arguments"];
+        let Some(recipient) = args["recipient_id"].as_str() else {
+            return Ok(());
+        };
+        let refuse = || invalid("use a verified participant and their message ID in this thread");
+        let route = super::team_thread::Route::configured(cfg)?.ok_or_else(refuse)?;
+        let source_id = field(input, "source_id");
+        let origin = &input["composer"]["origin"];
+        if route.identity() != proof["audience"] || !super::config::snowflake(source_id) {
+            return Err(refuse());
+        }
+        let id = match args["recipient_message_id"].as_str() {
+            Some(id) => id,
+            None if origin["actor_id"] == recipient && origin["message_id"] == source_id => {
+                source_id
+            }
+            None => return Err(refuse()),
+        };
+        let message = api.current(cfg, id)?.ok_or_else(refuse)?;
+        if !route.matches(&message)
+            || message["id"] != id
+            || message["author"]["id"] != recipient
+            || !(super::team_thread::human(cfg, &message, true)
+                || super::team_thread::trusted_webhook(cfg, &message))
+        {
+            return Err(refuse());
+        }
+        Ok(())
+    }
+
     fn publication_source(
         cfg: &Config,
         inbox: &mut Inbox,
@@ -986,7 +1039,7 @@ impl Dispatcher {
             api.verify(cfg)?;
             Self::publication_text_source(cfg, inbox, api, source, revision)
         }) {
-            Ok(()) => Self::post_claimed(cfg, inbox, api, &nonce, UNVERIFIED_REPLY, &[]),
+            Ok(()) => Self::post_claimed(cfg, inbox, api, &nonce, UNVERIFIED_REPLY, None, &[]),
             Err(PublicationClaimError::BeforeWrite(_)) => Ok(()),
             Err(PublicationClaimError::Commit(error)) => Err(error),
         }
@@ -998,9 +1051,10 @@ impl Dispatcher {
         api: &impl Audience,
         nonce: &str,
         body: &str,
+        recipient: Option<&str>,
         files: &[Captured],
     ) -> io::Result<()> {
-        match api.post(cfg, nonce, body, files) {
+        match api.post(cfg, nonce, body, recipient, files) {
             Post::Acknowledged(receipt)
                 if receipt["nonce"] == nonce && inbox.observe(&receipt, Observation::Rest)? =>
             {
@@ -1084,6 +1138,7 @@ impl Dispatcher {
             };
             // Recheck after the supervisor, the mailbox, and the receipt writer have all returned.
             match inbox.claim_publication(nonce, state, &entry, |inbox| {
+                Self::publication_recipient(cfg, api, input, publication)?;
                 Self::publication_source(cfg, inbox, api, input)
             }) {
                 Ok(()) => {}
@@ -1103,7 +1158,8 @@ impl Dispatcher {
                     return Err(error);
                 }
             }
-            Self::post_claimed(cfg, inbox, api, nonce, body, &files)?;
+            let recipient = publication["arguments"]["recipient_id"].as_str();
+            Self::post_claimed(cfg, inbox, api, nonce, body, recipient, &files)?;
             if inbox.publication(nonce)["state"] != "sent" {
                 break;
             }
@@ -1535,6 +1591,11 @@ impl Dispatcher {
         if !publication_args(&args) {
             return Err(invalid("invalid publication arguments"));
         }
+        if args.get("recipient_id").is_some() && self.owner.guild().is_empty() {
+            return Err(invalid(
+                "directed publication requires a linked guild discussion",
+            ));
+        }
         let output = field(&args, "output_id").to_owned();
         let body = field(&args, "text").to_owned();
         args.sort_all_objects();
@@ -1598,6 +1659,10 @@ impl Dispatcher {
                 return Err(invalid(
                     "publication must advance the sequence before the final reply",
                 ));
+            }
+            if args.get("recipient_id").is_some() {
+                Self::publication_recipient(cfg, api, input, &publication)?;
+                Self::publication_source(cfg, inbox, api, input)?;
             }
             if !order.is_empty() || args["final"] == false {
                 order.push(nonce.clone());
@@ -1861,10 +1926,12 @@ mod tests {
         Unavailable,
         Edited,
         Deleted,
+        RecipientMoved,
+        RecipientDeleted,
     }
 
     struct MockDiscord {
-        source: std::cell::Cell<LiveSource>,
+        source: std::rc::Rc<std::cell::Cell<LiveSource>>,
         outcome: RefCell<Post>,
         posted: RefCell<Vec<(String, String)>>,
     }
@@ -1880,6 +1947,9 @@ mod tests {
                     message["content"] = json!("edited while disconnected");
                     message["edited_timestamp"] = json!("2026-11-26T01:00:00Z");
                 }
+                LiveSource::RecipientMoved if id == "105" => message["channel_id"] = json!("999"),
+                LiveSource::RecipientDeleted if id == "105" => return Ok(None),
+                LiveSource::RecipientMoved | LiveSource::RecipientDeleted => {}
             }
             Ok(Some(message))
         }
@@ -1889,7 +1959,31 @@ mod tests {
             Ok(())
         }
 
-        fn post(&self, cfg: &Config, nonce: &str, body: &str, files: &[Captured]) -> Post {
+        fn admit(
+            &self,
+            cfg: &Config,
+            inbox: &mut Inbox,
+            source: &Value,
+        ) -> io::Result<Option<Value>> {
+            if let Some(route) = super::super::team_thread::Route::configured(cfg)? {
+                return inbox.admit_team(cfg, &route, source);
+            }
+            inbox.admit(source)
+        }
+
+        fn post(
+            &self,
+            cfg: &Config,
+            nonce: &str,
+            body: &str,
+            recipient: Option<&str>,
+            files: &[Captured],
+        ) -> Post {
+            if cfg.text("mode") == "teammate" {
+                assert_eq!(recipient, Some("401"));
+            } else {
+                assert!(recipient.is_none());
+            }
             self.posted
                 .borrow_mut()
                 .push((nonce.to_owned(), body.to_owned()));
@@ -1909,8 +2003,17 @@ mod tests {
     }
 
     fn source(cfg: &Config, id: &str) -> Value {
-        json!({"id":id, "type":0, "channel_id":cfg.text("dm_channel_id"),"content":if id=="100" {"x".repeat(3500)} else {"hello".into()},
-            "author":{"id":cfg.text("owner_id")},"attachments":[]})
+        let mut row = json!({"id":id, "type":0, "channel_id":cfg.text("dm_channel_id"),"content":if id=="100" {"x".repeat(3500)} else {"hello".into()},
+            "author":{"id":cfg.text("owner_id")},"attachments":[]});
+        if cfg.text("mode") == "teammate" {
+            row["guild_id"] = json!("2000");
+            if id == "105" {
+                row["author"]["id"] = json!("401");
+            }
+            row["webhook_id"] = row["author"]["id"].clone();
+            row["author"]["bot"] = json!(true);
+        }
+        row
     }
 
     struct Record {
@@ -2045,11 +2148,12 @@ mod tests {
             .unwrap();
         inbox.publication_state(&nonce, "sending", None).unwrap();
         let api = MockDiscord {
-            source: std::cell::Cell::new(LiveSource::Exact),
+            source: std::rc::Rc::new(std::cell::Cell::new(LiveSource::Exact)),
             outcome: RefCell::new(Post::Acknowledged(Value::Null)),
             posted: RefCell::new(Vec::new()),
         };
-        let Post::Acknowledged(receipt) = api.post(&cfg, &nonce, "deliberate reply", &[]) else {
+        let Post::Acknowledged(receipt) = api.post(&cfg, &nonce, "deliberate reply", None, &[])
+        else {
             panic!("expected acknowledgement")
         };
         assert!(inbox.observe(&receipt, Observation::Rest).unwrap());
@@ -2084,11 +2188,17 @@ mod tests {
         owner_dm_after_draft(ReplyFixture::Files);
     }
 
+    #[test]
+    fn directed_publication_rechecks_a_participant_and_holds_the_original_nonce() {
+        owner_dm_after_draft(ReplyFixture::Directed);
+    }
+
     enum ReplyFixture {
         Final,
         Edited,
         Ordered(bool),
         Files,
+        Directed,
     }
 
     fn publish_bridge(
@@ -2121,6 +2231,102 @@ mod tests {
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     }
 
+    fn directed_publication(
+        dispatcher: &Dispatcher,
+        cfg: &Config,
+        mut inbox: Inbox,
+        api: &MockDiscord,
+        dir: &Path,
+    ) {
+        let body = "hello <@999> @everyone <@&990>";
+        let base = json!({"output_id":"directed","sequence":1,"text":body,"final":true});
+        let call = |inbox: &mut Inbox, id: &str, message: Option<&str>| {
+            let mut args = base.clone();
+            args["recipient_id"] = json!(id);
+            if let Some(message) = message {
+                args["recipient_message_id"] = json!(message);
+            }
+            publish_bridge(dispatcher, cfg, inbox, api, args, "directed-call")
+        };
+        assert_eq!(call(&mut inbox, "401", None)["error"], "unconfirmed");
+        assert_eq!(call(&mut inbox, "401", Some("101"))["error"], "unconfirmed");
+        api.source.set(LiveSource::RecipientMoved);
+        assert_eq!(call(&mut inbox, "401", Some("105"))["error"], "unconfirmed");
+        assert!(inbox.pending_publications().is_empty());
+        api.source.set(LiveSource::Exact);
+        assert_eq!(
+            call(&mut inbox, "401", Some("105"))["data"]["state"],
+            "prepared"
+        );
+        let state = inbox.manager().clone();
+        let nonce = field(&state["input"], "final_nonce");
+        let mut revoked = cfg.clone();
+        revoked.0["trusted_webhook_ids"] = json!(["300"]);
+        assert!(
+            dispatcher
+                .deliver(&revoked, &mut inbox, api, &state, 100)
+                .is_err()
+        );
+        let source = api.source.clone();
+        super::super::receipt::fixture_before_claim(move || {
+            source.set(LiveSource::RecipientDeleted)
+        });
+        assert!(
+            dispatcher
+                .deliver(cfg, &mut inbox, api, &state, 100)
+                .is_err()
+        );
+        assert_eq!(inbox.publication(nonce)["state"], "prepared");
+        assert!(api.posted.borrow().is_empty());
+        assert_eq!(
+            call(&mut inbox, "401", Some("105"))["data"]["state"],
+            "prepared"
+        );
+        assert_eq!(call(&mut inbox, "401", Some("106"))["error"], "unconfirmed");
+        api.source.set(LiveSource::Exact);
+        let original = api.source.clone();
+        super::super::receipt::fixture_before_claim(move || original.set(LiveSource::Deleted));
+        assert!(
+            dispatcher
+                .deliver(cfg, &mut inbox, api, &state, 100)
+                .is_err()
+        );
+        assert_eq!(inbox.publication(nonce)["state"], "prepared");
+        assert!(api.posted.borrow().is_empty());
+        api.source.set(LiveSource::Exact);
+        dispatcher
+            .deliver(cfg, &mut inbox, api, &state, 100)
+            .unwrap();
+        let retry_at = inbox.publication(nonce)["retry_at"].as_u64().unwrap();
+        dispatcher
+            .deliver(cfg, &mut inbox, api, &state, retry_at)
+            .unwrap();
+        drop(inbox);
+
+        let mut inbox = Inbox::open(dir, cfg).unwrap();
+        assert_eq!(
+            call(&mut inbox, "401", Some("105"))["data"]["state"],
+            "uncertain"
+        );
+        dispatcher
+            .deliver(cfg, &mut inbox, api, &state, 100)
+            .unwrap();
+        let rendered = format!("<@401> {body}");
+        assert_eq!(
+            *api.posted.borrow(),
+            vec![(nonce.to_owned(), rendered.clone()); 2]
+        );
+        let mut receipt = json!({"id":"106","guild_id":"2000","channel_id":"400",
+            "author":{"id":"200","bot":true},"nonce":nonce,"content":body});
+        assert!(!inbox.observe(&receipt, Observation::Gateway).unwrap());
+        receipt["content"] = json!(rendered);
+        assert!(inbox.observe(&receipt, Observation::Gateway).unwrap());
+        assert_eq!(
+            call(&mut inbox, "401", Some("105"))["data"]["state"],
+            "sent"
+        );
+    }
+
     struct PinAudience<'a> {
         inner: &'a MockDiscord,
         override_source: Arc<std::sync::atomic::AtomicU8>,
@@ -2144,8 +2350,15 @@ mod tests {
             self.inner.verify(cfg)
         }
 
-        fn post(&self, cfg: &Config, nonce: &str, body: &str, files: &[Captured]) -> Post {
-            self.inner.post(cfg, nonce, body, files)
+        fn post(
+            &self,
+            cfg: &Config,
+            nonce: &str,
+            body: &str,
+            recipient: Option<&str>,
+            files: &[Captured],
+        ) -> Post {
+            self.inner.post(cfg, nonce, body, recipient, files)
         }
     }
 
@@ -2854,6 +3067,12 @@ mod tests {
         if matches!(fixture, ReplyFixture::Ordered(false)) {
             cfg.0["project_access"] = json!("enrolled");
         }
+        if matches!(fixture, ReplyFixture::Directed) {
+            cfg.0["mode"] = json!("teammate");
+            cfg.0["guild_ids"] = json!(["2000"]);
+            cfg.0["trusted_webhook_ids"] = json!(["300", "401"]);
+            cfg.0["team_discussion"] = json!({"guild_id":"2000","thread_id":"400"});
+        }
         let listener = runtime::bind(&socket).unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(Record {
@@ -2903,21 +3122,28 @@ mod tests {
         };
         let mut inbox = Inbox::open(&dir, &cfg).unwrap();
         inbox.checkpoint("99").unwrap();
+        if matches!(fixture, ReplyFixture::Directed) {
+            inbox.checkpoint_team("99").unwrap();
+        }
         crate::manager_prompt::save(&dir, &"P".repeat(800)).unwrap();
-        inbox.admit(&source(&cfg, "100")).unwrap();
-        inbox.admit(&source(&cfg, "101")).unwrap();
         let dispatcher = Dispatcher::open(&cfg, &dir).unwrap().unwrap();
         let api = MockDiscord {
-            source: std::cell::Cell::new(LiveSource::Exact),
+            source: std::rc::Rc::new(std::cell::Cell::new(LiveSource::Exact)),
             outcome: RefCell::new(Post::RateLimited(60_000)),
             posted: RefCell::new(Vec::new()),
         };
+        api.admit(&cfg, &mut inbox, &source(&cfg, "100")).unwrap();
+        api.admit(&cfg, &mut inbox, &source(&cfg, "101")).unwrap();
         dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
         assert_eq!(state.lock().unwrap().sends, 0);
         drop(inbox);
         let mut inbox = Inbox::open(&dir, &cfg).unwrap();
         assert_eq!(inbox.next_prepared().unwrap()["route"]["message_id"], "101");
-        assert!(inbox.admit(&source(&cfg, "100")).unwrap().is_none());
+        assert!(
+            api.admit(&cfg, &mut inbox, &source(&cfg, "100"))
+                .unwrap()
+                .is_none()
+        );
         assert!(inbox.manager()["binding"].is_object());
         state.lock().unwrap().snapshot_busy = true;
         dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
@@ -2987,6 +3213,7 @@ mod tests {
             ReplyFixture::Files => {
                 check_file_publications(dispatcher, &cfg, inbox, &api, &state, &dir)
             }
+            ReplyFixture::Directed => directed_publication(&dispatcher, &cfg, inbox, &api, &dir),
             _ => {
                 legacy_publication(&dispatcher, &cfg, inbox, &api, &state, &dir);
             }
