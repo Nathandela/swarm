@@ -48,6 +48,14 @@ pub(super) struct Inbox {
     file: PathBuf,
     data: Value,
     checking_publication: bool,
+    pending_roster: Option<PendingRoster>,
+}
+
+struct PendingRoster {
+    seen: std::time::Instant,
+    generation: u64,
+    session: String,
+    instance: String,
 }
 
 pub(super) enum PublicationClaimError {
@@ -201,6 +209,7 @@ impl Inbox {
             file,
             data,
             checking_publication: false,
+            pending_roster: None,
         };
         inbox.verify_team_gap_notices()?;
         if inbox.manager()["input"].get("publication_nonces").is_some() {
@@ -1456,6 +1465,27 @@ impl Inbox {
 
     pub(super) fn manager(&self) -> &Value {
         &self.data["manager"]
+    }
+
+    pub(super) fn note_pending_roster(&mut self, generation: u64, session: &str, instance: &str) {
+        self.pending_roster = Some(PendingRoster {
+            seen: std::time::Instant::now(),
+            generation,
+            session: session.to_owned(),
+            instance: instance.to_owned(),
+        });
+    }
+
+    pub(super) fn pending_manager_instance(&self) -> Option<&str> {
+        let roster = self.pending_roster.as_ref()?;
+        let manager = self.manager();
+        (roster.seen.elapsed() <= std::time::Duration::from_millis(500)
+            && manager["binding"].is_null()
+            && manager["generation"] == roster.generation
+            && manager["session"] == roster.session
+            && manager["pending_manager_session"] == roster.session
+            && manager["pending_manager_instance"] == roster.instance)
+            .then_some(roster.instance.as_str())
     }
 
     pub(super) fn set_manager(&mut self, state: Value) -> io::Result<()> {

@@ -917,7 +917,7 @@ fn request(
                     "guild mentions outside the linked thread may have been missed during a Gateway gap"
                 } else if native { "" } else { "native dispatcher reconciliation is unavailable" }
             });
-            if let Some(discussion) = native_manager_status(inbox.manager()) {
+            if let Some(discussion) = native_manager_status(inbox) {
                 status["teammate"]["discussions"] = json!([discussion]);
             }
             status["connector"] = json!({
@@ -980,7 +980,8 @@ fn request(
     Ok(stop)
 }
 
-fn native_manager_status(manager: &Value) -> Option<Value> {
+fn native_manager_status(inbox: &Inbox) -> Option<Value> {
+    let manager = inbox.manager();
     let conversation = manager["launch"]["manager"]["conversation_id"].as_str()?;
     let generation = manager["generation"].as_u64()?;
     if conversation.is_empty()
@@ -1025,6 +1026,12 @@ fn native_manager_status(manager: &Value) -> Option<Value> {
         && valid_session(pending_session)
     {
         native["pending_manager_session"] = json!(pending_session);
+        if let Some(instance) = inbox
+            .pending_manager_instance()
+            .filter(|id| valid_instance(id))
+        {
+            native["pending_manager_instance"] = json!(instance);
+        }
     }
     if manager["activation_hold"]["cause"] == "direct_input" {
         native["diagnostic"] =
@@ -1701,7 +1708,7 @@ mod tests {
 
     #[test]
     fn private_runtime_projects_pending_manager_child_status() {
-        for (name, manager, state, old_session, old_instance, pending_valid, _roster_fresh) in [
+        for (name, manager, state, old_session, old_instance, pending_valid, roster_fresh) in [
             (
                 "first launch",
                 json!({
@@ -1774,6 +1781,17 @@ mod tests {
             let mut inbox = Inbox::open(&dir, &cfg).unwrap();
             let expected_manager = manager.clone();
             inbox.set_manager(manager).unwrap();
+            if roster_fresh {
+                inbox.note_pending_roster(
+                    expected_manager["generation"].as_u64().unwrap(),
+                    expected_manager["pending_manager_session"]
+                        .as_str()
+                        .unwrap(),
+                    expected_manager["pending_manager_instance"]
+                        .as_str()
+                        .unwrap(),
+                );
+            }
             let (mut server, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
             write!(
                 client,
@@ -1809,7 +1827,11 @@ mod tests {
             );
             assert_eq!(
                 native["pending_manager_instance"],
-                Value::Null,
+                if pending_valid && roster_fresh {
+                    expected_manager["pending_manager_instance"].clone()
+                } else {
+                    Value::Null
+                },
                 "{name}: {native}"
             );
             assert!(
