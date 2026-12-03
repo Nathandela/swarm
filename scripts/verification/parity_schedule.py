@@ -275,7 +275,8 @@ def verify(candidate, provider, probe_timeout=False, reap_recovery=False):
                 observation = json.loads(obs_path.read_text())
                 binding = state["schedule"]
                 intent = session_dir / "schedule-reap.json"
-                with intent.open("x") as out:
+                fd = os.open(intent, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as out:
                     json.dump({"token": state["token"], "run": binding["run_id"],
                               "attempt": binding["attempt_id"],
                               "conversation_id": observation["conversation_id"]}, out)

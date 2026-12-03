@@ -10,7 +10,6 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
     thread,
-    time::{Duration, Instant},
 };
 
 pub(super) const CAPS: &[&str] = &[
@@ -268,13 +267,7 @@ impl Backend for Scheduled<'_> {
             Ok(reply) => return Err(field(&reply, "error").to_owned().into()),
             Err(err) => return Err(err.into()),
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while worker.workspace_unconfirmed() {
-            if Instant::now() >= deadline {
-                return Err("scheduled worker has not yet recorded its exit".into());
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
+        worker.wait_verified_exit()?;
         Ok(())
     }
 

@@ -1489,6 +1489,10 @@ impl Session {
             Err(e) if e.kind() == io::ErrorKind::NotFound => self.kill()?,
             Err(e) => return Err(e),
         }
+        self.wait_verified_exit()
+    }
+
+    pub(super) fn wait_verified_exit(&self) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
             match self.exit() {

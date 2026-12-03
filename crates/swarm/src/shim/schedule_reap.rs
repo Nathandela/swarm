@@ -67,7 +67,7 @@ pub(super) fn claim(state: &State, request: &Value, native_idle: bool) -> io::Re
         || meta["schedule"]["attempt_id"] != binding.attempt_id
         || meta["schedule_projected"] != true
         || state.manager
-        || !field(&meta, "role").is_empty()
+        || meta["role"] == "manager"
         || !meta["lineage"]["worker_discussion"].is_null()
         || !meta["worker_discussion"].is_null()
         || prompt["attempt"] != binding.attempt_id
