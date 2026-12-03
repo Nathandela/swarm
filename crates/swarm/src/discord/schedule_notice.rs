@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs, io,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -23,6 +23,8 @@ const INTERVAL: Duration = Duration::from_secs(30);
 const WINDOW: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(10);
 const EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
+const CUSTODY: &str = ".rust-schedule-notice-custody.json";
+const STAGING: &str = ".schedule-notices-";
 const HELD: &str =
     "Discord did not confirm the post. Check the channel before posting it yourself.";
 
@@ -169,11 +171,12 @@ fn body(run: &schedule::Occurrence, name: &str) -> Option<String> {
             links.push('\n');
             links.push_str(link);
         }
-        let room = 2000
-            - head.encode_utf16().count()
-            - links.encode_utf16().count()
-            - footer.encode_utf16().count()
-            - 1;
+        let room = 2000_usize.saturating_sub(
+            head.encode_utf16().count()
+                + links.encode_utf16().count()
+                + footer.encode_utf16().count()
+                + 1,
+        );
         let summary = completion.summary.trim();
         if !summary.is_empty() && room > 3 {
             head.push('\n');
@@ -253,13 +256,89 @@ fn notice_only<'tx>(tx: &impl TxApi<'tx>) -> bool {
 }
 
 pub(super) fn native_database(path: &Path) -> io::Result<bool> {
-    let (_pin, db) = match crate::checkout::state::receipts::open_bolt(path, 64 << 20) {
-        Ok(db) => db,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-        Err(error) => return Err(error),
+    let deadline = Instant::now() + Duration::from_millis(75);
+    let (pin, db) = loop {
+        match crate::checkout::state::receipts::open_bolt(path, 64 << 20) {
+            Ok(db) => break db,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return match custody(path)? {
+                    Some(intent) => intent.staged_exists(path),
+                    None => Ok(true),
+                };
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => return Err(error),
+        }
     };
     let tx = db.begin().map_err(io::Error::other)?;
-    Ok(notice_only(&tx))
+    let actual = file_id(&pin.metadata()?);
+    Ok(
+        custody(path)?.is_some_and(|intent| intent.database == actual)
+            && file_id(&fs::symlink_metadata(path)?) == actual
+            && notice_only(&tx),
+    )
+}
+
+fn file_id(metadata: &fs::Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+
+#[derive(Deserialize, Serialize)]
+struct Custody {
+    database: (u64, u64),
+    staging: String,
+}
+
+impl Custody {
+    fn staged_path(&self, path: &Path) -> io::Result<PathBuf> {
+        let valid = self
+            .staging
+            .strip_prefix(STAGING)
+            .is_some_and(runtime::valid_id);
+        if !valid {
+            return Err(invalid("invalid schedule notice database staging identity"));
+        }
+        Ok(path.with_file_name(&self.staging))
+    }
+
+    fn staged_exists(&self, path: &Path) -> io::Result<bool> {
+        match legacy_state::writable_pin(&self.staged_path(path)?) {
+            Ok(pin) => Ok(file_id(&pin.metadata()?) == self.database),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn publish(&self, path: &Path) -> io::Result<()> {
+        if !self.staged_exists(path)? {
+            return Err(invalid("the original schedule notice database is missing"));
+        }
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(
+            CWD,
+            self.staged_path(path)?,
+            CWD,
+            path,
+            RenameFlags::NOREPLACE,
+        )?;
+        fs::File::open(
+            path.parent()
+                .ok_or_else(|| invalid("missing connector directory"))?,
+        )?
+        .sync_all()
+    }
+}
+
+fn custody(path: &Path) -> io::Result<Option<Custody>> {
+    match runtime::read_json(&path.with_file_name(CUSTODY)) {
+        Ok(value) => Ok(Some(serde_json::from_value(value)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 struct Ledger(PathBuf);
@@ -268,13 +347,26 @@ impl Ledger {
     fn open(path: &Path, create: bool) -> io::Result<Option<Self>> {
         match legacy_state::writable_pin(path) {
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
-                Self::initialize(path)?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => match custody(path)? {
+                Some(intent) => intent.publish(path)?,
+                None if create => Self::initialize(path)?,
+                None => return Ok(None),
+            },
             Err(error) => return Err(error),
         }
-        Ok(Some(Self(path.to_owned())))
+        let ledger = Self(path.to_owned());
+        ledger.verify()?;
+        Ok(Some(ledger))
+    }
+
+    fn verify(&self) -> io::Result<(u64, u64)> {
+        let actual = file_id(&fs::symlink_metadata(&self.0)?);
+        if !custody(&self.0)?.is_some_and(|intent| intent.database == actual) {
+            return Err(invalid(
+                "schedule notice database lost native connector custody",
+            ));
+        }
+        Ok(actual)
     }
 
     fn write(
@@ -283,10 +375,9 @@ impl Ledger {
     ) -> io::Result<()> {
         let pin = legacy_state::writable_pin(&self.0)?;
         let (pin, mut db) = legacy_state::bounded_writer(pin)?;
-        let pinned = pin.metadata()?;
-        let current = fs::symlink_metadata(&self.0)?;
         let mut tx = db.begin_rw().map_err(io::Error::other)?;
-        if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) || !notice_only(&tx) {
+        let pinned = file_id(&pin.metadata()?);
+        if pinned != self.verify()? || !notice_only(&tx) {
             return Err(invalid(
                 "schedule notice database lost native connector custody",
             ));
@@ -300,30 +391,38 @@ impl Ledger {
         if changed {
             tx.commit().map_err(io::Error::other)?;
         }
+        if pinned != self.verify()? {
+            return Err(invalid("schedule notice database changed during commit"));
+        }
         Ok(())
     }
 
     fn initialize(path: &Path) -> io::Result<()> {
-        let temp = path.with_file_name(format!(".schedule-notices-{}", runtime::random_id()?));
-        let mut guard = TempDb(temp);
-        let mut db = bbolt_rs::Bolt::open(&guard.0).map_err(io::Error::other)?;
+        let staging = format!("{STAGING}{}", runtime::random_id()?);
+        let temp = path.with_file_name(&staging);
+        let pin = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        let mut guard = TempDb(Some(temp));
+        let mut db = bbolt_rs::Bolt::open(guard.0.as_ref().expect("staging path"))
+            .map_err(io::Error::other)?;
         let mut tx = db.begin_rw().map_err(io::Error::other)?;
         tx.create_bucket(BUCKET).map_err(io::Error::other)?;
         tx.commit().map_err(io::Error::other)?;
         drop(db);
-        let path_dir = path
-            .parent()
-            .ok_or_else(|| invalid("missing connector directory"))?;
-        match fs::hard_link(&guard.0, path) {
-            Ok(()) => {
-                fs::remove_file(&guard.0)?;
-                guard.0.clear();
-                fs::File::open(path_dir)?.sync_all()?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        Ok(())
+        pin.sync_all()?;
+        let intent = Custody {
+            database: file_id(&pin.metadata()?),
+            staging,
+        };
+        let value = serde_json::to_value(&intent)?;
+        let saved = runtime::write_json(&path.with_file_name(CUSTODY), &value);
+        // The intent may have been renamed into place before a directory sync failed.
+        guard.0.take();
+        saved?;
+        intent.publish(path)
     }
 
     fn prepare(&self, fresh: Vec<(String, Notice)>) -> io::Result<()> {
@@ -358,9 +457,9 @@ impl Ledger {
         install: &str,
         select: impl Fn(String, Notice) -> Option<T>,
     ) -> io::Result<Vec<T>> {
-        let (_pin, db) = crate::checkout::state::receipts::open_bolt(&self.0, 64 << 20)?;
+        let (pin, db) = crate::checkout::state::receipts::open_bolt(&self.0, 64 << 20)?;
         let tx = db.begin().map_err(io::Error::other)?;
-        if !notice_only(&tx) {
+        if self.verify()? != file_id(&pin.metadata()?) || !notice_only(&tx) {
             return Err(invalid(
                 "schedule notice database lost native connector custody",
             ));
@@ -389,13 +488,19 @@ impl Ledger {
         }
         Ok(rows)
     }
+
+    fn issues(&self, install: &str) -> io::Result<Vec<Value>> {
+        self.rows(install, |_, row| {
+            matches!(row.status, Phase::Held | Phase::Failed | Phase::Expired).then(|| row.issue())
+        })
+    }
 }
 
-struct TempDb(PathBuf);
+struct TempDb(Option<PathBuf>);
 impl Drop for TempDb {
     fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.0);
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -405,6 +510,26 @@ struct Poll<'a> {
     api: &'a Discord,
     now: &'a dyn Fn() -> Timestamp,
     stopped: &'a dyn Fn(Duration) -> bool,
+}
+
+#[derive(Deserialize)]
+struct Channel {
+    id: Option<String>,
+    guild_id: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<i64>,
+}
+
+impl Channel {
+    fn accepts(&self, cfg: &Config, id: &str) -> bool {
+        self.id.as_deref() == Some(id)
+            && self.guild_id.as_deref().is_some_and(|guild| {
+                cfg.0["guild_ids"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == guild))
+            })
+            && matches!(self.kind, Some(0 | 5))
+    }
 }
 
 impl Poll<'_> {
@@ -422,7 +547,16 @@ impl Poll<'_> {
             notice.reason = "Not delivered within a day of the run's outcome.".into();
             return ledger.save(key, &notice);
         }
-        if notice.next_attempt.is_some_and(|at| now < at) || !snowflake(&notice.channel) {
+        if !snowflake(&notice.channel) {
+            notice.status = if first { Failed } else { Held };
+            notice.reason = if first {
+                "The target channel ID is invalid.".into()
+            } else {
+                "The target channel ID is invalid. An earlier post was not confirmed; check the channel.".into()
+            };
+            return ledger.save(key, &notice);
+        }
+        if notice.next_attempt.is_some_and(|at| now < at) {
             return Ok(());
         }
         let target = self.api.notice_request(
@@ -435,18 +569,16 @@ impl Poll<'_> {
             NoticeResponse::Refused(status) => Some(format!(
                 "Discord refused the target channel (status {status})."
             )),
-            NoticeResponse::Accepted(channel)
-                if valid_target(self.cfg, &notice.channel, &channel) =>
-            {
-                None
-            }
-            NoticeResponse::Accepted(channel)
-                if channel["type"].is_null() || channel["type"].as_i64().is_some() =>
-            {
-                Some("The target is not a text channel in this connector's guilds.".into())
+            NoticeResponse::Accepted(channel) => {
+                let Ok(channel) = serde_json::from_value::<Channel>(channel) else {
+                    notice.next_attempt = (self.now)().saturating_add(RETRY).ok();
+                    return ledger.save(key, &notice);
+                };
+                (!channel.accepts(self.cfg, &notice.channel))
+                    .then(|| "The target is not a text channel in this connector's guilds.".into())
             }
             _ => {
-                notice.next_attempt = now.saturating_add(RETRY).ok();
+                notice.next_attempt = (self.now)().saturating_add(RETRY).ok();
                 return ledger.save(key, &notice);
             }
         };
@@ -473,6 +605,7 @@ impl Poll<'_> {
         if remaining.is_zero() {
             if first {
                 notice.status = Pending;
+                notice.window_start = None;
                 notice.next_attempt = Some(now);
             } else {
                 notice.status = Held;
@@ -490,13 +623,19 @@ impl Poll<'_> {
             &format!("/channels/{}/messages", notice.channel),
             Some(&payload),
             deadline,
-            self.stopped,
+            &|wait| (self.stopped)(wait) || ledger.verify().is_err(),
         );
         match response {
             NoticeResponse::Accepted(message)
                 if message["channel_id"] == notice.channel
                     && message["author"]["id"] == self.cfg.text("application_id")
-                    && message["id"].as_str().is_some_and(snowflake) =>
+                    && message["id"].as_str().is_some_and(snowflake)
+                    && ["nonce", "content"]
+                        .into_iter()
+                        .zip([&notice.nonce, &notice.body])
+                        .all(|(field, expected)| {
+                            message.get(field).is_none_or(|value| value == expected)
+                        }) =>
             {
                 notice.status = Sent;
                 notice.message_id = message["id"].as_str().unwrap_or_default().into();
@@ -504,7 +643,8 @@ impl Poll<'_> {
             }
             NoticeResponse::RateLimited if first => {
                 notice.status = Pending;
-                notice.next_attempt = now.saturating_add(WINDOW).ok();
+                notice.window_start = None;
+                notice.next_attempt = (self.now)().saturating_add(WINDOW).ok();
                 notice.reason = "Discord rate limited the post.".into();
             }
             NoticeResponse::Refused(status) if first => {
@@ -512,7 +652,7 @@ impl Poll<'_> {
                 notice.reason = format!("Discord rejected the post (status {status}).");
             }
             _ => {
-                notice.next_attempt = now.saturating_add(RETRY).ok();
+                notice.next_attempt = (self.now)().saturating_add(RETRY).ok();
                 notice.reason = "Discord has not confirmed the post.".into();
             }
         }
@@ -530,30 +670,25 @@ impl Poll<'_> {
             }
             self.advance(ledger, &key, notice)?;
         }
-        ledger.rows(install, |_, row| {
-            matches!(row.status, Phase::Held | Phase::Failed | Phase::Expired).then(|| row.issue())
-        })
+        ledger.issues(install)
     }
-}
-
-fn valid_target(cfg: &Config, id: &str, channel: &Value) -> bool {
-    channel["id"] == id
-        && channel["guild_id"].as_str().is_some_and(|guild| {
-            cfg.0["guild_ids"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|id| id == guild))
-        })
-        && (channel["type"].is_null() || matches!(channel["type"].as_i64(), Some(0 | 5)))
 }
 
 pub(super) struct Watch {
     stop: Option<mpsc::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
     issues: Arc<Mutex<Vec<Value>>>,
+    ledger: Ledger,
+    installation: String,
 }
 
 impl Watch {
-    pub(super) fn start(directory: &Path, cfg: &Config, api: &Discord) -> io::Result<Option<Self>> {
+    pub(super) fn start(
+        directory: &Path,
+        cfg: &Config,
+        api: &Discord,
+        lock_id: (u64, u64),
+    ) -> io::Result<Option<Self>> {
         let Some(root) = cfg.0["supervisor"]["state_dir"]
             .as_str()
             .filter(|root| !root.is_empty())
@@ -565,6 +700,9 @@ impl Watch {
         }
         let root = PathBuf::from(root);
         let path = directory.join("discord.db");
+        let lock_path = directory.join("bridge.lock");
+        let ledger = Ledger(path.clone());
+        let installation = cfg.text("installation_id").to_owned();
         let cfg = cfg.clone();
         let api = api.clone();
         let (stop, stopped) = mpsc::channel::<()>();
@@ -573,8 +711,11 @@ impl Watch {
         let thread = thread::Builder::new()
             .name("discord-schedule-notices".into())
             .spawn(move || {
-                let stopped =
-                    |wait| stopped.recv_timeout(wait) != Err(mpsc::RecvTimeoutError::Timeout);
+                let stopped = |wait| {
+                    stopped.recv_timeout(wait) != Err(mpsc::RecvTimeoutError::Timeout)
+                        || !fs::symlink_metadata(&lock_path)
+                            .is_ok_and(|meta| file_id(&meta) == lock_id)
+                };
                 let poll = Poll {
                     cfg: &cfg,
                     api: &api,
@@ -586,7 +727,13 @@ impl Watch {
                 while !stopped(Duration::ZERO) {
                     let since = cutoff(Timestamp::now());
                     let result = (|| {
-                        let runs = schedule::recent_outcomes(&root, since).unwrap_or_default();
+                        let runs = match schedule::recent_outcomes(&root, since) {
+                            Ok(runs) => runs,
+                            Err(error) => {
+                                eprintln!("discord: reading scheduled outcomes: {error}");
+                                Vec::new()
+                            }
+                        };
                         let fresh: Vec<_> = runs
                             .into_iter()
                             .filter_map(|run| {
@@ -624,14 +771,18 @@ impl Watch {
             stop: Some(stop),
             thread: Some(thread),
             issues,
+            ledger,
+            installation,
         }))
     }
 
     pub(super) fn issues(&self) -> Vec<Value> {
-        self.issues
-            .lock()
-            .map(|issues| issues.clone())
-            .unwrap_or_default()
+        self.ledger.issues(&self.installation).unwrap_or_else(|_| {
+            self.issues
+                .lock()
+                .map(|issues| issues.clone())
+                .unwrap_or_default()
+        })
     }
 }
 

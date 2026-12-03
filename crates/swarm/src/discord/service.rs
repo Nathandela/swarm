@@ -24,8 +24,10 @@ pub(super) fn run(place: &Place, cfg: &Config, unattended: bool) -> io::Result<(
             "the Rust foreground connector requires an owner DM or enrolled guild with a configured owner",
         ));
     }
-    let (_lease, _app_lease, listener) = place.claim(cfg)?;
-    let bridge = Bridge::new(place.dir.join("bridge.sock"), listener)?;
+    let (lease, _app_lease, listener) = place.claim(cfg)?;
+    let mut bridge = Bridge::new(place.dir.join("bridge.sock"), listener)?;
+    let lock = lease.metadata()?;
+    bridge.lock_id = (lock.dev(), lock.ino());
     if cfg.managed() {
         super::unit::ensure_supervisor(cfg, unattended)?;
     }
@@ -335,7 +337,8 @@ fn run_guild(
         scope.clone(),
     )?;
     if bridge.notices.is_none() {
-        bridge.notices = super::schedule_notice::Watch::start(&place.dir, cfg, &api)?;
+        bridge.notices =
+            super::schedule_notice::Watch::start(&place.dir, cfg, &api, bridge.lock_id)?;
     }
     let mut next_history_check = Instant::now();
     use super::call_runtime::Ingress;
@@ -790,6 +793,7 @@ struct Bridge {
     path: PathBuf,
     listener: UnixListener,
     identity: (u64, u64),
+    lock_id: (u64, u64),
     notices: Option<super::schedule_notice::Watch>,
 }
 
@@ -800,6 +804,7 @@ impl Bridge {
             path,
             listener,
             identity: (meta.dev(), meta.ino()),
+            lock_id: (0, 0),
             notices: None,
         };
         this.listener.set_nonblocking(true)?;

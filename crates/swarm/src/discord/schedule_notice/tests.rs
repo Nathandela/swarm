@@ -331,3 +331,75 @@ fn first_throttle_resets_to_pending_after_eight_proven_non_deliveries() {
     assert_eq!(fixture.rows()[0].status, Phase::Sent);
     assert_eq!(fixture.finish().len(), 9);
 }
+
+#[test]
+fn corrupt_channel_and_missing_type_are_terminal_without_posting() {
+    let fixture = Harness::open(vec![]);
+    let path = fixture.directory.join("discord.db");
+    let ledger = Ledger::open(&path, true).unwrap().unwrap();
+    let mut fresh = Notice::from_run(run("ready"), "install", cutoff(now(0))).unwrap();
+    fresh.1.channel = "not-a-channel".into();
+    ledger.prepare(vec![fresh]).unwrap();
+    assert_eq!(fixture.pass(0, false)[0]["status"], "failed");
+    assert!(fixture.finish().is_empty());
+
+    let fixture = Harness::open(vec![Response::target(
+        200,
+        r#"{"id":"555","guild_id":"10"}"#,
+    )]);
+    assert_eq!(fixture.pass(0, true)[0]["status"], "failed");
+    assert!(fixture.finish().is_empty());
+}
+
+#[test]
+fn contradictory_acknowledgements_and_clock_rewind_hold_the_nonce() {
+    for ack in [
+        r#"{"id":"9001","channel_id":"555","author":{"id":"99"},"nonce":"wrong"}"#,
+        r#"{"id":"9001","channel_id":"555","author":{"id":"99"},"content":"different body"}"#,
+    ] {
+        let fixture = Harness::open(vec![
+            Response::target(200, TARGET),
+            Response::post(200, ack),
+        ]);
+        assert!(fixture.pass(20, true).is_empty());
+        assert_eq!(fixture.rows()[0].status, Phase::Sending);
+        assert_eq!(fixture.pass(0, false)[0]["status"], "held");
+        assert_eq!(fixture.finish().len(), 1);
+    }
+}
+
+#[test]
+fn replaced_ledger_cannot_be_claimed_or_reopened_as_native() {
+    let fixture = Harness::open(vec![Response::target(200, TARGET), Response::post(502, "")]);
+    fixture.pass(0, true);
+    let path = fixture.directory.join("discord.db");
+    assert!(native_database(&path).unwrap());
+    let original = path.with_extension("original");
+    fs::rename(&path, &original).unwrap();
+    assert!(!native_database(&path).unwrap());
+    assert!(Ledger::open(&path, true).is_err());
+    fs::copy(&original, &path).unwrap();
+    assert!(!native_database(&path).unwrap());
+    assert!(Ledger::open(&path, true).is_err());
+    assert_eq!(fixture.finish().len(), 1);
+}
+
+#[test]
+fn staged_custody_recovers_the_original_inode_without_adopting_replacements() {
+    let fixture = Harness::open(vec![]);
+    let path = fixture.directory.join("discord.db");
+    let ledger = Ledger::open(&path, true).unwrap().unwrap();
+    let original = ledger.verify().unwrap();
+    let stage = custody(&path).unwrap().unwrap().staged_path(&path).unwrap();
+    fs::rename(&path, &stage).unwrap();
+    assert!(native_database(&path).unwrap());
+    fs::copy(&stage, &path).unwrap();
+    assert!(!native_database(&path).unwrap());
+    assert!(Ledger::open(&path, true).is_err());
+    fs::remove_file(&path).unwrap();
+    let reopened = Ledger::open(&path, false).unwrap().unwrap();
+    assert_eq!(reopened.verify().unwrap(), original);
+    assert!(!stage.exists());
+    assert!(native_database(&path).unwrap());
+    assert!(fixture.finish().is_empty());
+}

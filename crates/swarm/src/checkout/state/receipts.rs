@@ -55,7 +55,11 @@ pub(crate) fn open_bolt(path: &Path, max: u64) -> io::Result<(File, impl DbApi +
     // Go and Rust share this flock. Pin the inode for the second read-only
     // descriptor and refuse immediately if a live writer owns the database.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::other("database is locked by its writer"));
+        let error = io::Error::last_os_error();
+        return Err(io::Error::new(
+            error.kind(),
+            "database is locked by its writer",
+        ));
     }
     let alias = if cfg!(target_os = "macos") {
         "/dev/fd"

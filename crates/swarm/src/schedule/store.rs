@@ -842,11 +842,16 @@ impl Store {
         let (_pin, db) = catalog_reader(&path, Some(deadline))?;
         let tx = db.begin()?;
         let mut runs = Vec::new();
-        tx.walk(RUNS, None, &mut |_, value| {
+        tx.walk(RUNS, None, &mut |key, value| {
             require_time(Some(deadline))?;
             let run: Occurrence = serde_json::from_slice(value)?;
             let at = run.outcome_at()?;
             if at >= since {
+                if key != run.id.as_bytes() || run.hash()? != run.request_hash {
+                    return Err(
+                        "schedule outcome inputs do not match their immutable identity".into(),
+                    );
+                }
                 runs.push((at, run));
             }
             Ok(())
@@ -1654,6 +1659,16 @@ mod tests {
             ["exact-cutoff", "recent-by-completion", "recent-by-attempt"],
         );
         assert_eq!(fs::read(&path).unwrap(), before);
+        let key = "exact-cutoff";
+        store
+            .write(|tx| {
+                let mut run: Occurrence = require(tx, RUNS, key)?;
+                run.spec.discord_installation = "different-install".into();
+                run.spec.discord_channel = "999".into();
+                put(tx, RUNS, key, &run)
+            })
+            .unwrap();
+        assert!(Store::recent_outcomes(&dir.0, cutoff).is_err());
         let lock = store.dir.join("state.lock");
         fs::remove_file(&lock).unwrap();
         assert!(Store::recent_outcomes(&dir.0, cutoff).is_err());
