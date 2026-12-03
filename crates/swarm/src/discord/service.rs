@@ -1780,7 +1780,7 @@ mod tests {
                 "GET /status HTTP/1.0\r\nHost: local\r\nContent-Length: 0\r\n\r\n"
             )
             .unwrap();
-            request(&mut server, &cfg, &mut inbox, 4, true, "inactive").unwrap();
+            request(&mut server, &cfg, &mut inbox, 4, true, "inactive", None).unwrap();
             drop(server);
             let mut response = String::new();
             client.read_to_string(&mut response).unwrap();

@@ -295,22 +295,15 @@ impl Dispatcher {
             }
             Err(err) => return Err(err),
         };
-        let expected_external_input = if state["resume_request"].is_object() {
-            state["resume_request"]["expected_turn"]["external_input"].as_u64()
-        } else {
-            Some(0)
-        };
-        if state["binding"].is_null()
-            && (status["turn"]["externally_steered"] == true
-                || status["turn"]["external_input"]
-                    .as_u64()
-                    .is_none_or(|observed| {
-                        expected_external_input.is_none_or(|expected| observed != expected)
-                    }))
-        {
-            return self.activation_direct_input_hold(cfg, inbox, api, state, &session, &instance);
-        }
         if state["binding"].is_null() {
+            match activation_direct_input(&state, &status) {
+                Some(true) => {
+                    return self
+                        .activation_direct_input_hold(cfg, inbox, api, state, &session, &instance);
+                }
+                None => return Ok(()),
+                Some(false) => {}
+            }
             state["binding"] = status["binding"].clone();
             if let Some(fields) = state.as_object_mut() {
                 fields.shift_remove("pending_manager_session");
@@ -675,23 +668,8 @@ impl Dispatcher {
         match live {
             Err(error)
                 if crate::ipc::refused_with(&error, crate::shim::manager_terminal::UNRESOLVED) => {}
-            Ok(live) => {
-                let expected = if manager["resume_request"].is_object() {
-                    manager["resume_request"]["expected_turn"]["external_input"].as_u64()
-                } else {
-                    Some(0)
-                };
-                if live["turn"]["externally_steered"] != true
-                    && live["turn"]["external_input"]
-                        .as_u64()
-                        .is_none_or(|observed| expected.is_none_or(|expected| expected != observed))
-                {
-                    return Err(invalid(
-                        "activation child no longer has the direct input hold",
-                    ));
-                }
-            }
-            Err(_) => return Err(invalid("activation child hold cannot be freshly verified")),
+            Ok(live) if activation_direct_input(manager, &live) == Some(true) => {}
+            _ => return Err(invalid("activation child hold cannot be freshly verified")),
         }
         Ok(())
     }
@@ -2022,6 +2000,19 @@ thread_local! {
     static TEST_MILLIS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+fn activation_direct_input(manager: &Value, runtime: &Value) -> Option<bool> {
+    let turn = &runtime["turn"];
+    if turn["externally_steered"] == true {
+        return Some(true);
+    }
+    let expected = if manager["resume_request"].is_object() {
+        manager["resume_request"]["expected_turn"]["external_input"].as_u64()?
+    } else {
+        0
+    };
+    Some(turn["external_input"].as_u64()? != expected)
+}
+
 fn millis() -> io::Result<u64> {
     #[cfg(test)]
     if let Some(now) = TEST_MILLIS.with(std::cell::Cell::get) {
@@ -2047,6 +2038,22 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn activation_evidence_distinguishes_held_cleared_and_unknown_input() {
+        let fresh = json!({});
+        let resumed = json!({"resume_request":{"expected_turn":{"external_input":7}}});
+        let status = |counter| json!({"turn":{"external_input":counter}});
+        assert_eq!(activation_direct_input(&fresh, &status(1)), Some(true));
+        assert_eq!(activation_direct_input(&fresh, &status(0)), Some(false));
+        assert_eq!(activation_direct_input(&resumed, &status(8)), Some(true));
+        assert_eq!(activation_direct_input(&resumed, &status(7)), Some(false));
+        assert_eq!(activation_direct_input(&fresh, &Value::Null), None);
+        assert_eq!(
+            activation_direct_input(&fresh, &json!({"turn":{"externally_steered":true}})),
+            Some(true)
+        );
+    }
 
     #[test]
     fn only_an_exact_pre_effect_draft_refusal_renews_a_cutover() {
@@ -2394,7 +2401,7 @@ mod tests {
         inbox.admit(&source(&cfg, "101")).unwrap();
         let dispatcher = Dispatcher::open(&cfg, &dir).unwrap().unwrap();
         let api = MockDiscord {
-            source: std::cell::Cell::new(LiveSource::Exact),
+            source: std::cell::Cell::new(LiveSource::Exact).into(),
             outcome: RefCell::new(Post::Acknowledged(Value::Null)),
             posted: RefCell::new(Vec::new()),
         };
