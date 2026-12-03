@@ -445,7 +445,14 @@ fn acknowledged_row_with_corrupted_phase_cannot_be_replayed() {
     let mut receipt = fixture.rows().pop().unwrap();
     assert_eq!(receipt.status, Phase::Sent);
     receipt.status = Phase::Pending;
-    ledger.save(KEY, &receipt).unwrap();
+    ledger
+        .write(|bucket| {
+            bucket
+                .put(KEY, serde_json::to_vec(&receipt)?)
+                .map_err(io::Error::other)?;
+            Ok(true)
+        })
+        .unwrap();
     let poll = Poll {
         cfg: &fixture.cfg,
         api: &fixture.api,
@@ -453,6 +460,23 @@ fn acknowledged_row_with_corrupted_phase_cannot_be_replayed() {
         stopped: &|_| false,
     };
     assert!(poll.pass(&ledger, Vec::new()).is_err());
+    assert_eq!(fixture.finish().len(), 1);
+}
+
+#[test]
+fn an_old_writer_cannot_replace_a_confirmed_notice_or_write_without_its_lease() {
+    let fixture = Harness::open(vec![
+        Response::target(200, TARGET),
+        Response::post(200, ACK),
+    ]);
+    let (_, pending) = Notice::from_run(run("ready"), "install", cutoff(now(0))).unwrap();
+    fixture.pass(0, true);
+    let ledger = Ledger(fixture.directory.join("discord.db"));
+    let confirmed = fixture.rows().pop().unwrap();
+    assert_eq!(confirmed.status, Phase::Sent);
+    assert!(ledger.replace(KEY, &pending, &pending, || true).is_err());
+    assert!(ledger.replace(KEY, &confirmed, &pending, || false).is_err());
+    assert!(fixture.rows()[0] == confirmed);
     assert_eq!(fixture.finish().len(), 1);
 }
 

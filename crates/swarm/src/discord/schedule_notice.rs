@@ -45,7 +45,7 @@ impl Phase {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 struct Notice {
     run: String,
     state: String,
@@ -471,8 +471,23 @@ impl Ledger {
         })
     }
 
-    fn save(&self, key: &str, notice: &Notice) -> io::Result<()> {
+    fn replace(
+        &self,
+        key: &str,
+        expected: &Notice,
+        notice: &Notice,
+        lease_current: impl FnOnce() -> bool,
+    ) -> io::Result<()> {
         self.write(|bucket| {
+            let Some(saved) = bucket.get(key) else {
+                return Err(invalid("scheduled notice reservation disappeared"));
+            };
+            if read_notice(key, saved)? != *expected || !lease_current() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "scheduled notice reservation or connector lease changed",
+                ));
+            }
             bucket
                 .put(key, serde_json::to_vec(notice)?)
                 .map_err(io::Error::other)?;
@@ -563,17 +578,23 @@ impl Channel {
 impl Poll<'_> {
     fn advance(&self, ledger: &Ledger, key: &str, mut notice: Notice) -> io::Result<()> {
         use Phase::{Expired, Failed, Held, Pending, Sending, Sent};
+        let mut expected = notice.clone();
+        let mut save = |notice: &Notice| -> io::Result<()> {
+            ledger.replace(key, &expected, notice, || !(self.stopped)(Duration::ZERO))?;
+            expected = notice.clone();
+            Ok(())
+        };
         let now = (self.now)();
         let first = notice.status == Pending;
         if !first && remaining(notice.window_start, now).is_zero() {
             notice.status = Held;
             notice.reason = HELD.into();
-            return ledger.save(key, &notice);
+            return save(&notice);
         }
         if first && notice.outcome_at < cutoff(now) {
             notice.status = Expired;
             notice.reason = "Not delivered within a day of the run's outcome.".into();
-            return ledger.save(key, &notice);
+            return save(&notice);
         }
         if !snowflake(&notice.channel) {
             notice.status = if first { Failed } else { Held };
@@ -582,7 +603,7 @@ impl Poll<'_> {
             } else {
                 "The target channel ID is invalid. An earlier post was not confirmed; check the channel.".into()
             };
-            return ledger.save(key, &notice);
+            return save(&notice);
         }
         if notice.next_attempt.is_some_and(|at| now < at) {
             return Ok(());
@@ -600,14 +621,14 @@ impl Poll<'_> {
             NoticeResponse::Accepted(channel) => {
                 let Ok(channel) = serde_json::from_value::<Channel>(channel) else {
                     notice.next_attempt = (self.now)().saturating_add(RETRY).ok();
-                    return ledger.save(key, &notice);
+                    return save(&notice);
                 };
                 (!channel.accepts(self.cfg, &notice.channel))
                     .then(|| "The target is not a text channel in this connector's guilds.".into())
             }
             _ => {
                 notice.next_attempt = (self.now)().saturating_add(RETRY).ok();
-                return ledger.save(key, &notice);
+                return save(&notice);
             }
         };
         if let Some(reason) = rejected {
@@ -618,7 +639,7 @@ impl Poll<'_> {
                 notice.status = Held;
                 notice.reason = reason + " An earlier post was not confirmed; check the channel.";
             }
-            return ledger.save(key, &notice);
+            return save(&notice);
         }
         if (self.stopped)(Duration::ZERO) {
             return Ok(());
@@ -627,7 +648,7 @@ impl Poll<'_> {
             notice.status = Sending;
             notice.window_start = Some((self.now)());
         }
-        ledger.save(key, &notice)?;
+        save(&notice)?;
         let now = (self.now)();
         let remaining_window = remaining(notice.window_start, now);
         if remaining_window.is_zero() {
@@ -639,7 +660,7 @@ impl Poll<'_> {
                 notice.status = Held;
                 notice.reason = HELD.into();
             }
-            return ledger.save(key, &notice);
+            return save(&notice);
         }
 
         let deadline = Instant::now() + remaining_window;
@@ -690,7 +711,7 @@ impl Poll<'_> {
                 notice.reason = "Discord has not confirmed the post.".into();
             }
         }
-        ledger.save(key, &notice)
+        save(&notice)
     }
 
     fn pass(&self, ledger: &Ledger, fresh: Vec<(String, Notice)>) -> io::Result<Vec<Value>> {
