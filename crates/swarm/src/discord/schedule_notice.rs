@@ -13,7 +13,7 @@ use std::{
     fs, io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -117,7 +117,13 @@ fn read_notice(key: &str, value: &[u8]) -> io::Result<Notice> {
     if installation.is_empty()
         || identity != format!("{}\0{}", notice.run, notice.state)
         || notice.nonce != nonce(key)
-        || (notice.status == Phase::Sending && notice.window_start.is_none())
+        || (matches!(notice.status, Phase::Sending | Phase::Held | Phase::Sent)
+            && notice.window_start.is_none())
+        || if notice.status == Phase::Sent {
+            !snowflake(&notice.message_id)
+        } else {
+            !notice.message_id.is_empty()
+        }
     {
         return Err(invalid("invalid schedule notice identity or reservation"));
     }
@@ -223,8 +229,26 @@ fn web_link(link: &str) -> bool {
         .chars()
         .map(|c| if c.is_ascii() { c } else { 'x' })
         .collect();
-    if ascii_host.parse::<ureq::http::uri::Authority>().is_err() {
+    let Ok(authority) = ascii_host.parse::<ureq::http::uri::Authority>() else {
         return false;
+    };
+    let hostname = authority.host();
+    let port = &ascii_host[hostname.len()..];
+    if !port.is_empty()
+        && !port
+            .strip_prefix(':')
+            .is_some_and(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return false;
+    }
+    if let Some(address) = hostname
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        let ip = address.split_once("%25").map_or(address, |(ip, _)| ip);
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
     }
     let (path_query, fragment) = rest.split_once('#').unwrap_or((rest, ""));
     [path_query.split('?').next().unwrap_or_default(), fragment]
@@ -285,6 +309,10 @@ pub(super) fn native_database(path: &Path) -> io::Result<bool> {
 
 fn file_id(metadata: &fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
+}
+
+fn lease_matches(path: &Path, lock_id: (u64, u64)) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| file_id(&metadata) == lock_id)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -601,8 +629,8 @@ impl Poll<'_> {
         }
         ledger.save(key, &notice)?;
         let now = (self.now)();
-        let remaining = remaining(notice.window_start, now);
-        if remaining.is_zero() {
+        let remaining_window = remaining(notice.window_start, now);
+        if remaining_window.is_zero() {
             if first {
                 notice.status = Pending;
                 notice.window_start = None;
@@ -614,7 +642,7 @@ impl Poll<'_> {
             return ledger.save(key, &notice);
         }
 
-        let deadline = Instant::now() + remaining;
+        let deadline = Instant::now() + remaining_window;
         let payload = json!({
             "content": notice.body, "nonce": notice.nonce, "enforce_nonce": true,
             "allowed_mentions": {"parse":[]}
@@ -623,7 +651,11 @@ impl Poll<'_> {
             &format!("/channels/{}/messages", notice.channel),
             Some(&payload),
             deadline,
-            &|wait| (self.stopped)(wait) || ledger.verify().is_err(),
+            &|wait| {
+                (self.stopped)(wait)
+                    || ledger.verify().is_err()
+                    || remaining(notice.window_start, (self.now)()).is_zero()
+            },
         );
         match response {
             NoticeResponse::Accepted(message)
@@ -634,7 +666,9 @@ impl Poll<'_> {
                         .into_iter()
                         .zip([&notice.nonce, &notice.body])
                         .all(|(field, expected)| {
-                            message.get(field).is_none_or(|value| value == expected)
+                            message
+                                .get(field)
+                                .is_none_or(|value| value.is_null() || value == expected)
                         }) =>
             {
                 notice.status = Sent;
@@ -677,7 +711,6 @@ impl Poll<'_> {
 pub(super) struct Watch {
     stop: Option<mpsc::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
-    issues: Arc<Mutex<Vec<Value>>>,
     ledger: Ledger,
     installation: String,
 }
@@ -706,15 +739,12 @@ impl Watch {
         let cfg = cfg.clone();
         let api = api.clone();
         let (stop, stopped) = mpsc::channel::<()>();
-        let issues = Arc::new(Mutex::new(Vec::new()));
-        let status = issues.clone();
         let thread = thread::Builder::new()
             .name("discord-schedule-notices".into())
             .spawn(move || {
                 let stopped = |wait| {
                     stopped.recv_timeout(wait) != Err(mpsc::RecvTimeoutError::Timeout)
-                        || !fs::symlink_metadata(&lock_path)
-                            .is_ok_and(|meta| file_id(&meta) == lock_id)
+                        || !lease_matches(&lock_path, lock_id)
                 };
                 let poll = Poll {
                     cfg: &cfg,
@@ -748,11 +778,7 @@ impl Watch {
                             ledger = Ledger::open(&path, !fresh.is_empty())?;
                         }
                         if let Some(ledger) = ledger.as_ref() {
-                            let issues = poll.pass(ledger, fresh)?;
-                            *status
-                                .lock()
-                                .map_err(|_| invalid("schedule notice status unavailable"))? =
-                                issues;
+                            poll.pass(ledger, fresh)?;
                         }
                         Ok::<(), io::Error>(())
                     })();
@@ -770,19 +796,22 @@ impl Watch {
         Ok(Some(Self {
             stop: Some(stop),
             thread: Some(thread),
-            issues,
             ledger,
             installation,
         }))
     }
 
-    pub(super) fn issues(&self) -> Vec<Value> {
-        self.ledger.issues(&self.installation).unwrap_or_else(|_| {
-            self.issues
-                .lock()
-                .map(|issues| issues.clone())
-                .unwrap_or_default()
-        })
+    pub(super) fn issues(&self) -> io::Result<Vec<Value>> {
+        match self.ledger.issues(&self.installation) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match custody(&self.ledger.0)? {
+                    None => Ok(Vec::new()),
+                    Some(intent) if intent.staged_exists(&self.ledger.0)? => Ok(Vec::new()),
+                    Some(_) => Err(error),
+                }
+            }
+            result => result,
+        }
     }
 }
 

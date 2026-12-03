@@ -835,11 +835,12 @@ impl Store {
             return Ok(Vec::new());
         };
         let deadline = Instant::now() + Duration::from_secs(2);
-        let lock = private_file(&store.dir.join("state.lock"), false)?
-            .ok_or("missing schedule catalog lock")?;
+        let lock_path = store.dir.join("state.lock");
+        let lock = private_file(&lock_path, false)?.ok_or("missing schedule catalog lock")?;
         catalog_flock(&lock, libc::LOCK_SH, Some(deadline))?;
         let path = store.dir.join("state.db");
-        let (_pin, db) = catalog_reader(&path, Some(deadline))?;
+        let (pin, db) = catalog_reader(&path, Some(deadline))?;
+        let pin = pin.ok_or("missing pinned schedule catalog")?;
         let tx = db.begin()?;
         let mut runs = Vec::new();
         tx.walk(RUNS, None, &mut |key, value| {
@@ -857,6 +858,9 @@ impl Store {
             Ok(())
         })?;
         runs.sort_by_key(|(at, _)| *at);
+        require_same_bolt(&lock, &lock_path)?;
+        require_same_bolt(&pin, &path)?;
+        require_time(Some(deadline))?;
         Ok(runs.into_iter().map(|(_, run)| run).collect())
     }
 

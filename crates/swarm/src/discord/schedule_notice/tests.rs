@@ -2,7 +2,10 @@ use super::*;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    sync::atomic::{AtomicI64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
 };
 
 const DUE: &str = "2026-11-30T00:00:00Z";
@@ -81,11 +84,31 @@ fn body_only_relays_ready_summary_and_retains_utf16_footer() {
     assert!(body.contains("..."));
 }
 
+#[test]
+fn web_links_require_well_formed_http_authority_and_path() {
+    for link in [
+        "https://example.com:wrong/x",
+        "http://[broken]/",
+        "https://example.com/%GG",
+        "https://user|wrong@example.com/",
+    ] {
+        assert!(!web_link(link), "{link}");
+    }
+    for link in [
+        "HTTPS://例.example:443/ok",
+        "http://[::1]:8080/ok",
+        "http://example.com/path?raw=%GG",
+    ] {
+        assert!(web_link(link), "{link}");
+    }
+}
+
 struct Response {
     request_line: &'static str,
     status: u16,
     body: &'static str,
     advance_clock: i64,
+    replace_lease: bool,
 }
 
 impl Response {
@@ -95,6 +118,7 @@ impl Response {
             status,
             body,
             advance_clock: 0,
+            replace_lease: false,
         }
     }
 
@@ -104,6 +128,7 @@ impl Response {
             status,
             body,
             advance_clock: 0,
+            replace_lease: false,
         }
     }
 }
@@ -134,7 +159,7 @@ impl Harness {
         let server_clock = clock.clone();
         let path = directory.join("discord.db");
         let server = thread::spawn(move || {
-            let mut posts = Vec::new();
+            let mut posts: Vec<Value> = Vec::new();
             let deadline = Instant::now() + Duration::from_secs(5);
             for response in responses {
                 let mut stream = loop {
@@ -178,9 +203,14 @@ impl Harness {
                         .rows("install", |_, notice| Some(notice))
                         .unwrap();
                     assert_eq!(rows[0].status, Phase::Sending);
-                    assert_eq!(rows[0].nonce, nonce(KEY));
+                    assert_eq!(posts.last().unwrap()["nonce"], rows[0].nonce);
                 }
                 server_clock.fetch_add(response.advance_clock, Ordering::SeqCst);
+                if response.replace_lease {
+                    let lease = path.with_file_name("bridge.lock");
+                    fs::rename(&lease, lease.with_extension("old")).unwrap();
+                    drop(runtime::lock(&lease).unwrap());
+                }
                 write!(stream, "HTTP/1.1 {} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.status, response.body.len(), response.body).unwrap();
             }
             posts
@@ -401,5 +431,101 @@ fn staged_custody_recovers_the_original_inode_without_adopting_replacements() {
     assert_eq!(reopened.verify().unwrap(), original);
     assert!(!stage.exists());
     assert!(native_database(&path).unwrap());
+    assert!(fixture.finish().is_empty());
+}
+
+#[test]
+fn acknowledged_row_with_corrupted_phase_cannot_be_replayed() {
+    let fixture = Harness::open(vec![
+        Response::target(200, TARGET),
+        Response::post(200, ACK),
+    ]);
+    fixture.pass(0, true);
+    let ledger = Ledger(fixture.directory.join("discord.db"));
+    let mut receipt = fixture.rows().pop().unwrap();
+    assert_eq!(receipt.status, Phase::Sent);
+    receipt.status = Phase::Pending;
+    ledger.save(KEY, &receipt).unwrap();
+    let poll = Poll {
+        cfg: &fixture.cfg,
+        api: &fixture.api,
+        now: &|| now(2 * WINDOW_SECONDS),
+        stopped: &|_| false,
+    };
+    assert!(poll.pass(&ledger, Vec::new()).is_err());
+    assert_eq!(fixture.finish().len(), 1);
+}
+
+#[test]
+fn transport_does_not_begin_a_retry_after_its_deadline() {
+    let fixture = Harness::open(vec![Response::target(
+        429,
+        r#"{"retry_after":60,"global":false}"#,
+    )]);
+    let now = Instant::now();
+    let response = fixture.api.notice_request(
+        "/channels/555",
+        None,
+        now + Duration::from_secs(1),
+        &|delay| {
+            thread::sleep(delay);
+            false
+        },
+    );
+    assert!(matches!(response, NoticeResponse::Unconfirmed));
+    assert!(now.elapsed() < Duration::from_secs(2));
+    assert!(fixture.finish().is_empty());
+}
+
+#[test]
+fn replacing_the_bridge_lease_during_target_lookup_prevents_the_post() {
+    let fixture = Harness::open(vec![Response {
+        replace_lease: true,
+        ..Response::target(200, TARGET)
+    }]);
+    let lock_path = fixture.directory.join("bridge.lock");
+    let lease = runtime::lock(&lock_path).unwrap();
+    let identity = file_id(&lease.metadata().unwrap());
+    let ledger = Ledger::open(&fixture.directory.join("discord.db"), true)
+        .unwrap()
+        .unwrap();
+    let poll = Poll {
+        cfg: &fixture.cfg,
+        api: &fixture.api,
+        now: &|| now(0),
+        stopped: &|wait| {
+            thread::sleep(wait);
+            !lease_matches(&lock_path, identity)
+        },
+    };
+    poll.pass(
+        &ledger,
+        vec![Notice::from_run(run("ready"), "install", cutoff(now(0))).unwrap()],
+    )
+    .unwrap();
+    assert_eq!(fixture.rows()[0].status, Phase::Pending);
+    assert!(!lease_matches(&lock_path, identity));
+    assert!(fixture.finish().is_empty());
+}
+
+#[test]
+fn status_surfaces_a_malformed_ledger_but_omits_an_absent_ledger() {
+    let fixture = Harness::open(vec![]);
+    let path = fixture.directory.join("discord.db");
+    let watch = Watch {
+        stop: None,
+        thread: None,
+        ledger: Ledger(path.clone()),
+        installation: "install".into(),
+    };
+    assert!(watch.issues().unwrap().is_empty());
+    let ledger = Ledger::open(&path, true).unwrap().unwrap();
+    ledger
+        .write(|bucket| {
+            bucket.put(KEY, b"invalid JSON").map_err(io::Error::other)?;
+            Ok(true)
+        })
+        .unwrap();
+    assert!(watch.issues().is_err());
     assert!(fixture.finish().is_empty());
 }

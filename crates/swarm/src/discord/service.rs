@@ -922,11 +922,19 @@ fn request(
                 "pending_admissions": inbox.pending_count(),
                 "worker_deliveries":inbox.worker_status()
             });
-            if let Some(issues) = notices
-                .map(|watch| watch.issues())
-                .filter(|issues| !issues.is_empty())
-            {
-                status["schedule_notices"] = json!(issues);
+            if let Some(watch) = notices {
+                match watch.issues() {
+                    Ok(issues) if !issues.is_empty() => status["schedule_notices"] = json!(issues),
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        status["schedule_notices_error"] =
+                            json!("Schedule notice ledger is temporarily locked.");
+                    }
+                    Err(_) => {
+                        status["schedule_notices_error"] =
+                            json!("Schedule notice ledger could not be read.");
+                    }
+                }
             }
             respond(stream, "200 OK", status)?;
         } else if method == "POST"
