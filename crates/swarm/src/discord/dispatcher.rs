@@ -2413,6 +2413,20 @@ mod tests {
             posted: RefCell::new(Vec::new()),
         };
 
+        // The owner finishes the draft while the connector waits for the send claim.
+        let live = state.clone();
+        super::super::receipt::fixture_before_claim(move || {
+            live.lock().unwrap().direct_input = false;
+        });
+        dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+        assert!(api.posted.borrow().is_empty());
+        let prepared = inbox.manager()["activation_hold"]["notice_nonce"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(inbox.publication(&prepared)["state"], "prepared");
+        state.lock().unwrap().direct_input = true;
+
         dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
         dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
 
@@ -2436,6 +2450,7 @@ mod tests {
             "a repeated held tick must reuse the same notice"
         );
         let (nonce, body) = &api.posted.borrow()[0];
+        assert_eq!(nonce, &prepared);
         let lower = body.to_lowercase();
         assert!(
             lower.contains("starting dispatcher") && lower.contains("direct terminal input"),
