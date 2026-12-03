@@ -258,17 +258,32 @@ impl Dispatcher {
             state["session"] = session;
             inbox.set_manager(state.clone())?;
         }
-        let session = field(&state, "session");
-        let row = match self.owner.session(session) {
+        let session = field(&state, "session").to_owned();
+        let row = match self.owner.session(&session) {
             Ok(row) => row,
             Err(err) if state["binding"].is_null() && err.kind() == io::ErrorKind::InvalidInput => {
                 return Ok(());
             }
             Err(err) => return Err(err),
         };
-        let instance = field(&row["capabilities"], "session_instance");
-        let status = match self.owner.runtime(session, instance, &self.launch) {
+        let instance = field(&row["capabilities"], "session_instance").to_owned();
+        if state["binding"].is_null() && state["pending_manager_session"] != session {
+            state["pending_manager_session"] = json!(session);
+            state["pending_manager_instance"] = json!(instance);
+            inbox.set_manager(state.clone())?;
+        }
+        let status = match self.owner.runtime(&session, &instance, &self.launch) {
             Ok(status) => status,
+            Err(error)
+                if state["binding"].is_null()
+                    && crate::ipc::refused_with(
+                        &error,
+                        crate::shim::manager_terminal::UNRESOLVED,
+                    ) =>
+            {
+                return self
+                    .activation_direct_input_hold(cfg, inbox, api, state, &session, &instance);
+            }
             Err(error)
                 if state["binding"].is_null()
                     || matches!(
@@ -280,8 +295,28 @@ impl Dispatcher {
             }
             Err(err) => return Err(err),
         };
+        let expected_external_input = if state["resume_request"].is_object() {
+            state["resume_request"]["expected_turn"]["external_input"].as_u64()
+        } else {
+            Some(0)
+        };
+        if state["binding"].is_null()
+            && (status["turn"]["externally_steered"] == true
+                || status["turn"]["external_input"]
+                    .as_u64()
+                    .is_none_or(|observed| {
+                        expected_external_input.is_none_or(|expected| observed != expected)
+                    }))
+        {
+            return self.activation_direct_input_hold(cfg, inbox, api, state, &session, &instance);
+        }
         if state["binding"].is_null() {
             state["binding"] = status["binding"].clone();
+            if let Some(fields) = state.as_object_mut() {
+                fields.shift_remove("pending_manager_session");
+                fields.shift_remove("pending_manager_instance");
+                fields.shift_remove("activation_hold");
+            }
             inbox.set_manager(state.clone())?;
         }
         if state["binding"] != status["binding"] || status["turn"]["externally_steered"] == true {
@@ -539,6 +574,126 @@ impl Dispatcher {
     pub(super) fn fixture_reply_clock(&self, now: Option<u64>) {
         TEST_MILLIS.with(|clock| clock.set(now));
         self.next_quiet_probe.set(None);
+    }
+
+    fn activation_direct_input_hold(
+        &self,
+        cfg: &Config,
+        inbox: &mut Inbox,
+        api: &impl Audience,
+        mut state: Value,
+        session: &str,
+        instance: &str,
+    ) -> io::Result<()> {
+        let effect_uncertain = state["input"].is_object()
+            && (state["input"]["turn_id"].is_string()
+                || state["input"]["draft_retry"] == "executing"
+                || state["input"]["draft_retry"].is_null());
+        let source_id = if effect_uncertain {
+            field(&state["input"], "source_id").to_owned()
+        } else {
+            inbox
+                .next_prepared()
+                .map(|row| field(&row["route"], "message_id").to_owned())
+                .unwrap_or_default()
+        };
+        state["pending_manager_session"] = json!(session);
+        state["pending_manager_instance"] = json!(instance);
+        state["activation_hold"] = json!({
+            "cause":"direct_input",
+            "activation":true,
+            "effect_uncertain":effect_uncertain,
+            "source_id":source_id,
+        });
+        let Some(nonce) = inbox.stage_activation_notice(state, &source_id, session, instance)?
+        else {
+            return Ok(());
+        };
+        let entry = inbox.publication(&nonce);
+        if entry["state"] != "prepared"
+            || entry["retry_at"]
+                .as_u64()
+                .is_some_and(|retry| retry > millis().unwrap_or_default())
+        {
+            return Ok(());
+        }
+        let manager = inbox.manager().clone();
+        match inbox.claim_publication(&nonce, &manager, &entry, |inbox| {
+            self.activation_notice_source(cfg, inbox, api, &nonce, &entry)
+        }) {
+            Ok(()) => Self::post_claimed(cfg, inbox, api, &nonce, field(&entry, "body"), None, &[]),
+            Err(PublicationClaimError::BeforeWrite(_)) => Ok(()),
+            Err(PublicationClaimError::Commit(error)) => Err(error),
+        }
+    }
+
+    fn activation_notice_source(
+        &self,
+        cfg: &Config,
+        inbox: &mut Inbox,
+        api: &impl Audience,
+        nonce: &str,
+        entry: &Value,
+    ) -> io::Result<()> {
+        crate::discord::receipt::verify_publication(nonce, entry)?;
+        let proof = &entry["proof"];
+        if inbox.manager()["activation_hold"]["cause"] != "direct_input"
+            || inbox.manager()["activation_hold"]["notice_nonce"] != nonce
+            || inbox.manager()["pending_manager_session"] != proof["session"]
+            || inbox.manager()["pending_manager_instance"] != proof["session_instance"]
+            || inbox.manager()["launch_operation"] != proof["activation_id"]
+            || inbox.manager()["generation"] != proof["generation"]
+            || inbox.manager()["activation_hold"]["source_id"] != proof["source_id"]
+        {
+            return Err(invalid(
+                "activation notice is no longer bound to the held source",
+            ));
+        }
+        api.verify(cfg)?;
+        let source_id = field(proof, "source_id");
+        let source = api
+            .current(cfg, source_id)?
+            .filter(|source| source["id"] == source_id)
+            .ok_or_else(|| invalid("activation notice source is no longer visible"))?;
+        let current = api
+            .admit(cfg, inbox, &source)?
+            .ok_or_else(|| invalid("activation notice source is no longer admitted"))?;
+        if current["revision"] != proof["revision"]
+            || !matches!(
+                current["state"].as_str(),
+                Some("prepared" | "sending" | "accepted")
+            )
+        {
+            return Err(invalid("activation notice source changed before delivery"));
+        }
+        let manager = inbox.manager();
+        let live = self.owner.runtime(
+            field(proof, "session"),
+            field(proof, "session_instance"),
+            &self.launch,
+        );
+        match live {
+            Err(error)
+                if crate::ipc::refused_with(&error, crate::shim::manager_terminal::UNRESOLVED) => {}
+            Ok(live) => {
+                let expected = if manager["resume_request"].is_object() {
+                    manager["resume_request"]["expected_turn"]["external_input"].as_u64()
+                } else {
+                    Some(0)
+                };
+                if live["turn"]["externally_steered"] != true
+                    && live["turn"]["external_input"]
+                        .as_u64()
+                        .is_none_or(|observed| expected.is_none_or(|expected| expected != observed))
+                {
+                    return Err(invalid(
+                        "activation child no longer has the direct input hold",
+                    ));
+                }
+            }
+            Err(_) => return Err(invalid("activation child hold cannot be freshly verified")),
+        }
+        Ok(())
     }
 
     fn park_if_idle(&self, cfg: &Config, inbox: &mut Inbox, status: &Value) -> io::Result<()> {
@@ -2273,11 +2428,14 @@ mod tests {
             "{body}"
         );
         assert!(
-            !lower.contains("exit it normally") && !lower.contains("resume-manual"),
+            body.contains("Don’t exit it normally or run `resume-manual` yet"),
             "{body}"
         );
         assert_eq!(inbox.publication(nonce)["state"], "sent");
-        assert_eq!(inbox.publication(nonce)["proof"]["kind"], "activation_hold");
+        assert_eq!(
+            inbox.publication(nonce)["proof"]["kind"],
+            "manager_activation_hold"
+        );
 
         done.store(true, Ordering::Relaxed);
         let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();

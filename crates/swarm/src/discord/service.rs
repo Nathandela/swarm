@@ -917,6 +917,9 @@ fn request(
                     "guild mentions outside the linked thread may have been missed during a Gateway gap"
                 } else if native { "" } else { "native dispatcher reconciliation is unavailable" }
             });
+            if let Some(discussion) = native_manager_status(inbox.manager()) {
+                status["teammate"]["discussions"] = json!([discussion]);
+            }
             status["connector"] = json!({
                 "state": if native { "scoped_dispatcher" } else { "receipt_only" },
                 "pending_admissions": inbox.pending_count(),
@@ -975,6 +978,59 @@ fn request(
         stop
     };
     Ok(stop)
+}
+
+fn native_manager_status(manager: &Value) -> Option<Value> {
+    let conversation = manager["launch"]["manager"]["conversation_id"].as_str()?;
+    let generation = manager["generation"].as_u64()?;
+    if conversation.is_empty()
+        || conversation.len() > 256
+        || conversation.chars().any(char::is_control)
+        || generation == 0
+    {
+        return None;
+    }
+    let valid_session = |session: &str| {
+        session.len() <= 256
+            && !session.chars().any(char::is_control)
+            && session.split_once('/').is_some_and(|(endpoint, local)| {
+                !endpoint.is_empty() && !local.is_empty() && !local.contains('/')
+            })
+    };
+    let valid_instance = |instance: &str| {
+        !instance.is_empty() && instance.len() <= 256 && !instance.chars().any(char::is_control)
+    };
+    let binding = if manager["binding"].is_object() {
+        &manager["binding"]
+    } else {
+        &manager["resume_request"]["binding"]
+    };
+    if binding.is_object() && binding["conversation_id"] != conversation {
+        return None;
+    }
+    let mut native = json!({"state":if manager["binding"].is_object() {
+        if manager["retirement"].is_object() {"parking"} else {"active"}
+    } else if manager["resume_request"].is_object() {"parked"} else {"starting"}});
+    let session = binding["session"].as_str().unwrap_or_default();
+    let instance = binding["session_instance"].as_str().unwrap_or_default();
+    if valid_session(session) && valid_instance(instance) {
+        native["manager_session"] = json!(session);
+        native["manager_instance"] = json!(instance);
+    }
+    let pending_session = manager["pending_manager_session"]
+        .as_str()
+        .unwrap_or_default();
+    if manager["binding"].is_null()
+        && manager["session"] == pending_session
+        && valid_session(pending_session)
+    {
+        native["pending_manager_session"] = json!(pending_session);
+    }
+    if manager["activation_hold"]["cause"] == "direct_input" {
+        native["diagnostic"] =
+            json!("manual intervention: direct terminal activity needs reconciliation");
+    }
+    Some(json!({"id":conversation,"native":native}))
 }
 
 fn respond(stream: &mut UnixStream, status: &str, body: Value) -> io::Result<()> {
@@ -1645,7 +1701,7 @@ mod tests {
 
     #[test]
     fn private_runtime_projects_pending_manager_child_status() {
-        for (name, manager, state, old_session, old_instance) in [
+        for (name, manager, state, old_session, old_instance, pending_valid, _roster_fresh) in [
             (
                 "first launch",
                 json!({
@@ -1657,8 +1713,10 @@ mod tests {
                     "activation_hold":{"cause":"direct_input"}
                 }),
                 "starting",
-                "",
-                "",
+                None,
+                None,
+                true,
+                true,
             ),
             (
                 "parked wake",
@@ -1673,8 +1731,42 @@ mod tests {
                     "activation_hold":{"cause":"direct_input"}
                 }),
                 "parked",
-                "ep/old",
-                "old-inst",
+                Some("ep/old"),
+                Some("old-inst"),
+                true,
+                true,
+            ),
+            (
+                "stalled roster",
+                json!({
+                    "generation":1,"launch_operation":"launch:1:first",
+                    "launch":{"manager":{"conversation_id":"voice-first"}},
+                    "session":"ep/child-first","binding":null,
+                    "pending_manager_session":"ep/child-first",
+                    "pending_manager_instance":"child-first-inst",
+                    "activation_hold":{"cause":"direct_input"}
+                }),
+                "starting",
+                None,
+                None,
+                true,
+                false,
+            ),
+            (
+                "mismatched pending child",
+                json!({
+                    "generation":1,"launch_operation":"launch:1:first",
+                    "launch":{"manager":{"conversation_id":"voice-first"}},
+                    "session":"ep/child-first","binding":null,
+                    "pending_manager_session":"ep/other-child",
+                    "pending_manager_instance":"other-inst",
+                    "activation_hold":{"cause":"direct_input"}
+                }),
+                "starting",
+                None,
+                None,
+                false,
+                true,
             ),
         ] {
             let dir = fixture_dir();
@@ -1696,21 +1788,36 @@ mod tests {
             let status: Value = serde_json::from_str(body).unwrap();
             let native = &status["teammate"]["discussions"][0]["native"];
             assert_eq!(native["state"], state, "{name}: {native}");
-            assert_eq!(native["manager_session"], old_session, "{name}: {native}");
-            assert_eq!(native["manager_instance"], old_instance, "{name}: {native}");
             assert_eq!(
-                native["pending_manager_session"], expected_manager["session"],
+                native["manager_session"],
+                json!(old_session),
                 "{name}: {native}"
             );
             assert_eq!(
-                native["pending_manager_instance"], expected_manager["pending_manager_instance"],
+                native["manager_instance"],
+                json!(old_instance),
+                "{name}: {native}"
+            );
+            assert_eq!(
+                native["pending_manager_session"],
+                if pending_valid {
+                    expected_manager["session"].clone()
+                } else {
+                    Value::Null
+                },
+                "{name}: {native}"
+            );
+            assert_eq!(
+                native["pending_manager_instance"],
+                Value::Null,
                 "{name}: {native}"
             );
             assert!(
                 native["diagnostic"]
                     .as_str()
                     .unwrap_or_default()
-                    .contains("direct terminal input")
+                    .contains("direct terminal activity"),
+                "{name}: {native}"
             );
             drop(inbox);
             fs::remove_dir_all(dir).unwrap();

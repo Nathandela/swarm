@@ -309,7 +309,10 @@ impl Client {
                     if message["op"] == "manager_runtime"
                         && reply["error_code"] == crate::shim::manager_terminal::CODE
                     {
-                        return Err(io::Error::new(io::ErrorKind::WouldBlock, error.to_owned()));
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            Refusal(error.to_owned(), false),
+                        ));
                     }
                     if message["op"] == "manager_runtime"
                         && reply["error_code"] == "temporarily_unavailable"

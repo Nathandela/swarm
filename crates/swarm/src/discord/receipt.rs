@@ -15,10 +15,25 @@ pub(super) use reply_notice::{UNVERIFIED_REPLY, valid_missing_worker};
 
 const VERSION: u64 = 2;
 const VOICE_VERSION: u64 = 3;
+const ACTIVATION_HOLD_NOTICE: &str = "manager_activation_hold";
 const MAX_RECORDS: usize = 2048;
 const MAX_STORE_BYTES: usize = 1 << 20;
 const MAX_GAP_NOTICES: usize = 32;
 pub(super) const TEAM_GAP_NOTICE: &str = "I may have missed requests while disconnected. Please restate anything you still want me to do.";
+
+pub(super) fn activation_hold_notice_body(guild: bool, effect_uncertain: bool) -> &'static str {
+    match (guild, effect_uncertain) {
+        (false, false) => {
+            "The starting dispatcher is paused by direct terminal input. Open the starting dispatcher in Swarm and finish your input. Don’t exit it normally or run `resume-manual` yet. Your message is saved."
+        }
+        (false, true) => {
+            "Earlier message outcome unknown. The starting dispatcher is paused by direct terminal input. Open the starting dispatcher in Swarm to inspect it. Don’t resend or exit it normally."
+        }
+        (true, _) => {
+            "The starting dispatcher is paused by direct terminal input. Check its window in Swarm. Your message is saved."
+        }
+    }
+}
 
 pub(super) struct PendingGapNotice {
     pub(super) nonce: String,
@@ -1288,6 +1303,9 @@ pub(super) fn verify_publication(nonce: &str, entry: &Value) -> io::Result<()> {
     if proof["kind"] == "unverified_reply" {
         return reply_notice::verify_notice(nonce, entry);
     }
+    if proof["kind"] == ACTIVATION_HOLD_NOTICE {
+        return verify_activation_hold_notice(nonce, entry);
+    }
     let args = &proof["arguments"];
     let native = &proof["call_receipt"];
     let host = super::provenance::coordinates(&proof["binding"], &proof["host_meta"])?;
@@ -1334,6 +1352,74 @@ pub(super) fn verify_publication(nonce: &str, entry: &Value) -> io::Result<()> {
     {
         return Err(invalid(
             "publication differs from its authenticated native tool receipt",
+        ));
+    }
+    Ok(())
+}
+
+fn activation_hold_notice_nonce(proof: &Value) -> io::Result<String> {
+    Ok(hash(&json!([
+        ACTIVATION_HOLD_NOTICE,
+        proof["installation_id"],
+        proof["conversation_id"],
+        proof["source_id"],
+        proof["revision"],
+        proof["activation_id"],
+        proof["generation"],
+        proof["session"],
+        proof["session_instance"],
+        proof["guild"],
+        proof["body"],
+    ]))?[..24]
+        .to_owned())
+}
+
+fn verify_activation_hold_notice(nonce: &str, entry: &Value) -> io::Result<()> {
+    let proof = &entry["proof"];
+    let state = field(entry, "state");
+    let observed = ["gateway_seen", "history_seen", "rest_acknowledged"]
+        .into_iter()
+        .any(|kind| entry[kind] == true);
+    let valid_state = match state {
+        "prepared" => {
+            entry["message_id"].is_null()
+                && !observed
+                && (entry["retry_at"].is_null() || entry["retry_at"].is_u64())
+        }
+        "sending" | "uncertain" => {
+            entry["message_id"].is_null() && !observed && entry["retry_at"].is_null()
+        }
+        "sent" => snowflake(field(entry, "message_id")) && observed && entry["retry_at"].is_null(),
+        _ => false,
+    };
+    let authority = field(proof, "authority");
+    let effect_uncertain = proof["effect_uncertain"].as_bool().unwrap_or(false);
+    let guild = proof["guild"].as_bool().unwrap_or(false);
+    if proof.as_object().is_none_or(|fields| fields.len() != 15)
+        || proof["kind"] != ACTIVATION_HOLD_NOTICE
+        || !valid_state
+        || proof["installation_id"].as_str().is_none_or(str::is_empty)
+        || proof["conversation_id"].as_str().is_none_or(str::is_empty)
+        || !snowflake(field(proof, "source_id"))
+        || proof["revision"].as_str().is_none_or(str::is_empty)
+        || proof["activation_id"].as_str().is_none_or(str::is_empty)
+        || proof["generation"]
+            .as_u64()
+            .is_none_or(|generation| generation == 0)
+        || !field(proof, "session").contains('/')
+        || field(proof, "session_instance").is_empty()
+        || !matches!(authority, "owner_direct" | "team_participant")
+        || !snowflake(field(proof, "channel_id"))
+        || !(proof["audience"].is_null() || proof["audience"].is_object())
+        || proof["effect_uncertain"].as_bool().is_none()
+        || proof["guild"].as_bool().is_none()
+        || proof["body"] != activation_hold_notice_body(guild, effect_uncertain)
+        || entry["body"] != proof["body"]
+        || entry["proof_digest"] != hash(proof)?
+        || activation_hold_notice_nonce(proof)? != nonce
+    {
+        return Err(invalid(
+            "activation hold notice differs from its exact source and child",
         ));
     }
     Ok(())
@@ -1517,7 +1603,11 @@ impl Inbox {
             .unwrap()
             .iter()
             .filter(|(_, entry)| {
-                entry["state"] == "prepared" && entry["proof"]["kind"] != "unverified_reply"
+                entry["state"] == "prepared"
+                    && !matches!(
+                        field(&entry["proof"], "kind"),
+                        "unverified_reply" | ACTIVATION_HOLD_NOTICE
+                    )
             })
             .map(|(nonce, _)| nonce.clone())
             .collect()
@@ -1661,6 +1751,82 @@ impl Inbox {
         let result = check(self);
         self.checking_publication = false;
         result
+    }
+
+    pub(super) fn stage_activation_notice(
+        &mut self,
+        mut manager: Value,
+        source_id: &str,
+        session: &str,
+        instance: &str,
+    ) -> io::Result<Option<String>> {
+        let source = &self.data["messages"][source_id];
+        if !snowflake(source_id)
+            || !matches!(
+                source["state"].as_str(),
+                Some("prepared" | "sending" | "accepted")
+            )
+            || !manager["activation_hold"].is_object()
+        {
+            if let Some(hold) = manager["activation_hold"].as_object_mut() {
+                hold.remove("notice_nonce");
+            }
+            let mut next = self.data.clone();
+            next["manager"] = manager;
+            if next != self.data {
+                self.save(next)?;
+            }
+            return Ok(None);
+        }
+        let [installation, _, _, _, _] = self.identity();
+        let conversation = field(&manager["launch"]["manager"], "conversation_id");
+        let activation_id = field(&manager, "launch_operation");
+        let generation = manager["generation"].as_u64().unwrap_or_default();
+        let authority = field(source, "authority");
+        let guild = !field(&source["route"], "guild_id").is_empty()
+            || authority == "team_participant"
+            || !self.data["team_discussion"].is_null();
+        let effect_uncertain = !guild && manager["activation_hold"]["effect_uncertain"] == true;
+        if !matches!(authority, "owner_direct" | "team_participant") {
+            let mut next = self.data.clone();
+            next["manager"] = manager;
+            self.save(next)?;
+            return Ok(None);
+        }
+        let body = activation_hold_notice_body(guild, effect_uncertain);
+        let channel_id = field(&source["route"], "channel_id");
+        let proof = json!({
+            "kind":ACTIVATION_HOLD_NOTICE,"installation_id":installation,
+            "conversation_id":conversation,"source_id":source_id,"revision":source["revision"],
+            "activation_id":activation_id,"generation":generation,
+            "session":session,"session_instance":instance,"authority":authority,"channel_id":channel_id,
+            "audience":self.data["team_discussion"],"guild":guild,"effect_uncertain":effect_uncertain,"body":body,
+        });
+        let nonce = activation_hold_notice_nonce(&proof)?;
+        let entry =
+            json!({"proof":proof,"proof_digest":hash(&proof)?,"state":"prepared","body":body});
+        verify_publication(&nonce, &entry)?;
+        let mut next = self.data.clone();
+        let saved = &next["outbox"][&nonce];
+        if !saved.is_null() {
+            if saved["proof"] != proof {
+                return Err(invalid(
+                    "activation notice conflicts with its original source",
+                ));
+            }
+            verify_publication(&nonce, saved)?;
+        } else {
+            if next["outbox"].as_object().unwrap().len() >= MAX_RECORDS {
+                return Err(invalid("publication ledger reached its capacity"));
+            }
+            next["outbox"][&nonce] = entry;
+        }
+        manager["activation_hold"]["notice_nonce"] = json!(nonce);
+        next["manager"] = manager;
+        if next != self.data {
+            self.save(next)?;
+        }
+        Ok(Some(nonce))
     }
 
     pub(super) fn claim_publication(
