@@ -21,17 +21,15 @@ const MAX_STORE_BYTES: usize = 1 << 20;
 const MAX_GAP_NOTICES: usize = 32;
 pub(super) const TEAM_GAP_NOTICE: &str = "I may have missed requests while disconnected. Please restate anything you still want me to do.";
 
-pub(super) fn activation_hold_notice_body(guild: bool, effect_uncertain: bool) -> &'static str {
+pub(super) fn activation_hold_notice_body(
+    guild: bool,
+    effect_uncertain: bool,
+    conversation: &str,
+) -> String {
     match (guild, effect_uncertain) {
-        (false, false) => {
-            "The starting dispatcher is paused by direct terminal input. Open the starting dispatcher in Swarm and finish your input. Don’t exit it normally or run `resume-manual` yet. Your message is saved."
-        }
-        (false, true) => {
-            "Earlier message outcome unknown. The starting dispatcher is paused by direct terminal input. Open the starting dispatcher in Swarm to inspect it. Don’t resend or exit it normally."
-        }
-        (true, _) => {
-            "The starting dispatcher is paused by direct terminal input. Check its window in Swarm. Your message is saved."
-        }
+        (false, false) => format!("Messages queued. The starting dispatcher for `{conversation}` is paused by direct terminal input. Open that starting dispatcher in Swarm and finish your input. Don’t exit it normally or run resume-manual yet. Your message is saved."),
+        (false, true) => format!("Earlier message outcome unknown. The starting dispatcher for `{conversation}` is paused by direct terminal input. Check `{conversation}` in `swarm discord status` and open the starting dispatcher in Swarm to inspect it. Don’t resend or exit it normally."),
+        (true, _) => "The starting dispatcher is paused by direct terminal input. Check its window in Swarm. Your message is saved.".to_owned(),
     }
 }
 
@@ -1413,7 +1411,8 @@ fn verify_activation_hold_notice(nonce: &str, entry: &Value) -> io::Result<()> {
         || !(proof["audience"].is_null() || proof["audience"].is_object())
         || proof["effect_uncertain"].as_bool().is_none()
         || proof["guild"].as_bool().is_none()
-        || proof["body"] != activation_hold_notice_body(guild, effect_uncertain)
+        || proof["body"]
+            != activation_hold_notice_body(guild, effect_uncertain, field(proof, "conversation_id"))
         || entry["body"] != proof["body"]
         || entry["proof_digest"] != hash(proof)?
         || activation_hold_notice_nonce(proof)? != nonce
@@ -1793,7 +1792,7 @@ impl Inbox {
             self.save(next)?;
             return Ok(None);
         }
-        let body = activation_hold_notice_body(guild, effect_uncertain);
+        let body = activation_hold_notice_body(guild, effect_uncertain, conversation);
         let channel_id = field(&source["route"], "channel_id");
         let proof = json!({
             "kind":ACTIVATION_HOLD_NOTICE,"installation_id":installation,

@@ -2428,7 +2428,7 @@ mod tests {
             "{body}"
         );
         assert!(
-            body.contains("Don’t exit it normally or run `resume-manual` yet"),
+            body.contains("Don’t exit it normally or run resume-manual yet"),
             "{body}"
         );
         assert_eq!(inbox.publication(nonce)["state"], "sent");
