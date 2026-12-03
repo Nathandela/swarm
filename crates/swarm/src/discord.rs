@@ -37,6 +37,7 @@ mod receipt;
 mod received_files;
 
 mod rest;
+mod schedule_notice;
 mod service;
 mod team_history;
 mod team_thread;

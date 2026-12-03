@@ -15,7 +15,7 @@ use std::{
 };
 
 const MARKER: &str = ".rust-go-discord-retained.json";
-const KNOWN: &[&str] = &[
+pub(super) const KNOWN: &[&str] = &[
     "requests",
     "events",
     "operations",
@@ -34,6 +34,7 @@ const KNOWN: &[&str] = &[
     "teammate_receipts",
     "teammate_file_payloads",
     "teammate_call_admissions",
+    super::schedule_notice::BUCKET,
 ];
 
 #[derive(Serialize)]
@@ -242,6 +243,22 @@ pub(super) fn scan<'tx>(
                 "teammate_pending" if captured_keys.is_some_and(|(_, pending)| key == pending) => {}
                 // The retained thread validates its exact compacted gap receipt after the bounded scan.
                 "teammate_receipts" if check_gap_receipt => {}
+                super::schedule_notice::BUCKET => {
+                    if super::schedule_notice::retained_notice_settled(key, value)? {
+                        report.settled += 1;
+                    } else {
+                        report.unresolved += 1;
+                        if controls
+                            && !report.issues.iter().any(|issue| {
+                                issue == "retained schedule notice delivery is unsettled"
+                            })
+                        {
+                            report
+                                .issues
+                                .push("retained schedule notice delivery is unsettled".into());
+                        }
+                    }
+                }
                 _ => {
                     report.unresolved += 1;
                     if controls

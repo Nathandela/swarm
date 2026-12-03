@@ -7,7 +7,7 @@ use crate::supervisor::mail_files::{self, Captured};
 use serde_json::{Value, json};
 use std::io;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const API: &str = "https://discord.com/api/v10";
 const MAX_RESPONSE: u64 = 1 << 20;
@@ -17,6 +17,7 @@ thread_local! {
     pub(super) static LOOPBACK_FIXTURE_PORT: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
 }
 
+#[derive(Clone)]
 pub(super) struct Discord {
     agent: ureq::Agent,
     authorization: String,
@@ -33,6 +34,13 @@ pub(super) enum Post {
 pub(super) enum ThreadPost {
     Outcome(Post),
     BadRequest,
+}
+
+pub(super) enum NoticeResponse {
+    Accepted(Value),
+    Refused(u16),
+    RateLimited,
+    Unconfirmed,
 }
 
 impl Discord {
@@ -120,6 +128,82 @@ impl Discord {
             .limit(MAX_RESPONSE)
             .read_json()
             .map_err(|_| invalid("invalid Discord API response"))
+    }
+
+    pub(super) fn notice_request(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        deadline: Instant,
+        stopped: &dyn Fn(Duration) -> bool,
+    ) -> NoticeResponse {
+        use NoticeResponse::*;
+        let endpoint = self.endpoint(path);
+        let mut delay = Duration::ZERO;
+        for attempt in 0..8 {
+            if delay >= deadline.saturating_duration_since(Instant::now()) || stopped(delay) {
+                return Unconfirmed;
+            }
+            let timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(8));
+            if timeout.is_zero() {
+                return Unconfirmed;
+            }
+            let response = match body {
+                Some(body) => self
+                    .agent
+                    .post(&endpoint)
+                    .config()
+                    .http_status_as_error(false)
+                    .timeout_global(Some(timeout))
+                    .build()
+                    .header("Authorization", &self.authorization)
+                    .send_json(body),
+                None => self
+                    .agent
+                    .get(&endpoint)
+                    .config()
+                    .http_status_as_error(false)
+                    .timeout_global(Some(timeout))
+                    .build()
+                    .header("Authorization", &self.authorization)
+                    .call(),
+            };
+            let Ok(mut response) = response else {
+                return Unconfirmed;
+            };
+            let status = response.status().as_u16();
+            let Ok(bytes) = response
+                .body_mut()
+                .with_config()
+                .limit(MAX_RESPONSE)
+                .read_to_vec()
+            else {
+                return Unconfirmed;
+            };
+            match status {
+                200..=299 => {
+                    return serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .filter(|value| !value.is_null())
+                        .map_or(Unconfirmed, Accepted);
+                }
+                429 => {
+                    let delay_seconds = serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .and_then(|rate| rate["retry_after"].as_f64())
+                        .filter(|seconds| *seconds > 0.0 && *seconds <= 60.0);
+                    let Some(seconds) = delay_seconds.filter(|_| attempt < 7) else {
+                        return RateLimited;
+                    };
+                    delay = Duration::from_secs_f64(seconds);
+                }
+                400..=499 => return Refused(status),
+                _ => return Unconfirmed,
+            }
+        }
+        RateLimited
     }
 
     fn bot(&self, configured: &str) -> io::Result<Value> {

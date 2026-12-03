@@ -261,7 +261,7 @@ fn call_ready(
 fn run_guild(
     place: &Place,
     cfg: &Config,
-    bridge: Bridge,
+    mut bridge: Bridge,
     mut inbox: Inbox,
     api: Discord,
 ) -> io::Result<()> {
@@ -334,6 +334,9 @@ fn run_guild(
         &mut additional,
         scope.clone(),
     )?;
+    if bridge.notices.is_none() {
+        bridge.notices = super::schedule_notice::Watch::start(&place.dir, cfg, &api)?;
+    }
     let mut next_history_check = Instant::now();
     use super::call_runtime::Ingress;
     use std::sync::atomic::Ordering;
@@ -787,6 +790,7 @@ struct Bridge {
     path: PathBuf,
     listener: UnixListener,
     identity: (u64, u64),
+    notices: Option<super::schedule_notice::Watch>,
 }
 
 impl Bridge {
@@ -796,6 +800,7 @@ impl Bridge {
             path,
             listener,
             identity: (meta.dev(), meta.ino()),
+            notices: None,
         };
         this.listener.set_nonblocking(true)?;
         Ok(this)
@@ -814,7 +819,15 @@ impl Bridge {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(err) => return Err(err),
         };
-        match request(&mut client, cfg, inbox, sequence, native, calls) {
+        match request(
+            &mut client,
+            cfg,
+            inbox,
+            sequence,
+            native,
+            calls,
+            self.notices.as_ref(),
+        ) {
             Ok(stop) => Ok(stop),
             Err(_) => Ok(false), // A bad local request must not stop Gateway.
         }
@@ -838,6 +851,7 @@ fn request(
     sequence: u64,
     native: bool,
     calls: &str,
+    notices: Option<&super::schedule_notice::Watch>,
 ) -> io::Result<bool> {
     stream.set_write_timeout(Some(STOP_WAIT))?;
     let stop = {
@@ -903,6 +917,12 @@ fn request(
                 "pending_admissions": inbox.pending_count(),
                 "worker_deliveries":inbox.worker_status()
             });
+            if let Some(issues) = notices
+                .map(|watch| watch.issues())
+                .filter(|issues| !issues.is_empty())
+            {
+                status["schedule_notices"] = json!(issues);
+            }
             respond(stream, "200 OK", status)?;
         } else if method == "POST"
             && [

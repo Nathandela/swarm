@@ -123,6 +123,30 @@ pub(super) fn zero_time() -> Timestamp {
 }
 
 impl Occurrence {
+    pub(crate) fn outcome_at(&self) -> Result<Timestamp> {
+        let due = self.due_at.parse()?;
+        Ok(self
+            .attempts
+            .iter()
+            .map(|attempt| attempt.updated_at)
+            .chain([due, self.claimed_at, self.completed_at])
+            .max()
+            .unwrap_or(due))
+    }
+
+    pub(crate) fn discord_notice_spec(&self) -> Option<&Spec> {
+        let retrying = self.state == "blocked"
+            && self.spec.allow_overlap
+            && self
+                .attempts
+                .last()
+                .is_some_and(|attempt| attempt.state == "workspace_busy");
+        (!retrying
+            && !self.spec.discord_installation.is_empty()
+            && !self.spec.discord_channel.is_empty())
+        .then_some(&self.spec)
+    }
+
     pub(super) fn dispatch_pending(&self) -> bool {
         self.state == "queued"
             || self.state == "attention"
@@ -804,6 +828,31 @@ impl Store {
         })?;
         list.sort_by(|(at, a), (bt, b)| bt.cmp(at).then_with(|| a.id.cmp(&b.id)));
         Ok(list.into_iter().map(|(_, run)| run).collect())
+    }
+
+    pub(crate) fn recent_outcomes(root: &Path, since: Timestamp) -> Result<Vec<Occurrence>> {
+        let Some(store) = Self::existing(root, Path::new("/etc/localtime"))? else {
+            return Ok(Vec::new());
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let lock = private_file(&store.dir.join("state.lock"), false)?
+            .ok_or("missing schedule catalog lock")?;
+        catalog_flock(&lock, libc::LOCK_SH, Some(deadline))?;
+        let path = store.dir.join("state.db");
+        let (_pin, db) = catalog_reader(&path, Some(deadline))?;
+        let tx = db.begin()?;
+        let mut runs = Vec::new();
+        tx.walk(RUNS, None, &mut |_, value| {
+            require_time(Some(deadline))?;
+            let run: Occurrence = serde_json::from_slice(value)?;
+            let at = run.outcome_at()?;
+            if at >= since {
+                runs.push((at, run));
+            }
+            Ok(())
+        })?;
+        runs.sort_by_key(|(at, _)| *at);
+        Ok(runs.into_iter().map(|(_, run)| run).collect())
     }
 
     pub fn occurrence(&self, id: &str) -> Result<Occurrence> {
@@ -1566,6 +1615,49 @@ mod tests {
 
     fn ts(s: &str) -> Timestamp {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn recent_outcomes_reads_owned_state_without_creating_or_writing() {
+        let dir = Temp::new();
+        let cutoff = ts("2026-11-30T00:00:00Z");
+        assert!(Store::recent_outcomes(&dir.0, cutoff).unwrap().is_empty());
+        assert!(!dir.0.join("schedules").exists());
+        let store = Store::open(&dir.0, Path::new("/etc/localtime")).unwrap();
+        let now = ts("2026-11-28T00:00:00Z");
+        let job = store.create(spec(&dir.0), now, true).unwrap();
+        let due = now.to_string();
+        store
+            .write(|tx| {
+                for (id, claimed, completed, attempt) in [
+                    ("old", now, now, now),
+                    ("recent-by-attempt", now, now, ts("2026-12-01T00:00:00Z")),
+                    ("exact-cutoff", cutoff, now, now),
+                    ("recent-by-completion", now, ts("2026-11-30T01:00:00Z"), now),
+                ] {
+                    let mut run = Occurrence::new(&job, due.clone(), now, claimed, Some(id))?;
+                    run.completed_at = completed;
+                    run.attempts.push(Attempt {
+                        updated_at: attempt,
+                        ..Attempt::default()
+                    });
+                    put(tx, RUNS, id, &run)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let path = store.dir.join("state.db");
+        let before = fs::read(&path).unwrap();
+        let runs = Store::recent_outcomes(&dir.0, cutoff).unwrap();
+        assert_eq!(
+            runs.iter().map(|run| run.id.as_str()).collect::<Vec<_>>(),
+            ["exact-cutoff", "recent-by-completion", "recent-by-attempt"],
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let lock = store.dir.join("state.lock");
+        fs::remove_file(&lock).unwrap();
+        assert!(Store::recent_outcomes(&dir.0, cutoff).is_err());
+        assert!(!lock.exists());
     }
 
     #[test]

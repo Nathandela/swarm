@@ -272,6 +272,10 @@ pub(crate) use engine::{Backend, Engine, Launch, LaunchOutcome, WorkerState};
 pub(crate) use store::Completion;
 pub(crate) use store::Occurrence;
 
+pub(crate) fn recent_outcomes(root: &Path, since: Timestamp) -> Result<Vec<Occurrence>> {
+    store::Store::recent_outcomes(root, since)
+}
+
 #[cfg(test)]
 struct Temp(PathBuf);
 
