@@ -141,29 +141,32 @@ fn authorize(
     else {
         return Ok(None);
     };
+    let webhook = team_thread::trusted_webhook(cfg, &source);
     if source["id"] != id
         || source["channel_id"] != parent
         || !source["guild_id"].is_null() && source["guild_id"] != guild
-        || source["author"]["bot"] == true
-        || source["author"]["system"] == true
-        || !source["webhook_id"].is_null()
-        || source["type"] != 0
+        || !webhook && !team_thread::human(cfg, &source, true)
         || !team_thread::explicit(cfg, &source)
     {
         return Ok(None);
     }
-    let actor_rights = guild::member_permissions(&lookup, parent, actor)?;
     const ACTOR: u64 = (1 << 10) | (1 << 11) | (1 << 16);
-    if actor_rights & (1 << 3) == 0 && actor_rights & ACTOR != ACTOR {
-        return Ok(None);
+    if !webhook {
+        let actor_rights = guild::member_permissions(&lookup, parent, actor)?;
+        if actor_rights & (1 << 3) == 0 && actor_rights & ACTOR != ACTOR {
+            return Ok(None);
+        }
     }
     let revision = match revision(&source) {
         Ok(revision) => revision,
         Err(err) if err.kind() == io::ErrorKind::InvalidInput => return Ok(None),
         Err(err) => return Err(err),
     };
-    let plan = json!({"guild_id":guild,"parent_id":parent,"message_id":id,"actor_id":actor,
+    let mut plan = json!({"guild_id":guild,"parent_id":parent,"message_id":id,"actor_id":actor,
         "revision":revision});
+    if webhook {
+        plan["webhook"] = json!(true);
+    }
     Ok(Some(Authorized {
         plan,
         title: opener_title(
@@ -359,6 +362,25 @@ fn readback(
         thread: message.into(),
         starter: None,
     };
+    let actors = [actor];
+    let members = if plan["webhook"] == true {
+        let Some(source) = lookup(&format!("/channels/{parent}/messages/{message}"))? else {
+            return Ok(Readback::Present(None));
+        };
+        if source["id"] != message
+            || source["channel_id"] != parent
+            || !source["guild_id"].is_null() && source["guild_id"] != guild
+            || source["author"]["id"] != actor
+            || !team_thread::trusted_webhook(cfg, &source)
+            || !team_thread::explicit(cfg, &source)
+            || !revision(&source).is_ok_and(|rev| plan["revision"] == rev)
+        {
+            return Ok(Readback::Present(None));
+        }
+        &[][..]
+    } else {
+        &actors[..]
+    };
     let verified = match route.verify(
         cfg,
         |path| {
@@ -368,7 +390,7 @@ fn readback(
                 lookup(path)
             }
         },
-        &[actor],
+        members,
     ) {
         Ok(verified) => verified,
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => false,
@@ -427,6 +449,42 @@ fn allowed(cfg: &Config, key: &str, id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusted_webhook_opening_requires_opt_in_and_an_ordinary_message() {
+        let mut cfg = Config(json!({"mode":"teammate","application_id":"3","guild_ids":["1"]}));
+        let mut source = json!({"id":"9","guild_id":"1","channel_id":"2","type":0,
+            "author":{"id":"7","bot":true},"webhook_id":"7","mentions":[{"id":"3"}],
+            "content":"<@3> Inspect this ticket","attachments":[]});
+        let authorize_source = |cfg: &Config, source: &Value| {
+            authorize(cfg, "1", "2", "9", |path| {
+                Ok(Some(match path {
+                    "/channels/2" => json!({"id":"2","guild_id":"1","type":0}),
+                    "/channels/2/permissions/member/3" => json!({"permissions":"8"}),
+                    "/channels/2/messages/9" => source.clone(),
+                    _ => panic!("unexpected authority request {path}"),
+                }))
+            })
+            .unwrap()
+            .is_some()
+        };
+        assert!(!authorize_source(&cfg, &source));
+        cfg.0["trusted_webhook_ids"] = json!(["7"]);
+        assert!(authorize_source(&cfg, &source));
+        source["type"] = json!(19);
+        assert!(authorize_source(&cfg, &source));
+        for (key, value) in [
+            ("webhook_id", json!("8")),
+            ("flags", json!(2)),
+            ("interaction", json!({"id":"8"})),
+            ("interaction_metadata", json!({"id":"8"})),
+            ("type", json!(20)),
+        ] {
+            let mut changed = source.clone();
+            changed[key] = value;
+            assert!(!authorize_source(&cfg, &changed), "accepted {key}");
+        }
+    }
     use crate::supervisor::runtime;
     use std::cell::Cell;
 
@@ -482,6 +540,8 @@ mod tests {
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Scenario {
             Named,
+            Webhook,
+            WebhookFollowup,
             Fallback,
             BlankDefault,
             FallbackRejected,
@@ -513,6 +573,8 @@ mod tests {
         let default = "Claudio discussion";
         for (scenario, names, linked) in [
             (Named, vec![title], true),
+            (Webhook, vec![title], true),
+            (WebhookFollowup, vec![], false),
             (Fallback, vec![title, default], true),
             (BlankDefault, vec![default, default], true),
             (FallbackRejected, vec![title, default], false),
@@ -544,9 +606,13 @@ mod tests {
             runtime::private_dir(&dir).unwrap();
             let token = dir.join("token");
             runtime::write_atomic(&token, |file| file.write_all(b"fixture-token")).unwrap();
-            let cfg = Config(json!({"mode":"teammate","installation_id":"fixture",
+            let mut cfg = Config(json!({"mode":"teammate","installation_id":"fixture",
                 "application_id":"3","owner_id":"4","guild_ids":["1"],
                 "name":"Claudio","token_file":token}));
+            let webhook = matches!(scenario, Webhook | WebhookFollowup);
+            if webhook {
+                cfg.0["trusted_webhook_ids"] = json!(["7"]);
+            }
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let api =
@@ -601,7 +667,7 @@ mod tests {
                             let body: Value = serde_json::from_slice(&bytes).unwrap();
                             posts.push(body["name"].as_str().unwrap().to_owned());
                             match scenario {
-                                Named => (200, exact.clone()),
+                                Named | Webhook => (200, exact.clone()),
                                 Fallback | BlankDefault if first_attempted => (200, exact.clone()),
                                 Forbidden => (403, json!({})),
                                 NoResponse | LostAck => continue,
@@ -610,7 +676,7 @@ mod tests {
                         }
                         "GET /api/v10/channels/9" => match scenario {
                             AlreadyExists => (200, exact.clone()),
-                            Named | FoundAfter400 | LostAck if first_attempted => {
+                            Named | Webhook | FoundAfter400 | LostAck if first_attempted => {
                                 (200, exact.clone())
                             }
                             Fallback | BlankDefault if posts.len() == 2 => (200, exact.clone()),
@@ -644,6 +710,13 @@ mod tests {
                                     _ => SOURCE,
                                 };
                                 let mut source = opener(content);
+                                if webhook {
+                                    source["author"]["bot"] = json!(true);
+                                    source["webhook_id"] = json!("7");
+                                    if scenario == WebhookFollowup {
+                                        source["interaction_metadata"] = json!({"id":"8"});
+                                    }
+                                }
                                 if scenario == MentionLostDuring404 && delayed {
                                     source["mentions"] = json!([]);
                                 }
@@ -653,7 +726,9 @@ mod tests {
                         "GET /api/v10/guilds/1/members/3" => {
                             (200, json!({"user":{"id":"3","bot":true}}))
                         }
-                        "GET /api/v10/guilds/1/members/7" => (200, json!({"user":{"id":"7"}})),
+                        "GET /api/v10/guilds/1/members/7" if !webhook => {
+                            (200, json!({"user":{"id":"7"}}))
+                        }
                         "GET /api/v10/channels/2/permissions/member/3"
                             if scenario == Revoked && first_attempted
                                 || scenario == RevokedDuring404 && delayed =>
@@ -661,8 +736,10 @@ mod tests {
                             let permissions = (1u64 << 10) | (1 << 16) | (1 << 38);
                             (200, json!({"permissions":permissions.to_string()}))
                         }
-                        "GET /api/v10/channels/2/permissions/member/3"
-                        | "GET /api/v10/channels/2/permissions/member/7" => {
+                        "GET /api/v10/channels/2/permissions/member/3" => {
+                            (200, json!({"permissions":"8"}))
+                        }
+                        "GET /api/v10/channels/2/permissions/member/7" if !webhook => {
                             (200, json!({"permissions":"8"}))
                         }
                         _ => panic!("unexpected request {request}"),

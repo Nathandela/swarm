@@ -173,13 +173,17 @@ impl Route {
         }
         let Some(actor) = value["author"]["id"]
             .as_str()
-            .filter(|id| *id != cfg.text("application_id"))
+            .filter(|id| snowflake(id) && *id != cfg.text("application_id"))
         else {
             return Ok(None);
         };
-        if !self
-            .access(cfg, |path| lookup(path, false), &[actor], history_parent)?
-            .is_some_and(|access| access.can_read_history)
+        // A webhook's configured ID is the grant. It cannot prove human membership.
+        let users = [actor];
+        if !trusted_webhook(cfg, &value)
+            && (!human(cfg, &value, true)
+                || !self
+                    .access(cfg, |path| lookup(path, false), &users, history_parent)?
+                    .is_some_and(|access| access.can_read_history))
         {
             if history_parent.is_some() {
                 self.access(cfg, |path| lookup(path, false), &[], history_parent)?;
@@ -387,14 +391,47 @@ impl Audience for ThreadAudience<'_> {
         }
     }
 
-    fn admit(&self, inbox: &mut Inbox, source: &Value) -> io::Result<Option<Value>> {
-        inbox.admit_team(&self.route, source)
+    fn admit(&self, cfg: &Config, inbox: &mut Inbox, source: &Value) -> io::Result<Option<Value>> {
+        inbox.admit_team(cfg, &self.route, source)
     }
 
     fn post(&self, _: &Config, nonce: &str, body: &str, files: &[Captured]) -> Post {
         self.api
             .post_publication_channel(&self.route.thread, nonce, body, files)
     }
+}
+
+pub(super) fn human(cfg: &Config, source: &Value, allow_reply: bool) -> bool {
+    source["author"]["id"]
+        .as_str()
+        .is_some_and(|id| snowflake(id) && id != cfg.text("application_id"))
+        && source["author"].get("bot").is_none_or(|flag| flag == false)
+        && source["author"]
+            .get("system")
+            .is_none_or(|flag| flag == false)
+        && source["webhook_id"].is_null()
+        && (source["type"] == 0 || allow_reply && source["type"] == 19)
+}
+
+pub(super) fn trusted_webhook(cfg: &Config, source: &Value) -> bool {
+    const IS_CROSSPOST: u64 = 1 << 1;
+    cfg.text("mode") == "teammate"
+        && source["webhook_id"].as_str().is_some_and(|id| {
+            snowflake(id)
+                && source["author"]["id"] == id
+                && id != cfg.text("application_id")
+                && cfg.0["trusted_webhook_ids"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|allowed| allowed == id))
+        })
+        && source.get("flags").is_none_or(|flags| {
+            flags
+                .as_u64()
+                .is_some_and(|flags| flags & IS_CROSSPOST == 0)
+        })
+        && source["interaction"].is_null()
+        && source["interaction_metadata"].is_null()
+        && matches!(source["type"].as_u64(), Some(0 | 19))
 }
 
 pub(super) fn explicit(cfg: &Config, source: &Value) -> bool {
@@ -481,7 +518,7 @@ pub(super) fn ingest(
     if let Some(current) = thread.current(cfg, id)?
         && !control(cfg, &current)
         && (!inbox.manager().is_null() || explicit(cfg, &current))
-        && thread.admit(inbox, &current)?.is_some()
+        && thread.admit(cfg, inbox, &current)?.is_some()
     {
         return Ok(true);
     }
@@ -522,7 +559,7 @@ mod tests {
             let id = format!("10{}", route.thread);
             let source = json!({"id":id,"type":0,"channel_id":route.thread,"guild_id":"1",
                 "author":{"id":"5"},"attachments":[],"content":"qualified ordinary request"});
-            let admitted = inbox.admit_team(&route, &source).unwrap().unwrap();
+            let admitted = inbox.admit_team(&cfg, &route, &source).unwrap().unwrap();
             let binding = json!({"provider":"codex","session":"native-scope"});
             let composer = json!({"session":"native-scope","text":admitted["text"],
                 "origin":{"kind":"team_participant","actor_id":"5","guild_id":"1","message_id":id,
@@ -643,8 +680,13 @@ mod tests {
             fn verify(&self, _: &Config) -> io::Result<()> {
                 Ok(())
             }
-            fn admit(&self, inbox: &mut Inbox, source: &Value) -> io::Result<Option<Value>> {
-                inbox.admit_team(self.route, source)
+            fn admit(
+                &self,
+                cfg: &Config,
+                inbox: &mut Inbox,
+                source: &Value,
+            ) -> io::Result<Option<Value>> {
+                inbox.admit_team(cfg, self.route, source)
             }
             fn post(&self, _: &Config, _: &str, _: &str, _: &[Captured]) -> Post {
                 panic!("no effect after failed grant")
@@ -664,7 +706,7 @@ mod tests {
         inbox.checkpoint("100").unwrap();
         let card = json!({"id":"101","guild_id":"1","channel_id":"2","type":0,
             "author":{"id":"9","bot":false},"content":"Use our scoped worker","attachments":[]});
-        let retained = inbox.admit_team(&route, &card).unwrap().unwrap();
+        let retained = inbox.admit_team(&cfg, &route, &card).unwrap().unwrap();
         let nonce = "a".repeat(64);
         let binding = json!({"session":"ep-fixture/manager","native_session_id":"native"});
         let mut state = json!({"binding":binding,"input":{"source_id":"101","composer":{
@@ -727,13 +769,18 @@ mod tests {
             message["channel_id"] = json!("99");
             message
         };
-        assert!(inbox.admit_team(&route, &unrelated).unwrap().is_none());
+        assert!(
+            inbox
+                .admit_team(&cfg, &route, &unrelated)
+                .unwrap()
+                .is_none()
+        );
         let first = inbox
-            .admit_team(&route, &source("101", "5"))
+            .admit_team(&cfg, &route, &source("101", "5"))
             .unwrap()
             .unwrap();
         let second = inbox
-            .admit_team(&route, &source("102", "6"))
+            .admit_team(&cfg, &route, &source("102", "6"))
             .unwrap()
             .unwrap();
         assert_eq!(first["author"]["id"], "5");

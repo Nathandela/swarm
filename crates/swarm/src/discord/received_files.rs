@@ -779,14 +779,14 @@ mod tests {
         let digest = receipt["received_files"][0]["sha256"].as_str().unwrap();
         assert!(
             inbox
-                .read_active_attachment(&state["input"], "22", digest, 0, fresh)
+                .read_active_attachment(&cfg, &state["input"], "22", digest, 0, fresh)
                 .is_err()
         );
         let mut accepted = state;
         accepted["input"]["turn_id"] = json!("native-turn");
         inbox.settled_input("11", accepted.clone()).unwrap();
         let chunk = inbox
-            .read_active_attachment(&accepted["input"], "22", digest, 2, fresh)
+            .read_active_attachment(&cfg, &accepted["input"], "22", digest, 2, fresh)
             .unwrap();
         assert_eq!(chunk["data"], "Ygo=");
         let mut edited = source.clone();
@@ -796,32 +796,34 @@ mod tests {
         for replay in [None, Some(edited), Some(removed)] {
             assert!(
                 inbox
-                    .read_active_attachment(&accepted["input"], "22", digest, 0, |_| Ok(replay))
+                    .read_active_attachment(&cfg, &accepted["input"], "22", digest, 0, |_| Ok(
+                        replay
+                    ))
                     .is_err()
             );
         }
 
         assert!(
             inbox
-                .read_active_attachment(&accepted["input"], "23", digest, 0, fresh)
+                .read_active_attachment(&cfg, &accepted["input"], "23", digest, 0, fresh)
                 .is_err()
         );
         assert!(
             inbox
-                .read_active_attachment(&accepted["input"], "22", &"0".repeat(64), 0, fresh)
+                .read_active_attachment(&cfg, &accepted["input"], "22", &"0".repeat(64), 0, fresh)
                 .is_err()
         );
         let mut stale = accepted["input"].clone();
         stale["turn_id"] = json!("another-turn");
         assert!(
             inbox
-                .read_active_attachment(&stale, "22", digest, 0, fresh)
+                .read_active_attachment(&cfg, &stale, "22", digest, 0, fresh)
                 .is_err()
         );
         inbox.set_manager(Value::Null).unwrap();
         assert!(
             inbox
-                .read_active_attachment(&accepted["input"], "22", digest, 0, fresh)
+                .read_active_attachment(&cfg, &accepted["input"], "22", digest, 0, fresh)
                 .is_err()
         );
         fs::remove_dir_all(place).unwrap();
@@ -830,17 +832,20 @@ mod tests {
     #[test]
     fn accepted_team_reads_recertify_direct_and_forwarded_sources_during_gap() {
         use super::super::{config::Config, receipt::Inbox, team_thread::Route};
-        for forwarded in [false, true] {
+        for (forwarded, webhook) in [(false, false), (true, false), (false, true)] {
             let place = std::env::temp_dir().join(format!(
                 "swarm-attach-team-{}",
                 runtime::random_id().unwrap()
             ));
             runtime::private_dir(&place).unwrap();
-            let cfg = Config(json!({
+            let mut cfg = Config(json!({
                 "mode":"teammate","installation_id":"fixture","application_id":"44",
                 "owner_id":"15","dm_channel_id":"30","daemon_socket":"/tmp/native-attach",
                 "guild_ids":["55"],"team_discussion":{"guild_id":"55","thread_id":"33"}
             }));
+            if webhook {
+                cfg.0["trusted_webhook_ids"] = json!(["16"]);
+            }
             let file = json!({"id":"22","filename":"data.csv","size":4,
                 "url":"https://cdn.discordapp.com/attachments/33/22/data.csv?sig=fixture"});
             let mut source = json!({"id":"11","author":{"id":"16"},"guild_id":"55",
@@ -852,12 +857,17 @@ mod tests {
             } else {
                 source["attachments"] = json!([file]);
             }
+            if webhook {
+                source["author"] = json!({"id":"16","bot":true});
+                source["webhook_id"] = json!("16");
+                source["type"] = json!(19);
+            }
             capture_with(&place, &source, "33", usize::MAX, |_| Ok(b"a,b\n".to_vec())).unwrap();
             let mut inbox = Inbox::open(&place, &cfg).unwrap();
             inbox.checkpoint("10").unwrap();
             inbox.checkpoint_team("10").unwrap();
             let route = Route::configured(&cfg).unwrap().unwrap();
-            let receipt = inbox.admit_team(&route, &source).unwrap().unwrap();
+            let receipt = inbox.admit_team(&cfg, &route, &source).unwrap().unwrap();
             let mut state = json!({"input":{"source_id":"11","composer":{
                 "origin":{"revision":receipt["revision"]},"manager_admission":{"nonce":"a".repeat(64)}
             }}});
@@ -870,12 +880,28 @@ mod tests {
 
             let digest = receipt["received_files"][0]["sha256"].as_str().unwrap();
             let read = |fresh| {
-                inbox.read_active_attachment(&state["input"], "22", digest, 0, |id| {
+                inbox.read_active_attachment(&cfg, &state["input"], "22", digest, 0, |id| {
                     assert_eq!(id, "11");
                     fresh
                 })
             };
             assert_eq!(read(Ok(Some(source.clone()))).unwrap()["data"], "YSxiCg==");
+            if webhook {
+                assert_eq!(receipt["webhook_id"], "16");
+                let mut revoked = cfg.clone();
+                revoked.0["trusted_webhook_ids"] = json!([]);
+                assert!(
+                    inbox
+                        .read_active_attachment(&revoked, &state["input"], "22", digest, 0, |_| Ok(
+                            Some(source.clone())
+                        ))
+                        .is_err()
+                );
+                let mut human = source.clone();
+                human["webhook_id"] = Value::Null;
+                human["author"]["bot"] = json!(false);
+                assert!(read(Ok(Some(human))).is_err());
+            }
             assert!(read(Ok(None)).is_err());
             assert!(read(Err(io::Error::other("REST unavailable"))).is_err());
             let mut altered = source.clone();

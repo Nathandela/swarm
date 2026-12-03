@@ -54,7 +54,16 @@ pub(super) fn fixture_before_claim(probe: impl FnOnce() + 'static) {
     });
 }
 
-fn certify_attachment_source(saved: &Value, fresh: &Value) -> io::Result<()> {
+fn source_revision(fields: Value, webhook: &Value) -> io::Result<String> {
+    let original = hash(&fields)?;
+    if webhook.is_null() {
+        Ok(original)
+    } else {
+        hash(&json!([original, "trusted_webhook", webhook]))
+    }
+}
+
+fn certify_attachment_source(cfg: &Config, saved: &Value, fresh: &Value) -> io::Result<()> {
     use super::received_files::{LEGACY_PROMPT_HEADER, PROMPT_HEADER, prompt_files, visible};
 
     let route = &saved["route"];
@@ -63,6 +72,13 @@ fn certify_attachment_source(saved: &Value, fresh: &Value) -> io::Result<()> {
     let edited = &fresh["edited_timestamp"];
     let changed = || invalid("Discord attachment source revision changed");
     let text = fresh["content"].as_str().ok_or_else(changed)?;
+    let eligible = if saved["webhook_id"].is_null() {
+        super::team_thread::human(cfg, fresh, saved["authority"] == "team_participant")
+    } else {
+        saved["authority"] == "team_participant"
+            && saved["webhook_id"] == fresh["webhook_id"]
+            && super::team_thread::trusted_webhook(cfg, fresh)
+    };
     if fresh["id"] != route["message_id"]
         || fresh["channel_id"] != channel
         || (if guild.is_empty() {
@@ -71,14 +87,7 @@ fn certify_attachment_source(saved: &Value, fresh: &Value) -> io::Result<()> {
             fresh["guild_id"] != guild
         })
         || fresh["author"]["id"] != saved["author"]["id"]
-        || !fresh["webhook_id"].is_null()
-        || fresh["author"]
-            .get("bot")
-            .is_some_and(|value| value != false)
-        || fresh["author"]
-            .get("system")
-            .is_some_and(|value| value != false)
-        || fresh["type"] != 0
+        || !eligible
         || !fresh["attachments"].is_array()
         || *edited != saved["edited_at"]
     {
@@ -99,16 +108,19 @@ fn certify_attachment_source(saved: &Value, fresh: &Value) -> io::Result<()> {
     let admitted = saved["text"].as_str().ok_or_else(changed)?;
     if (admitted != prompt && admitted != legacy)
         || saved["revision"]
-            != hash(&json!([
-                fresh["author"]["id"],
-                admitted,
-                channel,
-                guild,
-                fresh["id"],
-                edited,
-                visible.revision()?,
-                files
-            ]))?
+            != source_revision(
+                json!([
+                    fresh["author"]["id"],
+                    admitted,
+                    channel,
+                    guild,
+                    fresh["id"],
+                    edited,
+                    visible.revision()?,
+                    files
+                ]),
+                &saved["webhook_id"],
+            )?
     {
         return Err(changed());
     }
@@ -219,7 +231,7 @@ impl Inbox {
 
     pub(super) fn admit(&mut self, source: &Value) -> io::Result<Option<Value>> {
         let channel = self.identity()[3].to_owned();
-        self.admit_scoped(source, "", &channel, "", None, false)
+        self.admit_scoped(source, "", &channel, "", None, None)
     }
 
     pub(super) fn admit_guild(
@@ -243,11 +255,12 @@ impl Inbox {
         let Some(address) = super::guild::address(cfg, source) else {
             return Ok(None);
         };
-        self.admit_scoped(source, guild, channel, parent, Some(&address), false)
+        self.admit_scoped(source, guild, channel, parent, Some(&address), None)
     }
 
     pub(super) fn admit_team(
         &mut self,
+        cfg: &Config,
         route: &super::team_thread::Route,
         source: &Value,
     ) -> io::Result<Option<Value>> {
@@ -270,7 +283,7 @@ impl Inbox {
         {
             return Ok(None);
         }
-        self.admit_scoped(source, &route.guild, &route.thread, "", None, true)
+        self.admit_scoped(source, &route.guild, &route.thread, "", None, Some(cfg))
     }
 
     pub(super) fn has_team_source(&self, id: &str) -> bool {
@@ -289,7 +302,7 @@ impl Inbox {
         channel: &str,
         parent: &str,
         address: Option<&str>,
-        team: bool,
+        team: Option<&Config>,
     ) -> io::Result<Option<Value>> {
         let [installation, application, owner, _, supervisor] = self.identity();
         let Some(id) = source["id"].as_str().filter(|id| snowflake(id)) else {
@@ -304,6 +317,8 @@ impl Inbox {
         else {
             return Ok(None);
         };
+        let webhook = team.is_some_and(|cfg| super::team_thread::trusted_webhook(cfg, source));
+        let team = team.is_some();
         let actor = if team {
             let Some(actor) = source["author"]["id"]
                 .as_str()
@@ -322,15 +337,16 @@ impl Inbox {
             } else {
                 source["guild_id"] != guild
             }
-            || !source["webhook_id"].is_null()
-            || source["author"]
-                .get("bot")
-                .is_some_and(|value| value != false)
-            || source["author"]
-                .get("system")
-                .is_some_and(|value| value != false)
+            || !webhook
+                && (!source["webhook_id"].is_null()
+                    || source["author"]
+                        .get("bot")
+                        .is_some_and(|value| value != false)
+                    || source["author"]
+                        .get("system")
+                        .is_some_and(|value| value != false)
+                    || (source["type"] != 0 && !(team && source["type"] == 19)))
             || !source["attachments"].is_array()
-            || source["type"] != 0
         {
             return Ok(None);
         }
@@ -427,9 +443,10 @@ impl Inbox {
             }
             (body, captured)
         };
-        let revision = hash(&json!([
-            actor, body, channel, guild, id, edited, forwarding, files
-        ]))?;
+        let revision = source_revision(
+            json!([actor, body, channel, guild, id, edited, forwarding, files]),
+            &source["webhook_id"],
+        )?;
         let operation = format!("da_{}", &hash(&json!([installation, id]))?[..32]);
         let mut receipt = json!({
             "operation_id": operation, "revision": revision, "text": body,
@@ -437,6 +454,9 @@ impl Inbox {
             "author": {"id": actor}, "authority": if team {"team_participant"} else {"owner_direct"},
             "supervisor_socket": supervisor, "state": "prepared", "edited_at": edited
         });
+        if webhook {
+            receipt["webhook_id"] = json!(actor);
+        }
         if !files.is_null() {
             receipt["received_files"] = files;
         }
@@ -624,6 +644,7 @@ impl Inbox {
 
     pub(super) fn read_active_attachment(
         &self,
+        cfg: &Config,
         input: &Value,
         id: &str,
         digest: &str,
@@ -651,7 +672,7 @@ impl Inbox {
         let fresh = current(source_id)
             .map_err(|_| invalid("Discord attachment source could not be verified"))?
             .ok_or_else(|| invalid("Discord attachment source is no longer visible"))?;
-        certify_attachment_source(source, &fresh)?;
+        certify_attachment_source(cfg, source, &fresh)?;
         let place = self
             .file
             .parent()

@@ -90,7 +90,7 @@ fn repair_with(
             && (!inbox.manager().is_null()
                 || inbox.has_team_source(&id.to_string())
                 || team_thread::explicit(cfg, &row))
-            && thread.admit(inbox, &row)?.is_some()
+            && thread.admit(cfg, inbox, &row)?.is_some()
         {
             continue;
         }
@@ -103,13 +103,7 @@ fn repair_with(
 
 fn admissible_gap_human(cfg: &Config, inbox: &Inbox, row: &Value) -> bool {
     let text = |key: &str| row[key].as_str().unwrap_or_default();
-    row["author"]["id"]
-        .as_str()
-        .is_some_and(|id| snowflake(id) && id != cfg.text("application_id"))
-        && row["author"].get("bot").is_none_or(|flag| flag == false)
-        && row["author"].get("system").is_none_or(|flag| flag == false)
-        && row["webhook_id"].is_null()
-        && matches!(row["type"].as_u64(), Some(0 | 19))
+    (team_thread::human(cfg, row, true) || team_thread::trusted_webhook(cfg, row))
         && !team_thread::control(cfg, row)
         && !inbox.has_guild_source(text("guild_id"), text("channel_id"), text("id"))
 }
@@ -223,7 +217,12 @@ mod tests {
             fn verify(&self, _: &Config) -> io::Result<()> {
                 Ok(())
             }
-            fn admit(&self, inbox: &mut Inbox, row: &Value) -> io::Result<Option<Value>> {
+            fn admit(
+                &self,
+                _: &Config,
+                inbox: &mut Inbox,
+                row: &Value,
+            ) -> io::Result<Option<Value>> {
                 assert_eq!(row, &self.0);
                 assert!(inbox.pending_team_gap(u64::MAX).is_some());
                 assert_eq!(inbox.team_cursor(), Some("20"));
@@ -302,8 +301,13 @@ mod tests {
             fn verify(&self, _: &Config) -> io::Result<()> {
                 Ok(())
             }
-            fn admit(&self, inbox: &mut Inbox, row: &Value) -> io::Result<Option<Value>> {
-                inbox.admit_team(self.route, row)
+            fn admit(
+                &self,
+                cfg: &Config,
+                inbox: &mut Inbox,
+                row: &Value,
+            ) -> io::Result<Option<Value>> {
+                inbox.admit_team(cfg, self.route, row)
             }
             fn post(&self, _: &Config, _: &str, _: &str, _: &[Captured]) -> Post {
                 panic!("repair does not post")
@@ -324,7 +328,7 @@ mod tests {
         let mut inbox = Inbox::open(&dir, &cfg).unwrap();
         inbox.checkpoint("").unwrap();
         let old = fixture.current(&cfg, "1").unwrap().unwrap();
-        fixture.admit(&mut inbox, &old).unwrap().unwrap();
+        fixture.admit(&cfg, &mut inbox, &old).unwrap().unwrap();
         fixture.fetched.borrow_mut().clear();
         inbox.checkpoint_team("900").unwrap();
         let mut calls = 0;

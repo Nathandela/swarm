@@ -781,7 +781,7 @@ impl Config {
         for (key, value) in map {
             let valid = if known_text.contains(&key.as_str()) {
                 value.is_string()
-            } else if collections.contains(&key.as_str()) {
+            } else if collections.contains(&key.as_str()) || key == "trusted_webhook_ids" {
                 value.is_null()
                     || value
                         .as_array()
@@ -808,6 +808,12 @@ impl Config {
         }
         if !id(text("application_id")) || (!text("owner_id").is_empty() && !id(text("owner_id"))) {
             return Err(invalid("invalid application or owner ID"));
+        }
+        if self.0["trusted_webhook_ids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == text("application_id")))
+        {
+            return Err(invalid("a teammate cannot trust its own application"));
         }
         let access = text("project_access");
         if !access.is_empty() && (!self.managed() || !matches!(access, "enrolled" | "vm")) {

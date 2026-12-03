@@ -25,6 +25,7 @@ fn allowed(cfg: &Config, key: &str, id: &str) -> bool {
 pub(super) fn address(cfg: &Config, message: &Value) -> Option<String> {
     let bot = cfg.text("application_id");
     if message["author"]["id"] != cfg.text("owner_id")
+        || !message["webhook_id"].is_null()
         || !message["mentions"]
             .as_array()
             .is_some_and(|users| users.iter().any(|user| user["id"] == bot))

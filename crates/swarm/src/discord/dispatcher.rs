@@ -23,7 +23,7 @@ use subtle::ConstantTimeEq;
 pub(super) trait Audience {
     fn current(&self, cfg: &Config, id: &str) -> io::Result<Option<Value>>;
     fn verify(&self, cfg: &Config) -> io::Result<()>;
-    fn admit(&self, inbox: &mut Inbox, source: &Value) -> io::Result<Option<Value>> {
+    fn admit(&self, _: &Config, inbox: &mut Inbox, source: &Value) -> io::Result<Option<Value>> {
         inbox.admit(source)
     }
     fn post(&self, cfg: &Config, nonce: &str, body: &str, files: &[Captured]) -> Post;
@@ -68,7 +68,7 @@ pub(super) fn enrolled_source(
     if fresh["id"] != id
         || fresh["author"]["id"] != origin["actor_id"]
         || fresh["channel_id"] != origin["channel_id"]
-        || api.admit(inbox, &fresh)?.is_none_or(|receipt| {
+        || api.admit(cfg, inbox, &fresh)?.is_none_or(|receipt| {
             receipt["state"] != "accepted" || receipt["revision"] != *revision
         })
     {
@@ -456,7 +456,7 @@ impl Dispatcher {
             let Some(source) = api.current(cfg, &id)? else {
                 return inbox.withdraw(&id);
             };
-            let Some(current) = api.admit(inbox, &source)? else {
+            let Some(current) = api.admit(cfg, inbox, &source)? else {
                 return inbox.withdraw(&id);
             };
             (id, current)
@@ -755,7 +755,7 @@ impl Dispatcher {
         {
             return Ok(None);
         }
-        match api.admit(inbox, &source) {
+        match api.admit(cfg, inbox, &source) {
             Ok(receipt) => Ok(Some(receipt.is_some_and(|current| {
                 current["state"] == state && current["revision"] == *revision
             }))),
@@ -928,7 +928,7 @@ impl Dispatcher {
             .filter(|source| source["id"] == source_id)
             .ok_or_else(|| invalid("publication requires the original visible Discord source"))?;
         let current = api
-            .admit(inbox, &source)?
+            .admit(cfg, inbox, &source)?
             .filter(|receipt| receipt["state"] == "accepted")
             .ok_or_else(|| invalid("publication source no longer proves native admission"))?;
         if current["revision"] != *expected_revision {
@@ -1442,6 +1442,7 @@ impl Dispatcher {
                 return Err(invalid("attachment read belongs to another native turn"));
             }
             return inbox.read_active_attachment(
+                cfg,
                 input,
                 field(&args, "id"),
                 field(&args, "sha256"),

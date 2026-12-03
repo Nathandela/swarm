@@ -549,7 +549,7 @@ fn refresh_linked_history(
         && let Some(source) = thread.current(cfg, &thread.route.thread)?
         && super::team_thread::explicit(cfg, &source)
     {
-        thread.admit(inbox, &source)?;
+        thread.admit(cfg, inbox, &source)?;
     }
     Ok(ready)
 }
@@ -1171,7 +1171,10 @@ mod tests {
         inbox.checkpoint_team("20").unwrap();
         linked_inbox.checkpoint_team("20").unwrap();
         let known = row("23", "7", "Known and compacted");
-        inbox.admit_team(&primary.route, &known).unwrap().unwrap();
+        inbox
+            .admit_team(&cfg, &primary.route, &known)
+            .unwrap()
+            .unwrap();
         inbox.withdraw("23").unwrap();
         wire.lock().unwrap().rows = vec![
             row("26", "3", "Earlier automated reply"),
