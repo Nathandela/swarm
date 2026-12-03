@@ -268,15 +268,15 @@ impl Dispatcher {
         };
         let instance = field(&row["capabilities"], "session_instance").to_owned();
         if state["binding"].is_null() {
+            if let Some(generation) = state["generation"].as_u64() {
+                inbox.note_pending_roster(generation, &session, &instance);
+            }
             if state["pending_manager_session"] != session
                 || state["pending_manager_instance"] != instance
             {
                 state["pending_manager_session"] = json!(session);
                 state["pending_manager_instance"] = json!(instance);
                 inbox.set_manager(state.clone())?;
-            }
-            if let Some(generation) = state["generation"].as_u64() {
-                inbox.note_pending_roster(generation, &session, &instance);
             }
         }
         let status = match self.owner.runtime(&session, &instance, &self.launch) {
