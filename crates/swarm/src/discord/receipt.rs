@@ -455,7 +455,7 @@ impl Inbox {
             "supervisor_socket": supervisor, "state": "prepared", "edited_at": edited
         });
         if webhook {
-            receipt["webhook_id"] = json!(actor);
+            receipt["webhook_id"] = source["webhook_id"].clone();
         }
         if !files.is_null() {
             receipt["received_files"] = files;

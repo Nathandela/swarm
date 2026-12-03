@@ -177,13 +177,18 @@ impl Route {
         else {
             return Ok(None);
         };
-        // A webhook's configured ID is the grant. It cannot prove human membership.
+        // A webhook's configured ID substitutes only for human membership.
+        let webhook = trusted_webhook(cfg, &value);
         let users = [actor];
-        if !trusted_webhook(cfg, &value)
-            && (!human(cfg, &value, true)
-                || !self
-                    .access(cfg, |path| lookup(path, false), &users, history_parent)?
-                    .is_some_and(|access| access.can_read_history))
+        if (!webhook && !human(cfg, &value, true))
+            || !self
+                .access(
+                    cfg,
+                    |path| lookup(path, false),
+                    if webhook { &[] } else { &users },
+                    history_parent,
+                )?
+                .is_some_and(|access| access.can_read_history)
         {
             if history_parent.is_some() {
                 self.access(cfg, |path| lookup(path, false), &[], history_parent)?;
@@ -532,6 +537,48 @@ pub(super) fn ingest(
 mod tests {
     use super::*;
     use crate::supervisor::runtime;
+
+    #[test]
+    fn webhook_source_rechecks_bot_authority_after_the_exact_lookup() {
+        let mut cfg = Config(json!({"mode":"teammate","application_id":"3",
+            "guild_ids":["1"],"channel_ids":["2"],"trusted_webhook_ids":["7"]}));
+        let route = Route {
+            guild: "1".into(),
+            thread: "9".into(),
+            starter: None,
+        };
+        for allowed in [true, false] {
+            let mut fetched = false;
+            let current = route
+                .current(&cfg, "11", |path| {
+                    Ok(Some(match path {
+                        "/channels/9" => json!({"id":"9","guild_id":"1","parent_id":"2","type":12,
+                        "thread_metadata":{"archived":false,"locked":false}}),
+                        "/channels/2" => json!({"id":"2","guild_id":"1","type":0}),
+                        "/guilds/1/members/3" => json!({"user":{"id":"3","bot":true}}),
+                        "/channels/2/permissions/member/3" if !fetched || allowed => {
+                            json!({"permissions":"8"})
+                        }
+                        "/channels/2/permissions/member/3" => json!({"permissions":"0"}),
+                        "/channels/9/thread-members/3" => json!({"id":"9","user_id":"3"}),
+                        "/channels/9/messages/11" => {
+                            fetched = true;
+                            json!({"id":"11","channel_id":"9","author":{"id":"7","bot":true},
+                            "type":19,"webhook_id":"7","content":"ticket details","attachments":[]})
+                        }
+                        _ => panic!("unexpected REST scope {path}"),
+                    }))
+                })
+                .unwrap();
+            assert!(fetched);
+            assert_eq!(current.is_some(), allowed);
+        }
+        cfg.0["trusted_webhook_ids"] = Value::Null;
+        assert!(!trusted_webhook(
+            &cfg,
+            &json!({"author":{"id":"7"},"webhook_id":"7","type":0})
+        ));
+    }
 
     #[test]
     fn separately_linked_discussions_resolve_and_verify_their_own_native_custody() {
