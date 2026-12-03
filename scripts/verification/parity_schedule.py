@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shlex
 import shutil
 import socket
@@ -203,7 +204,10 @@ def verify(candidate, provider, probe_timeout=False, reap_recovery=False):
                 daemon.kill()
                 daemon.wait(timeout=5)
                 now = datetime.now(timezone.utc)
-                created = datetime.fromisoformat(job["created_at"].replace("Z", "+00:00"))
+                # Python 3.10 requires microseconds even when the catalog keeps nanoseconds.
+                created = datetime.fromisoformat(re.sub(
+                    r"(\.\d{6})\d+", r"\1", job["created_at"].replace("Z", "+00:00")
+                ))
                 until_due = (int(created.timestamp()) // 60 + 1) * 60 - now.timestamp()
                 if until_due > 0:
                     time.sleep(until_due + 0.1)
