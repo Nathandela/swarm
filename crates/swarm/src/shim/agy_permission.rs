@@ -121,6 +121,8 @@ pub(super) fn begin(state: &State, peer: &mut UnixStream, request: &Value) -> io
     let payload = format!("\r\n{}\r\n", lines.join("\r\n")).into_bytes();
     let (answer, decision) = mpsc::sync_channel(1);
     {
+        let _control = state.control.lock().unwrap();
+        super::schedule_reap::require_open(state)?;
         let mut screen = state.screen.lock().unwrap();
         if screen.agy_pending.is_some() {
             return Err(refusal());

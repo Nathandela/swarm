@@ -4,6 +4,7 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import plistlib
 import shlex
@@ -15,7 +16,7 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
-from parity_runtime import fixtures
+from parity_runtime import attach, control, fixtures, read_control
 
 LAUNCHCTL = """#!/bin/sh
 state="$HOME/active-timer"
@@ -103,7 +104,18 @@ def call_fixture(app, path, method="GET"):
     return body
 
 
-def verify(candidate, provider, probe_timeout=False):
+def owner_request(path, session, op, **fields):
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(4)
+        conn.connect(str(path))
+        control(conn, "hello", endpoint_id="", protocol_version=1, capabilities=[])
+        hello = read_control(conn)
+        assert hello["op"] == "hello", hello
+        control(conn, op, endpoint_id=hello["endpoint_id"], session_id=session, **fields)
+        return read_control(conn)
+
+
+def verify(candidate, provider, probe_timeout=False, reap_recovery=False):
     root = Path(tempfile.mkdtemp(prefix="sr-", dir=Path("/tmp").resolve()))
     daemon = None
     previous = {}
@@ -128,6 +140,7 @@ def verify(candidate, provider, probe_timeout=False):
         guard = fixtures.guard(root)
         env = fixtures.environment(root)
         executable = root / "bin/swarm"
+        owner = Path(env["SWARM_DAEMON_SOCK"])
         env.pop("XDG_CONFIG_HOME", None)
 
         def invoke(*args, expected=0, stdin=None, effective=None):
@@ -155,7 +168,7 @@ def verify(candidate, provider, probe_timeout=False):
             job = json.loads(schedule(
                 "create", "--name", "Cold schedule", "--dir", str(root / "work"),
                 "--agents", "codex", "--authority", "workspace-write", "--workspace", "directory",
-                "--cron", "0 0 31 12 *" if probe_timeout else "* * * * *", "--timezone", "UTC", "--catch-up", "2m", "--prompt-file", "-",
+                "--cron", "0 0 31 12 *" if probe_timeout or reap_recovery else "* * * * *", "--timezone", "UTC", "--catch-up", "2m", "--prompt-file", "-",
                 stdin=prompt,
             ))
             if probe_timeout:
@@ -176,6 +189,10 @@ def verify(candidate, provider, probe_timeout=False):
                 again, = history()
                 assert again["attempts"] == first["attempts"]
                 assert attempts.read_text().splitlines() == ["once", "recover"]
+            elif reap_recovery:
+                schedule("run", job["id"], "--operation-id", job["id"])
+                first, = history()
+                assert first["state"] == "working", first
             else:
                 schedule("timer", "install")
                 assert schedule("timer", "status").strip() == "installed, active"
@@ -229,22 +246,78 @@ def verify(candidate, provider, probe_timeout=False):
             # Keep only this occurrence while repeating ticks (including at the next real minute).
             if not probe_timeout:
                 schedule("pause", job["id"])
-            call_fixture(app, "/fixture/schedule-finish", "POST")
-            fixtures.wait_for(lambda: (session_dir / "schedule-finish.json").exists(), "independent final assistant message")
-            schedule("tick")
-            ready, = history()
-            assert ready["state"] == "ready" and ready["id"] == first["id"]
-            assert ready["attempts"][0]["id"] == first["attempts"][0]["id"]
-            assert rows()[0]["tag"] == "automation" and rows()[0]["scheduled_completed"]
-            schedule("tick")
-            assert probe()["turnStarts"] == 1
-            invoke("kill", session)
-            invoke("watch", session, "--until", "completed", "--timeout", "6s")
+            if reap_recovery:
+                retained = owner_request(owner, session, "delete")
+                assert "still owns its reservation" in retained.get("error", ""), retained
+                marker = root / "work/report.md"
+                marker.write_text("fixture artifact")
+                viewer, _, _ = attach(owner, session)
+            try:
+                call_fixture(app, "/fixture/schedule-finish", "POST")
+                finish = session_dir / "schedule-finish.json"
+                fixtures.wait_for(finish.exists, "independent final assistant message")
+                assert probe()["turnStarts"] == 1
+                schedule("tick")
+                ready, = history()
+                assert ready["state"] == "ready" and ready["id"] == first["id"]
+                assert ready["attempts"][0]["id"] == first["attempts"][0]["id"]
+                assert rows()[0]["tag"] == "automation" and rows()[0]["scheduled_completed"]
+                if reap_recovery:
+                    assert ready["released_at"] == "0001-01-01T00:00:00Z"
+                    assert not (session_dir / "schedule-reap.json").exists()
+            finally:
+                if reap_recovery:
+                    viewer.close()
+            if reap_recovery:
+                # Reproduce a supervisor crash after the shim's durable claim and before the signal.
+                daemon.kill()
+                daemon.wait(timeout=5)
+                observation = json.loads(obs_path.read_text())
+                binding = state["schedule"]
+                intent = session_dir / "schedule-reap.json"
+                with intent.open("x") as out:
+                    json.dump({"token": state["token"], "run": binding["run_id"],
+                              "attempt": binding["attempt_id"],
+                              "conversation_id": observation["conversation_id"]}, out)
+                    out.flush()
+                    os.fsync(out.fileno())
+                fd = os.open(session_dir, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                finish.unlink()
+                owner.unlink(missing_ok=True)
+                daemon = subprocess.Popen([*guard, executable, "daemon"], env=env,
+                                          cwd=root / "work", stderr=log)
+                fixtures.wait_for(owner.exists, "reopened owner socket")
+
+                def fence_restored():
+                    try:
+                        reply = owner_request(owner, session, "send_input", send_input={"key": "enter"})
+                    except (OSError, EOFError):
+                        return False
+                    return "scheduled worker is stopping" in reply.get("error", "")
+
+                fixtures.wait_for(fence_restored, "durable direct input fence")
+                assert not (session_dir / "exit.json").exists()
+                assert history()[0]["released_at"] == "0001-01-01T00:00:00Z"
+
             def workspace_released():
                 schedule("tick")
                 return history()[0]["released_at"] != "0001-01-01T00:00:00Z"
 
             fixtures.wait_for(workspace_released, "verified shim exit and workspace release")
+            assert (session_dir / "schedule-reap.json").exists()
+            assert (session_dir / "exit.json").exists()
+            invoke("watch", session, "--until", "completed", "--timeout", "6s")
+            if reap_recovery:
+                assert marker.read_text() == "fixture artifact"
+                assert owner_request(owner, session, "delete")["op"] == "ok"
+                assert marker.read_text() == "fixture artifact"
+                assert history()[0]["completion"] == ready["completion"]
+                print("Recovered the durable stop intent after restart, fenced attached and direct input, and deleted only after verified release.")
+                return
             if probe_timeout:
                 fault.write_text("always\n")
                 schedule("run", job["id"])
@@ -276,6 +349,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=fixtures.binary_path)
     parser.add_argument("--provider", required=True, type=fixtures.binary_path)
-    parser.add_argument("--probe-timeout", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--probe-timeout", action="store_true")
+    modes.add_argument("--reap-recovery", action="store_true")
     args = parser.parse_args()
-    verify(args.candidate, args.provider, args.probe_timeout)
+    verify(args.candidate, args.provider, args.probe_timeout, args.reap_recovery)

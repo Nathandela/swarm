@@ -1,5 +1,5 @@
 //! Retire only an authenticated, exited session; retry from either durable namespace.
-use super::{State, runtime};
+use super::{State, runtime, scheduling};
 use crate::ipc::field;
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -117,6 +117,7 @@ pub(super) fn delete(state: &State, request: &Value) -> io::Result<()> {
         }
         state.session(request)?
     };
+    scheduling::require_release(state, &session)?;
     let stopped = session.confirm_exit();
     let _notify = session.notification_gate.lock().unwrap();
     let _cleanup = state.deletion_gate.lock().unwrap();

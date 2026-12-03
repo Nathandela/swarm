@@ -21,6 +21,7 @@ pub(super) fn notify(state: &State, req: &Value) -> io::Result<Value> {
         return Err(io::Error::other("unsupported supervision input"));
     }
     let owner = state.control.lock().unwrap();
+    super::schedule_reap::require_open(state)?;
     let path = state.dir.join(format!("notice-{id}.json"));
     let hash = format!("{:x}", Sha256::digest(text));
     match runtime::read_json(&path) {

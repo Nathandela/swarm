@@ -1,10 +1,12 @@
 use super::{
     Result, id,
     store::{Attempt, Completion, Occurrence, Store, digest, zero_time},
+    worker::Binding,
     workspace,
 };
 use jiff::Timestamp;
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
@@ -53,6 +55,7 @@ pub(crate) trait Backend {
     /// Return evidence for this exact worker and attempt. A vanished PID is not verified stop.
     fn session(&self, session: &str, attempt: &str) -> Option<WorkerState>;
     fn stop(&self, session: &str, attempt: &str) -> Result<()>;
+    fn reap_completed(&self, session: &str, attempt: &str) -> Result<()>;
     fn workspace_available(&self, path: &str) -> Result<bool>;
     /// The backend invokes begin only at its final authorized native-write boundary.
     fn send_prompt(
@@ -96,10 +99,31 @@ impl<B: Backend> Engine<B> {
 
     pub(crate) fn tick(&self, now: Timestamp) -> Result<()> {
         let _dispatch = self.store.dispatch_lock()?;
-        self.store.claim_due(now)?;
         let mut errors = Vec::new();
+        let mut reconciled = BTreeSet::new();
+        // A verified exit can free the slot before claim persists overlap.
         for run in self.store.active()? {
-            if let Err(err) = self.advance(&run, now)
+            if run.state != "ready" && run.completion.is_none() {
+                continue;
+            }
+            reconciled.insert(run.id.clone());
+            if let Err(err) = self.reconcile_completion(&run, now)
+                && !err.is::<Changed>()
+            {
+                errors.push(format!("run {}: {err}", run.id));
+            }
+        }
+        for run in self
+            .store
+            .claim_due(now)
+            .and_then(|_| self.store.active())
+            .unwrap_or_else(|err| {
+                errors.push(err.to_string());
+                Vec::new()
+            })
+        {
+            if !reconciled.contains(&run.id)
+                && let Err(err) = self.advance(&run, now)
                 && !err.is::<Changed>()
             {
                 errors.push(format!("run {}: {err}", run.id));
@@ -107,6 +131,60 @@ impl<B: Backend> Engine<B> {
         }
         if !errors.is_empty() {
             return Err(errors.join("\n").into());
+        }
+        Ok(())
+    }
+
+    fn reconcile_completion(&self, run: &Occurrence, now: Timestamp) -> Result<()> {
+        if run.state != "ready" {
+            self.advance(run, now)?;
+        }
+        let current = self.store.occurrence(&run.id)?;
+        if current.state != "ready" {
+            return Ok(());
+        }
+        self.project(&current, now)?;
+        let current = self.store.occurrence(&run.id)?;
+        if current.spec.calendar.kind == "once"
+            || current.state != "ready"
+            || current.completed_at == zero_time()
+            || current.projected_at == zero_time()
+            || current.released_at != zero_time()
+            || current
+                .completion
+                .as_ref()
+                .is_none_or(|report| report.summary.trim().is_empty())
+        {
+            return Ok(());
+        }
+        if let Some(attempt) = current.attempts.last()
+            && attempt.state == "complete"
+            && !attempt.session_id.is_empty()
+            && matches!(
+                self.backend.session(&attempt.session_id, &attempt.id),
+                Some(WorkerState::Running)
+            )
+        {
+            self.backend
+                .reap_completed(&attempt.session_id, &attempt.id)?;
+            self.project(&current, now)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_release(&self, session: &str, binding: &Binding) -> Result<()> {
+        for run in self.store.active()? {
+            if run.id == binding.run_id
+                && run.spec.calendar.kind != "once"
+                && run.released_at == zero_time()
+                && run.reserves()
+                && run.attempts.last().is_some_and(|attempt| {
+                    attempt.id == binding.attempt_id
+                        && (attempt.session_id.is_empty() || attempt.session_id == session)
+                })
+            {
+                return Err("recurring worker still owns its reservation; stop it and let the scheduler record its exit before deleting".into());
+            }
         }
         Ok(())
     }
@@ -156,7 +234,6 @@ impl<B: Backend> Engine<B> {
 
     fn advance(&self, run: &Occurrence, now: Timestamp) -> Result<()> {
         match run.state.as_str() {
-            "ready" => self.project(run, now),
             "attention" => self.recover(run, now),
             "working" | "needs-input" => self.observe(run, now),
             "queued" | "blocked" => {
@@ -671,6 +748,9 @@ impl<B: Backend> Engine<B> {
         }
         if projected || released {
             self.change(run, |current, _| {
+                if current.state != "ready" {
+                    return Err(Changed.into());
+                }
                 if projected && current.projected_at == zero_time() {
                     current.projected_at = now;
                 }
@@ -811,6 +891,9 @@ mod tests {
         prompts: RefCell<Vec<String>>,
         refused: RefCell<Vec<String>>,
         stops: Cell<usize>,
+        reaps: Cell<usize>,
+        reap_error: Cell<bool>,
+        reap_exits: Cell<bool>,
         prompt_unavailable: Cell<bool>,
         crash_after_start: Cell<bool>,
         crash_after_prompt: Cell<bool>,
@@ -875,6 +958,23 @@ mod tests {
             Ok(())
         }
 
+        fn reap_completed(&self, session: &str, attempt: &str) -> Result<()> {
+            assert!(self.session(session, attempt).is_some());
+            self.reaps.set(self.reaps.get() + 1);
+            if self.reap_error.get() {
+                return Err("fixture lost termination reply".into());
+            }
+            if self.reap_exits.get() {
+                self.launches
+                    .borrow_mut()
+                    .iter_mut()
+                    .find(|a| a.session == session && a.attempt == attempt)
+                    .unwrap()
+                    .state = WorkerState::Stopped;
+            }
+            Ok(())
+        }
+
         fn workspace_available(&self, _: &str) -> Result<bool> {
             Ok(true)
         }
@@ -912,7 +1012,7 @@ mod tests {
             self.projected
                 .borrow_mut()
                 .insert(session.into(), attempt.into());
-            if self.fail_project.replace(false) {
+            if self.fail_project.get() {
                 return Err("fixture lost projection reply".into());
             }
             Ok(())
@@ -1091,27 +1191,191 @@ mod tests {
             (next.attempt.clone(), report.summary.clone()),
         );
         backend.fail_project.set(true);
-        engine.tick(now).unwrap();
+        assert!(
+            engine
+                .tick(now)
+                .unwrap_err()
+                .to_string()
+                .contains("lost projection reply")
+        );
         assert_eq!(engine.store.occurrence(&run).unwrap().state, "ready");
         assert_eq!(
             engine.store.occurrence(&run).unwrap().projected_at,
             zero_time()
         );
-        assert_eq!(backend.project_calls.get(), 1);
+        assert_eq!(backend.project_calls.get(), 2);
+        assert_eq!(backend.reaps.get(), 0);
         assert!(engine.store.active().unwrap()[0].reserves());
         drop(calls);
         drop(engine);
 
         let engine = Engine::open(&state, host, &backend).unwrap();
+        backend.fail_project.set(false);
         backend.launches.borrow_mut()[1].state = WorkerState::Stopped;
         engine.tick(now).unwrap();
         let ready = engine.store.occurrence(&run).unwrap();
         assert_eq!(ready.released_at, now);
         assert_eq!(ready.projected_at, now);
-        assert_eq!(backend.project_calls.get(), 2);
+        assert_eq!(backend.project_calls.get(), 3);
         assert_eq!(backend.projected.borrow().len(), 1);
         assert!(engine.store.active().unwrap().is_empty());
         assert_eq!(backend.launches.borrow().len(), 2);
+    }
+
+    #[test]
+    fn recovered_completion_releases_before_the_next_due_claim() {
+        let dir = Temp::new();
+        let state = dir.0.join("state");
+        let host = Path::new("/etc/localtime");
+        let backend = Fixture::default();
+        let now: Timestamp = "2026-01-01T12:00:00Z".parse().unwrap();
+        let due: Timestamp = "2026-01-01T12:01:00Z".parse().unwrap();
+        let next: Timestamp = "2026-01-01T12:02:00Z".parse().unwrap();
+        let engine = Engine::open(&state, host, &backend).unwrap();
+        let ids = scenario(&dir, &engine, now, "directory");
+        let mut spec = engine.store.job(&ids.job).unwrap().spec;
+        spec.allow_overlap = false;
+        engine.store.edit(&ids.job, None, spec, now).unwrap();
+        engine.store.set_state(&ids.job, "active", now).unwrap();
+        engine.tick(due).unwrap();
+        engine.tick(due).unwrap();
+        let run = engine.store.active().unwrap().remove(0);
+        {
+            let launches = backend.launches.borrow();
+            let worker = &launches[0];
+            engine
+                .complete(
+                    &run.id,
+                    &worker.attempt,
+                    &worker.session,
+                    &worker.token,
+                    Completion {
+                        summary: "Artifact ready".into(),
+                        links: vec![],
+                    },
+                    due,
+                )
+                .unwrap();
+            backend.closing.borrow_mut().insert(
+                worker.session.clone(),
+                (worker.attempt.clone(), "Artifact ready".into()),
+            );
+        }
+        assert_eq!(engine.store.occurrence(&run.id).unwrap().state, "working");
+        drop(engine);
+        let engine = Engine::open(&state, host, &backend).unwrap();
+        backend.launches.borrow_mut()[0].state = WorkerState::Stopped;
+        engine.tick(next).unwrap();
+        assert_eq!(engine.store.occurrence(&run.id).unwrap().released_at, next);
+        assert_eq!(
+            backend.launches.borrow().len(),
+            2,
+            "due successor must dispatch"
+        );
+    }
+
+    #[test]
+    fn recurring_reap_requires_projected_completion_and_verified_exit() {
+        for once in [false, true] {
+            let dir = Temp::new();
+            let state = dir.0.join("state");
+            let host = Path::new("/etc/localtime");
+            let backend = Fixture::default();
+            let now: Timestamp = "2026-01-01T12:00:00Z".parse().unwrap();
+            let engine = Engine::open(&state, host, &backend).unwrap();
+            let ids = scenario(&dir, &engine, now, "directory");
+            if once {
+                let mut spec = engine.store.job(&ids.job).unwrap().spec;
+                spec.calendar = Calendar {
+                    kind: "once".into(),
+                    time_zone: "UTC".into(),
+                    date: "2026-01-02".into(),
+                    time: "12:00".into(),
+                    ..Default::default()
+                };
+                engine.store.edit(&ids.job, None, spec, now).unwrap();
+            }
+            let run = engine.run(&ids.job, &ids.invocation, now).unwrap();
+            engine.tick(now).unwrap();
+            let (binding, session, token) = {
+                let launches = backend.launches.borrow();
+                let worker = &launches[0];
+                (
+                    Binding {
+                        run_id: run.clone(),
+                        attempt_id: worker.attempt.clone(),
+                        operation_id: worker.operation.clone(),
+                        authority: "agent-default".into(),
+                    },
+                    worker.session.clone(),
+                    worker.token.clone(),
+                )
+            };
+            assert_eq!(engine.require_release(&session, &binding).is_ok(), once);
+            engine
+                .complete(
+                    &run,
+                    &binding.attempt_id,
+                    &session,
+                    &token,
+                    Completion {
+                        summary: "Artifact ready".into(),
+                        links: vec!["report.md".into()],
+                    },
+                    now,
+                )
+                .unwrap();
+            engine.tick(now).unwrap();
+            assert_eq!(backend.reaps.get(), 0);
+
+            backend.closing.borrow_mut().insert(
+                session.clone(),
+                (binding.attempt_id.clone(), "Artifact ready".into()),
+            );
+            engine.tick(now).unwrap();
+            let before = engine.store.occurrence(&run).unwrap();
+            assert_eq!(before.state, "ready");
+            assert_eq!(before.completed_at, now);
+            assert_eq!(before.projected_at, now);
+            assert_eq!(before.released_at, zero_time());
+            assert_eq!(engine.require_release(&session, &binding).is_ok(), once);
+            assert_eq!(backend.reaps.get(), usize::from(!once));
+            if once {
+                continue;
+            }
+
+            drop(engine);
+            backend.closing.borrow_mut().clear();
+            let engine = Engine::open(&state, host, &backend).unwrap();
+            backend.reap_error.set(true);
+            assert!(
+                engine
+                    .tick(now)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("lost termination reply")
+            );
+            backend.reap_error.set(false);
+            engine.tick(now).unwrap();
+            assert_eq!(backend.reaps.get(), 3);
+            assert_eq!(
+                serde_json::to_value(engine.store.occurrence(&run).unwrap()).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+            assert!(engine.require_release(&session, &binding).is_err());
+
+            backend.reap_exits.set(true);
+            engine.tick(now).unwrap();
+            assert_eq!(backend.reaps.get(), 4);
+            let mut after = engine.store.occurrence(&run).unwrap();
+            assert_eq!(after.released_at, now);
+            assert!(engine.require_release(&session, &binding).is_ok());
+            after.released_at = zero_time();
+            assert_eq!(
+                serde_json::to_value(after).unwrap(),
+                serde_json::to_value(before).unwrap()
+            );
+        }
     }
 
     #[test]

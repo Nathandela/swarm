@@ -491,6 +491,11 @@ impl Observation {
 
 pub(super) enum Action {
     Send(SemanticAction),
+    ReapSchedule {
+        request: Value,
+        not_after: Instant,
+        answer: SyncSender<io::Result<()>>,
+    },
     ParkQuota {
         request: Value,
         not_after: Instant,
@@ -1024,6 +1029,14 @@ pub(super) fn observe(
                         &target,
                     );
                     let _ = action.answer.send(result);
+                }
+                Action::ReapSchedule {
+                    request,
+                    not_after,
+                    answer,
+                } => {
+                    let idle = Instant::now() < not_after && observation.schedule_ready();
+                    let _ = answer.send(super::schedule_reap::claim(&state, &request, idle));
                 }
                 Action::ParkQuota {
                     request,

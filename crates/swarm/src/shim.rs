@@ -3,6 +3,7 @@ mod codex_backend;
 pub(crate) mod manager_terminal;
 pub(crate) mod opencode_backend;
 mod pty;
+mod schedule_reap;
 mod screen;
 mod supervision;
 mod terminal_reply;
@@ -1318,8 +1319,12 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
             };
             runtime::write_control(&mut stream, &reply)
         }
-        "maintenance_stop" => {
-            let result = maintenance_stop(state, &request);
+        "maintenance_stop" | "schedule_reap" => {
+            let result = if request["type"] == "schedule_reap" {
+                schedule_reap::request(state, &request)
+            } else {
+                maintenance_stop(state, &request)
+            };
             let reply = match result {
                 Ok(()) => json!({"type":"ok"}),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => json!({"type":"busy"}),
@@ -1339,7 +1344,12 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
             )
         }
         "semantic" if state.provider == "agy" => {
-            let result = agy_send(state, &request);
+            let result = if state.schedule.is_some() {
+                let _control = state.control.lock().unwrap();
+                schedule_reap::require_open(state).and_then(|()| agy_send(state, &request))
+            } else {
+                agy_send(state, &request)
+            };
             let reply = match result {
                 Ok(receipt) => json!({"type":"semantic_result", "receipt":receipt}),
                 Err(e) => json!({"type":"error", "error":e.to_string()}),
@@ -1377,9 +1387,11 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
             )
         }
         "semantic" if state.provider == "claude" => {
-            let terminal = state.manager.then(|| state.control.lock().unwrap());
+            let terminal =
+                (state.manager || state.schedule.is_some()).then(|| state.control.lock().unwrap());
             let result = (|| {
-                if let Some(owner) = terminal.as_ref() {
+                schedule_reap::require_open(state)?;
+                if let Some(owner) = terminal.as_ref().filter(|_| state.manager) {
                     let held = manager_terminal::unresolved(state);
                     if !held
                         && (**owner != 0
@@ -1536,6 +1548,7 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                     return Err(io::Error::other("invalid or stale Codex semantic request"));
                 }
                 let _authority = state.control.lock().unwrap();
+                schedule_reap::require_open(state)?;
                 if state.manager && state.dir.join("manager-retire.json").try_exists()? {
                     return Err(io::Error::other("manager retirement is in progress"));
                 }
@@ -1601,6 +1614,12 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                 return Err(io::Error::other("invalid shim input payload"));
             }
             let _guard = state.control.lock().unwrap();
+            if let Err(error) = schedule_reap::require_open(state) {
+                return runtime::write_control(
+                    &mut stream,
+                    &json!({"type":"error","error":error.to_string()}),
+                );
+            }
             if state.context_guard_busy.load(Ordering::Acquire) {
                 return runtime::write_control(
                     &mut stream,
@@ -1829,6 +1848,7 @@ fn maintenance_stop(state: &State, request: &Value) -> io::Result<()> {
 
 fn queue_agy_prompt(state: &State, request: &Value) -> io::Result<()> {
     let authority = state.control.lock().unwrap();
+    schedule_reap::require_open(state)?;
     let attempt = field(request, "attempt");
     let conversation = field(request, "conversation_id");
     let operation = field(request, "operation");
@@ -1961,6 +1981,7 @@ fn claude_composer(state: &State) -> bool {
 
 fn queue_claude_prompt(state: &State, request: &Value) -> io::Result<()> {
     let guard = state.control.lock().unwrap();
+    schedule_reap::require_open(state)?;
     let attempt = field(request, "attempt");
     let operation = field(request, "operation");
     let text = field(request, "text");
@@ -2266,6 +2287,7 @@ fn attach(mut stream: UnixStream, state: &State, agy_permission: bool) -> io::Re
     let mut filter = terminal_reply::Filter::default();
     {
         let mut owner = state.control.lock().unwrap();
+        schedule_reap::require_open(state)?;
         if state.manager && state.dir.join("manager-retire.json").try_exists()? {
             return Err(io::Error::other("manager retirement owns the terminal"));
         }

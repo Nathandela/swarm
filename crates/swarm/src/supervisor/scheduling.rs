@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
     thread,
+    time::{Duration, Instant},
 };
 
 pub(super) const CAPS: &[&str] = &[
@@ -125,6 +126,16 @@ pub(super) fn handle(state: &State, request: &Value, caps: &[&str]) -> Result<Va
     }
 }
 
+pub(super) fn require_release(state: &State, worker: &Session) -> io::Result<()> {
+    if let Some(binding) = &worker.schedule {
+        let session = format!("{}/{}", state.endpoint, worker.id);
+        engine(state)
+            .and_then(|engine| engine.require_release(&session, binding))
+            .map_err(|err| io::Error::other(err.to_string()))?;
+    }
+    Ok(())
+}
+
 pub(super) fn activation_readiness(state: &State, spec: &crate::schedule::Spec) -> Result<()> {
     let cwd = state.root.parent().ok_or("missing scheduler state path")?;
     let mut refused = Vec::new();
@@ -238,6 +249,32 @@ impl Backend for Scheduled<'_> {
         self.exact(session, attempt)
             .ok_or("scheduled worker binding changed")?
             .kill()?;
+        Ok(())
+    }
+
+    fn reap_completed(&self, session: &str, attempt: &str) -> Result<()> {
+        let worker = self
+            .exact(session, attempt)
+            .ok_or("scheduled worker binding changed")?;
+        if !worker.workspace_unconfirmed() {
+            return Ok(());
+        }
+        match worker
+            .status_exchange(&json!({"type":"schedule_reap","attempt":attempt,"session":session}))
+        {
+            Ok(reply) if reply["type"] == "busy" => return Ok(()),
+            Ok(reply) if reply["type"] == "ok" => {}
+            _ if !worker.workspace_unconfirmed() => return Ok(()),
+            Ok(reply) => return Err(field(&reply, "error").to_owned().into()),
+            Err(err) => return Err(err.into()),
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while worker.workspace_unconfirmed() {
+            if Instant::now() >= deadline {
+                return Err("scheduled worker has not yet recorded its exit".into());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         Ok(())
     }
 
