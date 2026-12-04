@@ -14,7 +14,12 @@ import (
 	"github.com/Nathandela/swarm/internal/protocol/schema"
 	"github.com/Nathandela/swarm/internal/shimwire"
 	"github.com/Nathandela/swarm/internal/status"
+	"github.com/Nathandela/swarm/internal/worktree"
 )
+
+// ErrWorktreeOwnershipUnverified aliases worktree.ErrOwnershipUnverified so
+// protocol callers can classify unverified legacy worktree refusals cleanly.
+var ErrWorktreeOwnershipUnverified = worktree.ErrOwnershipUnverified
 
 // Kill routes a termination signal to a session's shim, which terminates the
 // agent's whole process group (S-4). It returns once the signal is delivered; the
@@ -78,6 +83,17 @@ var deleteSessionDirFn = func(d *Daemon, id string) error { return d.store.Delet
 // termination is confirmed does cleanup begin. Metadata stays available for a retry
 // until the pre-delete hook, directory removal and deletion journal all succeed.
 func (d *Daemon) Delete(id string) error {
+	return d.DeleteWithWorktreePolicy(id, "")
+}
+
+// DeleteWithWorktreePolicy removes a session using an explicit worktree policy:
+// "" verifies ownership strictly, "keep" deletes the session without removing
+// its worktree on disk, and "force" allows removing an unverified legacy
+// worktree while keeping all hard safety guards enforced.
+func (d *Daemon) DeleteWithWorktreePolicy(id, worktreePolicy string) error {
+	if worktreePolicy != "" && worktreePolicy != schema.DeleteWorktreeKeep && worktreePolicy != schema.DeleteWorktreeForce {
+		return fmt.Errorf("daemon: delete %s: invalid worktree policy %q", id, worktreePolicy)
+	}
 	d.mu.Lock()
 	s, ok := d.sessions[id]
 	var meta persist.Meta
@@ -141,10 +157,19 @@ func (d *Daemon) Delete(id string) error {
 		meta, _ = d.Get(id)
 	}
 
-	if present && d.cfg.PreDelete != nil {
-		if err := d.cfg.PreDelete(meta); err != nil {
-			d.logf("delete %s: pre-delete hook: %v", id, err)
-			return err
+	if present {
+		var preDeleteErr error
+		if d.cfg.PreDeleteWithPolicy != nil {
+			preDeleteErr = d.cfg.PreDeleteWithPolicy(meta, worktreePolicy)
+		} else if d.cfg.PreDelete != nil {
+			if worktreePolicy != "" {
+				return fmt.Errorf("daemon: delete %s: worktree override is unsupported by configured pre-delete hook", id)
+			}
+			preDeleteErr = d.cfg.PreDelete(meta)
+		}
+		if preDeleteErr != nil {
+			d.logf("delete %s: pre-delete hook: %v", id, preDeleteErr)
+			return preDeleteErr
 		}
 	}
 

@@ -710,7 +710,7 @@ func (m rootModel) openSelected() (tea.Model, tea.Cmd) {
 // pairing modal, the attach screen, inline edits and confirms keep the terminal's
 // own selection and paste, and drop any report already in flight.
 func (m rootModel) boardTakesMouse() bool {
-	return !m.connectionLost && m.screen == screenGeneral && m.pairing == nil && !m.general.editing && !m.general.confirm
+	return !m.connectionLost && m.screen == screenGeneral && m.pairing == nil && m.deleteWarning == nil && !m.general.editing && !m.general.confirm
 }
 
 // updateConfirm handles the pending kill/delete confirm (R-3): `y` or a second
@@ -802,6 +802,7 @@ func isCtrlX(k tea.KeyPressMsg) bool {
 type deleteDoneMsg struct {
 	generation uint64
 	id         string
+	policy     string
 	err        error
 }
 

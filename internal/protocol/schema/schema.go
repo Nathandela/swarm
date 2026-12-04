@@ -81,8 +81,13 @@ type Control struct {
 	// split forked before rename landed on main and the port predated the field.
 	Name string `json:"name,omitempty"`
 	// Tag is the manual grouping label carried on set_tag. Empty clears it.
-	Tag      string        `json:"tag,omitempty"`
-	Launch   *LaunchReq    `json:"launch,omitempty"`
+	Tag string `json:"tag,omitempty"`
+	// DeleteWorktree selects an explicit owner-tier override on OpDelete when a
+	// legacy worktree's ownership cannot be proved automatically: "keep" retains
+	// the checkout on disk while deleting the session; "force" removes the
+	// checkout after re-running hard safety checks. Omitted keeps strict checks.
+	DeleteWorktree string        `json:"delete_worktree,omitempty"`
+	Launch         *LaunchReq    `json:"launch,omitempty"`
 	Sessions []SessionView `json:"sessions,omitempty"`
 	Session  *SessionView  `json:"session,omitempty"`
 	Error    string        `json:"error,omitempty"`
@@ -494,6 +499,12 @@ const (
 	SupervisionPassive = "passive"
 	SupervisionManual  = "manual"
 	SupervisionNone    = "none"
+)
+
+// The closed worktree-override vocabulary for owner-tier OpDelete.
+const (
+	DeleteWorktreeKeep  = "keep"
+	DeleteWorktreeForce = "force"
 )
 
 // ScheduleCompletion is the worker's local, attempt-scoped final receipt.

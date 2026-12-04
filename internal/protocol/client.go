@@ -273,7 +273,37 @@ func (c *Client) TerminalSnapshot(id string) (*TerminalSnapshot, error) {
 func (c *Client) Kill(id string) error { return c.simpleOp(OpKill, id) }
 
 // Delete removes a session.
-func (c *Client) Delete(id string) error { return c.simpleOp(OpDelete, id) }
+func (c *Client) Delete(id string) error { return c.DeleteWithWorktreePolicy(id, "") }
+
+// DeleteWithWorktreePolicy removes a session with an optional owner-tier
+// worktree override ("", "keep", or "force"). When the daemon refuses due to an
+// unverified legacy checkout, the returned error wraps ErrWorktreeOwnershipUnverified.
+func (c *Client) DeleteWithWorktreePolicy(id, policy string) error {
+	if policy != "" {
+		if policy != DeleteWorktreeKeep && policy != DeleteWorktreeForce {
+			return fmt.Errorf("protocol: invalid delete worktree policy %q", policy)
+		}
+		if !slices.Contains(c.caps, CapDeleteWorktreeOverride) {
+			return errors.New("protocol: daemon does not support worktree ownership override; restart the daemon")
+		}
+	}
+	resp, err := c.requestWithTimeout(Control{
+		Op:             OpDelete,
+		EndpointID:     c.endpointID,
+		SessionID:      id,
+		DeleteWorktree: policy,
+	}, 45*time.Second)
+	if err != nil {
+		return err
+	}
+	if resp.Op == OpError {
+		if resp.ErrorCode == CodeWorktreeOwnershipUnverified {
+			return &worktreeOwnershipError{message: resp.Error}
+		}
+		return errors.New(resp.Error)
+	}
+	return nil
+}
 
 // Rename changes a session's user-provided display label (v0.5). The new name is
 // re-validated and sanitized server-side; the daemon updates the session meta,

@@ -20,6 +20,7 @@
 package e2e
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -93,6 +94,74 @@ func TestE2E_Worktree_LaunchRunTeardown(t *testing.T) {
 	if worktreeListedE2E(t, repo, wantDir) {
 		t.Fatalf("git worktree list still registers %q after Delete — worktree not pruned", wantDir)
 	}
+}
+
+func TestE2E_Worktree_UnverifiedOwnershipOverride(t *testing.T) {
+	requireGitE2E(t)
+	buildBinaries(t)
+	env := newDaemonEnv(t)
+	startDaemon(t, env)
+	c, err := protocol.Dial(env.sock, []string{protocol.CapAttach, protocol.CapSubscribe, protocol.CapDeleteWorktreeOverride})
+	if err != nil {
+		t.Fatalf("dial daemon: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
+	t.Run("keep worktree override", func(t *testing.T) {
+		repo := newGitRepoE2E(t)
+		id := launchWorktreeSession(t, c, repo, "Legacy Keep", "print OK\nidle 300s\n")
+		wt := filepath.Join(repo, ".swarm", "worktrees", "legacy-keep")
+		admin := strings.TrimSpace(runGitE2E(t, wt, "rev-parse", "--absolute-git-dir"))
+		if err := os.Remove(filepath.Join(admin, "swarm-session")); err != nil {
+			t.Fatal(err)
+		}
+		runGitE2E(t, wt, "checkout", "-qb", "feat/moved")
+		if err := os.Remove(filepath.Join(admin, "logs", "HEAD")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wt, "keep.txt"), []byte("still-here"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		err := c.Delete(id)
+		if !errors.Is(err, protocol.ErrWorktreeOwnershipUnverified) {
+			t.Fatalf("default Delete = %v, want ErrWorktreeOwnershipUnverified", err)
+		}
+		if err := c.DeleteWithWorktreePolicy(id, protocol.DeleteWorktreeKeep); err != nil {
+			t.Fatalf("DeleteWithWorktreePolicy(keep) = %v", err)
+		}
+		if got, err := os.ReadFile(filepath.Join(wt, "keep.txt")); err != nil || string(got) != "still-here" {
+			t.Fatalf("kept worktree file = (%q, %v), want still-here", got, err)
+		}
+	})
+
+	t.Run("force remove worktree override", func(t *testing.T) {
+		repo := newGitRepoE2E(t)
+		id := launchWorktreeSession(t, c, repo, "Legacy Force", "print OK\nidle 300s\n")
+		wt := filepath.Join(repo, ".swarm", "worktrees", "legacy-force")
+		admin := strings.TrimSpace(runGitE2E(t, wt, "rev-parse", "--absolute-git-dir"))
+		if err := os.Remove(filepath.Join(admin, "swarm-session")); err != nil {
+			t.Fatal(err)
+		}
+		runGitE2E(t, wt, "checkout", "-qb", "feat/moved")
+		if err := os.Remove(filepath.Join(admin, "logs", "HEAD")); err != nil {
+			t.Fatal(err)
+		}
+
+		err := c.Delete(id)
+		if !errors.Is(err, protocol.ErrWorktreeOwnershipUnverified) {
+			t.Fatalf("default Delete = %v, want ErrWorktreeOwnershipUnverified", err)
+		}
+		if err := c.DeleteWithWorktreePolicy(id, protocol.DeleteWorktreeForce); err != nil {
+			t.Fatalf("DeleteWithWorktreePolicy(force) = %v", err)
+		}
+		if _, err := os.Stat(wt); !os.IsNotExist(err) {
+			t.Fatalf("worktree %q still exists after force override: %v", wt, err)
+		}
+		if worktreeListedE2E(t, repo, wt) {
+			t.Fatalf("worktree %q still registered after force override", wt)
+		}
+	})
 }
 
 // launchWorktreeSession launches the reserved fake agent with the worktree toggle set

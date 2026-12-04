@@ -39,6 +39,9 @@ func (m rootModel) activeForm() (f formContent, ok bool) {
 	case m.pairing != nil:
 		p := m.pairing
 		f = formContent{body: p.view(), target: "Pair device: " + p.deviceName, context: "Device: " + p.deviceName + "\nVerify this code matches the one shown on the device:\n" + strings.Join(p.sas, " "), hint: "y/enter allow · n/esc deny", decision: true}
+	case m.deleteWarning != nil:
+		w := m.deleteWarning
+		f = formContent{body: w.view(m.width), target: "Worktree warning: " + w.name, context: w.contextText(), hint: "k keep worktree · d remove worktree · n/esc cancel", decision: true}
 	case m.screen == screenLaunch:
 		f = formContent{body: m.launch.view(), target: "New session · " + m.launch.currentAgentName(), context: m.launch.errMsg, hint: m.launch.hint()}
 		if note := m.launch.agentNote(); note != "" {
@@ -188,6 +191,9 @@ func (m *rootModel) guardFormInput(k tea.KeyPressMsg) bool {
 	if m.pairing != nil {
 		mutation = pairingApprovalKey(k)
 	}
+	if m.deleteWarning != nil {
+		_, mutation = deleteWarningActionKey(k)
+	}
 	if m.screen == screenLogins && m.logins.mode == "" {
 		mutation = mutation || k.Text == "c" || k.Text == "d" || k.Text == "s"
 	}
@@ -265,6 +271,9 @@ func (m rootModel) composeActiveForm() string {
 		}
 		if m.pairing != nil {
 			confirmation = "Allow · y / enter"
+		}
+		if m.deleteWarning != nil {
+			confirmation = "Override · k keep / d remove"
 		}
 		if m.screen == screenGeneral && m.general.confirm {
 			confirmation = "Confirm · y / ctrl+x"
@@ -471,7 +480,7 @@ func (m rootModel) formHint(hint string) string {
 			} else if strings.Contains(part, "cancel") {
 				back = "esc cancel"
 			}
-		case strings.Contains(part, "enter"), strings.Contains(part, "confirm"):
+		case strings.Contains(part, "enter"), strings.Contains(part, "confirm"), strings.HasPrefix(part, "k "), strings.HasPrefix(part, "d "):
 			actions = append(actions, part)
 		default:
 			other = append(other, part)
@@ -493,5 +502,5 @@ func (m rootModel) boundForm(body string) string {
 }
 
 func (m rootModel) hasActiveForm() bool {
-	return m.pairing != nil || m.screen == screenLaunch || m.screen == screenResume || m.screen == screenHandoff || m.screen == screenOptions || m.screen == screenLogins || m.screen == screenGeneral && (m.general.editing || m.general.confirm) && !m.inlineBoardOverlay()
+	return m.pairing != nil || m.deleteWarning != nil || m.screen == screenLaunch || m.screen == screenResume || m.screen == screenHandoff || m.screen == screenOptions || m.screen == screenLogins || m.screen == screenGeneral && (m.general.editing || m.general.confirm) && !m.inlineBoardOverlay()
 }

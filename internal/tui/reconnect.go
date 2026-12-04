@@ -244,6 +244,10 @@ func (m *rootModel) reconcileRoster(sessions []protocol.SessionView) tea.Cmd {
 		banners = append(banners, m.general.apply(session))
 	}
 	m.general.sessions = visible
+	if m.deleteWarning != nil && !ids[m.deleteWarning.id] {
+		m.deleteWarning = nil
+		m.formNavigation = formNavigation{}
+	}
 	m.general.focusSection = focus.section
 	m.general.sel = 0
 	m.general.refreshLayout(focus.id)

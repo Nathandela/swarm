@@ -12,6 +12,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strconv"
 	"strings"
@@ -245,7 +246,8 @@ type rootModel struct {
 	scheduleEditorGeneration uint64
 	schedules                scheduleModel
 
-	pairing *pairingModal // open SAS-gate overlay (nil -> no pairing modal), see pairing_modal.go
+	pairing       *pairingModal       // open SAS-gate overlay (nil -> no pairing modal), see pairing_modal.go
+	deleteWarning *deleteWarningModal // open unverified-worktree override modal (nil -> closed), see delete_warning.go
 }
 
 // Only the eager first paint uses this budget; Init awaits the same read if it is slower.
@@ -608,7 +610,7 @@ func (m rootModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// general board's inline rename buffer when a rename is open (newlines stripped
 		// for these single-line fields); elsewhere it is ignored. Modal overlays own all
 		// input, including paste, so none may leak into the form underneath them.
-		if m.pairing != nil || m.screen == screenHandoff && m.handoff.confirmPending() {
+		if m.pairing != nil || m.deleteWarning != nil || m.screen == screenHandoff && m.handoff.confirmPending() {
 			return m, nil
 		}
 		switch {
@@ -662,8 +664,21 @@ func (m rootModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case deleteDoneMsg:
 		// A delete succeeded: drop the row immediately (optimistic removal — the later
 		// daemon event is then a no-op) and acknowledge it, so the board never looks
-		// stale. A failure is surfaced instead of silently discarded.
+		// stale. An unverified legacy worktree refusal opens an explicit warning prompt
+		// when the daemon negotiated the override capability; any other failure banners.
 		if msg.err != nil {
+			if msg.policy == "" && errors.Is(msg.err, protocol.ErrWorktreeOwnershipUnverified) && canOverrideWorktreeDelete(m.client) {
+				if s, ok := m.general.sessionByID(msg.id); ok && s.Status.Process != status.ProcessRunning && !m.isLinkedDispatcher(s) {
+					if m.general.confirm && m.general.confirmID == msg.id {
+						m.general.confirm = false
+						m.general.confirmID = ""
+					}
+					m.deleteWarning = newDeleteWarningModal(s, msg.err.Error())
+					m.formNavigation = formNavigation{}
+					m.general.openID = ""
+					return m, nil
+				}
+			}
 			return m, m.general.setBanner("delete failed: " + msg.err.Error())
 		}
 		m.general.remove(msg.id)
@@ -672,8 +687,15 @@ func (m rootModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.general.confirm = false
 			m.general.confirmID = ""
 		}
+		if m.deleteWarning != nil && m.deleteWarning.id == msg.id {
+			m.deleteWarning = nil
+			m.formNavigation = formNavigation{}
+		}
 		if m.general.editing && m.general.editID == msg.id {
 			m.general.closeEdit()
+		}
+		if msg.policy == protocol.DeleteWorktreeKeep {
+			return m, m.general.notifyBanner("session deleted (worktree kept)")
 		}
 		return m, m.general.notifyBanner("session deleted")
 
@@ -772,7 +794,7 @@ func (m rootModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseClickMsg, tea.MouseReleaseMsg, tea.MouseWheelMsg, tea.MouseMotionMsg:
-		if m.screen == screenSchedules && m.pairing == nil {
+		if m.screen == screenSchedules && m.pairing == nil && m.deleteWarning == nil {
 			return m.updateScheduleMouse(msg.(tea.MouseMsg))
 		}
 		// ADR-029: only the board in plain navigation takes the mouse. A report that
@@ -792,6 +814,12 @@ func (m rootModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			return m.updatePairing(msg)
+		}
+		if m.deleteWarning != nil {
+			if m.connectionLost && msg.Code != tea.KeyEsc && msg.Text != "n" {
+				return m, nil
+			}
+			return m.updateDeleteWarning(msg)
 		}
 		if m.screen == screenSchedules {
 			return m.updateSchedule(msg)
@@ -826,7 +854,7 @@ func (m rootModel) View() tea.View {
 	switch {
 	case m.hasActiveForm():
 		content = m.composeActiveForm()
-	case m.screen == screenSchedules && m.pairing == nil:
+	case m.screen == screenSchedules && m.pairing == nil && m.deleteWarning == nil:
 		content = m.scheduleView()
 	case m.screen == screenAttach:
 		// The attach placeholder keeps its own minimal body; the real passthrough
@@ -850,7 +878,7 @@ func (m rootModel) View() tea.View {
 	// navigation (ADR-029 D1). The renderer turns tracking off when the attach runner
 	// releases the terminal and re-applies it on restore, so an attached agent never
 	// receives a report swarm requested.
-	if m.boardTakesMouse() || m.screen == screenSchedules && m.pairing == nil {
+	if m.boardTakesMouse() || m.screen == screenSchedules && m.pairing == nil && m.deleteWarning == nil {
 		v.MouseMode = tea.MouseModeCellMotion
 	}
 	return v

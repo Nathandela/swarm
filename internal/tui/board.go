@@ -350,7 +350,7 @@ func (m rootModel) sessionLineVisible(id string) bool {
 // confirm prefix plus minimum name and cwd columns (general.go:rowColumnsFor),
 // while keeping 32x8 and 40x8 mobile viewports on the compact sheet.
 func (m rootModel) inlineBoardOverlay() bool {
-	if m.pairing != nil || m.screen != screenGeneral || m.general.more != nil || (!m.general.editing && !m.general.confirm) {
+	if m.pairing != nil || m.deleteWarning != nil || m.screen != screenGeneral || m.general.more != nil || (!m.general.editing && !m.general.confirm) {
 		return false
 	}
 	if m.formTooSmall() || (m.width > 0 && m.width < 64) || (m.height > 0 && m.height < 10) || !m.boardUsable() {
