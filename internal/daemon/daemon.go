@@ -121,6 +121,10 @@ type Config struct {
 	// PreDelete runs in Delete, before the session's directory is torn down. An
 	// error preserves the session metadata so cleanup can be retried.
 	PreDelete func(m persist.Meta) error
+	// PreDeleteWithPolicy, when non-nil, supersedes PreDelete during Delete so
+	// DeleteWithWorktreePolicy can pass an owner-approved worktree override
+	// policy ("", "keep", or "force"). Launch rollbacks still invoke PreDelete.
+	PreDeleteWithPolicy func(m persist.Meta, worktreePolicy string) error
 	// ManagerDeletionGeneration returns the stopped native generation, if proved.
 	// Delete calls it under the metadata writer fence, before removing the session.
 	ManagerDeletionGeneration func(persist.Meta) string

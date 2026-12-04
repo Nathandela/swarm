@@ -358,9 +358,10 @@ func Serve(cfg Config) (*Daemon, error) {
 		ShimBinary:         cfg.ShimBinary,
 		MaxSessions:        cfg.MaxSessions,
 		ConnHandler:        d.handleConn,
-		PreLaunch:          preLaunchWorktree,
-		FinalizeLaunch:     d.finalizeAgentLaunch,
-		PreDelete:          preDeleteWorktree,
+		PreLaunch:           preLaunchWorktree,
+		FinalizeLaunch:      d.finalizeAgentLaunch,
+		PreDelete:           preDeleteWorktree,
+		PreDeleteWithPolicy: preDeleteWorktreeWithPolicy,
 		ManagerDeletionGeneration: func(meta persist.Meta) string {
 			return stoppedManagerGeneration(cfg.StateDir, meta)
 		},
@@ -1549,20 +1550,30 @@ func preLaunchWorktree(id string, spec daemon.LaunchSpec) (string, error) {
 // worktree path chosen at launch. Older metadata without AgentCwd used the id as
 // its path component and takes the compatibility fallback.
 func preDeleteWorktree(m persist.Meta) error {
+	return preDeleteWorktreeWithPolicy(m, "")
+}
+
+func preDeleteWorktreeWithPolicy(m persist.Meta, worktreePolicy string) error {
 	if m.HermesNative && m.ShimPID > 0 {
 		return errors.New("hermes native job completion is unproven; workspace retained")
 	}
 	if m.LaunchOptions[protocol.OptionWorktree] != "true" {
 		return nil
 	}
+	if worktreePolicy == protocol.DeleteWorktreeKeep {
+		return nil
+	}
+	opts := worktree.RemoveOptions{
+		AllowUnverifiedOwner: worktreePolicy == protocol.DeleteWorktreeForce,
+	}
 	if m.AgentCwd != "" {
 		if _, err := os.Lstat(m.AgentCwd); os.IsNotExist(err) {
 			return nil
 		}
-		return worktree.RemoveAt(m.Cwd, m.AgentCwd, m.ID)
+		return worktree.RemoveAt(m.Cwd, m.AgentCwd, m.ID, opts)
 	}
 	if _, err := os.Lstat(filepath.Join(m.Cwd, ".swarm", "worktrees", m.ID)); os.IsNotExist(err) {
 		return nil
 	}
-	return worktree.Remove(m.Cwd, m.ID)
+	return worktree.Remove(m.Cwd, m.ID, opts)
 }

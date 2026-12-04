@@ -169,6 +169,9 @@ func (m rootModel) boardShape() uint64 {
 	if m.pairing != nil {
 		add(102)
 	}
+	if m.deleteWarning != nil {
+		add(106)
+	}
 	if m.general.editing {
 		add(103)
 	}

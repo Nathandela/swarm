@@ -43,6 +43,11 @@ const (
 	// caller must re-read the current document rather than overwrite another owner
 	// update with a stale revision.
 	CodeStaleRevision ErrorCode = "stale_revision"
+	// CodeWorktreeOwnershipUnverified is the stable owner-tier refusal when
+	// deleting a session whose legacy worktree checkout lacks automated
+	// ownership proof. Clients that negotiated delete-worktree-override may
+	// explicitly retry with delete_worktree set to "keep" or "force".
+	CodeWorktreeOwnershipUnverified ErrorCode = "worktree_ownership_unverified"
 )
 
 // Transient reports whether a refusal is worth retrying: only rate_limit is

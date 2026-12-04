@@ -17,6 +17,13 @@ import (
 
 // The owner lifecycle fence precedes the resume mutex, matching auth resume.
 func (a *coreAPI) deleteDiscussion(id string) error {
+	return a.deleteDiscussionWithWorktreePolicy(id, "")
+}
+
+func (a *coreAPI) deleteDiscussionWithWorktreePolicy(id, worktreePolicy string) error {
+	if worktreePolicy != "" && worktreePolicy != protocol.DeleteWorktreeKeep && worktreePolicy != protocol.DeleteWorktreeForce {
+		return fmt.Errorf("delete: invalid worktree policy %q", worktreePolicy)
+	}
 	a.handoffMu.Lock()
 	defer a.handoffMu.Unlock()
 	a.externalResumeMu.Lock()
@@ -68,7 +75,7 @@ func (a *coreAPI) deleteDiscussion(id string) error {
 		if a.stateDir != "" {
 			owned = append(owned, filepath.Join(a.stateDir, m.ID))
 		}
-		if m.LaunchOptions[protocol.OptionWorktree] == "true" {
+		if worktreePolicy != protocol.DeleteWorktreeKeep && m.LaunchOptions[protocol.OptionWorktree] == "true" {
 			checkout := m.AgentCwd
 			if checkout == "" {
 				checkout = filepath.Join(m.Cwd, ".swarm", "worktrees", m.ID)
@@ -125,7 +132,7 @@ func (a *coreAPI) deleteDiscussion(id string) error {
 		if err := a.preserveLegacyHandoffInputs([]persist.Meta{m}, a.core.List(), map[string]bool{m.ID: true}); err != nil {
 			return err
 		}
-		if err := a.core.Delete(m.ID); err != nil {
+		if err := a.core.DeleteWithWorktreePolicy(m.ID, worktreePolicy); err != nil {
 			return fmt.Errorf("delete: attempt %q: %w", m.ID, err)
 		}
 	}

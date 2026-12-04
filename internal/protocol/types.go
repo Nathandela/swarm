@@ -213,7 +213,11 @@ const (
 	// CapContextGuardSettings keeps a new owner settings operation from silently
 	// degrading against an older daemon that would otherwise only know version 1.
 	CapContextGuardSettings = "context-guard-settings"
-	CapLoginsManage         = "logins.manage.v1"
+	// CapDeleteWorktreeOverride permits an owner-tier client to pass delete_worktree
+	// ("keep" or "force") on OpDelete when a legacy worktree's ownership cannot be
+	// proved automatically.
+	CapDeleteWorktreeOverride = "delete-worktree-override"
+	CapLoginsManage           = "logins.manage.v1"
 	CapSemanticSend         = "semantic-send"
 	CapSemanticTarget       = "semantic-target"
 	CapMessageOrigin        = "message-origin"
@@ -233,6 +237,23 @@ const (
 	SupervisionManual  = schema.SupervisionManual
 	SupervisionNone    = schema.SupervisionNone
 )
+
+// The closed worktree-override vocabulary for owner-tier OpDelete.
+const (
+	DeleteWorktreeKeep  = schema.DeleteWorktreeKeep
+	DeleteWorktreeForce = schema.DeleteWorktreeForce
+)
+
+// ErrWorktreeOwnershipUnverified reports that delete was refused because a
+// legacy worktree's ownership could not be proved automatically.
+var ErrWorktreeOwnershipUnverified = errors.New("worktree ownership unverified")
+
+type worktreeOwnershipError struct {
+	message string
+}
+
+func (e *worktreeOwnershipError) Error() string { return e.message }
+func (e *worktreeOwnershipError) Unwrap() error { return ErrWorktreeOwnershipUnverified }
 
 // The JSON message types are declared in the daemon-free subpackage schema and
 // aliased here, so every existing importer (and the GG-7 drift check, which
@@ -446,4 +467,10 @@ type DaemonAPI interface {
 	SetTag(id, tag string) error             // update a session's manual grouping label; "" clears it
 	Attach(id string) (SessionStream, error) // opened once per lease
 	Events() <-chan persist.Meta             // single status-change source; Server fans out
+}
+
+// WorktreeOverrideDeleter is an optional owner-tier extension to DaemonAPI that
+// executes OpDelete with an explicit worktree override policy ("keep" or "force").
+type WorktreeOverrideDeleter interface {
+	DeleteWithWorktreePolicy(id, policy string) error
 }

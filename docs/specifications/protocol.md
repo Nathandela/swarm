@@ -114,6 +114,8 @@ capture without known supported state; see [ADR-035](../adr/ADR-035-mobile-termi
 | `context_guard_set` | `*ContextGuardSettingsSetReq` | owner CAS request body for `context_guard_set`, carrying expected revision and auto-compact policy (ADR-023) |
 | `logins_request` | `*LoginsReq` | owner-local native provider-login operation request, carried on `login_manage`; contains no credential input |
 | `logins_result` | `*LoginsReply` | saved native-login summaries, provider switch state and live sign-in jobs, carried on the `login_manage` reply |
+| `tag`              | string              | `set_tag`: manual grouping label (empty clears it) |
+| `delete_worktree`  | string              | `delete` (owner-tier, negotiated `delete-worktree-override` capability): explicit override for a legacy worktree whose ownership could not be verified automatically — `"keep"` deletes the session and leaves the checkout on disk; `"force"` removes the checkout after re-running hard safety guards. Omitted enforces strict verification |
 | `terminal`         | `*TerminalSnapshot` | server-rendered terminal snapshot, carried on `terminal_snapshot` (A7 slice B) |
 | `send_input`       | `*SendInputReq`     | `send_input`: one owner-tier steering message for `session_id`, owner-tier only (ADR-010 A2) |
 | `body_version`     | int                 | R1 refusal-ops (`session_launch`/`composer_send`/`operation_status`/`turn_interrupt`/`terminal_control_begin`/`terminal_control_end`): the profile version the phone bound this op to (`RemoteProfileV1.accepted_body_versions`); there is no version `0` (Wave R1 skeleton, playbook §6.3) |
@@ -793,6 +795,19 @@ process group and replies with `ok` (or `error`).
 
 The client sends `delete` with a `session_id`. The daemon removes the session
 (killing it first if running) and replies with `ok` (or `error`).
+
+When a session owns a legacy worktree checkout whose ownership cannot be proved
+automatically from a `swarm-session` marker, current branch, or intact worktree
+`HEAD` reflog, owner-tier `delete` replies `error` with `error_code`
+`worktree_ownership_unverified` and retains both the session and checkout. An
+owner-tier client that negotiated the `delete-worktree-override` capability may
+retry `delete` with `delete_worktree` set to `"keep"` (remove the session from
+Swarm while leaving the checkout untouched on disk) or `"force"` (remove the
+session and force-remove the checkout after re-checking all hard safety guards:
+path boundaries, shared-session use, another session's ownership, and nested
+worktrees or repositories). Remote-tier `delete` never negotiates
+`delete-worktree-override` and refuses any non-empty `delete_worktree` with
+`not_authorized`.
 
 ### `rename`
 

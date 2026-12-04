@@ -294,6 +294,7 @@ var serverCaps = []string{
 	CapJournalSourceIdentity,
 	CapExternalResume, CapResumeRelocate, CapHandsOffHandoff,
 	CapContextGuardSettings,
+	CapDeleteWorktreeOverride,
 	CapLoginsManage,
 	CapSchedule, CapScheduleRunID, CapScheduleWorkspace, CapScheduleHostTime, CapScheduleRoute,
 	CapSemanticSend, CapSemanticTarget, CapMessageOrigin, CapOpenCodeObservation, CapNativeRequests, CapOwnerLaunch, CapOwnerBoundResume, CapTeammateWorkerBridge, CapWorkerMail, CapWorkerMailFiles, CapManagerLaunch, CapManagerNativeCLI, CapManagerProvenance, CapManagerInterrupt, CapManagerRetire, CapManagerRetireCancel, CapManagerReplace,
@@ -1542,8 +1543,12 @@ func (s *Server) supportedCaps() []string {
 	managerInterrupt, hasManagerInterrupt := s.d.(ManagerInterruptSource)
 	managerRetire, hasManagerRetire := s.d.(ManagerRetireSource)
 	_, managerProvenance := s.d.(ManagerRuntimeSource)
+	_, deleteWorktreeOverride := s.d.(WorktreeOverrideDeleter)
 	out := make([]string, 0, len(serverCaps))
 	for _, cap := range serverCaps {
+		if cap == CapDeleteWorktreeOverride && (s.remoteTier || s.completionTier || !deleteWorktreeOverride) {
+			continue
+		}
 		if cap == CapJournalSourceIdentity && (!journalFrom || !hasJournalIdentity || !ValidJournalSourceID(journalIdentity.JournalSourceID())) {
 			continue
 		}
@@ -1937,11 +1942,42 @@ func (cc *clientConn) handleKill(c Control) {
 }
 
 func (cc *clientConn) handleDelete(c Control) {
+	if c.DeleteWorktree != "" && cc.srv.remoteTier {
+		cc.replyErrorCode("delete: worktree override is owner-tier only", CodeNotAuthorized)
+		return
+	}
 	local, ok := cc.resolveSession(c)
 	if !ok {
 		return
 	}
 	if !cc.requireRemoteAuthz(c, ActionDelete, c.SessionID, nil) {
+		return
+	}
+	if c.DeleteWorktree != "" {
+		if !cc.hasCap(CapDeleteWorktreeOverride) {
+			cc.replyErrorCode("delete: worktree override capability was not negotiated", CodeCapabilityRefused)
+			return
+		}
+		if c.DeleteWorktree != DeleteWorktreeKeep && c.DeleteWorktree != DeleteWorktreeForce {
+			cc.replyErrorCode("delete: delete_worktree must be \"keep\" or \"force\"", CodeInvalidField)
+			return
+		}
+		deleter, ok := cc.srv.d.(WorktreeOverrideDeleter)
+		if !ok {
+			cc.replyErrorCode("delete: worktree override is unsupported by this daemon", CodeNotImplemented)
+			return
+		}
+		if err := deleter.DeleteWithWorktreePolicy(local, c.DeleteWorktree); err != nil {
+			if errors.Is(err, daemon.ErrWorktreeOwnershipUnverified) {
+				cc.replyErrorCode("delete: "+err.Error(), CodeWorktreeOwnershipUnverified)
+			} else {
+				cc.replyError("delete: " + err.Error())
+			}
+			return
+		}
+		cc.srv.dropLease(local)
+		cc.srv.severTerminalControlForSession(local)
+		cc.replyOK(c.SessionID)
 		return
 	}
 	// Replay-safe when the backend is an IdempotentExecutor (DHI-3): claim the
@@ -1979,7 +2015,11 @@ func (cc *clientConn) handleDelete(c Control) {
 		return
 	}
 	if err := cc.srv.d.Delete(local); err != nil {
-		cc.replyError("delete: " + err.Error())
+		if errors.Is(err, daemon.ErrWorktreeOwnershipUnverified) {
+			cc.replyErrorCode("delete: "+err.Error(), CodeWorktreeOwnershipUnverified)
+		} else {
+			cc.replyError("delete: " + err.Error())
+		}
 		return
 	}
 	cc.srv.dropLease(local)                      // bound s.leases growth: drop the deleted session's lease (F13)

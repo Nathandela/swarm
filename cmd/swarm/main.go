@@ -358,7 +358,7 @@ func clientConfig() (daemon.ClientConfig, error) {
 // attachDialer's per-attach dial deliberately does NOT use this set: it offers
 // {"attach"} and never submits a launch.
 func tuiCaps() []string {
-	return []string{"attach", "subscribe", protocol.CapResumeRelocate, protocol.CapHandsOffHandoff, protocol.CapContextGuardSettings, protocol.CapLoginsManage, protocol.CapOpenCodeObservation, protocol.CapSchedule, protocol.CapScheduleRunID, protocol.CapJournal}
+	return []string{"attach", "subscribe", protocol.CapResumeRelocate, protocol.CapHandsOffHandoff, protocol.CapContextGuardSettings, protocol.CapDeleteWorktreeOverride, protocol.CapLoginsManage, protocol.CapOpenCodeObservation, protocol.CapSchedule, protocol.CapScheduleRunID, protocol.CapJournal}
 }
 
 // dialClient ensures a daemon is running (auto-start, D-1) and returns a connected

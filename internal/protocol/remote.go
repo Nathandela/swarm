@@ -38,8 +38,9 @@ const (
 	CodeStaleApproval  = schema.CodeStaleApproval
 	CodeNotAuthorized  = schema.CodeNotAuthorized
 	CodeInvalidField   = schema.CodeInvalidField
-	CodeStaleRevision  = schema.CodeStaleRevision
-	CodeNotImplemented = schema.CodeNotImplemented
+	CodeStaleRevision               = schema.CodeStaleRevision
+	CodeNotImplemented              = schema.CodeNotImplemented
+	CodeWorktreeOwnershipUnverified = schema.CodeWorktreeOwnershipUnverified
 )
 
 // Canonical action strings signed over the remote command tuple (D4/R-POL.9), and

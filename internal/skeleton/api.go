@@ -737,6 +737,15 @@ func (a *coreAPI) Delete(id string) error {
 	return a.deleteDiscussion(id)
 }
 
+func (a *coreAPI) DeleteWithWorktreePolicy(id, policy string) error {
+	if policy == "" {
+		return a.Delete(id)
+	}
+	return a.deleteDiscussionWithWorktreePolicy(id, policy)
+}
+
+var _ protocol.WorktreeOverrideDeleter = (*coreAPI)(nil)
+
 func (a *coreAPI) Rename(id, name string) error {
 	err := a.core.Rename(id, name)
 	if err == nil {
