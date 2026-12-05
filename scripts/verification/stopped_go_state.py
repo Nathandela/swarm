@@ -522,6 +522,10 @@ def new_attempt(go, rust, base, tools, copied, go_env, rust_env, on_export):
         current = {row["id"]: row for row in listed(go_env)}
         for row in current.values():
             row.pop("capabilities", None)
+    # A corrupt or unsafe row could be another attempt on this native ID.
+    refused(rust, rust_env, "unqualified Go resume lineage")
+    for name in ("broken", "wrong", "foreign"):
+        (copied / name).rename(base / name)
     reentry = {p: (p.stat().st_ino, p.read_bytes()) for folder in (source, target, resumed_meta.parent)
                for p in folder.iterdir() if p.is_file()}
     extra = target / "shim.sock"
@@ -529,7 +533,8 @@ def new_attempt(go, rust, base, tools, copied, go_env, rust_env, on_export):
         unexpected.bind(str(extra))
         try:
             refused(rust, rust_env, "Go shim or backend custody remains")
-            refused_stop = subprocess.run([rust, "daemon", "inspect-stopped-go"], env=rust_env, capture_output=True)
+            refused_stop = subprocess.run([rust, "daemon", "inspect-stopped-go"], env=rust_env,
+                                          capture_output=True, timeout=10)
             assert refused_stop.returncode == 1 and b"Go shim or backend custody remains" in refused_stop.stderr
             assert extra.is_socket()
         finally:
@@ -537,7 +542,8 @@ def new_attempt(go, rust, base, tools, copied, go_env, rust_env, on_export):
     moved_source = base / "parked-rust-source"
     source.rename(moved_source)
     try:
-        missing = subprocess.run([rust, "daemon", "inspect-stopped-go"], env=rust_env, capture_output=True)
+        missing = subprocess.run([rust, "daemon", "inspect-stopped-go"], env=rust_env,
+                                 capture_output=True, timeout=10)
         assert missing.returncode == 1 and b"unqualified Rust export origin" in missing.stderr
         assert not source.exists()
     finally:
