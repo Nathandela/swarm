@@ -81,4 +81,31 @@ This preview install command refuses any existing prefix, including a package-ma
 
 The old Go updater looks for `swarm_<version>_darwin_all.tar.gz`, `swarm_<version>_linux_amd64.tar.gz`, or `swarm_<version>_linux_arm64.tar.gz`. It ignores media files even if presented with a compatible-looking archive. The Rust names intentionally yield no match for the old updater, including single-binary installations. Never alias the assets to the Go filenames. Verify actual stable and preview release metadata before publishing. Keep Brew, dpkg, rpm and Cargo ownership intact. A Rust source build from the frozen commit can be compiled with `cargo build --locked --release --bin swarm` and used from its target directory with separate state. Its default media bundle is absent until built and installed through the release tool. The historical Go source install stays pinned to its old release tag.
 
+### Reversible self-managed macOS switch
+
+Use a canonical, owner-private `HOME`, a private `bin` containing the installed Go bridge, a separate private Rust prefix, and the canonical Go `daemon.sock` and `daemon.lock` in its selected state directory. The bridge classifies installation ownership before it writes. A Homebrew Cask launcher must use a separately qualified Cask transaction. The commands below apply to self-managed fixtures.
+
+1. Deliver the Go bridge with the normal signed Go update, keeping the matching `swarm-remote` companion through that update. Inventory the loaded jobs, their mapped executables, the provisioned autostart files, active shims, alternate routes and queued work. Drain the authorized owner and stop and withdraw its exact autostart entries. Save the job registrations for restore. Keep unresolved external work under its original owner until it is safe to transfer.
+2. Verify and stage the Rust distribution with the installed bridge, then install that verified stage with the native Rust bootstrap. `stage`, `rust-prefix`, and `bin` below are siblings or otherwise separate canonical private paths inside the same `HOME`.
+
+   ```sh
+   "$bin/swarm" upgrade --prepare-rust --dist "$dist" --stage-dir "$stage" --json
+   "$bootstrap" upgrade install --dist "$stage" --public-key "$public_key" \
+     --prefix "$rust_prefix" --check-media
+   "$bin/swarm" upgrade --activate-rust --dist "$dist" --rust-prefix "$rust_prefix" --json
+   "$bin/swarm" version
+   ```
+
+3. Verify the public launcher targets the signed prefix. Start the Rust owner through that launcher. Verify its mapped executable, canonical state and daemon lock. The stopped Go compatibility scope admits the qualified local session lifecycle and schedule catalog reads. It defers timer dispatch and Discord writes during the reversible rehearsal.
+4. On an interrupted activation, repeat `upgrade --activate-rust` with the identical signed distribution and prefix if the public command is Go. Use the recorded `.swarm-go-rollback` executable for recovery if the public command already selects Rust. The journal protects both routes. Keep the parked executable and companion in place through the entire rollback period.
+5. To reverse after Rust admitted writes, drain the Rust daemon and shims, then seal the Go-compatible exported state before restoring the Go command. If the seal or rollback refuses, keep both binaries and the state available for reconciliation. Restore exact Go autostart entries only after the normal command and daemon owner both report Go.
+
+   ```sh
+   "$bin/swarm" upgrade seal-go-rollback
+   "$bin/.swarm-go-rollback" upgrade --rollback-rust --json
+   "$bin/swarm" version
+   ```
+
+See the [Mac cutover evidence and installed-owner prerequisites](../verification/rust-mac-cutover.md) for the host-side checks and qualified scope.
+
 Promotion requires actual cask and package-owner transition rehearsals, service/writer custody and state rollback proof, a native PTY smoke on each architecture, an encrypted call using shipped bytes, and a Gatekeeper trial. Run them on disposable hosts as specified in the transition plan. A draft can be uploaded manually after qualification. Compare downloaded draft bytes, run the opt-in canary, and use the exact verified bytes for promotion and public redownload verification. The local tool does not publish releases or manage services.

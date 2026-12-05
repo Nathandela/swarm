@@ -1,0 +1,61 @@
+# macOS Go-to-Rust cutover
+
+Rehearsed on Darwin arm64 on December 5, 2026, starting from Go bridge `6f7730a8` and Rust `03d5c404`. The self-managed fixtures used owner-private directories, the public launcher in each fixture, the regular updater and daemon, and distinct launchd labels. The Mac's existing Homebrew Cask installation, projects and Discord dispatcher were observed read-only.
+
+## Disposable installation gates
+
+| Gate | Result and evidence |
+| --- | --- |
+| Installed launcher and recovery | The normal Go updater moved from `0.29.31` to test-signed bridge `0.29.32`, which authenticated the Rust archive, staged it and atomically switched the installed launcher. `swarm version` reported `swarm 0.1.0 (Rust)`. A test-only build sent itself SIGKILL after the durable intent and companion parking, before the atomic swap. Retry finished the switch. Repeating activation returned the same result. Rollback restored the exact Go launcher inode, the companion and a usable Go daemon. Each inactive launcher refused writer admission. |
+| Native service ownership and queue | A real launchd fixture made both busy-writer and dormant-autostart cutovers refuse. After the fixture withdrew the three old labels and parked the Go companion, the native Rust daemon acquired the original state and owner socket. It read the stopped session and pending schedule occurrence. Rollback restored the Go pair and exact job definitions, and two retries of the same queued operation produced one attempt, one native ACP prompt and one terminal receipt. The roster bytes and Bbolt file digest matched across ownership changes. Rust schedule dispatch and Discord service writes remain deferred in the reversible profile. |
+| Native Claude continuation | The same public launcher opened signed Go `0.29.31`, Rust, restored Go bridge `0.29.32` and Rust again. Claude Code `2.1.329` made four native turns through the running owners. After the second activation, the request carried all four prompts, and the fourth reply appended to the original native conversation and transcript inode. The three custody receipts and retained lineage were verified. Missing, conflicting and altered receipts refused admission. |
+
+The active launcher and launchd proofs used Rust `cd579edc` with signed universal Darwin archive SHA-256 `509db9033413b1b45c1d58d3eabd0019b1140d9d627bd6adf544e19eca69f530`. The installed Claude proof used Rust `0d239210` with signed universal Darwin archive SHA-256 `bcdf11fcafedbbd4fd910cf0c68b037a5fdb62e2238a3ab5196cf00e444e34f4`. Both used the Go bridge runtime built from `da9bc1b8` and the same disposable public key SHA-256 `e1afb6dfee8db718816a7334996f235e1b89b6651abae813ad6ed1a84d495411`. The fault-injection witness used a separate Go build overlay. The archived Mach-O was ad hoc OS signed. The Rust test feed contained placeholder Linux archive entries. Runtime evidence here is Darwin arm64. Claude inference and the scheduled ACP worker were confined to disposable fixtures and loopback. No real inference credentials or Discord publication were involved.
+
+| Witness receipt | SHA-256 |
+| --- | --- |
+| Normal installed upgrade and rollback | `ea1003e892dd852c7efa728053967db6934fcfbd098177a370ada41f90ad526d` |
+| SIGKILL, retry and reversal | `1aafae1e4a5762a21c0cdf38afc9e414bd9cdd94d1293a86e92ab3de59afcb92` |
+| Real launchd and queued work | `9f4f1532f8fdc440c1ff790a5b99b7236bd47655754c65f81d35ca94b978ed7b` |
+| Four native turns after repeated activation | `7eaac7dc8041dbd875bc40f212100625302049639cc4852899ab43a7d44e0363` |
+| Redacted transcript and custody witness | `4dfb2d70db60f1b293f5a224f7875931d188c1875f46f526cf56e65c35fe4fc0` |
+
+Reproduce the route with the [Go updater witness](https://github.com/Nathandela/swarm/blob/73992637528ba33c5569cc1949687f6acafa6f6f/scripts/verification/darwin_rust_active_cutover.py), the [launchd and queue runbook](rust-mac-launchd-cutover.md) and the [installed Claude witness](../../scripts/verification/stopped_go_claude_resume.py). Each takes the signed fixture bundle, matching fixture trust inputs, and native executables as arguments. The installed checks used the exact archive member selected by the public command.
+
+## Installed Mac
+
+| Surface | Read-only observation |
+| --- | --- |
+| Installer | `/usr/local/bin/swarm` and `/usr/local/bin/swarm-remote` resolve into `/usr/local/Caskroom/swarm/0.29.31`. The `nathandela/swarm` tap at `a83b25221526fb4f212de2cd39bc8252184aac90` installs the universal Go release and owns both aliases. The public command reports `0.29.31 (go1.26.11)`. |
+| Local owner | The mapped daemon executable is from Cask `0.29.31`. The owner socket reported 15 sessions, including 9 running and 3 active, and two manager roles. |
+| Discord | `com.swarm.discord` is loaded with `RunAtLoad` and `KeepAlive`. Its process still maps Go `0.29.23.upgrading`. Read-only checkout status reported one discussion, no pending ingress, notices or native outbox entries, and one uncertain native job. |
+| Remote and relay | `com.swarm.remote` runs the Go `0.29.14.upgrading` image. `com.swarm.relay` is loaded and running; `com.swarm.relay-tls` is loaded and retrying. The remote journal and relay-purge marker are present. |
+| Autostart | `com.swarm.upgrade` is loaded for the 04:00 local Homebrew upgrade. No `com.swarm.schedule` or `com.swarm.voice` labels or legacy schedule database were found. The dispatcher mail database exists. |
+
+Recheck the actual aliases, recipe revision and each job immediately before any authorized maintenance. The owner socket's framed `hello` and `list` operations provide a read-only roster. `swarm ls` can start the daemon when the socket is absent.
+
+```sh
+command -v swarm swarm-remote
+ls -l /usr/local/bin/swarm /usr/local/bin/swarm-remote
+/usr/local/bin/swarm --version
+git -C /usr/local/Homebrew/Library/Taps/nathandela/homebrew-swarm rev-parse HEAD
+for job in discord remote relay relay-tls upgrade schedule voice; do
+  launchctl print "gui/$(id -u)/com.swarm.$job" |
+    awk '/^\t(path|state|program|pid|runs|last exit code) =/{print}'
+done
+```
+
+For an enumerated PID, `/usr/sbin/lsof -a -p PID -d txt -Fn` identifies its actual mapped binary independently of the current Cask links.
+
+## Production activation and reversal hold
+
+The Mac stays on Go under its current Cask ownership. Beads `agents-tracker-8fp1.11.2.3` tracks the owning package path. The bridge explicitly refuses package-owned launchers. The Cask trial used the released Go archive and a local fixture tap in a copied Homebrew prefix under a no-network, scratch-only sandbox. Homebrew hit `sandbox_apply: Operation not permitted` when nesting its unpack sandbox. The production tap still serves Go, and the Rust archive uses a disposable test key. The exact production Cask upgrade and downgrade commands remain gated on a signed Rust Cask and a successful isolated Cask rehearsal.
+
+| Order | Required operator evidence |
+| --- | --- |
+| Stage both directions | Prepare release-key-signed Go bridge and Rust builds. Rehearse the new Cask and the pinned Go `0.29.31` recovery Cask, including ownership of `/usr/local/bin/swarm`, retirement and restore of `/usr/local/bin/swarm-remote`, retained Cask receipt and exact archive digests. |
+| Drain and hold | Agree a maintenance window. Drain sessions, stop new admissions, reconcile the uncertain Discord job and the remote and relay obligations, and preserve the exact launchd files for rollback. Suspend the 04:00 updater in the same window. |
+| Activate | Apply the qualified Cask route. Before admitting work, compare the public command, both alias paths, mapped binary, owner socket response, ledger identities and every retained or retired job. Qualify the retained Discord dispatcher with its real custody, including outgoing receipts and service restart. |
+| Reverse if needed | Stop new Rust admissions, drain the daemon and shims, and prove that the stopped state and outstanding effects remain representable in Go. Apply the pinned Go Cask recovery route, verify both aliases and Go owner identity, then restore the exact saved Go launchd registrations and verify dispatch stays single-owner. Retain the current state and both packages for reconciliation if the state or effect check holds rollback. |
+
+The [self-managed operations runbook](../operations/rust-preview-release.md#reversible-self-managed-macos-switch) gives the exact qualified fixture commands. The live maintenance window and Discord coordination are separate from local verification.
