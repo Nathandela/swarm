@@ -81,4 +81,14 @@ The independent lineage implementation at `e9336bea` passed that guarded native 
 | Deterministic agy re-entry and competing successor | `b93c639b802bf696caeca18c481cd077d68fde30bd738db4d8b6b5efc599ba09` |
 | Historical export custody | `65dce81830d237f4dcaeee125e1fca2ac374a34f119d6a8abc4725c81ebc0e9f` |
 
-Rust still refers native writer requests on those linked attempts to the original Go owner. Go stores the conversation ID from `--resume` before Claude adopts the transcript. After Go compacts its hook spool, the stopped row retains process and sequence evidence but lacks a durable authenticated observation binding the resumed process to that transcript. The verified roster mapping is sufficient to retain the session history. Native writer transfer requires that additional proof. Beads `agents-tracker-8fp1.11.2.1` remains open.
+The Go bridge records native adoption on an authenticated Claude Stop callback from a resumed API-key attempt whose predecessor was exported by Rust. The receipt binds the local attempt and its predecessor to the exact provider process generation and physical transcript inode. A changed native thread or checkout leaves a separate conflict marker. Rust checks the receipt against the durable Go stop proof, requires the hook spool to be drained, verifies the retained Rust predecessor's account and transcript, and admits a writer only at the current lineage head. Older Go records that lack the receipt remain with the original owner.
+
+Run the guarded Mac provider rehearsal with signed Go v0.29.31, the branch's Rust binary, installed Claude Code 2.1.329 and a Go bridge build containing the recorder:
+
+```sh
+python3 scripts/verification/stopped_go_claude_resume.py \
+  /path/to/signed-go /path/to/rust-swarm /path/to/claude \
+  --bridge /path/to/go-bridge
+```
+
+The fixture uses the real native Claude executable with loopback-only inference and temporary account settings. It submits four turns and checks that the fourth request contains the preceding conversation and that the reply lands in the original Claude transcript. It also checks refusal for missing or conflicting adoption evidence, a substituted transcript inode, and historical attempts. Supply `--installed-dist` and `--public-key` to run the same exercise through the installed public launcher, signed activation and sealed Go rollback, using a bridge binary with the matching test trust key.
