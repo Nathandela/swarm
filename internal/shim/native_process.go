@@ -19,6 +19,27 @@ const NativeWriterSchemaVersion = 3
 
 const NativeProcessFile = "native-process.json"
 const NativeStoppedFile = "native-writers-stopped.json"
+const NativeResumeFile = "claude-native-resume.json"
+const NativeResumeConflictFile = "claude-native-resume-conflict.json"
+
+type NativeResumeReceipt struct {
+	SchemaVersion  int               `json:"schema_version"`
+	Session        string            `json:"session"`
+	ResumedFrom    string            `json:"resumed_from"`
+	ConversationID string            `json:"conversation_id"`
+	Cwd            string            `json:"cwd"`
+	Path           string            `json:"path"`
+	Transcript     [2]uint64         `json:"transcript"`
+	Sequence       uint64            `json:"sequence"`
+	Native         NativeProcessInfo `json:"native"`
+}
+
+func WriteNativeResumeReceipt(root *os.Root, receipt NativeResumeReceipt, conflict bool) error {
+	if conflict {
+		return writeNativeRecord(root, NativeResumeConflictFile, receipt)
+	}
+	return writeNativeRecord(root, NativeResumeFile, receipt)
+}
 
 type NativeProcessInfo struct {
 	SchemaVersion    int            `json:"schema_version"`

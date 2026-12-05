@@ -128,6 +128,9 @@ func (d *Daemon) ingestHookBytes(raw []byte) error {
 			}
 		}
 	}
+	if err := d.observeClaudeResume(cb); err != nil {
+		return err
+	}
 	statusCallback := cb
 	if cb.Event == "StopFailure" {
 		if meta, ok := d.core.Get(cb.SessionID); ok && (meta.LoginRuntime != nil || meta.ScheduleAttempt != "") && meta.AgentType == "claude" {
