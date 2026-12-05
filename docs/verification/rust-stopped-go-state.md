@@ -41,7 +41,7 @@ With stopped compatibility enabled, the board's **r** action and the ordinary ow
 
 Rust anchors the current Claude project settings and transcript inode at admission and rechecks them in the shim. Export requires an authenticated Claude Stop hook naming that exact transcript, successful writer containment, and the same CLI identity, key, checkout and settings. The Rust successor exports a separate stopped Go row carrying the original conversation, CLI fingerprint and launch options. The original Go attempt retains its source files.
 
-Go v0.29.24 provides no historical Claude OAuth fingerprint or project-settings snapshot. The verified scope uses the API key recorded verbatim by Go's launcher and anchors current project authority at migration. OAuth, custom credential providers or homes, historical settings reconstruction, moves, previously resumed Go rows, initial prompts and independently managed native writers require separate qualification.
+Go v0.29.24 provides no historical Claude OAuth fingerprint or project-settings snapshot. The verified scope uses the API key recorded verbatim by Go's launcher and anchors current project authority at migration. OAuth, custom credential providers or homes, historical settings reconstruction, moves, initial prompts and independently managed native writers require separate qualification. Resumed Go attempts require the specific custody chain described below.
 
 Run the fixture on macOS with the released Go v0.29.24 executable and installed signed Claude binary:
 
@@ -68,7 +68,7 @@ Anthropic documents [Claude Code authentication status](https://code.claude.com/
 | Linux strict experimental admission with bearer-only substitution | `946c00b96640de2c1c672466493bfb2ffaae3dc4619a459d5d0509b38fb7e993` |
 | Linux diagnostic loopback carrying the substituted bearer | `c46e06dad577514e3572851f9f361bce7830989e70f7e2e1fd6ac193da68f0f9` |
 
-## Reopen the stopped roster after Go rollback
+## Resume the native Claude conversation again after Go rollback
 
 On Darwin arm64, signed Go v0.29.31 launched ordinary Claude 2.1.329 with a fixture API key and stopped it after a loopback turn. Rust resumed the same native conversation, exported its stopped attempt, and signed Go resumed it after rollback. All three turns were observed in the original Claude transcript. The final Rust compatibility startup used the same drained state root. It showed the newest Go attempt in the normal list, retained all three records in the raw roster, and reported both historical IDs in the read-only inspector. File identity and bytes stayed intact.
 
@@ -91,4 +91,29 @@ python3 scripts/verification/stopped_go_claude_resume.py \
   --bridge /path/to/go-bridge
 ```
 
-The fixture uses the real native Claude executable with loopback-only inference and temporary account settings. It submits four turns and checks that the fourth request contains the preceding conversation and that the reply lands in the original Claude transcript. It also checks refusal for missing or conflicting adoption evidence, a substituted transcript inode, and historical attempts. Supply `--installed-dist` and `--public-key` to run the same exercise through the installed public launcher, signed activation and sealed Go rollback, using a bridge binary with the matching test trust key.
+The fixture launches the actual native Claude executable with loopback-only inference and temporary account settings. It submits a fourth turn after the second Rust startup, verifies the request carries the preceding turns, and reads the resulting reply from the original Claude transcript. It also checks refusal for missing or conflicting adoption evidence, a substituted transcript inode, and historical attempts.
+
+On Darwin arm64, the four-turn test passed with the Go recorder at `d30a8f0` and the Rust receiver at `b2b318d`. It also passed through one installed public launcher with Go bridge `da9bc1b8` and the signed Rust build at `0d2392108626b807740c3b95e20477af4db19856`. In the installed test, the signed Go v0.29.31 owner starts the original conversation and drains. The harness places the Go v0.29.32 bridge and its companion into the private installation. The bridge trusts the disposable key used to sign the Rust package. From there the installed commands stage the signed Rust package, activate it through the Go launcher, seal stopped Rust effects for Go rollback, restore Go through the parked launcher, and activate Rust again. The final `swarm --version` reports `swarm 0.1.0 (Rust)` from the same public path. The two Rust native receipts and the intermediate Go receipt bind to the same conversation, and the four replies use the original transcript inode.
+
+Use the signed archive's verified Rust executable as the bootstrap. Supply a matching test public key and Go bridge built to trust that key. The scratch directory must be short enough for the daemon’s Unix socket paths.
+
+```sh
+scratch=$(mktemp -d /private/tmp/sni.XXXXXX)
+python3 -Bu scripts/verification/stopped_go_claude_resume.py \
+  /path/to/signed-go /path/to/verified-rust-bootstrap /path/to/claude \
+  --bridge /path/to/go-bridge \
+  --go-companion /path/to/go-swarm-remote \
+  --installed-dist /path/to/signed-rust-dist \
+  --public-key /path/to/test-public.pem \
+  --scratch "$scratch"
+```
+
+| Four-turn evidence | SHA-256 |
+| --- | --- |
+| Direct binaries log | `ee0043b2bb9d2110d314ffec8e70d7c274a7762580565271b2e0b15c7a25ec0e` |
+| Installed launcher log | `7eaac7dc8041dbd875bc40f212100625302049639cc4852899ab43a7d44e0363` |
+| Installed launcher and redacted transcript evidence | `4dfb2d70db60f1b293f5a224f7875931d188c1875f46f526cf56e65c35fe4fc0` |
+| Signed Darwin archive | `bcdf11fcafedbbd4fd910cf0c68b037a5fdb62e2238a3ab5196cf00e444e34f4` |
+| Verified Rust bootstrap and installed executable | `167626ba2edbc89e18a385172003bd7b60f9375fc05f8a51d7eb63fb65cfdcf2` |
+
+The signed archive exercise qualifies the exercised Darwin arm64 executable and API-key session custody. The native CLI talks to the isolated loopback fixture. Production signing, hosted authentication, Intel execution and Linux execution require their own evidence.
