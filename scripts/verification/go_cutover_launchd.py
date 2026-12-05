@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Rehearse a self-managed Mac cutover with real, disposable launchd jobs."""
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -48,7 +49,7 @@ class Job:
             "StandardErrorPath": str(self.log),
         }
         if timer:
-            fields["StartCalendarInterval"] = {"Hour": 4, "Minute": 0}
+            fields["StartCalendarInterval"] = {"Hour": (datetime.datetime.now().hour + 2) % 24, "Minute": 0}
         with self.path.open("xb") as f:
             plistlib.dump(fields, f)
         self.path.chmod(0o600)
@@ -200,10 +201,12 @@ def verify(args, root):
         if fixture_shim:
             await_value(lambda: fixtures.generation(fixture_shim) is None)
         meta = digest(row_dir / "meta.json")
+        future = datetime.datetime.now(datetime.timezone.utc).date() + datetime.timedelta(days=2)
         spec = {
             "name": "Queued before Mac switch", "directory": str(work), "workspace": "directory",
             "prompt": "Fixture opening.\nExact 東京", "authority": "agent-default",
-            "agents": ["agy"], "calendar": {"kind": "cron", "cron": "0 0 31 12 *", "time_zone": "UTC"},
+            "agents": ["agy"], "calendar": {"kind": "once", "date": future.isoformat(),
+                                             "time": "00:00", "time_zone": "UTC"},
         }
         job_id = json.loads(run(public, "schedule", "create", "--spec-file", "-",
                                 stdin=json.dumps(spec)).stdout)["id"]
