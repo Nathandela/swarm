@@ -237,3 +237,49 @@ func privateRustStageParent(t *testing.T) string {
 	}
 	return dir
 }
+
+func TestPrepareRustDetectsReplacedStagePath(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "parent")
+	staged := filepath.Join(parent, "stage")
+	if err := os.MkdirAll(staged, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	parentInfo, err := os.Stat(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedInfo, err := os.Stat(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameRustStagePath(staged, parentInfo, stagedInfo) {
+		t.Fatal("an unchanged path failed identity verification")
+	}
+	if err := os.Rename(staged, staged+"-original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(staged+"-original", staged); err != nil {
+		t.Fatal(err)
+	}
+	if sameRustStagePath(staged, parentInfo, stagedInfo) {
+		t.Fatal("accepted a replacement symlink")
+	}
+	if err := os.Remove(staged); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(staged+"-original", staged); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(parent, parent+"-original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(parent+"-original", "stage"), staged); err != nil {
+		t.Fatal(err)
+	}
+	if sameRustStagePath(staged, parentInfo, stagedInfo) {
+		t.Fatal("accepted a replacement parent")
+	}
+}

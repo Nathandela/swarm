@@ -16,6 +16,7 @@ func TestUpgradePrepareRustRejectsIncompatibleFlags(t *testing.T) {
 		{"--prepare-rust", "--dist", "local", "--stage-dir", "new", "--rollback"},
 		{"--dist", "local", "--dry-run"},
 		{"--dist=", "--unattended"},
+		{"--prepare-rust", "--dist", "local", "--dry-run", "extra"},
 	} {
 		var stdout, stderr bytes.Buffer
 		if code := runUpgrade(args, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "usage: swarm upgrade --prepare-rust") {

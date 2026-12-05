@@ -40,10 +40,6 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "upgrade: refusing to run inside an activation handoff")
 		return 1
 	}
-	if fs.NArg() != 0 {
-		_, _ = fmt.Fprintln(stderr, "upgrade: unexpected positional arguments")
-		return 2
-	}
 	var rustOptions bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -53,7 +49,7 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 	})
 	if rustOptions {
 		if !*prepareRust || *rustDist == "" || (*dryRun == (*rustStageDir != "")) ||
-			*stage || *activate || *rollback || *unattended || *allowDowngrade {
+			*stage || *activate || *rollback || *unattended || *allowDowngrade || fs.NArg() != 0 {
 			_, _ = fmt.Fprintln(stderr, "usage: swarm upgrade --prepare-rust --dist DIR (--dry-run | --stage-dir NEW) [--json]")
 			return 2
 		}

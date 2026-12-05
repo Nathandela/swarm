@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -271,12 +272,11 @@ func writeRustStage(dest string, bundle map[string][]byte) (string, error) {
 		return "", err
 	}
 	defer func() { _ = dir.Close() }()
-	var info unix.Stat_t
-	fd := int(dir.Fd())
-	if err := unix.Fstat(fd, &info); err != nil {
+	parentInfo, err := dir.Stat()
+	if err != nil {
 		return "", err
 	}
-	if info.Uid != uint32(os.Geteuid()) || info.Mode&0o077 != 0 {
+	if parentInfo.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || parentInfo.Mode().Perm()&0o077 != 0 {
 		return "", errors.New("Rust staging parent must be a private directory owned by the current user")
 	}
 
@@ -303,18 +303,33 @@ func writeRustStage(dest string, bundle map[string][]byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	stagedInfo, statErr := staged.Stat()
 	syncErr := staged.Sync()
 	_ = staged.Close()
-	if syncErr != nil {
-		return "", syncErr
-	}
-
-	name := filepath.Base(dest)
-	if err := unix.RenameatxNp(fd, temp, fd, name, unix.RENAME_EXCL); err != nil {
-		return "", fmt.Errorf("publish Rust stage at %s: %w", filepath.Join(parentPath, name), err)
-	}
-	if err := dir.Sync(); err != nil {
+	if err := errors.Join(statErr, syncErr); err != nil {
 		return "", err
 	}
-	return filepath.Join(parentPath, name), nil
+
+	fd := int(dir.Fd())
+	name := filepath.Base(dest)
+	published := filepath.Join(parentPath, name)
+	if err := unix.RenameatxNp(fd, temp, fd, name, unix.RENAME_EXCL); err != nil {
+		return "", fmt.Errorf("publish Rust stage at %s: %w", published, err)
+	}
+	if err := dir.Sync(); err != nil {
+		return "", fmt.Errorf("Rust stage was published at %s, but syncing its parent failed: %w", published, err)
+	}
+	if !sameRustStagePath(published, parentInfo, stagedInfo) {
+		return "", fmt.Errorf("Rust stage was published, but %s no longer resolves to the verified directory", published)
+	}
+	return published, nil
+}
+
+func sameRustStagePath(published string, parent, staged os.FileInfo) bool {
+	visibleParent, err := os.Stat(filepath.Dir(published))
+	if err != nil || !os.SameFile(parent, visibleParent) {
+		return false
+	}
+	visibleStage, err := os.Lstat(published)
+	return err == nil && os.SameFile(staged, visibleStage)
 }
