@@ -216,7 +216,7 @@ func inspectRustArchive(data []byte, version, source string) error {
 		return err
 	}
 	if limited.N == 0 {
-		return errors.New("Rust archive exceeds the expanded size limit")
+		return errors.New("the Rust archive exceeds the expanded size limit")
 	}
 	delete(sums, "files.json")
 	var manifest map[string]string
@@ -225,12 +225,12 @@ func inspectRustArchive(data []byte, version, source string) error {
 	}
 	for name, digest := range sums {
 		if manifest[name] != digest {
-			return fmt.Errorf("Rust archive member digest differs for %s", name)
+			return fmt.Errorf("the Rust archive member digest differs for %s", name)
 		}
 	}
 	for _, name := range []string{"swarm", "LICENSE", "compat.json", "media-pins.json"} {
 		if sums[name] == "" {
-			return fmt.Errorf("Rust archive is missing %s", name)
+			return fmt.Errorf("the Rust archive is missing %s", name)
 		}
 	}
 	var card struct {
@@ -248,7 +248,7 @@ func inspectRustArchive(data []byte, version, source string) error {
 	}
 	if card.Format != 1 || card.Channel != rustChannel || card.Version != version || card.Source != source ||
 		card.ManagedFormat != 1 || card.Runtime != 2 || card.StateABI == 0 || card.MediaPins != sums["media-pins.json"] {
-		return errors.New("Rust archive compatibility differs from the signed native channel")
+		return errors.New("the Rust archive compatibility differs from the signed native channel")
 	}
 	return nil
 }
@@ -277,7 +277,7 @@ func writeRustStage(dest string, bundle map[string][]byte) (string, error) {
 		return "", err
 	}
 	if parentInfo.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || parentInfo.Mode().Perm()&0o077 != 0 {
-		return "", errors.New("Rust staging parent must be a private directory owned by the current user")
+		return "", errors.New("the Rust staging parent must be a private directory owned by the current user")
 	}
 
 	temp := ".rust-stage-" + rand.Text()
@@ -317,10 +317,10 @@ func writeRustStage(dest string, bundle map[string][]byte) (string, error) {
 		return "", fmt.Errorf("publish Rust stage at %s: %w", published, err)
 	}
 	if err := dir.Sync(); err != nil {
-		return "", fmt.Errorf("Rust stage was published at %s, but syncing its parent failed: %w", published, err)
+		return "", fmt.Errorf("the Rust stage was published at %s, but syncing its parent failed: %w", published, err)
 	}
 	if !sameRustStagePath(published, parentInfo, stagedInfo) {
-		return "", fmt.Errorf("Rust stage was published, but %s no longer resolves to the verified directory", published)
+		return "", fmt.Errorf("the Rust stage was published, but %s no longer resolves to the verified directory", published)
 	}
 	return published, nil
 }
