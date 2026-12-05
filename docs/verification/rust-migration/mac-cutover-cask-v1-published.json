@@ -1,0 +1,21 @@
+{
+  "scope": "disposable Homebrew Cask installation from the checked-in production HTTPS recipe",
+  "release_tag": "rust/v1.0.0",
+  "production_manifest_verified": true,
+  "archive_sha256": "926c8c949d0d8de5c16566d7260356ef8b201d123e9543cee4ec3c20ff9e0aba",
+  "verified_cached_archive_files": 1,
+  "installed_payload_files_verified": 3570,
+  "installed_binary_sha256": "17b45b46d0c9a92d9769a65644c2b9b8020f5b7815b63dfc9b423dac924c1fe2",
+  "rust_launcher": "swarm 1.0.0 (Rust)",
+  "arm64_media": "success",
+  "x86_64_rosetta_media": "success",
+  "go_launcher_after_rollback": "swarm 0.29.31 (go1.26.11)",
+  "both_go_aliases_restored": true,
+  "rust_owned_files_removed": true,
+  "transcript_sha256": "25d7017cb265cd40167808dcf4387e30e7a2ee67cbcd3ab0116864cf1ff0d363",
+  "public_download_url": "https://github.com/Nathandela/swarm/releases/download/rust%2Fv1.0.0/swarm-rust_1.0.0_darwin_all.tar.gz",
+  "https_download_cache_name": "5031ba54505774006937e8c8600f3cacc5962d3891aa4264b8a1ba48e3767828--swarm-rust_1.0.0_darwin_all.tar.gz",
+  "recipe_sha256": "bdc41953d5ba03d862f9f8ea8006b06129595bb698d825fc012512c24338a6f6",
+  "signed_manifest_sha256": "6c2b3fc35c5fcac64f087523e25f692df84092f8cc12591799a1b0e27dfae452",
+  "release_key_sha256": "64f2cb58d33e9dc89706f1a8f4237b91e129d728cddb48dfff55e7b0cf2c8a71"
+}
