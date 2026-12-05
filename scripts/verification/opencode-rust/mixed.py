@@ -1,5 +1,6 @@
 """Long-lived operator PTY, scheduled work and a private Discord control receiver."""
 
+import errno
 import hashlib
 import json
 import os
@@ -178,32 +179,56 @@ class Mixed:
         turn = self.wait(lambda: (p if (p := json.loads(fixture_call(app, '/probe')))['receipt'] else None), 12)
         assert turn['turnStarts'] == 1 and SCHEDULE_PROMPT in turn['lastText']
         assert turn['scheduleProof'] and not turn['scheduleOwner'] and not turn['openai'] and not turn['anthropic']
+        attempt = run['attempts'][0]['id']
+        prompt = json.loads((stage / 'schedule-prompt.json').read_text())
+        assert prompt['session'] == ident and prompt['attempt'] == attempt and prompt['operation']
         owner = json.loads((stage / 'owner.json').read_text())
+        scheduled = {}
         for role, pid in (('scheduled_shim', owner['pid']), ('scheduled_worker', owner['worker_pid'])):
+            scheduled[role] = pid, birth(pid)
             observed = sample(pid)
             if role == 'scheduled_shim':
                 assert observed['rss_bytes'] < 256 * 1024 * 1024 and observed['fds'] < 128
             maximum = self.stats['scheduled_peaks'].setdefault(role, {})
             for key, value in observed.items():
                 maximum[key] = max(value, maximum.get(key, 0))
+        assert scheduled['scheduled_shim'][1] == owner['birth']
+        assert owner['worker_birth'] in (None, scheduled['scheduled_worker'][1])
+        self.owned.update(scheduled)
         fixture_call(app, '/fixture/schedule-finish', 'POST')
         self.wait(lambda: (stage / 'schedule-finish.json').exists(), 8)
+        assert json.loads(fixture_call(app, '/probe'))['turnStarts'] == 1
         self.cli('schedule', 'tick')
         result = next(r for r in runs() if r['id'] == run['id'])
         assert result['state'] == 'ready' and result['completion']['summary'] == 'Fixture assistant result'
-        assert result['attempts'][0]['id'] == run['attempts'][0]['id']
-        assert json.loads(fixture_call(app, '/probe'))['turnStarts'] == 1
-        self.cli('kill', ident)
-        self.cli('watch', ident, '--until', 'completed', '--timeout', '8s')
+        assert len(result['attempts']) == 1 and result['attempts'][0]['id'] == attempt
 
         def released():
             self.cli('schedule', 'tick')
-            return next(r for r in runs() if r['id'] == run['id'])['released_at'] != '0001-01-01T00:00:00Z'
+            receipt = next(r for r in runs() if r['id'] == run['id'])
+            return receipt if receipt['released_at'] != '0001-01-01T00:00:00Z' else None
 
-        self.wait(released, 8)
+        receipt = self.wait(released, 8)
+        assert receipt['completion'] == result['completion'] and receipt['attempts'] == result['attempts']
+        finish = json.loads((stage / 'schedule-finish.json').read_text())
+        assert finish['token'] == owner['token'] and finish['attempt'] == attempt
+        assert finish['operation'] == prompt['operation'] and finish['thread'] == prompt['conversation_id']
+        assert finish['outcome'] == 'completed' and finish['text'] == receipt['completion']['summary']
+        reap = json.loads((stage / 'schedule-reap.json').read_text())
+        assert reap == dict(token=owner['token'], run=run['id'],
+                            attempt=attempt, conversation_id=prompt['conversation_id'])
+        assert json.loads((stage / 'exit.json').read_text())['token'] == owner['token']
+        assert not any(alive(*process) for process in scheduled.values()), scheduled
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(0.5)
+            assert connection.connect_ex(str(app)) in (errno.ENOENT, errno.ECONNREFUSED)
+        for role in scheduled:
+            del self.owned[role]
+
         # Retain the schedule ledger while deleting this proved stopped fixture session.
         deleted = owner_request(self.env, {'op': 'delete', 'session_id': ident})
         assert deleted['op'] == 'ok' and not stage.exists(), deleted
+        assert next(r for r in runs() if r['id'] == run['id']) == receipt
         self.attempts.add(run['id'])
         self.stats['scheduled_completions'] += 1
 
