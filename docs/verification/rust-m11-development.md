@@ -4,6 +4,12 @@ These observations come from development builds on native macOS arm64 and
 Linux x86_64. Release qualification must use the frozen candidate and
 matching helper hashes.
 
+## December 5 Mac development runs
+
+On Darwin arm64, the `f6e695de` development executable ran the installed OpenCode 1.19.3 workload for 600.278 live seconds. It completed 81 exact native input receipts, 34 typed decision cards and 16 daemon SIGKILL recoveries. The maximum dispatch and recovery were 3.824 and 1.909 seconds, respectively. Sampled daemon and shim RSS peaked at 17.20 MiB and 18.22 MiB. OpenCode's own sampled RSS reached 1.03 GiB separately. Cleanup passed. The loopback guard refused external traffic. Receipt SHA-256 is `1fd38175ccf41910c7fc36b53546a295d656340d293ec721154b619cadef60b4`.
+
+The original mixed fixture completed an occurrence and then failed while probing a Codex socket already closed by the recurring retirement introduced in Go v0.29.30. The corrected fixture verifies the single turn before retirement and matches the prompt, attempt, conversation, completion and stop records before checking release. It passed 120.005 live seconds on the same development executable with 21 native inputs, 10 decisions, five daemon recoveries, two automatic scheduled retirements and 21 operator PTY and synthetic Discord publication cycles. Cleanup passed. The red receipt SHA-256 is `09fe0ebe2d7fe6b66f650ea91c9d0d0c6e23f9888c91ddc48db1f6785f89de10` and the green receipt is `63e6420e3f8f30dadff01515034fd97d0c7684cecc394805f7aec3d5c55e6ab1`. The separate five-test Go v0.29.31 recurring retirement comparison passed with log SHA-256 `9eeca33eec7795e63a2aabf3b28d8afe25cb1d4203cb813383038bc6d1f261bd`. The 24- and 72-hour gates remain open.
+
 ## Native OpenCode and mixed workloads
 
 The first matrix used Rust source `7202a48dd1eca0bb1c9f3ff422291ca7f871e74a`.
