@@ -36,6 +36,8 @@ The optimized Rust receiver at `320e0562` consumed those exact Go-staged files a
 
 The same Go bridge also staged the fresh signed Darwin archive from `320e0562`. All six staged files matched the original release byte for byte. The executable contained in that authenticated archive then installed identical bytes and passed the real packaged media check under a native arm64 fixture sandbox. The archive includes both Darwin slices. The unselected Linux feed entries were placeholders. The separate installed PTY fixture also passed recovery from the bridge's earlier signed output. Integrated Rust `81e8b49` passed 326 default workspace tests with 26 opt-ins, formatting and strict Clippy.
 
+The Go bridge passed build, vet, lint and its focused upgrade tests. The whole-workspace run had 95 passing packages. The legacy skeleton pairing fixture was active at the package's 10-minute timeout, and the mobile tests could not find `gobind` in the isolated PATH. The pairing fixture passed a fresh isolated run in 64.866 seconds. The two mobile binding checks passed with the existing version-pinned `gobind` on PATH in 11.852 seconds.
+
 | Evidence | SHA-256 |
 | --- | --- |
 | Same-signer bridge loopback | `4abd44159cf3e4d33dfdb04a6da0a6fcad884d69c88dbf36923d3cc112e1aaf5` |
@@ -44,5 +46,8 @@ The same Go bridge also staged the fresh signed Darwin archive from `320e0562`. 
 | Archived receiver install receipt | `68119606cdf29fb6cc73d40f2d5439ad524936ef2d40665852a11a7f5931572e` |
 | Go-staged preview PTY receipt | `09f11ed9b0a397834d1a33eb34f6b989667d052f033f0727ad4a0c8ad39dbb61` |
 | Integrated Rust workspace tests | `6c52601fb4487eccb04afe101a8c2658d0d7f7544c6d65a6ecd81462905f8345` |
+| Full Go workspace run | `2e144f890b524290fad810887c8e87c29b60ebdcf6080b69dd02509932b64fb9` |
+| Go pairing rerun | `0430513030f7ae91a62c5faf0fd91a183f158992e5297eccaf45a985b42b8f61` |
+| Go mobile binding rerun | `cdbea14a1f8cee18798b3c88e3fc747319aa6c38e479d3fad51912fb70e71a0e` |
 
 This path demonstrates delivery of the Go bridge and a signed Rust install beside it. The active Go to Rust cutover and retirement of Go services still require the [installer and writer custody contract](../specifications/rust-migration/transition.md#mac-bridge-and-repeated-session-cutover).
