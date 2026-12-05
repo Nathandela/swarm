@@ -25,11 +25,12 @@ if sys.platform == 'darwin':
             raise OSError(code, f'proc_pidinfo({pid}, {flavor}) failed')
         return size
 
-    def birth(pid):
-        # struct proc_bsdinfo ends in aligned uint64_t start seconds and microseconds.
+    def process_identity(pid):
+        # proc_bsdinfo begins with uint32_t fields and ends with aligned uint64_t timestamps.
         data = (ctypes.c_uint64 * 17)()
         assert proc_info(pid, 3, data) == ctypes.sizeof(data), 'unexpected proc_bsdinfo size'
-        return data[15] * 1000000 + data[16]
+        parent = ctypes.cast(data, ctypes.POINTER(ctypes.c_uint32))[4]
+        return data[15] * 1000000 + data[16], parent
 
     def sample(pid):
         # struct proc_taskinfo starts with six uint64_t fields and twelve int32_t fields.
@@ -50,8 +51,9 @@ else:
         except FileNotFoundError as exc:
             raise ProcessLookupError(pid) from exc
 
-    def birth(pid):
-        return int(proc_stat(pid)[19])
+    def process_identity(pid):
+        fields = proc_stat(pid)
+        return int(fields[19]), int(fields[1])
 
     def sample(pid):
         fields = proc_stat(pid)
@@ -63,11 +65,23 @@ else:
                 'fds': len(os.listdir(f'/proc/{pid}/fd')), 'threads': int(fields[17])}
 
 
+def birth(pid):
+    return process_identity(pid)[0]
+
+
 def alive(pid, started):
     try:
         return birth(pid) == started
     except ProcessLookupError:
         return False
+
+
+def child_birth(pid, parent, parent_started):
+    assert alive(parent, parent_started), 'claimed parent birth changed before child observation'
+    started, observed_parent = process_identity(pid)
+    assert observed_parent == parent and started > 0, (pid, parent, observed_parent, started)
+    assert alive(parent, parent_started), 'claimed parent birth changed during child observation'
+    return started
 
 
 def thread_wait_snapshot(pid, started):

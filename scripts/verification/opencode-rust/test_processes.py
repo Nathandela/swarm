@@ -1,10 +1,27 @@
-"""Witness the thread snapshot on a disposable stopped Linux child."""
+"""Check child identity and the Linux thread snapshot with disposable processes."""
+import os
 import signal
 import subprocess
 import sys
 import time
 
-from processes import birth, thread_wait_snapshot
+from processes import birth, child_birth, thread_wait_snapshot
+
+
+def verify_child():
+    with subprocess.Popen(['/bin/sleep', '30']) as child:
+        try:
+            parent = os.getpid()
+            started = birth(parent)
+            assert child_birth(child.pid, parent, started) == birth(child.pid)
+            for wrong in ((parent, started + 1), (child.pid, birth(child.pid))):
+                try:
+                    child_birth(child.pid, *wrong)
+                except AssertionError:
+                    continue
+                raise AssertionError(f'wrong parent identity accepted: {wrong}')
+        finally:
+            child.kill()
 
 
 def verify():
@@ -28,6 +45,8 @@ def verify():
 
 
 if __name__ == '__main__':
+    verify_child()
+    print('Passed child birth and parent identity fencing')
     if sys.platform == 'linux':
         verify()
         print('Passed stopped thread snapshot and PID birth fencing')

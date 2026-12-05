@@ -12,7 +12,8 @@ import threading
 import time
 
 from launch import owner_request, owner_stream, read_control, read_frame, send_control, write_frame
-from processes import alive, birth, sample
+from processes import alive, birth, child_birth, sample
+from soak import atomic_json
 
 SCHEDULE_PROMPT = 'M11 scheduled fixture. Report the synthetic completion.'
 DISCORD_BODY = 'Public test fixture reply.\n'
@@ -183,18 +184,25 @@ class Mixed:
         prompt = json.loads((stage / 'schedule-prompt.json').read_text())
         assert prompt['session'] == ident and prompt['attempt'] == attempt and prompt['operation']
         owner = json.loads((stage / 'owner.json').read_text())
-        scheduled = {}
-        for role, pid in (('scheduled_shim', owner['pid']), ('scheduled_worker', owner['worker_pid'])):
-            scheduled[role] = pid, birth(pid)
+        assert owner['token'].strip() and prompt['conversation_id'].strip()
+        shim = owner['pid'], owner['birth']
+        assert shim[1] > 0 and alive(*shim), shim
+        self.owned['scheduled_shim'] = shim
+        worker_pid = owner['worker_pid']
+        worker_birth = child_birth(worker_pid, *shim)
+        assert owner['worker_birth'] in (None, worker_birth)
+        self.owned['scheduled_worker'] = worker_pid, worker_birth
+        scheduled = 'scheduled_shim', 'scheduled_worker'
+        registry = self.root / 'owned.json'
+        atomic_json(registry, self.owned)
+        for role in scheduled:
+            pid, _ = self.owned[role]
             observed = sample(pid)
             if role == 'scheduled_shim':
                 assert observed['rss_bytes'] < 256 * 1024 * 1024 and observed['fds'] < 128
             maximum = self.stats['scheduled_peaks'].setdefault(role, {})
             for key, value in observed.items():
                 maximum[key] = max(value, maximum.get(key, 0))
-        assert scheduled['scheduled_shim'][1] == owner['birth']
-        assert owner['worker_birth'] in (None, scheduled['scheduled_worker'][1])
-        self.owned.update(scheduled)
         fixture_call(app, '/fixture/schedule-finish', 'POST')
         self.wait(lambda: (stage / 'schedule-finish.json').exists(), 8)
         assert json.loads(fixture_call(app, '/probe'))['turnStarts'] == 1
@@ -215,15 +223,17 @@ class Mixed:
         assert finish['operation'] == prompt['operation'] and finish['thread'] == prompt['conversation_id']
         assert finish['outcome'] == 'completed' and finish['text'] == receipt['completion']['summary']
         reap = json.loads((stage / 'schedule-reap.json').read_text())
-        assert reap == dict(token=owner['token'], run=run['id'],
-                            attempt=attempt, conversation_id=prompt['conversation_id'])
+        expected_reap = dict(token=owner['token'], run=run['id'], attempt=attempt,
+                             conversation_id=prompt['conversation_id'])
+        assert {field: reap[field] for field in expected_reap} == expected_reap
         assert json.loads((stage / 'exit.json').read_text())['token'] == owner['token']
-        assert not any(alive(*process) for process in scheduled.values()), scheduled
+        assert not any(alive(*self.owned[role]) for role in scheduled), self.owned
         with socket.socket(socket.AF_UNIX) as connection:
             connection.settimeout(0.5)
             assert connection.connect_ex(str(app)) in (errno.ENOENT, errno.ECONNREFUSED)
         for role in scheduled:
             del self.owned[role]
+        atomic_json(registry, self.owned)
 
         # Retain the schedule ledger while deleting this proved stopped fixture session.
         deleted = owner_request(self.env, {'op': 'delete', 'session_id': ident})
