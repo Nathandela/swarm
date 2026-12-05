@@ -27,6 +27,7 @@ func TestUpgradePrepareRustRejectsIncompatibleFlags(t *testing.T) {
 
 func TestUpgradeRustInvocationCannotFallThroughToGoUpgrade(t *testing.T) {
 	t.Setenv("SWARM_UPGRADE_HANDOFF", "")
+	t.Setenv("SWARM_DAEMON_STATE", t.TempDir())
 	t.Setenv("SWARM_UPGRADE_BASE_URL", "http://127.0.0.1:1")
 	for _, args := range [][]string{
 		{"--activate-rust", "--activate-rust=false"},
