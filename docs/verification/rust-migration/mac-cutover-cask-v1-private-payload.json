@@ -1,0 +1,47 @@
+{
+  "version": "1.0.0",
+  "homebrew_version": "7.0.19",
+  "product_recipe_sha256": "bdc41953d5ba03d862f9f8ea8006b06129595bb698d825fc012512c24338a6f6",
+  "release_archive_sha256": "926c8c949d0d8de5c16566d7260356ef8b201d123e9543cee4ec3c20ff9e0aba",
+  "fixture_recipe_change": "replace unpublished release URL with the exact verified local archive",
+  "installs": [
+    {
+      "install": "success",
+      "payload_files_verified": 3570,
+      "installed_binary_sha256": "17b45b46d0c9a92d9769a65644c2b9b8020f5b7815b63dfc9b423dac924c1fe2",
+      "launcher_version": "swarm 1.0.0 (Rust)",
+      "arm64_media": "success",
+      "x86_64_rosetta_media": "success",
+      "rollback": {
+        "go_version": "swarm 0.29.31 (go1.26.11)",
+        "both_aliases_restored": true,
+        "rust_owned_files_removed": true
+      },
+      "rust_receipt_sha256": "0d103e69f81ee31ba14f4f39635f5bbb7c0f494841a81b0c740ab8ab8c651805",
+      "go_receipt_sha256": "ddb354dff2983a407d4840c57049da71e18e1433e0b5353e2788e9a7fc511cef",
+      "install_and_rollback_log_sha256": "5e2dd063685b0c10d6bc44ca5492ac60578567fd27f925d5bca014c58918c59e"
+    },
+    {
+      "install": "success",
+      "payload_files_verified": 3570,
+      "installed_binary_sha256": "17b45b46d0c9a92d9769a65644c2b9b8020f5b7815b63dfc9b423dac924c1fe2",
+      "launcher_version": "swarm 1.0.0 (Rust)",
+      "arm64_media": "success",
+      "x86_64_rosetta_media": "success",
+      "rollback": {
+        "go_version": "swarm 0.29.31 (go1.26.11)",
+        "both_aliases_restored": true,
+        "rust_owned_files_removed": true
+      },
+      "rust_receipt_sha256": "ee56c13dcdf7eda3430eb9990de902fa26bec9392102ca855346fb15a107d6de",
+      "go_receipt_sha256": "ddb354dff2983a407d4840c57049da71e18e1433e0b5353e2788e9a7fc511cef",
+      "install_and_rollback_log_sha256": "bd13aa69523007357dade994930054da1b06620cd53fb69aeb0303695b89627f"
+    }
+  ],
+  "collision_test_log_sha256": "c3ecd09cacf8c255018df9f03308219e49518fe52e034a764c9982182d62003f",
+  "refused_collisions_preserved": [
+    "executable file",
+    "media directory",
+    "redirected version directory"
+  ]
+}
