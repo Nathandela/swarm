@@ -15,7 +15,7 @@ fn invalid(reason: &str) -> io::Error {
     io::Error::other(reason)
 }
 
-pub(crate) fn identify() -> io::Result<Option<(PathBuf, PathBuf)>> {
+fn managed_candidate() -> io::Result<Option<(PathBuf, PathBuf)>> {
     let exe = fs::canonicalize(std::env::current_exe()?)?;
     let Some(generation) = exe.parent() else {
         return Ok(None);
@@ -29,6 +29,15 @@ pub(crate) fn identify() -> io::Result<Option<(PathBuf, PathBuf)>> {
     let root = releases
         .parent()
         .ok_or_else(|| invalid("invalid release root"))?;
+    Ok(Some((root.into(), exe)))
+}
+
+pub(crate) fn identify() -> io::Result<Option<(PathBuf, PathBuf)>> {
+    let Some((root, exe)) = managed_candidate()? else {
+        return Ok(None);
+    };
+    let generation = exe.parent().expect("managed generation");
+    let releases = generation.parent().expect("managed releases");
     let marker = root.join(".swarm-managed");
     match fs::symlink_metadata(&marker) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -72,7 +81,7 @@ pub(crate) fn identify() -> io::Result<Option<(PathBuf, PathBuf)>> {
     {
         return Err(invalid("managed slot does not match the running build"));
     }
-    for dir in [root, releases, generation] {
+    for dir in [root.as_path(), releases, generation] {
         let meta = fs::symlink_metadata(dir)?;
         if !meta.is_dir()
             || meta.uid() != crate::supervisor::runtime::uid()
@@ -83,7 +92,7 @@ pub(crate) fn identify() -> io::Result<Option<(PathBuf, PathBuf)>> {
             ));
         }
     }
-    Ok(Some((root.into(), exe)))
+    Ok(Some((root, exe)))
 }
 
 fn owner_file(path: &Path, create: bool) -> io::Result<File> {

@@ -1,5 +1,5 @@
 //! Bind a managed preview to the Go bridge's active launcher and stopped state.
-use super::{archive, identify, invalid, owner_file};
+use super::{archive, identify, invalid, managed_candidate, owner_file};
 use crate::{ipc, supervisor::runtime};
 use serde::Deserialize;
 use std::{
@@ -125,12 +125,19 @@ pub(super) fn clear_seal(prefix: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn bound_state() -> io::Result<Option<PathBuf>> {
-    let Some((prefix, _)) = identify()? else {
+    let Some((prefix, _)) = managed_candidate()? else {
         return Ok(None);
     };
-    Binding::open(&prefix)?
-        .map(|binding| binding.state().map(Path::to_owned))
-        .transpose()
+    // Unbound installations can still inventory state with a damaged managed marker.
+    let Some(binding) = Binding::open(&prefix)? else {
+        return Ok(None);
+    };
+    if identify()?.is_none() {
+        return Err(invalid(
+            "Go cutover binding requires a managed installation",
+        ));
+    }
+    binding.state().map(|state| Some(state.to_owned()))
 }
 
 #[cfg(test)]
