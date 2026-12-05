@@ -247,13 +247,8 @@ fn owner_permissions(meta: &Metadata) -> bool {
 }
 
 fn trusted_dir(path: &Path) -> io::Result<File> {
-    for parent in path.ancestors().skip(1) {
-        let meta = fs::symlink_metadata(parent)?;
-        if !meta.is_dir()
-            || !(owner_permissions(&meta) || meta.uid() == 0 && meta.mode() & 0o1000 != 0)
-        {
-            return Err(invalid("unsafe parent directory for call helper"));
-        }
+    if !crate::supervisor::runtime::trusted_ancestors(path)? {
+        return Err(invalid("unsafe parent directory for call helper"));
     }
     let file = OpenOptions::new()
         .read(true)

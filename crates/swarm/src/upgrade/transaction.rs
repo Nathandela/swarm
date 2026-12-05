@@ -1,4 +1,6 @@
 //! Cold install transactions with one durable route switch.
+pub(super) mod first_install;
+
 use super::{archive, invalid, owner_file};
 use crate::supervisor::runtime;
 use serde::{Deserialize, Serialize};
@@ -263,7 +265,7 @@ impl Feed {
     }
 }
 
-fn assets(sums: &BTreeMap<String, String>) -> io::Result<(&str, String, &str)> {
+fn assets(sums: &BTreeMap<String, String>) -> io::Result<(&str, String, &'static str)> {
     if sums.len() != ADMIN.len() + GROUPS.len() + 1
         || !sums.contains_key(CHANNEL_MANIFEST)
         || ADMIN.iter().any(|name| !sums.contains_key(*name))
@@ -308,6 +310,62 @@ fn channel_source(input: &[u8], expected: &str, version: &str) -> io::Result<Str
         return Err(invalid("signed channel identity differs"));
     }
     Ok(source.to_owned())
+}
+
+struct SignedAsset {
+    version: String,
+    name: String,
+    group: &'static str,
+    source: String,
+    sums: BTreeMap<String, String>,
+}
+
+impl SignedAsset {
+    fn verify(feed: &Feed, metadata: &[u8], key: &[u8]) -> io::Result<Self> {
+        let sig = feed.get("checksums.txt.sig", 4096)?;
+        let key = std::str::from_utf8(key).map_err(io::Error::other)?;
+        let sig = std::str::from_utf8(&sig).map_err(io::Error::other)?;
+        let sums = archive::checksums(key, metadata, sig)?;
+        let (version, name, group) = assets(&sums)?;
+        let source = channel_source(
+            &feed.get(CHANNEL_MANIFEST, 4096)?,
+            &sums[CHANNEL_MANIFEST],
+            version,
+        )?;
+        let version = version.to_owned();
+        Ok(Self {
+            version,
+            name,
+            group,
+            source,
+            sums,
+        })
+    }
+
+    fn contents(&self, feed: &Feed) -> io::Result<(archive::Files, Value)> {
+        let files = archive::unpack(
+            &feed.get(&self.name, archive::MAX_ARCHIVE)?,
+            &self.sums[&self.name],
+        )?;
+        let card = archive_card(&files, &self.version, self.group)?;
+        if card["source"] != self.source {
+            return Err(invalid(
+                "signed archive source differs from the channel manifest",
+            ));
+        }
+        Ok((files, card))
+    }
+
+    fn add_installer(&self, feed: &Feed, files: &mut archive::Files) -> io::Result<()> {
+        for name in ADMIN {
+            let data = feed.get(name, METADATA_LIMIT)?;
+            if archive::sha(&data) != self.sums[name] {
+                return Err(invalid("signed installer bytes differ"));
+            }
+            files.insert(name.into(), data);
+        }
+        Ok(())
+    }
 }
 
 fn archive_card(files: &archive::Files, ver: &str, group: &str) -> io::Result<Value> {
@@ -791,15 +849,8 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
             Err(error) => return Err(error),
         };
         let key = archive::read_bounded(owner_file(&root.join("public.pem"), false)?, 4096)?;
-        let sig = feed.get("checksums.txt.sig", 4096)?;
-        let utf8 = |bytes| String::from_utf8(bytes).map_err(io::Error::other);
-        let sums = archive::checksums(&utf8(key)?, &bytes, &utf8(sig)?)?;
-        let (latest, selected, group) = assets(&sums)?;
-        let source = channel_source(
-            &feed.get(CHANNEL_MANIFEST, 4096)?,
-            &sums[CHANNEL_MANIFEST],
-            latest,
-        )?;
+        let asset = SignedAsset::verify(&feed, &bytes, &key)?;
+        let latest = asset.version.as_str();
         let cmp = version(latest)?.cmp(&version(installed)?);
         let allow = opts.allow_downgrade && opts.step != "unattended";
         let (action, outcome, reason) = if current.held.as_deref() == Some(latest) {
@@ -828,24 +879,9 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
         if action != "stage" {
             return report(root, opts, installed, outcome, &reason, latest);
         }
-        let mut files = archive::unpack(
-            &feed.get(&selected, archive::MAX_ARCHIVE)?,
-            &sums[&selected],
-        )?;
-        let target = archive_card(&files, latest, group)?;
-        if target["source"] != source {
-            return Err(invalid(
-                "signed archive source differs from the channel manifest",
-            ));
-        }
+        let (mut files, target) = asset.contents(&feed)?;
         compatible(&verify_slot(&active)?, &target)?;
-        for name in ADMIN {
-            let data = feed.get(name, METADATA_LIMIT)?;
-            if archive::sha(&data) != sums[name] {
-                return Err(invalid("signed installer bytes differ"));
-            }
-            files.insert(name.into(), data);
-        }
+        asset.add_installer(&feed, &mut files)?;
         let next = Stage {
             route: Some(route_id),
             from: current.active.clone(),

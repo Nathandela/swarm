@@ -34,6 +34,18 @@ pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn trusted_ancestors(path: &Path) -> io::Result<bool> {
+    for parent in path.ancestors().skip(1) {
+        let meta = fs::symlink_metadata(parent)?;
+        let owned = meta.uid() == 0 || meta.uid() == uid();
+        let protected = meta.mode() & 0o022 == 0 || meta.uid() == 0 && meta.mode() & 0o1000 != 0;
+        if !meta.is_dir() || !owned || !protected {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn bind(path: &Path) -> io::Result<UnixListener> {
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;

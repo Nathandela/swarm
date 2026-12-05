@@ -42,4 +42,6 @@ usage: swarm [--pilot|pilot|daemon|shim|hook|discord|setup-trust|dispatcher-guid
   swarm relogin    recover native provider sign-in ([--dry-run] [--force] [--auto on|off])
   swarm upgrade    preview a signed managed upgrade, stage it, activate it, or roll back
                    ([--stage|--activate|--rollback|--unattended] [--json] [--dist DIRECTORY])
+  swarm upgrade install --dist DIRECTORY --public-key FILE --prefix NEW_DIRECTORY
+                   prepare a new native managed installation from signed local files
   swarm version    print the build version

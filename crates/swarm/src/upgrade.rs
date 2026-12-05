@@ -265,6 +265,15 @@ pub(crate) fn run(args: &[std::ffi::OsString]) -> u8 {
         eprintln!("{USAGE}");
         return 2;
     };
+    let inside_handoff =
+        std::env::var_os("SWARM_UPGRADE_HANDOFF").is_some_and(|value| !value.is_empty());
+    if args.first().is_some_and(|arg| arg == "install") {
+        if inside_handoff {
+            eprintln!("upgrade: refusing to run inside an activation handoff");
+            return 1;
+        }
+        return transaction::first_install::run(&args[1..]);
+    }
     let operation = args
         .first()
         .map(String::as_str)
@@ -307,7 +316,7 @@ pub(crate) fn run(args: &[std::ffi::OsString]) -> u8 {
         .or(operation)
         .unwrap_or("check");
     let result = (|| -> io::Result<u8> {
-        if std::env::var_os("SWARM_UPGRADE_HANDOFF").is_some_and(|value| !value.is_empty()) {
+        if inside_handoff {
             return Err(invalid("refusing to run inside an activation handoff"));
         }
         let Some((root, exe)) = identify()? else {

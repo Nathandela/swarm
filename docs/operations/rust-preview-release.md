@@ -67,6 +67,16 @@ A potentially effectful command creates a durable generation marker. After that,
 
 ## Go first hop and rollback
 
+Once you have a trusted Rust bootstrap executable, it can initialize a managed preview from a local signed bundle.
+
+```sh
+/path/to/verified/swarm upgrade install \
+  --dist /path/to/signed-rust-bundle --public-key /path/to/trusted/public.pem \
+  --prefix /path/to/private-parent/new-preview --check-media
+```
+
+The parent directory must already exist, be private to the installing user, and have trusted ancestors. The native installer checks the signed channel, archive, media pins and installer files. It checks the staged executable and publishes the complete new prefix in one operation. The JSON receipt identifies the installed launcher and archive digest. Go supervisor and service ownership are evaluated separately before a launcher cutover.
+
 This preview install command refuses any existing prefix, including a package-managed path or symlink. It creates no services, touches no provider or Swarm state, and leaves the old command on PATH. For a disposable preview, stop its own test processes and return to the previous explicit executable and state directory. Leave its directory in place if it contains evidence or test work you want to preserve.
 
 The old Go updater looks for `swarm_<version>_darwin_all.tar.gz`, `swarm_<version>_linux_amd64.tar.gz`, or `swarm_<version>_linux_arm64.tar.gz`. It ignores media files even if presented with a compatible-looking archive. The Rust names intentionally yield no match for the old updater, including single-binary installations. Never alias the assets to the Go filenames. Verify actual stable and preview release metadata before publishing. Keep Brew, dpkg, rpm and Cargo ownership intact. A Rust source build from the frozen commit can be compiled with `cargo build --locked --release --bin swarm` and used from its target directory with separate state. Its default media bundle is absent until built and installed through the release tool. The historical Go source install stays pinned to its old release tag.

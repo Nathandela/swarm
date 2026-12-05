@@ -14,7 +14,7 @@ import test_board as board
 p = board.p
 
 
-def run(dist, archive, key, evidence):
+def run(dist, archive, key, evidence, bootstrap=None):
     root = Path(tempfile.mkdtemp(prefix="pi-", dir=Path(tempfile.gettempdir()).resolve()))
     child = driver = None
     previous = {}
@@ -26,10 +26,20 @@ def run(dist, archive, key, evidence):
             shutil.copyfile(board.HERE / name, target)
             target.chmod(0o700)
         (root / "bin/driver").symlink_to("swarm-parity")
-        installer = board.HERE.parents[1] / "release-rust.py"
-        subprocess.run([sys.executable, installer, "verify", dist, archive, "--public-key", key,
-                        "--prefix", root / "install", "--managed"], check=True, timeout=90)
         guard = p.guard(root)
+        expected_archive = p.hash_file(dist / archive)
+        if bootstrap is None:
+            installer = board.HERE.parents[1] / "release-rust.py"
+            subprocess.run([sys.executable, installer, "verify", dist, archive, "--public-key", key,
+                            "--prefix", root / "install", "--managed"], check=True, timeout=90)
+        else:
+            result = subprocess.check_output(
+                [*guard, bootstrap, "upgrade", "install", "--dist", dist, "--public-key", key,
+                 "--prefix", root / "install", "--check-media"],
+                cwd=root / "work", env=p.environment(root), timeout=90)
+            installed = json.loads(result)
+            assert installed["outcome"] == "installed" and installed["archive"] == archive, installed
+            assert installed["sha256"] == expected_archive, installed
         launcher = root / "install/swarm"
         before = time.monotonic()
         image = p.hash_file(launcher.resolve(strict=True))
@@ -50,7 +60,9 @@ def run(dist, archive, key, evidence):
         if child.returncode:
             raise RuntimeError(f"installed PTY witness exited {child.returncode}")
         receipt = json.loads((root / "receipt.json").read_bytes())
-        receipt["archive_sha256"] = p.hash_file(dist / archive)
+        receipt["archive_sha256"] = expected_archive
+        if bootstrap is not None:
+            receipt["bootstrap_sha256"] = p.hash_file(bootstrap)
     finally:
         cleanup = p.reap(root, driver, previous)
         if cleanup["remaining"]:
@@ -76,5 +88,7 @@ if __name__ == "__main__":
         parser.add_argument("--archive", required=True)
         parser.add_argument("--public-key", required=True, type=Path)
         parser.add_argument("--evidence", required=True, type=Path)
+        parser.add_argument("--bootstrap", type=Path, help="Rust binary providing upgrade install")
         opts = parser.parse_args()
-        run(opts.dist.resolve(), opts.archive, opts.public_key.resolve(), opts.evidence.resolve())
+        run(opts.dist.resolve(), opts.archive, opts.public_key.resolve(), opts.evidence.resolve(),
+            opts.bootstrap.resolve(strict=True) if opts.bootstrap else None)
