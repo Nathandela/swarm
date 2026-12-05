@@ -95,6 +95,8 @@ The fixture launches the actual native Claude executable with loopback-only infe
 
 On Darwin arm64, the four-turn test passed with the Go recorder at `d30a8f0` and the Rust receiver at `b2b318d`. It also passed through one installed public launcher with Go bridge `da9bc1b8` and the signed Rust build at `0d2392108626b807740c3b95e20477af4db19856`. In the installed test, the signed Go v0.29.31 owner starts the original conversation and drains. The harness places the Go v0.29.32 bridge and its companion into the private installation. The bridge trusts the disposable key used to sign the Rust package. From there the installed commands stage the signed Rust package, activate it through the Go launcher, seal stopped Rust effects for Go rollback, restore Go through the parked launcher, and activate Rust again. The final `swarm --version` reports `swarm 0.1.0 (Rust)` from the same public path. The two Rust native receipts and the intermediate Go receipt bind to the same conversation, and the four replies use the original transcript inode.
 
+The final runtime pair repeated the installed test successfully with Go bridge `73992637528ba33c5569cc1949687f6acafa6f6f` and signed Rust `dcdaa36870b66a9a0046d6e554332c8658586e55`. The normal launcher reported the Rust version and source. An independent check matched all three receipts to one native conversation and read all four ordered replies from the original transcript.
+
 Use the signed archive's verified Rust executable as the bootstrap. Supply a matching test public key and Go bridge built to trust that key. The scratch directory must be short enough for the daemon’s Unix socket paths.
 
 ```sh
@@ -112,8 +114,11 @@ python3 -Bu scripts/verification/stopped_go_claude_resume.py \
 | --- | --- |
 | Direct binaries log | `ee0043b2bb9d2110d314ffec8e70d7c274a7762580565271b2e0b15c7a25ec0e` |
 | Installed launcher log | `7eaac7dc8041dbd875bc40f212100625302049639cc4852899ab43a7d44e0363` |
-| Installed launcher and redacted transcript evidence | `4dfb2d70db60f1b293f5a224f7875931d188c1875f46f526cf56e65c35fe4fc0` |
-| Signed Darwin archive | `bcdf11fcafedbbd4fd910cf0c68b037a5fdb62e2238a3ab5196cf00e444e34f4` |
-| Verified Rust bootstrap and installed executable | `167626ba2edbc89e18a385172003bd7b60f9375fc05f8a51d7eb63fb65cfdcf2` |
+| Installed launcher and redacted transcript evidence, `0d23921` | `4dfb2d70db60f1b293f5a224f7875931d188c1875f46f526cf56e65c35fe4fc0` |
+| Signed Darwin archive, `0d23921` | `bcdf11fcafedbbd4fd910cf0c68b037a5fdb62e2238a3ab5196cf00e444e34f4` |
+| Verified Rust bootstrap and installed executable, `0d23921` | `167626ba2edbc89e18a385172003bd7b60f9375fc05f8a51d7eb63fb65cfdcf2` |
+| Installed launcher and redacted transcript evidence, `dcdaa36` | `0e16009320b6f8bfad60ff2ab2fa727def7412f5913e02ea8c8cdf26c98290ac` |
+| Signed Darwin archive, `dcdaa36` | `1ff714bc7be10f0c6e954c2361039a5f5fb56a90941ee85d615686258d77d406` |
+| Verified Rust bootstrap and installed executable, `dcdaa36` | `caefe5733015a51087a68afc341cb1b1e74e5d9b7de7ca97978dbf00f8145a22` |
 
 The signed archive exercise qualifies the exercised Darwin arm64 executable and API-key session custody. The native CLI talks to the isolated loopback fixture. Production signing, hosted authentication, Intel execution and Linux execution require their own evidence.
