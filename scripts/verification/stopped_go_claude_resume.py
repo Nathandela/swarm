@@ -241,8 +241,10 @@ def verify(go, rust, installed, root):
                   for p in folder.iterdir() if p.is_file()}
         before[transcript] = (transcript.stat().st_ino, transcript.read_bytes())
         projected = json.loads(cli(rust_bin, rust_env, "daemon", "inspect-stopped-go"))
-        assert projected["sessions"] == [{"id":restored.split("/")[-1], "provider":"claude",
-                                          "resume":"requires_original_go_owner"}]
+        assert projected["sessions"] == [{
+            "id":restored.split("/")[-1], "provider":"claude", "resume":"requires_original_go_owner",
+            "supersedes":sorted(ident.split("/")[-1] for ident in (source, successor)),
+        }]
         with daemon(rust_bin, rust_env, "reentry-rust"):
             rows = {row["id"]: row for row in listed(rust_env)}
             assert set(rows) == {source, successor, restored}

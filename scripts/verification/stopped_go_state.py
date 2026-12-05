@@ -520,6 +520,8 @@ def new_attempt(go, rust, base, tools, copied, go_env, rust_env, on_export):
             assert owner(go_env, {"op":"kill", "session_id":resumed})["op"] == "ok"
         await_value(lambda: next(row for row in listed(go_env) if row["id"] == resumed)["status"]["Process"] == "exited")
         current = {row["id"]: row for row in listed(go_env)}
+        for row in current.values():
+            row.pop("capabilities", None)
     reentry = {p: (p.stat().st_ino, p.read_bytes()) for folder in (source, target, resumed_meta.parent)
                for p in folder.iterdir() if p.is_file()}
     extra = target / "shim.sock"
@@ -540,6 +542,14 @@ def new_attempt(go, rust, base, tools, copied, go_env, rust_env, on_export):
         assert not source.exists()
     finally:
         moved_source.rename(source)
+    inspected = subprocess.check_output([rust, "daemon", "inspect-stopped-go"], env=rust_env)
+    inspected_rows = {row["id"]: row for row in json.loads(inspected)["sessions"]}
+    fresh = next(i.split("/")[1] for i in current if i not in (session, resumed))
+    head = resumed.split("/")[1]
+    assert inspected_rows == {
+        fresh: {"id":fresh, "provider":"claude", "resume":"requires_native_proof"},
+        head: {"id":head, "provider":"claude", "resume":"requires_original_go_owner", "supersedes":[local]},
+    }
     with daemon(rust, rust_env, base / "reentry-rust.log"):
         rows = {row["id"]: row for row in listed(rust_env)}
         assert rows == current, (rows, current)
@@ -549,11 +559,6 @@ def new_attempt(go, rust, base, tools, copied, go_env, rust_env, on_export):
             denied = owner(rust_env, {"op":"launch", "launch":launch | {"options":{"resume_from":attempt}}})
             assert denied["op"] == "error" and "Go resume lineage requires the original Go owner" in denied["error"], denied
     assert reentry == {p: (p.stat().st_ino, p.read_bytes()) for p in reentry}
-    inspected = subprocess.check_output([rust, "daemon", "inspect-stopped-go"], env=rust_env)
-    assert {row["id"]: row["resume"] for row in json.loads(inspected)["sessions"]} == {
-        next(i.split("/")[1] for i in current if i not in (session, resumed)): "requires_native_proof",
-        resumed.split("/")[1]: "requires_original_go_owner",
-    }
     with daemon(go, go_env, base / "copy-go.log"):
         reply = owner(go_env, {"op": "delete", "session_id": resumed})
         assert reply["op"] == "ok", reply

@@ -98,17 +98,22 @@ def exercise(go, rust, base):
             assert owner(ge,{"op":"kill","session_id":resumed})["op"]=="ok"
             await_value(lambda:any(r["id"]==resumed and r["status"]["Process"]=="exited" for r in listed(ge)))
         expected_rows = {row["id"]:row for row in listed(ge)}
+        for row in expected_rows.values():
+            row.pop("capabilities", None)
     newest = resumed.split("/")[1]
     before = {p: (p.stat().st_ino, p.read_bytes()) for ident in (local, newest)
               for p in (copy / ident).iterdir() if p.is_file()}
     inspected = subprocess.run([rust, "daemon", "inspect-stopped-go"], env=re,
                                capture_output=True, check=True)
     assert json.loads(inspected.stdout)["sessions"] == [
-        {"id":newest, "provider":"agy", "resume":"requires_original_go_owner"}]
+        {"id":newest, "provider":"agy", "resume":"requires_original_go_owner", "supersedes":[local]}]
     with daemon(rust, re, base / "reentry-rust.log"):
-        assert {row["id"]:row for row in listed(re)} == expected_rows
-        assert json.loads(subprocess.check_output([rust,"ls","--json"],env=re)) == [
-            expected_rows[resumed]]
+        rows = {row["id"]: row for row in listed(re)}
+        assert rows == expected_rows, (rows, expected_rows)
+        assert json.loads(subprocess.check_output([rust,"ls","--json"],env=re)) == [rows[resumed]]
+        for attempt in (id, resumed):
+            denied = owner(re, {"op":"launch","launch":launch|{"options":{"resume_from":attempt}}})
+            assert denied["op"] == "error" and "resume this session with Go" in denied["error"], denied
     assert before == {p: (p.stat().st_ino, p.read_bytes()) for p in before}
     child_meta = copy / newest / "meta.json"
     child_launch = copy / newest / "shim-launch.json"

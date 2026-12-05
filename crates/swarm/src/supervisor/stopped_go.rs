@@ -88,17 +88,26 @@ pub(super) fn inspect() -> io::Result<Value> {
     verify()?;
     let rows = Store::scan(&root, &directory, GoScan::Inspect)?;
     verify()?;
-    Ok(json!({
-        "scope":"stopped_go_roster",
-        "sessions":rows.into_iter().filter(|(_, entry)| entry.projection.superseded_by.is_none()).map(|(id, entry)| json!({
-            "id":id,
-            "provider":entry.meta["agent_type"],
-            "resume":match (field(&entry.meta, "agent_type"), entry.projection.supersedes.is_empty()) {
-                ("claude" | "codex", true) => "requires_native_proof",
-                _ => "requires_original_go_owner",
-            },
-        })).collect::<Vec<_>>(),
-    }))
+    let sessions = rows
+        .into_iter()
+        .filter(|(_, entry)| entry.projection.superseded_by.is_none())
+        .map(|(id, entry)| {
+            let previous = entry.projection.supersedes;
+            let mut row = json!({
+                "id": id,
+                "provider": entry.meta["agent_type"],
+                "resume": match (field(&entry.meta, "agent_type"), previous.is_empty()) {
+                    ("claude" | "codex", true) => "requires_native_proof",
+                    _ => "requires_original_go_owner",
+                },
+            });
+            if !previous.is_empty() {
+                row["supersedes"] = json!(previous);
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"scope": "stopped_go_roster", "sessions": sessions}))
 }
 
 const ROLE_TEXT_FIELDS: &[&str] = &[
