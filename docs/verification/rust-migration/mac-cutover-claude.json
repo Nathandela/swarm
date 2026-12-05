@@ -1,0 +1,21 @@
+{
+  "activation_count": 2,
+  "active_launcher_binary_sha256": "caefe5733015a51087a68afc341cb1b1e74e5d9b7de7ca97978dbf00f8145a22",
+  "active_launcher_version": "swarm 0.1.0 (Rust)",
+  "go_bridge_source": "73992637528ba33c5569cc1949687f6acafa6f6f",
+  "host": "Darwin arm64",
+  "inference": "sandboxed loopback fixture with disposable API key",
+  "native_custody_receipts": 3,
+  "rollback_count": 1,
+  "rust_source": "dcdaa36870b66a9a0046d6e554332c8658586e55",
+  "same_transcript_inode_as_go_custody": true,
+  "shared_native_transcript": true,
+  "signed_archive_sha256": "1ff714bc7be10f0c6e954c2361039a5f5fb56a90941ee85d615686258d77d406",
+  "transcript_turns": [
+    "Original Go Claude turn",
+    "Resumed Rust Claude turn",
+    "Restored Go Claude turn",
+    "Second Rust Claude turn"
+  ],
+  "verification_log_sha256": "7eaac7dc8041dbd875bc40f212100625302049639cc4852899ab43a7d44e0363"
+}
