@@ -10,7 +10,9 @@ For the interruption mode, build a separate bridge with a test-only overlay
 that supplies the existing beforeSwap callback in CutoverRust. As its only
 behavior when SWARM_TEST_CUTOVER_INTERRUPT=before_exchange, send SIGKILL to
 its own process and then wait without proceeding. Keep ordinary binaries free
-of that substitution. Pass the resulting executable as --fault-bridge.
+of that substitution. To cover the committed case, inject the same signal
+after exchangeGoLauncher has synced its directory with the after_exchange
+flag instead. Pass the resulting executable as --fault-bridge.
 """
 import argparse
 import base64
@@ -152,15 +154,21 @@ def exercise(args):
                                  "--public-key", str(args.key), "--prefix", str(prefix), "--check-media"))
         assert install["sha256"] == digest(archive)
         activate = ["upgrade", "--activate-rust", "--dist", str(stage), "--rust-prefix", str(prefix), "--json"]
+        resume = launcher
         if fixture:
             # The injected SIGKILL exists only in the separate overlay build.
-            run(root, env | {"SWARM_TEST_CUTOVER_INTERRUPT": "before_exchange"}, launcher, *activate,
+            run(root, env | {"SWARM_TEST_CUTOVER_INTERRUPT": args.fault_point}, launcher, *activate,
                 code=-signal.SIGKILL)
-            assert launcher.stat().st_ino == go_inode
-            assert parked.readlink() == prefix / "swarm"
             assert not companion.exists()
-            run(root, env, launcher, "ls", "--json", code=1, diagnostic="fenced")
-        switched = json.loads(run(root, env, launcher, *activate))
+            if args.fault_point == "before_exchange":
+                assert launcher.stat().st_ino == go_inode
+                assert parked.readlink() == prefix / "swarm"
+                run(root, env, launcher, "ls", "--json", code=1, diagnostic="fenced")
+            else:
+                assert launcher.readlink() == prefix / "swarm" and parked.stat().st_ino == go_inode
+                run(root, env, parked, "ls", "--json", code=1, diagnostic="parked")
+                resume = parked
+        switched = json.loads(run(root, env, resume, *activate))
         assert switched == {"outcome": "active", "launcher": str(launcher), "rollback_launcher": str(parked)}
         assert launcher.readlink() == prefix / "swarm" and parked.stat().st_ino == go_inode
         assert not companion.exists()
@@ -182,7 +190,9 @@ def exercise(args):
                 "original_go_inode_restored": True, "restored_go_owner_started": True,
                 "retired_companion_absent_during_rust": True,
                 "old_go_writer_refused_after_switch": True, "old_rust_writer_refused_after_rollback": True,
-                "ordinary_go_update": not fixture, "sigkill_before_exchange_and_retry": fixture}
+                "ordinary_go_update": not fixture,
+                "sigkill_before_exchange_and_retry": fixture and args.fault_point == "before_exchange",
+                "sigkill_after_exchange_and_retry": fixture and args.fault_point == "after_exchange"}
 
 
 if __name__ == "__main__":
@@ -196,6 +206,8 @@ if __name__ == "__main__":
     cli.add_argument("--reference", type=Path)
     cli.add_argument("--reference-companion", type=Path)
     cli.add_argument("--fault-bridge", type=Path)
+    cli.add_argument("--fault-point", choices=("before_exchange", "after_exchange"),
+                     default="before_exchange")
     args = cli.parse_args()
     assert (platform.system(), platform.machine()) == ("Darwin", "arm64")
     if args.fault_bridge is None and any(value is None for value in
