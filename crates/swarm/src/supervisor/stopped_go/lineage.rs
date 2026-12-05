@@ -77,12 +77,34 @@ pub(super) fn project(
             return Err(invalid(id));
         }
         parents.insert(id.clone(), parent.to_owned());
+        if source.origin.is_some() {
+            super::absent_sidefiles(
+                &source.dir,
+                &[
+                    c"shim.sock",
+                    c"hooks.sock",
+                    c"hook.sock",
+                    c"codex.sock",
+                    c"backend.json",
+                    c"shim-launch.json",
+                    c"exit.json",
+                    c"native-process.json",
+                    c"native-writers-stopped.json",
+                ],
+            )?;
+        }
         // Go's exported row omits resumed_from. The retained, verified Rust
         // source can bridge that row back to the attempt Rust actually resumed.
         if let Some(origin) = &source.origin
             && let Some(reference) = &origin.claude_predecessor
         {
             let before_export = export_parent(reference).ok_or_else(|| invalid(parent))?;
+            if rows
+                .get(before_export)
+                .is_some_and(|entry| entry.origin.is_some())
+            {
+                return Err(invalid(parent));
+            }
             super::export::verify_claude_predecessor(root, &source.meta, reference)
                 .map_err(|_| invalid(parent))?;
             parents.insert(parent.to_owned(), before_export.to_owned());

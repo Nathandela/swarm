@@ -522,6 +522,24 @@ def new_attempt(go, rust, base, tools, copied, go_env, rust_env, on_export):
         current = {row["id"]: row for row in listed(go_env)}
     reentry = {p: (p.stat().st_ino, p.read_bytes()) for folder in (source, target, resumed_meta.parent)
                for p in folder.iterdir() if p.is_file()}
+    extra = target / "shim.sock"
+    with socket.socket(socket.AF_UNIX) as unexpected:
+        unexpected.bind(str(extra))
+        try:
+            refused(rust, rust_env, "Go shim or backend custody remains")
+            refused_stop = subprocess.run([rust, "daemon", "inspect-stopped-go"], env=rust_env, capture_output=True)
+            assert refused_stop.returncode == 1 and b"Go shim or backend custody remains" in refused_stop.stderr
+            assert extra.is_socket()
+        finally:
+            extra.unlink()
+    moved_source = base / "parked-rust-source"
+    source.rename(moved_source)
+    try:
+        missing = subprocess.run([rust, "daemon", "inspect-stopped-go"], env=rust_env, capture_output=True)
+        assert missing.returncode == 1 and b"unqualified Rust export origin" in missing.stderr
+        assert not source.exists()
+    finally:
+        moved_source.rename(source)
     with daemon(rust, rust_env, base / "reentry-rust.log"):
         rows = {row["id"]: row for row in listed(rust_env)}
         assert rows == current, (rows, current)

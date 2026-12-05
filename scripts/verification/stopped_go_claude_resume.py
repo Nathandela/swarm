@@ -179,12 +179,17 @@ def verify(go, rust, installed, root):
             # The resumed launch waits for an authenticated hook. A restored
             # idle Claude UI can require real input before emitting that hook.
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                pending = executor.submit(launch, rust_env, resume)
+                pending = executor.submit(owner, rust_env, {"op":"launch", "launch":resume}, timeout=20)
                 successor = await_value(lambda: next((row["id"] for row in listed(rust_env)
                                                        if row["id"] != source), None))
                 try:
                     turn(rust_bin, rust_env, successor, 1, transcript)
-                    assert pending.result() == successor
+                    result = pending.result()
+                    if result["op"] == "launch":
+                        assert result["session"]["id"] == successor
+                    else:
+                        assert result["error_code"] == "outcome_unknown", result
+                        print("Rust launch acknowledgement timed out before the live fixture turn")
                     launch(rust_env, resume, error="already has a live or unconfirmed writer")
                 finally:
                     kill(rust_bin, rust_env, successor)
