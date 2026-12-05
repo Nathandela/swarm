@@ -1,0 +1,44 @@
+// Seed exactly one pending occurrence using the incumbent Go catalog.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Nathandela/swarm/internal/schedule"
+)
+
+func main() {
+	if len(os.Args) != 3 {
+		panic("usage: cutover-queue-fixture STATE JOB")
+	}
+	state, err := filepath.EvalSymlinks(os.Args[1])
+	if err != nil {
+		panic(err)
+	}
+	home := filepath.Dir(state)
+	if state != filepath.Join(home, "state") ||
+		filepath.Dir(home) != "/private/tmp" ||
+		!strings.HasPrefix(filepath.Base(home), "swlc-") ||
+		home != os.Getenv("HOME") {
+		panic("cutover queue fixture requires its disposable HOME")
+	}
+	store, err := schedule.Open(state)
+	if err != nil {
+		panic(err)
+	}
+	row, err := store.ClaimManual(os.Args[2], time.Now())
+	if err != nil {
+		panic(err)
+	}
+	if row.State != schedule.OccurrenceQueued || len(row.Attempts) != 0 {
+		panic(fmt.Sprintf("unexpected fixture claim %q", row.State))
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(row); err != nil {
+		panic(err)
+	}
+}
