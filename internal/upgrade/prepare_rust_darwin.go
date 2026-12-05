@@ -138,11 +138,11 @@ func readRustAsset(dir *os.File, name string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() || info.Size() > limit {
-		return nil, fmt.Errorf("Rust release asset %s must be a regular file of at most %d bytes", name, limit)
+		return nil, fmt.Errorf("release asset %s must be a regular file of at most %d bytes", name, limit)
 	}
 	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err == nil && int64(len(data)) > limit {
-		return nil, fmt.Errorf("Rust release asset %s exceeds %d bytes", name, limit)
+		return nil, fmt.Errorf("release asset %s exceeds %d bytes", name, limit)
 	}
 	return data, err
 }
@@ -198,7 +198,7 @@ func inspectRustArchive(data []byte, version, source string) error {
 		switch name {
 		case "files.json", "compat.json":
 			if member.Size > rustMetaLimit {
-				return fmt.Errorf("Rust archive metadata %s exceeds the size limit", name)
+				return fmt.Errorf("archive metadata %s exceeds the size limit", name)
 			}
 			raw, err := io.ReadAll(io.TeeReader(tr, hash))
 			if err != nil {
