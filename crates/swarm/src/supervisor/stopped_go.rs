@@ -101,11 +101,17 @@ pub(super) fn inspect() -> io::Result<Value> {
         .filter(|(_, entry)| entry.projection.superseded_by.is_none())
         .map(|(id, entry)| {
             let previous = entry.projection.supersedes;
+            let continued_claude = entry.meta["agent_type"] == "claude"
+                && !previous.is_empty()
+                && read_at(&entry.dir, c"native-process.json")
+                    .and_then(|native| claude::go_resume_receipt(&entry.dir, &entry.meta, &native))
+                    .is_ok();
             let mut row = json!({
                 "id": id,
                 "provider": entry.meta["agent_type"],
                 "resume": match (field(&entry.meta, "agent_type"), previous.is_empty()) {
                     ("claude" | "codex", true) => "requires_native_proof",
+                    ("claude", false) if continued_claude => "requires_native_proof",
                     _ => "requires_original_go_owner",
                 },
             });
@@ -1163,7 +1169,8 @@ impl Store {
             return Err(io::Error::other("Go resume agent differs from the source"));
         }
         let thread = field(&entry.meta, "conversation_id");
-        if entry.projection.superseded_by.is_some() || !entry.projection.supersedes.is_empty() {
+        let continued = !entry.projection.supersedes.is_empty();
+        if entry.projection.superseded_by.is_some() || continued && agent != "claude" {
             return Err(io::Error::other(
                 "Go resume lineage requires the original Go owner",
             ));
@@ -1176,7 +1183,8 @@ impl Store {
                     && (row.live.is_some()
                         || other != id
                             && row.origin.is_none()
-                            && row.meta["conversation_id"] == thread)
+                            && row.meta["conversation_id"] == thread
+                            && row.projection.superseded_by.as_deref() != Some(id))
             })
         {
             return Err(io::Error::other(
@@ -1188,13 +1196,14 @@ impl Store {
             &entry.dir.metadata()?,
             &fs::symlink_metadata(self.root.join(id))?,
         ) || raw != entry.raw
-            || qualified_role(&entry.meta).is_err()
+            || checked_role(&entry.meta, continued).is_err()
             || entry.meta["status"]["Process"] != "exited"
         {
             return Err(io::Error::other("stopped Go source changed"));
         }
         let evidence = launch_evidence(&entry.dir, &entry.meta)?;
         let listener = exited(&entry.dir, &entry.meta)?;
+        let mut continuation = None;
         if agent == "claude" {
             let stopped = read_at(&entry.dir, c"native-writers-stopped.json")?;
             let native = &stopped["native"];
@@ -1217,10 +1226,45 @@ impl Store {
             {
                 return Err(io::Error::other("Go Claude writer death is unproved"));
             }
+            if continued {
+                let receipt = claude::go_resume_receipt(&entry.dir, &entry.meta, native)
+                    .map_err(|_| io::Error::other("Go resume lineage requires the original Go owner: native transcript adoption is unproved"))?;
+                let previous_id = field(&entry.meta, "resumed_from");
+                let previous = rows
+                    .get(previous_id)
+                    .filter(|row| row.origin.is_some())
+                    .ok_or_else(|| {
+                        io::Error::other(
+                            "Go Claude resume predecessor is not a verified Rust export",
+                        )
+                    })?;
+                if read_meta(&previous.dir)? != previous.raw
+                    || !same_file(
+                        &previous.dir.metadata()?,
+                        &fs::symlink_metadata(self.root.join(previous_id))?,
+                    )
+                    || self::qualified(&self.root, &previous.dir, &previous.meta, GoScan::Stopped)?
+                        != previous.origin
+                {
+                    return Err(io::Error::other("Go Claude resume predecessor changed"));
+                }
+                let dir = self.root.join("rust-v1").join(previous_id);
+                let config = export::configuration(&dir, previous_id)?;
+                let proof = claude::export_proof(&dir, &config, &entry.meta["conversation_id"])?;
+                continuation = Some((receipt, proof, stopped));
+            }
         }
         let prepared = match agent {
             "codex" => codex::prepare(launch, qualified, &entry.meta, &evidence)?,
-            "claude" => claude::prepare(launch, qualified, &entry.meta, &evidence)?,
+            "claude" => claude::prepare(
+                launch,
+                qualified,
+                &entry.meta,
+                &evidence,
+                continuation
+                    .as_ref()
+                    .map(|(receipt, proof, _)| (receipt, proof)),
+            )?,
             _ => return Err(io::Error::other("unsupported Go resume agent")),
         };
         if !same_file(
@@ -1230,6 +1274,15 @@ impl Store {
             || agent == "claude" && launch_evidence(&entry.dir, &entry.meta)? != evidence
         {
             return Err(io::Error::other("stopped Go source changed"));
+        }
+        if let Some((receipt, _, stopped)) = continuation
+            && (read_at(&entry.dir, c"native-writers-stopped.json")? != stopped
+                || claude::go_resume_receipt(&entry.dir, &entry.meta, &stopped["native"])?
+                    != receipt)
+        {
+            return Err(io::Error::other(
+                "Go Claude native adoption receipt changed",
+            ));
         }
         Ok((prepared, listener))
     }

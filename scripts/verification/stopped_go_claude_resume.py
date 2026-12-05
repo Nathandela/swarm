@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run live Claude turns in one transcript through stopped Go, Rust and Go."""
+"""Run live Claude turns in one transcript through stopped Go and Rust."""
 import argparse
 import concurrent.futures
 import contextlib
@@ -18,7 +18,8 @@ from rust_claude_worker_input import Provider, save
 from stopped_go_state import await_value, disk, fixture_env, listed, owner
 
 KEY = "stopped-fixture-key"
-PROMPTS = ("Original Go Claude turn", "Resumed Rust Claude turn", "Restored Go Claude turn")
+PROMPTS = ("Original Go Claude turn", "Resumed Rust Claude turn", "Restored Go Claude turn",
+           "Second Rust Claude turn")
 RESPONSE = b"Synthetic native input processed"
 
 
@@ -40,8 +41,10 @@ class Model(Provider):
             self.rfile = stream
 
 
-def verify(go, rust, installed, root):
-    home, work, state, tools = (root / part for part in ("home", "work", "s", "bin"))
+def verify(go, rust, installed, root, bridge=None, cutover=None):
+    home, work = (root / part for part in ("home", "work"))
+    install_scope = home if cutover else root
+    state, tools = (install_scope / part for part in ("s", "bin"))
     for directory in (home, work, state, tools, home / ".claude"):
         directory.mkdir(mode=0o700)
     go_bin, rust_bin, claude = (tools / name for name in ("swarm", "swarm-rust", "claude"))
@@ -57,14 +60,14 @@ def verify(go, rust, installed, root):
         "TERM": "xterm-256color", "LANG": "en_US.UTF-8",
         "ANTHROPIC_API_KEY": KEY, "TMPDIR": str(root),
     }
-    rust_env = go_env | {"SWARM_DAEMON_STOPPED_GO_COMPAT": "1"}
+    rust_env = go_env if cutover else go_env | {"SWARM_DAEMON_STOPPED_GO_COMPAT": "1"}
     guard = lambda argv: guarded(argv, root, [model.server_port])
 
-    def run(binary, env, *args):
-        return subprocess.run(guard([binary, *args]), cwd=work, env=env, capture_output=True, timeout=25)
+    def run(binary, env, *args, timeout=25):
+        return subprocess.run(guard([binary, *args]), cwd=work, env=env, capture_output=True, timeout=timeout)
 
-    def cli(binary, env, *args):
-        output = run(binary, env, *args)
+    def cli(binary, env, *args, timeout=25):
+        output = run(binary, env, *args, timeout=timeout)
         assert output.returncode == 0, (args, output.stdout, output.stderr)
         return output.stdout
 
@@ -137,6 +140,51 @@ def verify(go, rust, installed, root):
         cli(binary, env, "kill", sid)
         await_value(lambda: any(row["id"] == sid and row["status"]["Process"] == "exited" for row in listed(env)))
 
+    def install_bridge():
+        next_go = go_bin.with_suffix(".bridge")
+        shutil.copyfile(bridge, next_go)
+        next_go.chmod(0o700)
+        next_go.replace(go_bin)
+
+    def activate_rust():
+        dist, _, _ = cutover
+        result = json.loads(cli(go_bin, go_env, "upgrade", "--activate-rust", "--dist", dist,
+                                "--rust-prefix", home / "rust", "--json", timeout=120))
+        assert Path(result["launcher"]) == go_bin, result
+        assert go_bin.resolve() == (home / "rust" / "swarm").resolve()
+        assert b"Rust" in cli(go_bin, rust_env, "--version")
+
+    def rollback_go():
+        cli(go_bin, rust_env, "upgrade", "seal-go-rollback", timeout=120)
+        result = json.loads(cli(tools / ".swarm-go-rollback", go_env, "upgrade", "--rollback-rust",
+                                "--json", timeout=120))
+        assert result["outcome"] == "rolled-back" and Path(result["launcher"]) == go_bin, result
+        assert go_bin.resolve() == go_bin and b"(go" in cli(go_bin, go_env, "--version")
+
+    def rust_resume_turn(resume, prior, index, transcript):
+        # A restored Claude UI can require user input before emitting the
+        # authenticated hook that resolves the launch acknowledgement.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(owner, rust_env, {"op":"launch", "launch":resume}, timeout=20)
+            def reserved():
+                if pending.done():
+                    result = pending.result()
+                    assert result["op"] == "launch" or result.get("error_code") == "outcome_unknown", result
+                return next((row["id"] for row in listed(rust_env) if row["id"] not in prior), None)
+            successor = await_value(reserved)
+            try:
+                assert turn(rust_bin, rust_env, successor, index, transcript) == transcript
+                result = pending.result()
+                if result["op"] == "launch":
+                    assert result["session"]["id"] == successor
+                else:
+                    assert result["error_code"] == "outcome_unknown", result
+                    print("Rust launch acknowledgement timed out before the live fixture turn")
+                launch(rust_env, resume, error="already has a live or unconfirmed writer")
+            finally:
+                kill(rust_bin, rust_env, successor)
+        return successor
+
     try:
         check_guards(root, [model.server_port])
         assert cli(claude, go_env, "--version").strip() == b"2.1.329 (Claude Code)"
@@ -162,6 +210,18 @@ def verify(go, rust, installed, root):
         meta = disk(origin / "meta.json")
         assert meta["cli_identity"]["path"] == str(claude)
         assert disk(origin / "native-writers-stopped.json")["writers_stopped"]
+        version = cli(go_bin, go_env, "--version").decode().strip()
+        if cutover:
+            dist, key, companion = cutover
+            install_bridge()
+            if companion:
+                target = tools / "swarm-remote"
+                shutil.copyfile(companion, target)
+                target.chmod(0o700)
+            cli(rust_bin, go_env, "upgrade", "install", "--dist", dist, "--public-key", key,
+                "--prefix", home / "rust", timeout=240)
+            activate_rust()
+            rust_bin = go_bin
         resume = request | {"options": {"resume_from": source}}
         with daemon(rust_bin, rust_env, "rust"):
             observation = origin / "observed-cli.json"
@@ -176,23 +236,7 @@ def verify(go, rust, installed, root):
                    error="account")
             launch(rust_env, resume | {"options":{"resume_from":"wrong/" + source.split("/")[-1]}},
                    error="ordinary local source")
-            # The resumed launch waits for an authenticated hook. A restored
-            # idle Claude UI can require real input before emitting that hook.
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                pending = executor.submit(owner, rust_env, {"op":"launch", "launch":resume}, timeout=20)
-                successor = await_value(lambda: next((row["id"] for row in listed(rust_env)
-                                                       if row["id"] != source), None))
-                try:
-                    turn(rust_bin, rust_env, successor, 1, transcript)
-                    result = pending.result()
-                    if result["op"] == "launch":
-                        assert result["session"]["id"] == successor
-                    else:
-                        assert result["error_code"] == "outcome_unknown", result
-                        print("Rust launch acknowledgement timed out before the live fixture turn")
-                    launch(rust_env, resume, error="already has a live or unconfirmed writer")
-                finally:
-                    kill(rust_bin, rust_env, successor)
+            successor = rust_resume_turn(resume, {source}, 1, transcript)
         successor_dir = state / "rust-v1" / successor.split("/")[-1]
         adoption = successor_dir / "claude-go-resume-observed.json"
         held = adoption.with_suffix(".held")
@@ -227,14 +271,24 @@ def verify(go, rust, installed, root):
         assert exported["cli_identity"] == meta["cli_identity"]
         assert exported["launch_options"] == meta["launch_options"]
         assert exported["conversation_id"] == native
+        if cutover:
+            rollback_go()
+        elif bridge:
+            install_bridge()
+        restored_version = cli(go_bin, go_env, "--version").decode().strip()
         with daemon(go_bin, go_env, "restored-go"):
             restored = launch(go_env, request | {"options":{"resume_from":successor}})
             try:
                 turn(go_bin, go_env, restored, 2, transcript)
+                if bridge:
+                    receipt = state / restored.split("/")[-1] / "claude-native-resume.json"
+                    await_value(lambda: receipt.is_file())
             finally:
                 kill(go_bin, go_env, restored)
         assert (transcript.stat().st_dev, transcript.stat().st_ino) == birth
         assert all((origin / name).read_bytes() == content for name, content in original.items())
+        if cutover:
+            activate_rust()
         # A roster cutover must preserve the stopped records and native transcript.
         records = [state / ident.split("/")[-1] for ident in (source, successor, restored)]
         before = {p: (p.stat().st_ino, p.read_bytes()) for folder in [*records, successor_dir]
@@ -242,7 +296,8 @@ def verify(go, rust, installed, root):
         before[transcript] = (transcript.stat().st_ino, transcript.read_bytes())
         projected = json.loads(cli(rust_bin, rust_env, "daemon", "inspect-stopped-go"))
         assert projected["sessions"] == [{
-            "id":restored.split("/")[-1], "provider":"claude", "resume":"requires_original_go_owner",
+            "id":restored.split("/")[-1], "provider":"claude",
+            "resume":"requires_native_proof" if bridge else "requires_original_go_owner",
             "supersedes":sorted(ident.split("/")[-1] for ident in (source, successor)),
         }]
         with daemon(rust_bin, rust_env, "reentry-rust"):
@@ -252,13 +307,47 @@ def verify(go, rust, installed, root):
             for previous in (source, successor):
                 assert rows[previous]["superseded_by"] == restored
             assert json.loads(cli(rust_bin, rust_env, "ls", "--json")) == [rows[restored]]
-            for attempt in (source, successor, restored):
+            for attempt in (source, successor) if bridge else (source, successor, restored):
                 launch(rust_env, request | {"options":{"resume_from":attempt}},
                        error="Go resume lineage requires the original Go owner")
+            if bridge:
+                receipt = records[-1] / "claude-native-resume.json"
+                original_receipt = receipt.read_bytes()
+                receipt.rename(receipt.with_suffix(".held"))
+                resumed_again = request | {"options":{"resume_from":restored}}
+                try:
+                    launch(rust_env, resumed_again, error="native transcript adoption is unproved")
+                finally:
+                    receipt.with_suffix(".held").rename(receipt)
+                conflict = receipt.with_name("claude-native-resume-conflict.json")
+                save(conflict, {})
+                try:
+                    launch(rust_env, resumed_again, error="native transcript adoption is unproved")
+                finally:
+                    conflict.unlink()
+                moved = disk(receipt)
+                save(receipt, moved | {"transcript": [*birth[:1], birth[1] + 1]})
+                try:
+                    launch(rust_env, resumed_again, error="resumed transcript or account changed")
+                finally:
+                    receipt.write_bytes(original_receipt)
+                before[receipt] = (receipt.stat().st_ino, original_receipt)
+                assert before == {p: (p.stat().st_ino, p.read_bytes()) for p in before}
+                final = rust_resume_turn(resumed_again, {source, successor, restored}, 3, transcript)
+                final_dir = state / "rust-v1" / final.split("/")[-1]
+                proof = disk(final_dir / "claude-go-resume-observed.json")
+                assert proof["conversation_id"] == native and proof["path"] == str(transcript), proof
+        if bridge:
+            before.pop(transcript)
+            assert (transcript.stat().st_dev, transcript.stat().st_ino) == birth
+            assert PROMPTS in model.turns
+            print(f"PASS {version} → Rust → {restored_version} → Rust, four Claude 2.1.329 turns in one native conversation")
+            if cutover:
+                print("PASS one public launcher opened the original Go, managed Rust, restored Go, and second Rust daemons")
+        else:
+            print(f"PASS {version} → Rust → Go retained Claude 2.1.329 conversation, transcript inode and options")
+            print("PASS final Rust roster admits the stopped chain while keeping native writer admission fenced")
         assert before == {p: (p.stat().st_ino, p.read_bytes()) for p in before}
-        version = cli(go_bin, go_env, "--version").decode().strip()
-        print(f"PASS {version} → Rust → Go retained Claude 2.1.329 conversation, transcript inode and options")
-        print("PASS final Rust roster admits the stopped chain while keeping native writer admission fenced")
     finally:
         model.shutdown()
         model.server_close()
@@ -269,11 +358,22 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("go", "rust", "claude"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--bridge", type=Path)
+    parser.add_argument("--installed-dist", type=Path)
+    parser.add_argument("--public-key", type=Path)
+    parser.add_argument("--go-companion", type=Path)
     parser.add_argument("--scratch", type=Path)
     args = parser.parse_args()
     inputs = [path.resolve(strict=True) for path in (args.go, args.rust, args.claude)]
+    bridge = args.bridge.resolve(strict=True) if args.bridge else None
+    cutover = None
+    if args.installed_dist or args.public_key or args.go_companion:
+        if not all((args.installed_dist, args.public_key, bridge)):
+            parser.error("installed cutover needs --installed-dist, --public-key and --bridge")
+        cutover = tuple(path.resolve(strict=True) if path else None
+                        for path in (args.installed_dist, args.public_key, args.go_companion))
     if args.scratch:
-        verify(*inputs, args.scratch.resolve(strict=True))
+        verify(*inputs, args.scratch.resolve(strict=True), bridge, cutover)
     else:
         with tempfile.TemporaryDirectory(prefix="swarm-cold-claude-", dir="/tmp") as directory:
-            verify(*inputs, Path(directory).resolve())
+            verify(*inputs, Path(directory).resolve(), bridge, cutover)

@@ -220,7 +220,7 @@ pub(in crate::supervisor) fn legacy_identity(
         "fingerprint":format!("{:x}",Sha256::digest(legacy.as_bytes()))}))
 }
 
-fn configuration(dir: &Path, id: &str) -> io::Result<Value> {
+pub(super) fn configuration(dir: &Path, id: &str) -> io::Result<Value> {
     reopen_dir(dir)?;
     let config = runtime::read_json(&dir.join("session.json"))?;
     let provider = &config["provider"];

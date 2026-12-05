@@ -1,4 +1,4 @@
-use super::{export, runtime};
+use super::{absent_sidefiles, export, open_at, read_at, runtime};
 use crate::{
     ipc::field,
     providers::{self, claude},
@@ -7,12 +7,31 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
-    fs,
+    fs::{self, File},
     io::{self, Read},
     path::Path,
 };
 
 const RELEASE: &str = "2.1.329";
+
+pub(super) fn go_resume_receipt(dir: &File, meta: &Value, native: &Value) -> io::Result<Value> {
+    absent_sidefiles(dir, &[c"claude-native-resume-conflict.json"])?;
+    runtime::read_private_file(open_at(dir, c"hooks.spool", libc::O_RDONLY)?, 0)?;
+    let receipt = read_at(dir, c"claude-native-resume.json")?;
+    if receipt["schema_version"] != 1
+        || receipt["session"] != meta["id"]
+        || receipt["resumed_from"] != meta["resumed_from"]
+        || receipt["conversation_id"] != meta["conversation_id"]
+        || receipt["cwd"] != meta["cwd"]
+        || receipt["native"] != *native
+        || !receipt["sequence"].as_u64().is_some_and(|seq| seq > 0)
+    {
+        return Err(io::Error::other(
+            "Go Claude native adoption receipt changed",
+        ));
+    }
+    Ok(receipt)
+}
 
 pub(super) fn ordinary_argv(meta: &Value, evidence: &Value, continued: bool) -> bool {
     let Some(args) = evidence["argv"].as_array() else {
@@ -134,6 +153,7 @@ pub(super) fn prepare(
     qualified: &str,
     meta: &Value,
     evidence: &Value,
+    continuation: Option<(&Value, &Value)>,
 ) -> io::Result<Prepared> {
     if launch["options"]
         .as_object()
@@ -150,7 +170,7 @@ pub(super) fn prepare(
         || !super::executable_binding(meta, evidence, "claude")
         || meta["shim_wire_version"] != 2
         || !meta["auth_identity"].is_null()
-        || !ordinary_argv(meta, evidence, false)
+        || !ordinary_argv(meta, evidence, continuation.is_some())
     {
         return Err(io::Error::other(
             "Go Claude resume requires a fresh ordinary source in its original checkout",
@@ -159,13 +179,16 @@ pub(super) fn prepare(
 
     let env = &meta["env"];
     let saved = saved_environment(meta, evidence)?;
-    let options = &meta["launch_options"];
-    let profile = claude::go_api_profile(&saved, env, options)?;
+    let mut options = meta["launch_options"].clone();
+    if let Some(values) = options.as_object_mut() {
+        values.remove("resume_from");
+    }
+    let profile = claude::go_api_profile(&saved, env, &options)?;
     let home = Path::new(field(&profile, "home"));
     let cwd = Path::new(field(meta, "cwd"));
     let caller = runtime::launch_env(&launch["env"]);
     if std::env::var_os("HOME").as_deref() != Some(home.as_os_str())
-        || claude::go_api_profile(&caller, &launch["env"], options)?.get("origin")
+        || claude::go_api_profile(&caller, &launch["env"], &options)?.get("origin")
             != profile.get("origin")
         || caller
             .iter()
@@ -187,6 +210,18 @@ pub(super) fn prepare(
     let authority = claude::project_authority(home, cwd)?;
     let thread = field(meta, "conversation_id");
     let (path, transcript) = claude::literal_transcript(home, cwd, thread)?;
+    if let Some((receipt, predecessor)) = continuation
+        && (receipt["path"] != json!(path)
+            || receipt["transcript"] != transcript
+            || predecessor["transcript"] != transcript
+            || predecessor["profile"]["origin"] != profile["origin"]
+            || predecessor["profile"]["home"] != profile["home"]
+            || predecessor["cwd"] != meta["cwd"])
+    {
+        return Err(io::Error::other(
+            "Go Claude resumed transcript or account changed",
+        ));
+    }
     let expected = &meta["cli_identity"];
     let executable = Path::new(field(expected, "path"));
     if providers::resolve("claude", cwd, field(&profile, "path"))? != executable
@@ -201,7 +236,7 @@ pub(super) fn prepare(
 
     let mut bound = launch.clone();
     bound["env"] = env.clone();
-    bound["options"] = options.clone();
+    bound["options"] = options;
     bound["tag"] = meta["tag"].clone();
     if field(&bound, "name").is_empty() {
         bound["name"] = meta["name"].clone();
