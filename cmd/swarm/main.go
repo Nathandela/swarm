@@ -106,7 +106,7 @@ const usage = `usage: swarm [--pilot|pilot|daemon|shim|hook|discord|setup-trust|
                     watcher does this automatically -- this is the manual face)
   swarm refresh    report automatic CLI refresh progress [--json]
                    ([--auto on|off]; waits for safe idle sessions, retains history)
-  swarm upgrade    check, --stage, --activate, --rollback, or --unattended
+  swarm upgrade    check, --stage, --activate, --rollback, --unattended, or --prepare-rust
                    (signature + checksum verified; activation defers around
                     live sessions and hands off to the new binary's converge;
                     never starts a daemon) [--json]
@@ -202,8 +202,6 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 		// carries its own thin dispatch.
 		return dispatchRelogin(args[1:], stdout, stderr)
 	case "upgrade":
-		// Same posture as doctor: the transaction stages, never activates, and
-		// never starts a daemon.
 		return runUpgrade(args[1:], stdout, stderr)
 	case "watch":
 		return dispatchAgentVerb(runWatch, args[1:], []string{protocol.CapSubscribe, protocol.CapOpenCodeObservation}, stdout, stderr)

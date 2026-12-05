@@ -1,9 +1,7 @@
 package main
 
-// `swarm upgrade` -- the update transaction's CLI face (lifecycle plan R2:
-// check and STAGE only; activation is R3's, so nothing here ever touches the
-// running binary or the daemon). Like doctor, this verb never starts a daemon:
-// it composes from clientConfig and the upgrade package alone.
+// `swarm upgrade` is the CLI for the Go update transaction and the separate
+// read-only or stage-only preparation of a signed Rust preview.
 
 import (
 	"context"
@@ -27,6 +25,10 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 	unattended := fs.Bool("unattended", false, "stage, then activate when safe: the scheduler's whole run")
 	allowDowngrade := fs.Bool("allow-downgrade", false, "permit staging a release older than the installed version")
 	asJSON := fs.Bool("json", false, "print the outcome as JSON")
+	prepareRust := fs.Bool("prepare-rust", false, "verify a signed Rust preview bundle on macOS")
+	rustDist := fs.String("dist", "", "local signed Rust release directory (requires --prepare-rust)")
+	rustStageDir := fs.String("stage-dir", "", "new directory for the verified bundle (requires --prepare-rust)")
+	dryRun := fs.Bool("dry-run", false, "verify without staging (requires --prepare-rust)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -37,6 +39,47 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 		// instead of exec-looping.
 		_, _ = fmt.Fprintln(stderr, "upgrade: refusing to run inside an activation handoff")
 		return 1
+	}
+	if fs.NArg() != 0 {
+		_, _ = fmt.Fprintln(stderr, "upgrade: unexpected positional arguments")
+		return 2
+	}
+	var rustOptions bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "prepare-rust", "dist", "stage-dir", "dry-run":
+			rustOptions = true
+		}
+	})
+	if rustOptions {
+		if !*prepareRust || *rustDist == "" || (*dryRun == (*rustStageDir != "")) ||
+			*stage || *activate || *rollback || *unattended || *allowDowngrade {
+			_, _ = fmt.Fprintln(stderr, "usage: swarm upgrade --prepare-rust --dist DIR (--dry-run | --stage-dir NEW) [--json]")
+			return 2
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "upgrade: %v\n", err)
+			return 1
+		}
+		prepared, err := upgrade.PrepareRust(*rustDist, *rustStageDir)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "upgrade: %v\n", err)
+			return 1
+		}
+		prepared.Owner = upgrade.ClassifyOwner(exe)
+		if *asJSON {
+			if err := writeJSON(stdout, prepared); err != nil {
+				return 1
+			}
+		} else {
+			_, _ = fmt.Fprintf(stdout, "%s: %s (%s), installed owner %s\n", prepared.Outcome,
+				prepared.Archive, prepared.Source, prepared.Owner)
+			if prepared.StageDir != "" {
+				_, _ = fmt.Fprintln(stdout, prepared.StageDir)
+			}
+		}
+		return 0
 	}
 	cc, err := clientConfig()
 	if err != nil {
