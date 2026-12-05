@@ -116,8 +116,14 @@ pub(super) fn admit(prefix: &Path, args: &[std::ffi::OsString]) -> io::Result<()
 
 pub(super) fn clear_seal(prefix: &Path) -> io::Result<()> {
     let seal = prefix.join(ROLLBACK_SEAL);
-    match fs::remove_file(seal) {
-        Ok(()) => {}
+    match owner_file(&seal, false) {
+        Ok(file) => {
+            if file.metadata()?.mode() & 0o777 != 0o600 || archive::read_bounded(file, 2)? != b"1\n"
+            {
+                return Err(invalid("invalid Go rollback seal"));
+            }
+            fs::remove_file(seal)?;
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
@@ -143,7 +149,7 @@ pub(crate) fn bound_state() -> io::Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
     fn bound_writers_follow_the_active_launcher_and_invalidate_rollback() {
@@ -172,11 +178,16 @@ mod tests {
         .unwrap();
         let seal = prefix.join(ROLLBACK_SEAL);
         fs::write(&seal, "1\n").unwrap();
+        fs::set_permissions(&seal, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(admit(&prefix, &["daemon".into()]).is_err());
         assert!(seal.is_file());
         symlink(prefix.join("swarm"), &launcher).unwrap();
         assert!(admit(&prefix, &["schedule".into(), "tick".into()]).is_err());
         assert!(seal.is_file());
+        fs::write(&seal, "unexpected").unwrap();
+        assert!(admit(&prefix, &["daemon".into()]).is_err());
+        assert_eq!(fs::read(&seal).unwrap(), b"unexpected");
+        fs::write(&seal, "1\n").unwrap();
         admit(&prefix, &["daemon".into()]).unwrap();
         assert!(!seal.exists());
         fs::rename(&state, scratch.join("old-state")).unwrap();

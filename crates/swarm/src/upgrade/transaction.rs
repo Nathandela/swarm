@@ -795,7 +795,11 @@ pub(super) fn run(root: &Path, exe: &Path, opts: Options<'_>) -> io::Result<u8> 
                 json!({"outcome":outcome,"detail":detail}),
                 format!("{outcome}: {detail}"),
             );
-            Ok(if defer { 2 } else { 0 })
+            Ok(if defer || opts.step == "seal-go-rollback" {
+                2
+            } else {
+                0
+            })
         }
         result => result,
     }
@@ -986,6 +990,34 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_rollback_seal_fails_when_another_upgrade_holds_the_lease() {
+        let root = crate::test_temp::root()
+            .join(format!("swarm-go-seal-{}", runtime::random_id().unwrap()));
+        dir(&root).unwrap();
+        let lock = root.join("admin.lock");
+        durable(&lock, b"", 0o600).unwrap();
+        let holder = secure_lock(&lock).unwrap();
+        assert_eq!(
+            run(
+                &root,
+                &root.join("swarm"),
+                &Options {
+                    step: "seal-go-rollback",
+                    dist: None,
+                    json: false,
+                    allow_downgrade: false,
+                    check_media: false,
+                }
+            )
+            .unwrap(),
+            2
+        );
+        assert!(!root.join(go_cutover::ROLLBACK_SEAL).exists());
+        drop(holder);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn artifact_identity_does_not_guess_channel_or_arch() {
