@@ -103,7 +103,7 @@ func (d *Daemon) observeClaudeResume(cb engine.Callback) error {
 		info, err := file.Stat()
 		stat, ok := infoSysNative(info)
 		if err != nil || !ok || !info.Mode().IsRegular() || stat.Uid != uint32(os.Geteuid()) || stat.Nlink != 1 || info.Mode().Perm()&0o022 != 0 {
-			return errors.New("Claude resume transcript is unqualified")
+			return errors.New("unqualified Claude resume transcript")
 		}
 		receipt.Transcript = [2]uint64{uint64(stat.Dev), uint64(stat.Ino)}
 	}

@@ -24,3 +24,17 @@ func TestUpgradePrepareRustRejectsIncompatibleFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestUpgradeRustInvocationCannotFallThroughToGoUpgrade(t *testing.T) {
+	t.Setenv("SWARM_UPGRADE_HANDOFF", "")
+	t.Setenv("SWARM_UPGRADE_BASE_URL", "http://127.0.0.1:1")
+	for _, args := range [][]string{
+		{"--activate-rust", "--activate-rust=false"},
+		{"--rollback-rust", "--rollback-rust=false", "--stage"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := runUpgrade(args, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "usage: swarm upgrade --activate-rust") {
+			t.Errorf("runUpgrade(%v) exit %d, stdout = %q, stderr = %q", args, code, stdout.String(), stderr.String())
+		}
+	}
+}

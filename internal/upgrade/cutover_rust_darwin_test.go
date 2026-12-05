@@ -156,6 +156,22 @@ func TestCutoverKeepsOriginalInodeAcrossInterruptedActivationAndRollback(t *test
 		t.Fatalf("active retry: %+v %v", retry, err)
 	}
 	rollback := RustCutover{BinPath: out.RollbackLauncher, StateDir: opts.StateDir, LockPath: opts.LockPath, SocketPath: opts.SocketPath, Rollback: true}
+	seal := filepath.Join(opts.RustPrefix, rustRollbackSeal)
+	if err := os.WriteFile(seal, []byte("0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cutoverRust(rollback, verifier, services, nil); err == nil || !strings.Contains(err.Error(), "invalid Rust rollback seal") {
+		t.Fatalf("invalid seal rollback: %v", err)
+	}
+	if !exactCutoverLink(opts.BinPath, rust) {
+		t.Fatal("invalid seal changed the active launcher")
+	}
+	if raw, err := os.ReadFile(seal); err != nil || string(raw) != "0\n" {
+		t.Fatalf("invalid seal was replaced: %q %v", raw, err)
+	}
+	if err := os.Remove(seal); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(opts.RustPrefix, "effects", "changed"), []byte(""), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -226,6 +242,25 @@ func TestCutoverRefusesUnknownServiceBusyDaemonAndChangedSignedFile(t *testing.T
 	}
 	if _, err := cutoverRust(opts, verifier, services, nil); err == nil || !strings.Contains(err.Error(), "digest") {
 		t.Fatalf("signed slot tamper: %v", err)
+	}
+	for _, path := range []string{filepath.Join(filepath.Dir(opts.BinPath), cutoverJournal), filepath.Join(opts.RustPrefix, rustMarker)} {
+		if err := pathAbsent(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestCutoverRefusesSealBeforeBinding(t *testing.T) {
+	opts, verifier := cutoverFixture(t)
+	seal := filepath.Join(opts.RustPrefix, rustRollbackSeal)
+	if err := os.WriteFile(seal, []byte("1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cutoverRust(opts, verifier, func(string) error { return nil }, nil); err == nil || !strings.Contains(err.Error(), rustRollbackSeal) {
+		t.Fatalf("unbound seal activation: %v", err)
+	}
+	if raw, err := os.ReadFile(seal); err != nil || string(raw) != "1\n" {
+		t.Fatalf("unbound seal was replaced: %q %v", raw, err)
 	}
 	for _, path := range []string{filepath.Join(filepath.Dir(opts.BinPath), cutoverJournal), filepath.Join(opts.RustPrefix, rustMarker)} {
 		if err := pathAbsent(path); err != nil {

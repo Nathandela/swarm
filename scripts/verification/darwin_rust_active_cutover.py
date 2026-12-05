@@ -176,6 +176,9 @@ def exercise(args):
         assert rust_version.startswith("swarm 0.1.0")
         assert digest(launcher.resolve()) == digest(bootstrap)
         run(root, env, parked, "ls", "--json", code=1, diagnostic="parked")
+        run(root, env | {"SWARM_UPGRADE_BASE_URL": "http://127.0.0.1:1"}, parked, "upgrade",
+            "--rollback-rust", "--rollback-rust=false", "--stage", code=2,
+            diagnostic="usage: swarm upgrade --activate-rust")
         assert json.loads(run(root, env, parked, *activate)) == switched
         rollback = json.loads(run(root, env, parked, "upgrade", "--rollback-rust", "--json"))
         assert rollback == {"outcome": "rolled-back", "launcher": str(launcher)}
@@ -190,6 +193,7 @@ def exercise(args):
                 "original_go_inode_restored": True, "restored_go_owner_started": True,
                 "retired_companion_absent_during_rust": True,
                 "old_go_writer_refused_after_switch": True, "old_rust_writer_refused_after_rollback": True,
+                "parked_go_upgrade_flag_reset_refused": True,
                 "ordinary_go_update": not fixture,
                 "sigkill_before_exchange_and_retry": fixture and args.fault_point == "before_exchange",
                 "sigkill_after_exchange_and_retry": fixture and args.fault_point == "after_exchange"}

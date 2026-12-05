@@ -62,8 +62,7 @@ func HoldGoLauncher(args []string) (*os.File, error) {
 	if len(args) == 1 && (args[0] == "version" || args[0] == "--version" || args[0] == "--help" || args[0] == "-h") {
 		return nil, nil
 	}
-	if len(args) > 1 && args[0] == "upgrade" &&
-		(args[1] == "--activate-rust" || args[1] == "--rollback-rust") {
+	if len(args) > 0 && args[0] == "upgrade" && IsRustCutoverInvocation(args[1:]) {
 		return nil, nil
 	}
 	if name == parkedGo || name == parkedRemote {
@@ -281,9 +280,18 @@ func cutoverRust(opts RustCutover, verify func([]byte, []byte) error, serviceChe
 	if err := checkCutoverDirectories(binDir, stateDir, prefixDir); err != nil {
 		return RustCutoverResult{}, err
 	}
+	var sealed bool
+	if hasMarker {
+		sealed, err = readCutoverSeal(prefixDir)
+	} else {
+		err = pathAbsent(filepath.Join(opts.RustPrefix, rustRollbackSeal))
+	}
+	if err != nil {
+		return RustCutoverResult{}, err
+	}
 	if opts.Rollback {
 		if activeRust {
-			if err := requireRollbackSeal(opts.RustPrefix); err != nil {
+			if err := requireRollbackSeal(opts.RustPrefix, sealed); err != nil {
 				return RustCutoverResult{}, err
 			}
 			if err := exchangeGoLauncher(binDir); err != nil {
@@ -298,7 +306,7 @@ func cutoverRust(opts RustCutover, verify func([]byte, []byte) error, serviceChe
 				return RustCutoverResult{}, err
 			}
 		}
-		if err := removeCutoverSeal(opts.RustPrefix); err != nil {
+		if err := removeCutoverSeal(prefixDir, sealed); err != nil {
 			return RustCutoverResult{}, err
 		}
 		if err := os.Remove(planPath); err != nil {
@@ -327,7 +335,7 @@ func cutoverRust(opts RustCutover, verify func([]byte, []byte) error, serviceChe
 			return RustCutoverResult{}, err
 		}
 	}
-	if err := removeCutoverSeal(opts.RustPrefix); err != nil {
+	if err := removeCutoverSeal(prefixDir, sealed); err != nil {
 		return RustCutoverResult{}, err
 	}
 	if !exactCutoverLink(parked, rustLauncher) {
@@ -597,23 +605,38 @@ func moveGoCompanion(dir *os.File, bin, digest string, back bool) error {
 	return dir.Sync()
 }
 
-func removeCutoverSeal(prefix string) error {
-	err := os.Remove(filepath.Join(prefix, rustRollbackSeal))
+func readCutoverSeal(prefix *os.File) (bool, error) {
+	fd, err := unix.Openat(int(prefix.Fd()), rustRollbackSeal, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, fmt.Errorf("open Rust rollback seal: %w", err)
 	}
-	d, err := os.Open(prefix)
-	if err != nil {
-		return err
+	f := os.NewFile(uintptr(fd), rustRollbackSeal)
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !privateCutoverFile(info) || info.Mode() != 0o600 || info.Size() != 2 {
+		return false, errors.New("unsafe Rust rollback seal")
 	}
-	defer func() { _ = d.Close() }()
-	return d.Sync()
+	raw, err := io.ReadAll(io.LimitReader(f, 3))
+	if err != nil || string(raw) != "1\n" {
+		return false, errors.New("invalid Rust rollback seal")
+	}
+	return true, nil
 }
 
-func requireRollbackSeal(prefix string) error {
+func removeCutoverSeal(prefix *os.File, sealed bool) error {
+	if !sealed {
+		return nil
+	}
+	if err := unix.Unlinkat(int(prefix.Fd()), rustRollbackSeal, 0); err != nil {
+		return err
+	}
+	return prefix.Sync()
+}
+
+func requireRollbackSeal(prefix string, sealed bool) error {
 	effects, err := canonicalCutoverDir(filepath.Join(prefix, "effects"))
 	if err != nil {
 		return err
@@ -626,16 +649,10 @@ func requireRollbackSeal(prefix string) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(prefix, rustRollbackSeal)
-	info, err := os.Lstat(path)
-	if err != nil || !privateCutoverFile(info) || info.Mode().Perm() != 0o600 || info.Size() != 2 {
-		return errors.New("the Rust prefix has admitted writers; seal the drained state with swarm upgrade seal-go-rollback before rollback")
+	if sealed {
+		return nil
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil || string(raw) != "1\n" {
-		return errors.New("invalid Rust rollback seal")
-	}
-	return nil
+	return errors.New("the Rust prefix has admitted writers; seal the drained state with swarm upgrade seal-go-rollback before rollback")
 }
 
 func verifyPinnedCutoverKey(prefix string, prepared RustPreparation) error {

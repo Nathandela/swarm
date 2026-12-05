@@ -26,3 +26,8 @@ type RustCutoverResult struct {
 	Launcher         string `json:"launcher"`
 	RollbackLauncher string `json:"rollback_launcher,omitempty"`
 }
+
+// IsRustCutoverInvocation identifies the dedicated upgrade path before flag parsing.
+func IsRustCutoverInvocation(args []string) bool {
+	return len(args) > 0 && (args[0] == "--activate-rust" || args[0] == "--rollback-rust")
+}

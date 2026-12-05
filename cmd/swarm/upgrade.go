@@ -43,7 +43,7 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "upgrade: refusing to run inside an activation handoff")
 		return 1
 	}
-	if *activateRust || *rollbackRust || *rustPrefix != "" {
+	if upgrade.IsRustCutoverInvocation(args) || *activateRust || *rollbackRust || *rustPrefix != "" {
 		validActivate := *activateRust && args[0] == "--activate-rust" && *rustPrefix != "" && *rustDist != ""
 		validRollback := *rollbackRust && args[0] == "--rollback-rust" && *rustPrefix == "" && *rustDist == ""
 		if *activateRust == *rollbackRust || (!validActivate && !validRollback) || *prepareRust ||
