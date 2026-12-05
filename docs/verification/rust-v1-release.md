@@ -1,10 +1,11 @@
 # Opt-in Rust 1.0.0 release candidate
 
-The release packaging froze `bde0be611165d79f91959ebd4fd287756a2f0e30` with Cargo package version `1.0.0`. The build used the existing release tooling, compiler `1.99.1`, verified Node 24.17.0 archives, locked Rust and npm dependencies and the pinned DAVE source. All four application slices compiled. The archived Rust and media bytes were verified using a disposable Ed25519 key for the rehearsals. The production checksum manifest is waiting for an approved release signature.
+The release packaging froze `bde0be611165d79f91959ebd4fd287756a2f0e30` with Cargo package version `1.0.0`. The build used the existing release tooling, compiler `1.99.1`, verified Node 24.17.0 archives, locked Rust and npm dependencies and the pinned DAVE source. All four application slices compiled. The rehearsals verified the exact Rust and media bytes using a disposable Ed25519 key. The production checksum manifest for those same bytes was signed with the dedicated Rust release key. The private signing key is held in the release operator’s login Keychain. The versioned source checkout anchors the [Rust public verification key](../../packaging/release/swarm-rust-release.pem). Its PEM SHA-256 is `64f2cb58d33e9dc89706f1a8f4237b91e129d728cddb48dfff55e7b0cf2c8a71`.
 
 | Artifact | SHA-256 |
 | --- | --- |
 | `checksums.txt` | `6c2b3fc35c5fcac64f087523e25f692df84092f8cc12591799a1b0e27dfae452` |
+| `checksums.txt.sig` | `a0dc1ba09c41db4126e94b6e5916fac788162f0cecc71e54bbcfab1f294fc2dc` |
 | `swarm-rust_1.0.0_darwin_all.tar.gz` | `926c8c949d0d8de5c16566d7260356ef8b201d123e9543cee4ec3c20ff9e0aba` |
 | `swarm-rust_1.0.0_linux_amd64.tar.gz` | `9ec337966e973cfc46b3427cee9e0f883f480a642b0127ae76231703f01de02f` |
 | `swarm-rust_1.0.0_linux_arm64.tar.gz` | `beb5fba617f57785eb8b45a87f44b5f3ed613ba7ef04fe02797262181eba45f3` |
