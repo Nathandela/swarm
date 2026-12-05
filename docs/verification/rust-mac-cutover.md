@@ -10,7 +10,7 @@ Rehearsed on Darwin arm64 on December 5, 2026, starting from Go bridge `6f7730a8
 | Native service ownership and queue | A real launchd fixture made both busy-writer and dormant-autostart cutovers refuse. After the fixture withdrew the three old labels and parked the Go companion, the native Rust daemon acquired the original state and owner socket. It read the stopped session and pending schedule occurrence. Rollback restored the Go pair and exact job definitions, and two retries of the same queued operation produced one attempt, one native ACP prompt and one terminal receipt. The roster bytes and Bbolt file digest matched across ownership changes. Rust schedule dispatch and Discord service writes remain deferred in the reversible profile. |
 | Native Claude continuation | The same public launcher opened signed Go `0.29.31`, Rust, restored Go bridge `0.29.32` and Rust again. Claude Code `2.1.329` made four native turns through the running owners. After the second activation, the request carried all four prompts, and the fourth reply appended to the original native conversation and transcript inode. The three custody receipts and retained lineage were verified. Missing, conflicting and altered receipts refused admission. |
 
-The active launcher and launchd proofs used Rust `cd579edc` with signed universal Darwin archive SHA-256 `509db9033413b1b45c1d58d3eabd0019b1140d9d627bd6adf544e19eca69f530`. The installed Claude proof used Rust `0d239210` with signed universal Darwin archive SHA-256 `bcdf11fcafedbbd4fd910cf0c68b037a5fdb62e2238a3ab5196cf00e444e34f4`. Both used the Go bridge runtime built from `da9bc1b8` and the same disposable public key SHA-256 `e1afb6dfee8db718816a7334996f235e1b89b6651abae813ad6ed1a84d495411`. The fault-injection witness used a separate Go build overlay. The archived Mach-O was ad hoc OS signed. The Rust test feed contained placeholder Linux archive entries. Runtime evidence here is Darwin arm64. Claude inference and the scheduled ACP worker were confined to disposable fixtures and loopback. No real inference credentials or Discord publication were involved.
+The active launcher and launchd proofs used Rust `cd579edc` with signed universal Darwin archive SHA-256 `509db9033413b1b45c1d58d3eabd0019b1140d9d627bd6adf544e19eca69f530`. The installed Claude proof used Rust `0d239210` with signed universal Darwin archive SHA-256 `bcdf11fcafedbbd4fd910cf0c68b037a5fdb62e2238a3ab5196cf00e444e34f4`. Both used the Go bridge runtime built from `da9bc1b8` and the same disposable public key SHA-256 `e1afb6dfee8db718816a7334996f235e1b89b6651abae813ad6ed1a84d495411`. The fault-injection witness used a separate Go build overlay. The archived Mach-O was ad hoc OS signed. The Rust test feed contained placeholder Linux archive entries. Runtime evidence here is Darwin arm64. Claude inference and the scheduled ACP worker were confined to disposable fixtures and loopback. Claude custody was qualified with a saved fixture API key. Ambient OAuth remains held on the [credential-to-conversation proof](rust-stopped-go-state.md#native-oauth-evidence-and-the-remaining-writer-fence). No real inference credentials or Discord publication were involved.
 
 | Witness receipt | SHA-256 |
 | --- | --- |
@@ -20,7 +20,21 @@ The active launcher and launchd proofs used Rust `cd579edc` with signed universa
 | Four native turns after repeated activation | `7eaac7dc8041dbd875bc40f212100625302049639cc4852899ab43a7d44e0363` |
 | Redacted transcript and custody witness | `4dfb2d70db60f1b293f5a224f7875931d188c1875f46f526cf56e65c35fe4fc0` |
 
-Reproduce the route with the [Go updater witness](https://github.com/Nathandela/swarm/blob/73992637528ba33c5569cc1949687f6acafa6f6f/scripts/verification/darwin_rust_active_cutover.py), the [launchd and queue runbook](rust-mac-launchd-cutover.md) and the [installed Claude witness](../../scripts/verification/stopped_go_claude_resume.py). Each takes the signed fixture bundle, matching fixture trust inputs, and native executables as arguments. The installed checks used the exact archive member selected by the public command.
+Reproduce the route with the [Go updater witness](https://github.com/Nathandela/swarm/blob/b260710c21552ca14be1aec810372c7a7460ed7c/scripts/verification/darwin_rust_active_cutover.py), the [launchd and queue runbook](rust-mac-launchd-cutover.md) and the [installed Claude witness](../../scripts/verification/stopped_go_claude_resume.py). Each takes the signed fixture bundle, matching fixture trust inputs, and native executables as arguments. The installed checks used the exact archive member selected by the public command.
+
+## Final fixture distribution
+
+The final code freeze was Go `73992637528ba33c5569cc1949687f6acafa6f6f` and Rust `dcdaa36870b66a9a0046d6e554332c8658586e55`. Later commits contain verification code or documentation. The Rust freeze preserves read-only diagnostics for an unbound damaged installation while retaining write fencing.
+
+| Final artifact | SHA-256 |
+| --- | --- |
+| Signed Go bridge fixture archive | `ff09b1c5f6aefc3bcbf49f0ffb8b0038d201f319b979669dad27fa711ff0bdc2` |
+| Go bridge `swarm` | `f7079a32d87d19620e79bc6322cca1fe95747a8fee04548fb9f3e25b697546a0` |
+| Go bridge `swarm-remote` | `a1561d6186dedf230cc047593d29477806401aac11de2014a6deb4c7999155d8` |
+| Signed Rust universal Darwin fixture archive | `1ff714bc7be10f0c6e954c2361039a5f5fb56a90941ee85d615686258d77d406` |
+| Rust `swarm` extracted from the verified archive | `caefe5733015a51087a68afc341cb1b1e74e5d9b7de7ca97978dbf00f8145a22` |
+
+OpenSSL verified the signed checksum document, and the Rust archive-reader opt-in independently verified the same Darwin archive and 3,570 members against a signed Darwin-only manifest. The final binary passed strict ad hoc code-signature validation and `swarm version` on arm64 and x86_64 under Rosetta. Full installed rehearsals used native arm64. Rust workspace build, formatting, warnings-denied Clippy, 327 default tests and five Python release verifier tests passed. The workspace selected 26 opt-ins outside its default run.
 
 ## Installed Mac
 
@@ -29,8 +43,8 @@ Reproduce the route with the [Go updater witness](https://github.com/Nathandela/
 | Installer | `/usr/local/bin/swarm` and `/usr/local/bin/swarm-remote` resolve into `/usr/local/Caskroom/swarm/0.29.31`. The `nathandela/swarm` tap at `a83b25221526fb4f212de2cd39bc8252184aac90` installs the universal Go release and owns both aliases. The public command reports `0.29.31 (go1.26.11)`. |
 | Local owner | The mapped daemon executable is from Cask `0.29.31`. The owner socket reported 15 sessions, including 9 running and 3 active, and two manager roles. |
 | Discord | `com.swarm.discord` is loaded with `RunAtLoad` and `KeepAlive`. Its process still maps Go `0.29.23.upgrading`. Read-only checkout status reported one discussion, no pending ingress, notices or native outbox entries, and one uncertain native job. |
-| Remote and relay | `com.swarm.remote` runs the Go `0.29.14.upgrading` image. `com.swarm.relay` is loaded and running; `com.swarm.relay-tls` is loaded and retrying. The remote journal and relay-purge marker are present. |
-| Autostart | `com.swarm.upgrade` is loaded for the 04:00 local Homebrew upgrade. No `com.swarm.schedule` or `com.swarm.voice` labels or legacy schedule database were found. The dispatcher mail database exists. |
+| Remote and relay | `com.swarm.remote` runs the Go `0.29.14.upgrading` image. `com.swarm.relay` is loaded and running; `com.swarm.relay-tls` is loaded and retrying. The remote journal and relay-purge marker are present. Read-only checks counted zero pending outbound envelopes and zero unresolved or terminal purge records. |
+| Autostart | `com.swarm.upgrade` is loaded for the 04:00 local Homebrew upgrade. No `com.swarm.schedule` or `com.swarm.voice` labels or legacy schedule database were found. The dispatcher mail database exists and its read-only pending index was empty. |
 
 Recheck the actual aliases, recipe revision and each job immediately before any authorized maintenance. The owner socket's framed `hello` and `list` operations provide a read-only roster. `swarm ls` can start the daemon when the socket is absent.
 
