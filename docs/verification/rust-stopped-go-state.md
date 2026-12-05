@@ -67,3 +67,18 @@ Anthropic documents [Claude Code authentication status](https://code.claude.com/
 | macOS live status and historical transcript coordinates | `1f8ce0e5fae88dff59a220f827aaf48de8b76287874c89eac6151dfb209b0b67` |
 | Linux strict experimental admission with bearer-only substitution | `946c00b96640de2c1c672466493bfb2ffaae3dc4619a459d5d0509b38fb7e993` |
 | Linux diagnostic loopback carrying the substituted bearer | `c46e06dad577514e3572851f9f361bce7830989e70f7e2e1fd6ac193da68f0f9` |
+
+## Reopen the stopped roster after Go rollback
+
+On Darwin arm64, signed Go v0.29.31 launched ordinary Claude 2.1.329 with a fixture API key and stopped it after a loopback turn. Rust resumed the same native conversation, exported its stopped attempt, and signed Go resumed it after rollback. All three turns were observed in the original Claude transcript. The final Rust compatibility startup used the same drained state root. It showed the newest Go attempt in the normal list, retained all three records in the raw roster, and reported both historical IDs in the read-only inspector. File identity and bytes stayed intact.
+
+The independent lineage implementation at `e9336bea` passed that guarded native test and the deterministic signed-Go agy fixture, including a competing successor. The same candidate refused live-side artifacts at a superseded export and a missing retained Rust source without recreating it. The native red checkpoint on the previous Rust build refused the valid resumed Go row. The raw evidence hashes are recorded below.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Baseline native rejection | `f4698dba2f00a19fba43aba5d0b9dbf02d3889c16b2967fab7db6f7b116c2740` |
+| Native Claude re-entry checkpoint | `055ba7dd83d6dbc3258f0c8b07ba5aef1198e8074d63220c3853966445cdadb1` |
+| Deterministic agy re-entry and competing successor | `b93c639b802bf696caeca18c481cd077d68fde30bd738db4d8b6b5efc599ba09` |
+| Historical export custody | `65dce81830d237f4dcaeee125e1fca2ac374a34f119d6a8abc4725c81ebc0e9f` |
+
+Rust still refers native writer requests on those linked attempts to the original Go owner. Go stores the conversation ID from `--resume` before Claude adopts the transcript. After Go compacts its hook spool, the stopped row retains process and sequence evidence but lacks a durable authenticated observation binding the resumed process to that transcript. The verified roster mapping is sufficient to retain the session history. Native writer transfer requires that additional proof. Beads `agents-tracker-8fp1.11.2.1` remains open.

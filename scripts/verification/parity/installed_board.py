@@ -36,7 +36,7 @@ def run(dist, archive, key, evidence, bootstrap=None):
             result = subprocess.check_output(
                 [*guard, bootstrap, "upgrade", "install", "--dist", dist, "--public-key", key,
                  "--prefix", root / "install", "--check-media"],
-                cwd=root / "work", env=p.environment(root), timeout=90)
+                cwd=root / "work", env=p.environment(root), timeout=240)
             installed = json.loads(result)
             assert installed["outcome"] == "installed" and installed["archive"] == archive, installed
             assert installed["sha256"] == expected_archive, installed

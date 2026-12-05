@@ -22,7 +22,7 @@ Use an explicit, locally invoked first hop. Test self-managed installation from 
 
 ## Operator rehearsal on disposable copies
 
-`swarm daemon inspect-stopped-go` provides a read-only check of one stopped Go roster. On a disposable copy with a canonical state path and an existing private `daemon.lock`, the command holds that lock during inspection. It refuses live or unresolved ownership, malformed records, incomplete session directories, and records previously exported by Rust. A successful report lists local IDs and resume requirements. An empty roster can also occur on a Rust state root. The result describes the roster at inspection time. Installation ownership, native resume, external jobs and connectors require the other checks below.
+`swarm daemon inspect-stopped-go` provides a read-only check of one stopped Go roster. On a disposable copy with a canonical state path and an existing private `daemon.lock`, the command holds that lock during inspection. It refuses live or unresolved ownership, malformed records, incomplete session directories, and isolated Rust export rows. A successful report lists local IDs and resume requirements. A validated lineage head also lists the historical local IDs in `supersedes`. An empty roster can also occur on a Rust state root. The result describes the roster at inspection time. Installation ownership, native resume, external jobs and connectors require the other checks below.
 
 ### Mac bridge and repeated session cutover
 

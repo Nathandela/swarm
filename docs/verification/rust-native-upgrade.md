@@ -27,3 +27,22 @@ Frozen `d74cb35c` supplied the private signed 0.1.0 Darwin preview. A separate p
 The installed updater verified and staged 0.1.1 with the bundled media check. Activation returned exit 2 while the incumbent daemon held its lease. After drain, activation selected 0.1.1 and rollback restored 0.1.0 before the new generation wrote. An unattended retry held the abandoned version. In a second prefix, 0.1.1 launched a real PTY and persisted a session label. Rollback deferred while the writer was live and refused after clean exit. The selected route and new label were intact.
 
 The source archive SHA-256 is `6f9c7b3f0c6dce4010c1122353328700f8fbf05efba93df8f579dd5088c27192`. The second signed Darwin archive SHA-256 is `90e99e87677db423028507c09089ac1fbbc58f4240d4e4b1d554bb56e762aaff` and the native receipt is `45c5bbab8e3debd491b0a715426df5c1c792a9adced37e1bba9dd08657937219`. The [manual Go launcher rollback](rust-installed-pty.md#december-5-private-signed-preview) is separate.
+
+## December 5 Go bridge and native receiver
+
+On Darwin arm64, the ordinary Go v0.29.31 upgrade transaction installed a fixture Go v0.29.32 bridge from a private signed loopback release. Only the fixture binaries used disposable public keys. The bridge at `6f7730a8` verified the separate Rust feed and staged its six signed Darwin files under a held fixture daemon lock, while the old Go install remained usable. A false Go signature failed before staging. Go rollback restored the original pair and held the abandoned bridge version. The loopback receipt SHA-256 is `9ad61ac446fbc6ccf5343bc33528e29ec02a64bbb960998eb10b40948cca4684`.
+
+The optimized Rust receiver at `320e0562` consumed those exact Go-staged files and their independently matching Ed25519 key. It published a separate managed prefix and verified the actual bundled media before publication. The installed card and installer bytes matched the release data. An existing directory or symlink, the wrong key, a changed signature or archive, and changed or missing signed installer files all failed safely. The check also verified that session state and managed effects markers remained absent. The receiver controls log SHA-256 is `b35956b3aa2da6cf112e743199d6edf85be2da5c0a6d205ffa90ae4172d7df42`. Under heavy Mac load the debug receiver exceeded the initial 90-second fixture deadline. The optimized receiver passed the functional rehearsal. [Repeated stopped session re-entry](rust-stopped-go-state.md#reopen-the-stopped-roster-after-go-rollback)
+
+The same Go bridge also staged the fresh signed Darwin archive from `320e0562`. All six staged files matched the original release byte for byte. The executable contained in that authenticated archive then installed identical bytes and passed the real packaged media check under a native arm64 fixture sandbox. The archive includes both Darwin slices. The unselected Linux feed entries were placeholders. The separate installed PTY fixture also passed recovery from the bridge's earlier signed output. Integrated Rust `81e8b49` passed 326 default workspace tests with 26 opt-ins, formatting and strict Clippy.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Same-signer bridge loopback | `4abd44159cf3e4d33dfdb04a6da0a6fcad884d69c88dbf36923d3cc112e1aaf5` |
+| Six-file byte comparison | `426735a5e261d0935805b2608d7a76bf94786b8632a5b671fcf7e0984a782b6d` |
+| Signed Darwin archive | `c9af940ee1ae4289640282f249fad2ec5ba3a86f47cf88c27b0f349f8ddff296` |
+| Archived receiver install receipt | `68119606cdf29fb6cc73d40f2d5439ad524936ef2d40665852a11a7f5931572e` |
+| Go-staged preview PTY receipt | `09f11ed9b0a397834d1a33eb34f6b989667d052f033f0727ad4a0c8ad39dbb61` |
+| Integrated Rust workspace tests | `6c52601fb4487eccb04afe101a8c2658d0d7f7544c6d65a6ecd81462905f8345` |
+
+This path demonstrates delivery of the Go bridge and a signed Rust install beside it. The active Go to Rust cutover and retirement of Go services still require the [installer and writer custody contract](../specifications/rust-migration/transition.md#mac-bridge-and-repeated-session-cutover).
