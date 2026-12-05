@@ -175,9 +175,11 @@ The retained public-thread capture also accepts a settled `GapMissed` from Go v0
 
 Build the Go fixture from the v0.29.25 source with the fixture files above. In a private Linux network namespace, set `SWARM_NATIVE_FIXTURE_HOST_NETNS` to the outer network namespace inode and run `python3 scripts/verification/discord_retained_gap_state.py /path/to/go-fixture /path/to/rust-test-binary`. The witness runs Go's checkpoint, history repair, acknowledgment, and compaction writers against a synthetic public thread. It models acknowledgment of a pre-existing notice and captures one new follow-up in Rust. Both readers reopen the capture with the Go-escaped socket path, the original receipt bytes, and zero Discord POSTs.
 
-Run the nine tests that use the pinned Go helper built above as an explicit group.
+Run the ten retained tests with the helper built from Go v0.29.25. The current helper includes a reply notice entry point from that version. The general-files test uses its own Go v0.29.26 fixture.
 
 ```sh
 SWARM_TEST_GO_DISCORD_FIXTURE=/path/to/fixture \
-  cargo test --locked -p swarm --bin swarm discord::legacy_ -- --ignored
+  cargo test --locked -p swarm --bin swarm discord::legacy_ -- --ignored --skip pinned_go_general_files
 ```
+
+On Darwin arm64, all ten passed with the `d74cb35c` Rust test executable and a native Go v0.29.25 helper. The initial process sandbox returned EPERM on the original ledger and one mock wait stalled. The native rerun used private synthetic state and completed cleanup. Its log SHA-256 is `8cd774b313aa17c2dc843eddeb8f1d2f137603e7805e33be2a2bab05e13b01db`.

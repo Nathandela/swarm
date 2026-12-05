@@ -79,3 +79,19 @@ Rosetta used `arch -x86_64` for the installed entry points. Kernel process flags
 | macOS x86_64 under Rosetta | `0a89875d2fe2db60d088f7c941f38c79d2fdaf667a11575c61e375c10d2dd88d` | `972e01a7bbf35d39a5817720457f0bf45ebde4ab4afbb73c63ee5add29e452d0` |
 | Linux x86_64 native | `51fea5361817bbe5890ca86ae64521f70a10a1a7599e05f4ac40e3038a3c6680` | `c9a9b54cd492b86f201e948d4db098f47d85a9e04e5451c2def54b7c8045aea5` |
 | Linux aarch64 in the offline Apple VZ guest | `7ce95658e4bdb485a6ffa1e93e6f7b3556a3f37cee4ef89ce1a8aca6252e5019` | `312422fcaefc952923993edd8e7152d97250f97ae5e2cdf918bb705d68aeef18` |
+
+## December 5 private signed preview
+
+Frozen source `d74cb35c2285ceb196c36960d83691bb70bbd454` built four optimized targets and produced the three 0.1.0 preview archives below. The release verifier authenticated all three with a disposable Ed25519 key. The build used the independently verified Node 24.17.0 archives and pinned DAVE source. The two Linux archives were built and verified on the Mac. Their runtime qualification was outside this round.
+
+| Archive | SHA-256 |
+| --- | --- |
+| Universal Darwin | `6f9c7b3f0c6dce4010c1122353328700f8fbf05efba93df8f579dd5088c27192` |
+| Linux x86_64 | `3fb6b15559f37a304c3759ee2103008069d57372190936071facb0964155022d` |
+| Linux aarch64 | `4199cabec21b79e8548818b6a04ca035c65e252a3adda4c31d1f3f29e63f8eb9` |
+
+Private installed macOS arm64 and x86_64 under Rosetta passed real PTY input and resize, daemon SIGKILL, recovery of the same worker, release of the writer lease, and terminal restoration. The bundled media self-check passed including Opus, cipher and DAVE. Kernel process flags verified the translated executables. Exact installed binary SHA-256 is `1289a0a47b8997c2c4b601f8e64a178029ed98eb0f19194e34e0274085c45d9c`. The PTY receipts are `671683c5bd6fc53ba18dec744f6e8278803e490e65fc5112329ab56bfd4078c4` and `f3b357c793bf0f7319a24102f7e0b66996e7a77f58a66cfb71a0d10925005176`. The separate translated media log hash is `817783b42e79fed7d29ad8a7f2b6e74f132abacfa2f64bcca99a7ff37d5b2945`.
+
+The native Rust verifier independently accepted all three signatures and archive member sets and refused digest tampering. Its log SHA-256 is `e2bae6d0908ba5f3960a20a2d10fec61297954727c6745f46c9a179e83b0fb84`. Package installation refused a wrong key and an appended archive byte before creating a prefix. Staging through disposable Caskroom, GOBIN and Cargo paths correctly deferred to their owners. The negative-test receipt SHA-256 is `e71d4059f9aa1ccec28681f68751343b4f75a7eeb6ca8670fca75ac22310f616`.
+
+On native macOS the installed stopped Go roster inspector refused both a held canonical lock and a real Go owner that used different lock and socket paths. A clean read preserved state bytes, modes and inodes and left no managed generation effect or inflight marker. A real Rust daemon was the positive control and created the effect marker. Manual rollback of a scratch launcher and original Go companion worked before a writer started, and after a scoped stopped Claude label edit Go reopened the same identity with the edits intact. Receipt SHA-256 is `89904bf49d7c59b1288005b12d40ca77fd0849f964249a1a2180ade1100b8405`. This uses a manually controlled fixture launcher. A shipped package-manager transition, a live Discord call and downloaded Gatekeeper execution require separate evidence.
