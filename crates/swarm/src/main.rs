@@ -68,6 +68,8 @@ fn main() -> ExitCode {
         .iter()
         .any(|name| arg == *name)
     });
+    let stopped_go_inspection = matches!(args.as_slice(), [verb, action, ..]
+        if verb == "daemon" && action == "inspect-stopped-go");
     let inventory = args.first().is_some_and(|arg| arg == "checkout")
         && args.get(1).is_some_and(|arg| arg == "inventory");
     // These commands decide writer custody after parsing their policy and dry-run flags.
@@ -75,7 +77,7 @@ fn main() -> ExitCode {
         args.first().and_then(|arg| arg.to_str()),
         Some("refresh" | "relogin")
     );
-    let _installation = if read_only || inventory || maintenance {
+    let _installation = if read_only || inventory || maintenance || stopped_go_inspection {
         None
     } else {
         match upgrade::writer(&args) {

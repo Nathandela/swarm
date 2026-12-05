@@ -12,7 +12,7 @@ use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,80 @@ const HERMES_VIEWER_ONLY: &str = "Go Hermes terminal custody only; use the origi
 pub(super) struct Store {
     root: PathBuf,
     rows: Mutex<BTreeMap<String, Entry>>,
+}
+
+pub(super) fn inspect() -> io::Result<Value> {
+    let configured = crate::ipc::state_path()?;
+    let root = fs::canonicalize(&configured)?;
+    let lock_path = root.join("daemon.lock");
+    let socket = crate::ipc::socket_path()?;
+    if crate::ipc::env_path("SWARM_DAEMON_LOCK").is_some_and(|path| path != lock_path)
+        || socket != root.join("daemon.sock")
+    {
+        return Err(io::Error::other(
+            "inspection requires the canonical Go lock and socket",
+        ));
+    }
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(&configured)?;
+    let root_meta = directory.metadata()?;
+    if root_meta.uid() != runtime::uid() || root_meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other(
+            "state root is not an owner-private directory",
+        ));
+    }
+    let lock = open_at(&directory, c"daemon.lock", libc::O_RDONLY)
+        .map_err(|e| io::Error::other(format!("cannot open the existing Go daemon lock: {e}")))?;
+    runtime::validate_file(&lock)?;
+    // SAFETY: the inspector retains the borrowed descriptor through the full scan.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::other(format!(
+            "cannot take the Go daemon lock: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let verify = || -> io::Result<()> {
+        let current_root = fs::symlink_metadata(&root)?;
+        if !same_file(&root_meta, &current_root)
+            || (
+                root_meta.mtime(),
+                root_meta.mtime_nsec(),
+                root_meta.ctime(),
+                root_meta.ctime_nsec(),
+            ) != (
+                current_root.mtime(),
+                current_root.mtime_nsec(),
+                current_root.ctime(),
+                current_root.ctime_nsec(),
+            )
+            || !same_file(&root_meta, &fs::symlink_metadata(&configured)?)
+            || !same_file(&lock.metadata()?, &fs::symlink_metadata(&lock_path)?)
+        {
+            return Err(io::Error::other(
+                "state root or daemon lock changed during inspection",
+            ));
+        }
+        absent_sidefiles(&directory, &[c"daemon.sock"]).map_err(|_| {
+            io::Error::other("canonical owner socket still exists or is unreadable")
+        })?;
+        verify_daemon_pid_stopped(&root)
+    };
+    verify()?;
+    let rows = Store::scan(&root, &directory, GoScan::Inspect)?;
+    verify()?;
+    Ok(json!({
+        "scope":"stopped_go_roster",
+        "sessions":rows.into_iter().map(|(id, entry)| json!({
+            "id":id,
+            "provider":entry.meta["agent_type"],
+            "resume":match field(&entry.meta, "agent_type") {
+                "claude" | "codex" => "requires_native_proof",
+                _ => "requires_original_go_owner",
+            },
+        })).collect::<Vec<_>>(),
+    }))
 }
 
 const ROLE_TEXT_FIELDS: &[&str] = &[
@@ -759,6 +833,24 @@ fn valid_meta(meta: &Value, id: &str) -> bool {
         && timestamp(&meta["last_activity"]).is_some()
 }
 
+fn valid_inspection_status(meta: &Value) -> bool {
+    meta["status"].as_object().is_some_and(|status| {
+        status.iter().all(|(key, value)| {
+            let text = value.as_str();
+            match key.as_str() {
+                "Process" => matches!(text, Some("running" | "exited" | "lost")),
+                "Turn" => matches!(text, Some("" | "active" | "idle" | "unknown")),
+                "Interaction" => matches!(
+                    text,
+                    Some("" | "none" | "prompt" | "permission" | "unknown" | "error")
+                ),
+                "Attention" | "NativeWorkUnknown" => value.is_boolean(),
+                _ => false,
+            }
+        })
+    })
+}
+
 fn qualified(root: &Path, file: &File, meta: &Value) -> io::Result<bool> {
     qualified_role(meta)?;
     if meta["agent_type"] == "hermes" {
@@ -776,35 +868,84 @@ fn qualified(root: &Path, file: &File, meta: &Value) -> io::Result<bool> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GoScan {
+    Refuse,
+    Stopped,
+    Live,
+    Inspect,
+}
+
+fn has_session_evidence(path: &Path) -> io::Result<bool> {
+    for name in [
+        "shim-launch.json",
+        "shim.sock",
+        "exit.json",
+        "native-process.json",
+        "native-writers-stopped.json",
+        "transcript.log",
+    ] {
+        match fs::symlink_metadata(path.join(name)) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
 impl Store {
-    pub(super) fn open(root: &Path, opted_in: bool, adopt_live: bool) -> io::Result<Option<Self>> {
+    fn scan(root: &Path, directory: &File, mode: GoScan) -> io::Result<BTreeMap<String, Entry>> {
         let mut rows = BTreeMap::new();
-        let directory = File::open(root)?;
         for dir in fs::read_dir(root)? {
             let dir = dir?;
-            if !dir.file_type()?.is_dir() {
+            let kind = dir.file_type()?;
+            let file_name = dir.file_name();
+            let id = file_name.to_str().filter(|id| local_id(id));
+            let generated = mode == GoScan::Inspect
+                && id.is_some_and(|id| {
+                    id.len() == 16
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+                });
+            if !kind.is_dir() {
+                if mode == GoScan::Inspect && (generated || id.is_some() && kind.is_symlink()) {
+                    return Err(io::Error::other(format!(
+                        "Go state entry {file_name:?} is not a physical session directory"
+                    )));
+                }
                 continue;
             }
-            let file_name = dir.file_name();
-            let Some(id) = file_name.to_str().filter(|id| local_id(id)) else {
+            if id.is_none() && mode != GoScan::Inspect {
                 continue;
-            };
+            }
             let path = dir.path();
             let meta_path = path.join("meta.json");
             match fs::symlink_metadata(&meta_path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if mode == GoScan::Inspect && (generated || has_session_evidence(&path)?) {
+                        return Err(io::Error::other(format!(
+                            "Go session {file_name:?} has no metadata"
+                        )));
+                    }
+                    continue;
+                }
                 result => {
                     result?;
                 }
             }
-            if !opted_in {
+            let id = id.ok_or_else(|| {
+                io::Error::other(format!("invalid Go session directory {file_name:?}"))
+            })?;
+            if mode == GoScan::Refuse {
                 return Err(io::Error::other(
                     "Go session state requires a separately qualified migration",
                 ));
             }
             let loaded = (|| {
                 let id_name = std::ffi::CString::new(id).expect("validated ID");
-                let file = open_at(&directory, &id_name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+                let file = open_at(directory, &id_name, libc::O_RDONLY | libc::O_DIRECTORY)?;
                 let info = file.metadata()?;
                 if info.mode() & 0o077 != 0
                     || info.uid() != directory.metadata()?.uid()
@@ -823,7 +964,9 @@ impl Store {
                 {
                     return Ok((file, meta, raw));
                 }
-                if !valid_meta(&meta, id) {
+                if !valid_meta(&meta, id)
+                    || mode == GoScan::Inspect && !valid_inspection_status(&meta)
+                {
                     return Err(io::Error::other(
                         "malformed Go metadata or directory ID mismatch",
                     ));
@@ -832,13 +975,25 @@ impl Store {
             })();
             let (file, meta, raw) = match loaded {
                 Ok(entry) => entry,
+                Err(_) if mode == GoScan::Inspect => {
+                    return Err(io::Error::other(format!(
+                        "Go session {id} has malformed or unsafe metadata"
+                    )));
+                }
                 Err(e) => {
                     eprintln!("daemon: skipped corrupt Go session {id}: {e}");
                     continue;
                 }
             };
+            if mode == GoScan::Inspect {
+                absent_sidefiles(&file, &[c"rust-origin.json"]).map_err(|_| {
+                    io::Error::other(format!(
+                        "Go session {id} has unqualified Rust export origin"
+                    ))
+                })?;
+            }
             let (exported, live, observed_exit) =
-                if adopt_live && meta["status"]["Process"] == "running" {
+                if mode == GoScan::Live && meta["status"]["Process"] == "running" {
                     let adopt = (|| {
                         if !live::open_code::managed(&meta) {
                             qualified_role(&meta)?;
@@ -850,7 +1005,7 @@ impl Store {
                         Ok::<_, io::Error>((false, Some(Arc::new(owner)), None))
                     })();
                     adopt.map_err(|err| io::Error::other(format!("Go session {id}: {err}")))?
-                } else if adopt_live && meta["agent_type"] == "hermes" {
+                } else if mode == GoScan::Live && meta["agent_type"] == "hermes" {
                     qualified_role(&meta)?;
                     if meta["status"]["Process"] != "exited" {
                         return Err(io::Error::other(HERMES_VIEWER_ONLY));
@@ -876,6 +1031,17 @@ impl Store {
                 },
             );
         }
+        Ok(rows)
+    }
+
+    pub(super) fn open(root: &Path, opted_in: bool, adopt_live: bool) -> io::Result<Option<Self>> {
+        let directory = File::open(root)?;
+        let mode = match (opted_in, adopt_live) {
+            (false, _) => GoScan::Refuse,
+            (true, false) => GoScan::Stopped,
+            (true, true) => GoScan::Live,
+        };
+        let rows = Self::scan(root, &directory, mode)?;
         if opted_in {
             if rows.is_empty() && export::collect(root)?.is_empty() {
                 return Err(io::Error::other(
@@ -1231,6 +1397,10 @@ pub(super) fn verify_daemon_stopped(root: &Path, socket: &Path) -> io::Result<()
     if UnixStream::connect(socket).is_ok() {
         return Err(io::Error::other("owner socket already has a live listener"));
     }
+    verify_daemon_pid_stopped(root)
+}
+
+fn verify_daemon_pid_stopped(root: &Path) -> io::Result<()> {
     // Go also records identity when started with a nonstandard lock override.
     let path = root.join("daemon.pid");
     match runtime::read_private(&path, 128) {

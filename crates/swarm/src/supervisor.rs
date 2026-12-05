@@ -41,6 +41,18 @@ const DISPATCHER_INPUT_ROUTE: &str = "use Discord or a bound worker note (swarm 
 const SESSION_LIMIT: usize = 64;
 
 pub(crate) fn run(args: &[String]) -> u8 {
+    if args == ["inspect-stopped-go"] {
+        return match stopped_go::inspect() {
+            Ok(report) => {
+                println!("{report}");
+                0
+            }
+            Err(e) => {
+                eprintln!("daemon inspect-stopped-go: {e}");
+                1
+            }
+        };
+    }
     if args == ["export-stopped-go"] {
         return match stopped_go::export::run() {
             Ok(()) => 0,
@@ -81,7 +93,7 @@ pub(crate) fn run(args: &[String]) -> u8 {
             }
         }
     } else if !args.is_empty() {
-        eprintln!("usage: swarm daemon [restart|export-stopped-go]");
+        eprintln!("usage: swarm daemon [restart|inspect-stopped-go|export-stopped-go]");
         return 2;
     }
     let Some(configured) = ipc::env_path("SWARM_DAEMON_STATE") else {

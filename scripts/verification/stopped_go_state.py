@@ -118,6 +118,90 @@ def refused(binary, env, reason):
     assert done.returncode == 1 and reason in done.stderr, (done.returncode, done.stderr)
 
 
+def inspect_stopped(go, rust, base, state, env, local):
+    def run(reason=None, overrides=None):
+        done = subprocess.run([rust, "daemon", "inspect-stopped-go"],
+                              env=env | (overrides or {}), capture_output=True, text=True, timeout=10)
+        assert SENTINEL not in done.stdout + done.stderr
+        if reason is not None:
+            assert done.returncode == 1 and not done.stdout and reason in done.stderr, done
+            return
+        assert done.returncode == 0 and not done.stderr, done
+        assert json.loads(done.stdout) == {"scope": "stopped_go_roster", "sessions": [
+            {"id": local, "provider": "claude", "resume": "requires_native_proof"}]}
+
+    def inventory():
+        return {p.relative_to(state): (p.stat().st_ino, p.stat().st_mode, p.read_bytes())
+                for p in state.rglob("*") if p.is_file()}
+
+    before = inventory()
+    run()
+    assert before == inventory()
+    run("canonical Go lock and socket", {"SWARM_DAEMON_LOCK": str(state / "other.lock")})
+    lock = state / "daemon.lock"
+    saved = state / "daemon.lock.saved"
+    lock.rename(saved)
+    try:
+        run("existing Go daemon lock")
+        assert not lock.exists()
+        lock.symlink_to(saved)
+        run("existing Go daemon lock")
+        lock.unlink()
+    finally:
+        saved.rename(lock)
+    with daemon(go, env, base / "inspect-go.log"):
+        run("cannot take the Go daemon lock")
+    alternate = env | {"SWARM_DAEMON_LOCK": str(state / "alt.lock"),
+                       "SWARM_DAEMON_SOCK": str(state / "alt.sock")}
+    with daemon(go, alternate, base / "inspect-alternate-go.log"):
+        run("live or uncertain process identity")
+
+    socket_path = state / "daemon.sock"
+    with socket.socket(socket.AF_UNIX) as stale:
+        stale.bind(str(socket_path))
+    try:
+        run("canonical owner socket still exists")
+        assert socket_path.is_socket()
+    finally:
+        socket_path.unlink()
+
+    incomplete = state / ("z" * 16)
+    incomplete.mkdir(mode=0o700)
+    run("has no metadata")
+    incomplete.rmdir()
+    incomplete.symlink_to(state / local, target_is_directory=True)
+    run("not a physical session directory")
+    incomplete.unlink()
+    incomplete.mkdir(mode=0o700)
+    private(incomplete / "meta.json", {"id": local, "env": [SENTINEL]})
+    run("malformed or unsafe metadata")
+    (incomplete / "meta.json").unlink()
+    incomplete.rmdir()
+
+    meta = state / local / "meta.json"
+    data = meta.read_bytes()
+    fixture_status = json.loads(data)["status"]
+    try:
+        for patch, reason in [
+            ({"status": {"Process": "running"}}, "live or has uncertain custody"),
+            ({"status": fixture_status | {"NativeWorkUnknown": "true"}}, "malformed or unsafe metadata"),
+            ({"resumed_from": local}, "unqualified Go role"),
+        ]:
+            private(meta, json.loads(data) | patch)
+            run(reason)
+    finally:
+        meta.write_bytes(data)
+    origin = meta.with_name("rust-origin.json")
+    private(origin, {"id": local})
+    try:
+        run("unqualified Rust export origin")
+        assert origin.is_file()
+    finally:
+        origin.unlink()
+    run()
+    print("PASS read-only stopped Go roster inspection: exact ID, owner, incomplete row, live and lineage guards")
+
+
 def rehearse(go, rust, base, on_export=None):
     tools = base / "bin"
     tools.mkdir(mode=0o700)
@@ -167,6 +251,7 @@ def rehearse(go, rust, base, on_export=None):
         baseline, = listed(go_env)
         refused(rust, rust_env, "another instance is already running")
     assert baseline["id"].endswith("/" + local) and baseline["id"] != session
+    inspect_stopped(go, rust, base, copied, go_env, local)
     qualified = copied / local
     meta = qualified / "meta.json"
     fixture_record = disk(meta)

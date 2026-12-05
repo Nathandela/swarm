@@ -4,6 +4,7 @@ usage: swarm [--pilot|pilot|daemon|shim|hook|discord|setup-trust|dispatcher-guid
   swarm --pilot    enter a private pilot context and show the discussion roster
   swarm pilot      operate discussions (--context <path> roster|open|view|send|await|create|resume|exit)
   swarm daemon     run the session daemon
+  swarm daemon inspect-stopped-go   inspect offline Go roster compatibility without changing state
   swarm shim       run the PTY-owning shim process
   swarm hook       post a hook event to the daemon
   swarm schedule   create, manage, and run scheduled agent jobs (schedule help)
