@@ -95,7 +95,7 @@ The fixture launches the actual native Claude executable with loopback-only infe
 
 On Darwin arm64, the four-turn test passed with the Go recorder at `d30a8f0` and the Rust receiver at `b2b318d`. It also passed through one installed public launcher with Go bridge `da9bc1b8` and the signed Rust build at `0d2392108626b807740c3b95e20477af4db19856`. In the installed test, the signed Go v0.29.31 owner starts the original conversation and drains. The harness places the Go v0.29.32 bridge and its companion into the private installation. The bridge trusts the disposable key used to sign the Rust package. From there the installed commands stage the signed Rust package, activate it through the Go launcher, seal stopped Rust effects for Go rollback, restore Go through the parked launcher, and activate Rust again. The final `swarm --version` reports `swarm 0.1.0 (Rust)` from the same public path. The two Rust native receipts and the intermediate Go receipt bind to the same conversation, and the four replies use the original transcript inode.
 
-The final runtime pair repeated the installed test successfully with Go bridge `73992637528ba33c5569cc1949687f6acafa6f6f` and signed Rust `dcdaa36870b66a9a0046d6e554332c8658586e55`. The normal launcher reported the Rust version and source. An independent check matched all three receipts to one native conversation and read all four ordered replies from the original transcript.
+The first full cutover candidate repeated the installed test successfully with Go bridge `73992637528ba33c5569cc1949687f6acafa6f6f` and signed Rust `dcdaa36870b66a9a0046d6e554332c8658586e55`. The normal launcher reported the Rust version and source. An independent check matched all three receipts to one native conversation and read all four ordered replies from the original transcript. The audited Go `454ecc29` and signed Rust `6e25689` then repeated both activations and the sealed rollback. The installed fourth turn again appended to the original transcript inode. [Audited native custody receipt](rust-migration/mac-cutover-claude.json)
 
 Use the signed archive's verified Rust executable as the bootstrap. Supply a matching test public key and Go bridge built to trust that key. The scratch directory must be short enough for the daemon’s Unix socket paths.
 
@@ -120,5 +120,7 @@ python3 -Bu scripts/verification/stopped_go_claude_resume.py \
 | Installed launcher and redacted transcript evidence, `dcdaa36` | `0e16009320b6f8bfad60ff2ab2fa727def7412f5913e02ea8c8cdf26c98290ac` |
 | Signed Darwin archive, `dcdaa36` | `1ff714bc7be10f0c6e954c2361039a5f5fb56a90941ee85d615686258d77d406` |
 | Verified Rust bootstrap and installed executable, `dcdaa36` | `caefe5733015a51087a68afc341cb1b1e74e5d9b7de7ca97978dbf00f8145a22` |
+| Audited installed launcher and redacted transcript evidence, `6e25689` | `493d2741e301b28b93f9f2c8d03cf4b1925780bf2b076a79dc62dd4b64f3725c` |
+| Audited signed Darwin archive, `6e25689` | `db99e8491cc8c62cbf1c735eeabfb57d10992875dbb4010bed4565fbff6a04e2` |
 
 The signed archive exercise qualifies the exercised Darwin arm64 executable and API-key session custody. The native CLI talks to the isolated loopback fixture. Production signing, hosted authentication, Intel execution and Linux execution require their own evidence.

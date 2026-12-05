@@ -2,10 +2,10 @@
   "scope": "Darwin launchd, disposable self-managed installation and fixture-only inference",
   "go_version": "swarm 0.29.32 (go1.26.5)",
   "rust_version": "swarm 0.1.0 (Rust)",
-  "go_launcher_sha256": "f7079a32d87d19620e79bc6322cca1fe95747a8fee04548fb9f3e25b697546a0",
-  "go_companion_sha256": "a1561d6186dedf230cc047593d29477806401aac11de2014a6deb4c7999155d8",
-  "rust_launcher_sha256": "caefe5733015a51087a68afc341cb1b1e74e5d9b7de7ca97978dbf00f8145a22",
-  "rust_checksums_sha256": "ead198e04fe9801c3953a83fbe9d6d363aeb4893931f82ba69b42e5d68f8bd2d",
+  "go_launcher_sha256": "13753b35826ae14ee5b00b48c0d36de8277371d1980d9bc71e0eb01b31862de5",
+  "go_companion_sha256": "f8d66b1c4d1eb3975d6a466faaf9b403702dcbcddbef5223e8f4416279e929e1",
+  "rust_launcher_sha256": "687c6175e7d5e3b3255fa7b305392794414691a9b7ec892d4c0a8bc058153e1c",
+  "rust_checksums_sha256": "15ecc43bf1b0469e25bfed686a7a6af1fdb8ebde89c026f1a847326fe3412c3c",
   "verification_key_sha256": "e1afb6dfee8db718816a7334996f235e1b89b6651abae813ad6ed1a84d495411",
   "daemon_hello_versions": [
     "0.29.32",
@@ -13,15 +13,17 @@
     "0.29.32"
   ],
   "native_owner_pids": [
-    97093,
-    97293,
-    97379
+    27131,
+    27272,
+    27303
   ],
   "live_cutover_refusal": 1,
   "autostart_cutover_refusal": 1,
+  "live_rollback_seal_refusal": 2,
+  "no_seal_created_while_writer_active": true,
   "retired_jobs_absent_during_rust_ownership": 3,
   "stopped_session_bytes_preserved": true,
-  "queued_db_sha256": "7232ef038decbae11ea61fe36e5e3b5ec38f06ca4266b3be0709c4af27f512c4",
+  "queued_db_sha256": "d4f6e064dc920eaef4940bb110443251efcebb42527cc86e40653b27b49cdb55",
   "rust_dispatch_deferred": true,
   "rust_connector_deferred": true,
   "rollback_restored_executable_inode_and_exact_job_definitions": true,

@@ -89,16 +89,19 @@ Use a canonical, owner-private `HOME`, a private `bin` containing the installed 
 2. Verify and stage the Rust distribution with the installed bridge, then install that verified stage with the native Rust bootstrap. `stage`, `rust-prefix`, and `bin` below are siblings or otherwise separate canonical private paths inside the same `HOME`.
 
    ```sh
+   export SWARM_DAEMON_STATE="$state"
+   export SWARM_DAEMON_SOCK="$state/daemon.sock"
+   export SWARM_DAEMON_LOCK="$state/daemon.lock"
    "$bin/swarm" upgrade --prepare-rust --dist "$dist" --stage-dir "$stage" --json
    "$bootstrap" upgrade install --dist "$stage" --public-key "$public_key" \
      --prefix "$rust_prefix" --check-media
-   "$bin/swarm" upgrade --activate-rust --dist "$dist" --rust-prefix "$rust_prefix" --json
+   "$bin/swarm" upgrade --activate-rust --dist "$stage" --rust-prefix "$rust_prefix" --json
    "$bin/swarm" version
    ```
 
 3. Verify the public launcher targets the signed prefix. Start the Rust owner through that launcher. Verify its mapped executable, canonical state and daemon lock. The stopped Go compatibility scope admits the qualified local session lifecycle and schedule catalog reads. It defers timer dispatch and Discord writes during the reversible rehearsal.
-4. On an interrupted activation, repeat `upgrade --activate-rust` with the identical signed distribution and prefix if the public command is Go. Use the recorded `.swarm-go-rollback` executable for recovery if the public command already selects Rust. The journal protects both routes. Keep the parked executable and companion in place through the entire rollback period.
-5. To reverse after Rust admitted writes, drain the Rust daemon and shims, then seal the Go-compatible exported state before restoring the Go command. If the seal or rollback refuses, keep both binaries and the state available for reconciliation. Restore exact Go autostart entries only after the normal command and daemon owner both report Go.
+4. On an interrupted activation, repeat `upgrade --activate-rust` with the identical signed distribution and prefix if the public command is Go. If the public command already selects Rust, run the same `upgrade --activate-rust` arguments from the recorded `.swarm-go-rollback` executable to confirm the committed route. The journal protects both routes. Keep the parked executable and companion in place through the entire rollback period.
+5. To reverse after Rust admitted writes, drain the Rust daemon and shims, then seal the Go-compatible exported state before restoring the Go command. If the seal or rollback refuses, keep both binaries and the state available for reconciliation. Restore exact Go autostart entries only after the normal command and daemon owner both report Go. If an interrupted reversal has already returned the Go executable to the public path, retry `upgrade --rollback-rust` through that public Go command. The pending journal still fences normal writes.
 
    ```sh
    "$bin/swarm" upgrade seal-go-rollback

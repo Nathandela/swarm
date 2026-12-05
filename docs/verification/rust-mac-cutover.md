@@ -35,13 +35,27 @@ The first complete fixture freeze was Go `73992637528ba33c5569cc1949687f6acafa6f
 | Signed Rust universal Darwin fixture archive | `1ff714bc7be10f0c6e954c2361039a5f5fb56a90941ee85d615686258d77d406` |
 | Rust `swarm` extracted from the verified archive | `caefe5733015a51087a68afc341cb1b1e74e5d9b7de7ca97978dbf00f8145a22` |
 
-OpenSSL verified the signed checksum document, and the Rust archive-reader opt-in independently verified the same Darwin archive and 3,570 members against a signed Darwin-only manifest. The archived binary passed strict ad hoc code-signature validation and `swarm version` on arm64 and x86_64 under Rosetta. Full installed rehearsals used native arm64. Rust workspace build, formatting, warnings-denied Clippy, 327 default tests and five Python release verifier tests passed. The workspace selected 26 opt-ins outside its default run. The same archive passed the [installed launchd and queue](rust-migration/mac-cutover-launchd.json) and [four native Claude turns](rust-migration/mac-cutover-claude.json) witnesses.
+OpenSSL verified the signed checksum document, and the Rust archive-reader opt-in independently verified the same Darwin archive and 3,570 members against a signed Darwin-only manifest. The archived binary passed strict ad hoc code-signature validation and `swarm version` on arm64 and x86_64 under Rosetta. Full installed rehearsals used native arm64. Rust workspace build, formatting, warnings-denied Clippy, 327 default tests and five Python release verifier tests passed. The workspace selected 26 opt-ins outside its default run. The same archive passed the installed launchd and queue witness (`8b1b38111c55ccfa7f2fb4f0e6a359a45d221a8b4125eccc283b4b1c3b467770`) and the four-turn Claude witness (`0e16009320b6f8bfad60ff2ab2fa727def7412f5913e02ea8c8cdf26c98290ac`).
 
 ## Review hardening
 
 Go `454ecc297c1ac9ae491fb125e0dadc3e887b226a` keeps every launcher lease exemption inside cutover dispatch, even when a repeated flag resets a parsed value. It checks the seal before changing the route and preserves a preexisting file at the reserved seal path when the prefix is unbound. Rust `6e25689ea7649b8e4f6de201b5b601bb4c0856aa` verifies the private seal file's exact type and contents before removal and reports exit status 2 when a competing writer holds the lease. The launchd witness reproduced a false status 0 on `dcdaa36` while Rust owned the state, and tests the corrected exit before the stopped-state rollback.
 
-The Darwin x86_64 Go workspace run under Rosetta timed out starting the three agents in `TestSurvival_RealKillNineReconnectsAll`. The same exact test passed on isolated replays against `6f7730a8` and `73992637`. Beads `agents-tracker-8fp1.11.2.4` tracks the timing failure. The installed native arm64 crash fixtures exercise the real launcher exchange in separate disposable homes.
+The Darwin x86_64 Go workspace run under Rosetta timed out starting the three agents in `TestSurvival_RealKillNineReconnectsAll`. The same exact test passed on isolated replays against `6f7730a8` and `73992637`. The full daemon package then passed an uncached rerun on the reviewed Go bridge. Beads `agents-tracker-8fp1.11.2.4` tracks the timing failure. Go workspace build, vet and lint passed, including native arm64 build and vet. Targeted Go regression and race checks passed. The installed native arm64 crash fixtures exercise the real launcher exchange in separate disposable homes. The hardened Rust tree passed 328 default workspace tests, formatting, strict Clippy, workspace build, and five release verifier tests. The first broad Go run also reached the legacy skeleton package default timeout. Ninety-five Go packages with tests passed that run. The daemon package passed its uncached retry.
+
+### Audited Darwin artifacts
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Signed Go bridge fixture archive | `45f6fbf6e7d1c834fcd4951abc82c8b10ab8b424ceec2b2f02941665aaa965fb` |
+| Go bridge `swarm` | `13753b35826ae14ee5b00b48c0d36de8277371d1980d9bc71e0eb01b31862de5` |
+| Go bridge `swarm-remote` | `f8d66b1c4d1eb3975d6a466faaf9b403702dcbcddbef5223e8f4416279e929e1` |
+| Signed Rust universal Darwin fixture archive | `db99e8491cc8c62cbf1c735eeabfb57d10992875dbb4010bed4565fbff6a04e2` |
+| Rust `swarm` extracted from the verified archive | `687c6175e7d5e3b3255fa7b305392794414691a9b7ec892d4c0a8bc058153e1c` |
+
+The audited archive passed OpenSSL verification, independent Rust archive reading of all 3,570 members, strict ad hoc OS signature verification, and `swarm version` on native arm64 and Rosetta x86_64. The Go test feed used arm64 executables under the standard universal Darwin archive name. The fixture signer and loopback scope stayed the same.
+
+The [audited launcher receipt](rust-migration/mac-cutover-launcher.json) records the ordinary updated Go route and the separate SIGKILL runs before and after exchange. All three restored the original Go inode and companion and started a usable Go daemon. The parked launcher refused the malformed cutover invocation on all three runs. The [audited Claude receipt](rust-migration/mac-cutover-claude.json) records the fourth native reply after the second activation on the same original transcript inode. The [audited launchd receipt](rust-migration/mac-cutover-launchd.json) confirms exit 2 while the Rust daemon held the writer lease, successful sealing after drain, and one queued completion after Go rollback.
 
 ## Installed Mac
 
