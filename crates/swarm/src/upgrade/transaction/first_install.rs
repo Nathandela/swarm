@@ -9,7 +9,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const USAGE: &str = "usage: swarm upgrade install --dist DIRECTORY --public-key FILE --prefix NEW_DIRECTORY [--check-media]";
 
@@ -184,11 +184,24 @@ fn publish(parent: &File, stage: &CStr, target: &CStr) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    fn private_test_dir() -> PathBuf {
+        let root = crate::test_temp::root()
+            .canonicalize()
+            .unwrap()
+            .join(format!(
+                "swarm-install-test-{}",
+                runtime::random_id().unwrap()
+            ));
+        dir(&root).unwrap();
+        root
+    }
 
     #[test]
     fn an_unsafe_ancestor_blocks_installation_before_reading_the_feed() {
-        let root = tempfile::tempdir_in(crate::test_temp::root()).unwrap();
-        let unsafe_path = root.path().canonicalize().unwrap().join("shared");
+        let root = private_test_dir();
+        let unsafe_path = root.join("shared");
         dir(&unsafe_path).unwrap();
         fs::set_permissions(&unsafe_path, fs::Permissions::from_mode(0o777)).unwrap();
         let parent = unsafe_path.join("private");
@@ -200,14 +213,15 @@ mod tests {
             "unsafe ancestor of the installation parent"
         );
         assert!(fs::read_dir(&parent).unwrap().next().is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn publishing_never_replaces_an_existing_prefix() {
-        let root = tempfile::tempdir().unwrap();
-        let parent = File::open(root.path()).unwrap();
-        let stage = root.path().join("stage");
-        let prefix = root.path().join("prefix");
+        let root = private_test_dir();
+        let parent = File::open(&root).unwrap();
+        let stage = root.join("stage");
+        let prefix = root.join("prefix");
         dir(&stage).unwrap();
         dir(&prefix).unwrap();
         let existing = fs::symlink_metadata(&prefix).unwrap();
@@ -220,6 +234,7 @@ mod tests {
             &fs::symlink_metadata(&prefix).unwrap()
         ));
         publish(&parent, c"stage", c"unused").unwrap();
-        assert!(root.path().join("unused").is_dir());
+        assert!(root.join("unused").is_dir());
+        fs::remove_dir_all(root).unwrap();
     }
 }
