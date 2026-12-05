@@ -629,7 +629,7 @@ func requireRollbackSeal(prefix string) error {
 	path := filepath.Join(prefix, rustRollbackSeal)
 	info, err := os.Lstat(path)
 	if err != nil || !privateCutoverFile(info) || info.Mode().Perm() != 0o600 || info.Size() != 2 {
-		return errors.New("Rust has admitted writers; seal the drained state with swarm upgrade seal-go-rollback before rollback")
+		return errors.New("the Rust prefix has admitted writers; seal the drained state with swarm upgrade seal-go-rollback before rollback")
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil || string(raw) != "1\n" {
