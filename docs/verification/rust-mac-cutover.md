@@ -21,13 +21,13 @@ The active launcher and launchd proofs used Rust `cd579edc` with signed universa
 | Four native turns after repeated activation | `7eaac7dc8041dbd875bc40f212100625302049639cc4852899ab43a7d44e0363` |
 | Redacted transcript and custody witness | `4dfb2d70db60f1b293f5a224f7875931d188c1875f46f526cf56e65c35fe4fc0` |
 
-Reproduce the route with the [Go updater witness](https://github.com/Nathandela/swarm/blob/b260710c21552ca14be1aec810372c7a7460ed7c/scripts/verification/darwin_rust_active_cutover.py), the [launchd and queue runbook](rust-mac-launchd-cutover.md) and the [installed Claude witness](../../scripts/verification/stopped_go_claude_resume.py). Each takes the signed fixture bundle, matching fixture trust inputs, and native executables as arguments. The installed checks used the exact archive member selected by the public command.
+Reproduce the route with the [Go updater witness](https://github.com/Nathandela/swarm/blob/454ecc297c1ac9ae491fb125e0dadc3e887b226a/scripts/verification/darwin_rust_active_cutover.py), the [launchd and queue runbook](rust-mac-launchd-cutover.md) and the [installed Claude witness](../../scripts/verification/stopped_go_claude_resume.py). Each takes the signed fixture bundle, matching fixture trust inputs, and native executables as arguments. The installed checks used the exact archive member selected by the public command.
 
-## Final fixture distribution
+## Full fixture distribution before review hardening
 
-The final code freeze was Go `73992637528ba33c5569cc1949687f6acafa6f6f` and Rust `dcdaa36870b66a9a0046d6e554332c8658586e55`. Later commits contain verification code or documentation. The Rust freeze preserves read-only diagnostics for an unbound damaged installation while retaining write fencing.
+The first complete fixture freeze was Go `73992637528ba33c5569cc1949687f6acafa6f6f` and Rust `dcdaa36870b66a9a0046d6e554332c8658586e55`. The rollback and seal ownership review led to the additional hardening below. The Rust freeze preserves read-only diagnostics for an unbound damaged installation while retaining write fencing.
 
-| Final artifact | SHA-256 |
+| Artifact | SHA-256 |
 | --- | --- |
 | Signed Go bridge fixture archive | `ff09b1c5f6aefc3bcbf49f0ffb8b0038d201f319b979669dad27fa711ff0bdc2` |
 | Go bridge `swarm` | `f7079a32d87d19620e79bc6322cca1fe95747a8fee04548fb9f3e25b697546a0` |
@@ -35,7 +35,13 @@ The final code freeze was Go `73992637528ba33c5569cc1949687f6acafa6f6f` and Rust
 | Signed Rust universal Darwin fixture archive | `1ff714bc7be10f0c6e954c2361039a5f5fb56a90941ee85d615686258d77d406` |
 | Rust `swarm` extracted from the verified archive | `caefe5733015a51087a68afc341cb1b1e74e5d9b7de7ca97978dbf00f8145a22` |
 
-OpenSSL verified the signed checksum document, and the Rust archive-reader opt-in independently verified the same Darwin archive and 3,570 members against a signed Darwin-only manifest. The final binary passed strict ad hoc code-signature validation and `swarm version` on arm64 and x86_64 under Rosetta. Full installed rehearsals used native arm64. Rust workspace build, formatting, warnings-denied Clippy, 327 default tests and five Python release verifier tests passed. The workspace selected 26 opt-ins outside its default run. The same final archive passed the [installed launchd and queue](rust-migration/mac-cutover-launchd.json) and [four native Claude turns](rust-migration/mac-cutover-claude.json) witnesses.
+OpenSSL verified the signed checksum document, and the Rust archive-reader opt-in independently verified the same Darwin archive and 3,570 members against a signed Darwin-only manifest. The archived binary passed strict ad hoc code-signature validation and `swarm version` on arm64 and x86_64 under Rosetta. Full installed rehearsals used native arm64. Rust workspace build, formatting, warnings-denied Clippy, 327 default tests and five Python release verifier tests passed. The workspace selected 26 opt-ins outside its default run. The same archive passed the [installed launchd and queue](rust-migration/mac-cutover-launchd.json) and [four native Claude turns](rust-migration/mac-cutover-claude.json) witnesses.
+
+## Review hardening
+
+Go `454ecc297c1ac9ae491fb125e0dadc3e887b226a` keeps every launcher lease exemption inside cutover dispatch, even when a repeated flag resets a parsed value. It checks the seal before changing the route and preserves a preexisting file at the reserved seal path when the prefix is unbound. Rust `6e25689ea7649b8e4f6de201b5b601bb4c0856aa` verifies the private seal file's exact type and contents before removal and reports exit status 2 when a competing writer holds the lease. The launchd witness reproduced a false status 0 on `dcdaa36` while Rust owned the state, and tests the corrected exit before the stopped-state rollback.
+
+The Darwin x86_64 Go workspace run under Rosetta timed out starting the three agents in `TestSurvival_RealKillNineReconnectsAll`. The same exact test passed on isolated replays against `6f7730a8` and `73992637`. Beads `agents-tracker-8fp1.11.2.4` tracks the timing failure. The installed native arm64 crash fixtures exercise the real launcher exchange in separate disposable homes.
 
 ## Installed Mac
 
