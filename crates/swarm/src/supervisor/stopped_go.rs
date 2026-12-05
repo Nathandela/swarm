@@ -13,7 +13,7 @@ use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -88,6 +88,14 @@ pub(super) fn inspect() -> io::Result<Value> {
     verify()?;
     let rows = Store::scan(&root, &directory, GoScan::Inspect)?;
     verify()?;
+    if let Some((id, _)) = rows
+        .iter()
+        .find(|(_, entry)| entry.origin.is_some() && entry.projection.superseded_by.is_none())
+    {
+        return Err(io::Error::other(format!(
+            "Go session {id} has unqualified Rust export origin"
+        )));
+    }
     let sessions = rows
         .into_iter()
         .filter(|(_, entry)| entry.projection.superseded_by.is_none())
@@ -1084,16 +1092,15 @@ impl Store {
         if matches!(mode, GoScan::Stopped | GoScan::Inspect) {
             lineage::project(root, &mut rows, uncertain)?;
         }
-        if mode == GoScan::Inspect
-            && let Some((id, _)) = rows.iter().find(|(_, entry)| {
-                entry.origin.is_some() && entry.projection.superseded_by.is_none()
-            })
-        {
-            return Err(io::Error::other(format!(
-                "Go session {id} has unqualified Rust export origin"
-            )));
-        }
         Ok(rows)
+    }
+
+    pub(super) fn open_cutover(root: &Path) -> io::Result<Self> {
+        let directory = File::open(root)?;
+        Ok(Self {
+            root: root.to_owned(),
+            rows: Mutex::new(Self::scan(root, &directory, GoScan::Inspect)?),
+        })
     }
 
     pub(super) fn open(root: &Path, opted_in: bool, adopt_live: bool) -> io::Result<Option<Self>> {
@@ -1458,8 +1465,22 @@ pub(super) fn verify_daemon_stopped(root: &Path, socket: &Path) -> io::Result<()
             "stopped Go compatibility requires the canonical owner socket",
         ));
     }
-    if UnixStream::connect(socket).is_ok() {
-        return Err(io::Error::other("owner socket already has a live listener"));
+    match fs::symlink_metadata(socket) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => {
+            let metadata = result?;
+            if !metadata.file_type().is_socket()
+                || metadata.uid() != runtime::uid()
+                || metadata.mode() & 0o077 != 0
+            {
+                return Err(io::Error::other("unqualified canonical Go owner socket"));
+            }
+            match UnixStream::connect(socket) {
+                Ok(_) => return Err(io::Error::other("owner socket already has a live listener")),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
     verify_daemon_pid_stopped(root)
 }

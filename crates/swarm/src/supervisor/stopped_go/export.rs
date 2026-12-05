@@ -23,7 +23,8 @@ pub(in crate::supervisor) fn run() -> io::Result<()> {
     let root = fs::canonicalize(ipc::state_path()?)?;
     runtime::private_dir(&root)?;
     let lock_path = root.join("daemon.lock");
-    if std::env::var(super::OPT_IN).ok().as_deref() != Some("1")
+    let bound = crate::upgrade::bound_go_state()?.is_some();
+    if (!bound && std::env::var(super::OPT_IN).ok().as_deref() != Some("1"))
         || ipc::env_path("SWARM_DAEMON_LOCK").is_some_and(|path| path != lock_path)
     {
         return Err(io::Error::other(
@@ -37,7 +38,11 @@ pub(in crate::supervisor) fn run() -> io::Result<()> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(&root)?;
     let adopt_live = std::env::var(super::live::OPT_IN).ok().as_deref() == Some("1");
-    let imported = Store::open(&root, true, adopt_live)?.expect("opt-in store");
+    let imported = if bound {
+        Store::open_cutover(&root)?
+    } else {
+        Store::open(&root, true, adopt_live)?.expect("opt-in store")
+    };
     imported.verify_rollback_scope()?;
     let deleted = go_tombstones(&root)?;
     let prepared = collect(&root)?

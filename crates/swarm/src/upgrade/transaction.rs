@@ -1,7 +1,7 @@
 //! Cold install transactions with one durable route switch.
 pub(super) mod first_install;
 
-use super::{archive, invalid, owner_file};
+use super::{archive, go_cutover, invalid, owner_file};
 use crate::supervisor::runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -812,6 +812,32 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
     let active = release_path(root, &current.active)?;
     if exe != active.join("swarm") {
         return Err(invalid("use the current managed launcher"));
+    }
+    let binding = go_cutover::Binding::open(root)?;
+    if opts.step == "seal-go-rollback" {
+        let binding = binding.ok_or_else(|| invalid("installation has no Go cutover binding"))?;
+        let _writers = secure_lock(&root.join("writers.lock"))?;
+        binding.active(root)?;
+        if fs::read_dir(root.join("inflight"))?
+            .next()
+            .transpose()?
+            .is_some()
+        {
+            return Err(invalid(
+                "unfinished Rust writers require reconciliation before Go rollback",
+            ));
+        }
+        go_cutover::clear_seal(root)?;
+        crate::supervisor::export_stopped_go()?;
+        durable(&root.join(go_cutover::ROLLBACK_SEAL), b"1\n", 0o600)?;
+        File::open(root)?.sync_all()?;
+        println!("Go rollback sealed");
+        return Ok(0);
+    }
+    if binding.is_some() && !matches!(opts.step, "check" | "status") {
+        return Err(invalid(
+            "managed generation changes require finalizing the Go cutover",
+        ));
     }
     let card = value(&active.join("compat.json"))?;
     let installed = required(&card, "version")?;

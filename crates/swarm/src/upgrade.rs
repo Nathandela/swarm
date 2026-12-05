@@ -1,6 +1,8 @@
 //! A managed installation holds a shared lease before any command can reach a writer.
 mod archive;
+mod go_cutover;
 mod transaction;
+pub(crate) use go_cutover::bound_state as bound_go_state;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -142,6 +144,7 @@ pub(crate) fn writer(args: &[std::ffi::OsString]) -> io::Result<Option<WriterLea
             "release is no longer active; use the managed swarm launcher",
         ));
     }
+    go_cutover::admit(&root, args)?;
     let generation = exe.parent().unwrap().file_name().unwrap();
     let marker = root.join("effects").join(generation);
     owner_file(&marker, true)?.sync_all()?;
@@ -274,10 +277,12 @@ pub(crate) fn run(args: &[std::ffi::OsString]) -> u8 {
         }
         return transaction::first_install::run(&args[1..]);
     }
-    let operation = args
-        .first()
-        .map(String::as_str)
-        .filter(|name| matches!(*name, "status" | "stage" | "activate" | "rollback"));
+    let operation = args.first().map(String::as_str).filter(|name| {
+        matches!(
+            *name,
+            "status" | "stage" | "activate" | "rollback" | "seal-go-rollback"
+        )
+    });
     let args = if operation.is_some() {
         &args[1..]
     } else {
@@ -315,6 +320,10 @@ pub(crate) fn run(args: &[std::ffi::OsString]) -> u8 {
         .find(|name| set.contains(*name))
         .or(operation)
         .unwrap_or("check");
+    if operation == Some("seal-go-rollback") && !args.is_empty() {
+        eprintln!("usage: swarm upgrade seal-go-rollback");
+        return 2;
+    }
     let result = (|| -> io::Result<u8> {
         if inside_handoff {
             return Err(invalid("refusing to run inside an activation handoff"));

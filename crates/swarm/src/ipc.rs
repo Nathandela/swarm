@@ -121,6 +121,9 @@ pub(crate) fn user_config_dir() -> io::Result<PathBuf> {
 }
 
 pub(crate) fn state_path() -> io::Result<PathBuf> {
+    if let Some(bound) = crate::upgrade::bound_go_state()? {
+        return Ok(bound);
+    }
     let state = if let Some(path) = env_path("SWARM_DAEMON_STATE") {
         path
     } else if let Some(path) = env_path("XDG_STATE_HOME").filter(|path| path.is_absolute()) {

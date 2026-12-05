@@ -40,6 +40,10 @@ const DISPATCHER_INPUT_ROUTE: &str = "use Discord or a bound worker note (swarm 
 
 const SESSION_LIMIT: usize = 64;
 
+pub(crate) fn export_stopped_go() -> io::Result<()> {
+    stopped_go::export::run()
+}
+
 pub(crate) fn run(args: &[String]) -> u8 {
     if args == ["inspect-stopped-go"] {
         return match stopped_go::inspect() {
@@ -96,7 +100,14 @@ pub(crate) fn run(args: &[String]) -> u8 {
         eprintln!("usage: swarm daemon [restart|inspect-stopped-go|export-stopped-go]");
         return 2;
     }
-    let Some(configured) = ipc::env_path("SWARM_DAEMON_STATE") else {
+    let configured = match crate::upgrade::bound_go_state() {
+        Ok(bound) => bound.or_else(|| ipc::env_path("SWARM_DAEMON_STATE")),
+        Err(err) => {
+            eprintln!("daemon: {err}");
+            return 1;
+        }
+    };
+    let Some(configured) = configured else {
         eprintln!("daemon: not implemented");
         return 1;
     };
@@ -815,7 +826,8 @@ fn serve(configured: PathBuf) -> io::Result<()> {
     let root = fs::canonicalize(configured)?;
     let canonical_lock = root.join("daemon.lock");
     let lock = ipc::env_path("SWARM_DAEMON_LOCK").unwrap_or_else(|| canonical_lock.clone());
-    let opted_in = std::env::var(stopped_go::OPT_IN).ok().as_deref() == Some("1");
+    let bound = crate::upgrade::bound_go_state()?.is_some();
+    let opted_in = bound || std::env::var(stopped_go::OPT_IN).ok().as_deref() == Some("1");
     let adopt_live = std::env::var(stopped_go::live::OPT_IN).ok().as_deref() == Some("1");
     if adopt_live && !opted_in {
         return Err(io::Error::other(
@@ -835,7 +847,11 @@ fn serve(configured: PathBuf) -> io::Result<()> {
     if opted_in {
         stopped_go::verify_daemon_stopped(&root, &socket)?;
     }
-    let stopped_go = stopped_go::Store::open(&root, opted_in, adopt_live)?;
+    let stopped_go = if bound {
+        Some(stopped_go::Store::open_cutover(&root)?)
+    } else {
+        stopped_go::Store::open(&root, opted_in, adopt_live)?
+    };
     let go_hermes = if std::env::var(stopped_go::live::hermes_ledger::OPT_IN).as_deref() == Ok("1")
     {
         if !stopped_go
