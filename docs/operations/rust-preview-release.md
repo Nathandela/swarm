@@ -2,6 +2,8 @@
 
 The Rust preview uses separate `swarm-rust_…` archive names. Native managed releases use the signed `rust-native-preview` channel. The Go release channel and Homebrew tap continue to own existing installations. Keep the preview on a separate distribution channel and leave the Go release as the repository's latest stable release. Before making any public tag, inspect its commit and the destination's default branch for GitHub Actions release workflows. Use a disposable test installation until the state-transition gates in the [Rust transition plan](../specifications/rust-migration/transition.md) pass.
 
+[Rust 1.0.0 release candidate checks and opt-in publication route](../verification/rust-v1-release.md)
+
 ## Freeze and build
 
 Use a clean, exact source commit, Cargo's locked dependency graph, and the compiler build pinned by `scripts/release-rust.py`. A detached worktree keeps that commit fixed while other work advances the branch. The builder rechecks the source before packaging. Have Python 3.11+, the Xcode command line tools with a Darwin SDK, both Darwin Rust targets, and both Linux musl Rust targets and their C compilers/linkers available. Record `rustc --version --verbose`, `xcodebuild -version` or the Command Line Tools and Apple Clang versions, `xcrun --show-sdk-version`, the linker versions, operating system versions, and the dependency/license review in the release evidence. Fetch Cargo dependencies before the frozen build.

@@ -1,0 +1,37 @@
+# Opt-in Rust 1.0.0 release candidate
+
+The release packaging froze `bde0be611165d79f91959ebd4fd287756a2f0e30` with Cargo package version `1.0.0`. The build used the existing release tooling, compiler `1.99.1`, verified Node 24.17.0 archives, locked Rust and npm dependencies and the pinned DAVE source. All four application slices compiled. The archived Rust and media bytes were verified using a disposable Ed25519 key for the rehearsals. The production checksum manifest is waiting for an approved release signature.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `checksums.txt` | `6c2b3fc35c5fcac64f087523e25f692df84092f8cc12591799a1b0e27dfae452` |
+| `swarm-rust_1.0.0_darwin_all.tar.gz` | `926c8c949d0d8de5c16566d7260356ef8b201d123e9543cee4ec3c20ff9e0aba` |
+| `swarm-rust_1.0.0_linux_amd64.tar.gz` | `9ec337966e973cfc46b3427cee9e0f883f480a642b0127ae76231703f01de02f` |
+| `swarm-rust_1.0.0_linux_arm64.tar.gz` | `beb5fba617f57785eb8b45a87f44b5f3ed613ba7ef04fe02797262181eba45f3` |
+| Universal Darwin `swarm` member | `17b45b46d0c9a92d9769a65644c2b9b8020f5b7815b63dfc9b423dac924c1fe2` |
+
+## Exact installed-byte checks
+
+Cargo formatting, workspace build, warnings-denied Clippy, 328 default tests, and five release verifier tests passed. The default suite left 26 explicitly opted-in tests outside that run. The Darwin CLI reported `swarm 1.0.0 (Rust)` on both slices and passed strict ad hoc signature verification.
+
+| Environment | Installed check | Receipt SHA-256 |
+| --- | --- | --- |
+| Darwin arm64, native Apple Silicon | Managed installation, bundled media, correct worker recovery across daemon SIGKILL, lease cleanup and terminal restoration | `2b9bec7f97d4b6a06d33934b17414020349a8a04dfaf50c3d2ddd58613c864e6` |
+| Darwin x86_64, Rosetta on this Mac | Same installed checks, with kernel translation flags for the board, daemons and surviving shim | `2815df6fc6675c2ff930c04af78a92f41bc22d33129d27bf5484f39f5404b70a` |
+| Linux x86_64, native `tf_nathan` | Same installed PTY and worker recovery, packaged media, lease and socket cleanup | `366216844a24a008aaaca6bda3e34e97bb5fa3c2d84983e70cdd9763af9a00e8` |
+| Linux arm64, offline Apple Virtualization guest | Same installed PTY, media and lease checks on native arm64 CPU in an offline Linux guest | `102c6bb9f34ee6bb2271d03138c6abf38561be041dca6a3592c59935f24ad790` |
+| Darwin quarantined fixture | Native `spctl` returned exit 3 and `rejected` for the ad hoc-signed universal CLI | `2853194c9263158cf4bd32b6b9db0cf5949cedfef90f06e2c80ffaf6819a29c2` |
+
+The exact Darwin archive also installed into a persistent private staging prefix and passed its native media check. The launcher reported `1.0.0` and produced neither a daemon state directory nor service registrations. Install receipt SHA-256 is `7f3ee5dc56e2d2626478d50dad1748721f0a36e2c937960a92643abb16b700f7`.
+
+## Release channel isolation
+
+The intended Git tag is `rust/v1.0.0` and the release title is `v1.0.0`. Target the exact artifact source commit, which has no publication workflows. Set GitHub Latest to false when promoting the draft. Check that the browser redirect, GitHub REST latest release and the Go public module proxy all still select Go `v0.29.31`, before and after promotion. Keep the Go Homebrew tap on its existing recipe. The Rust updater's separate signed `rust-native-preview` feed remains a distinct route from this opt-in version tag.
+
+A local mirror of the exact Go and Rust commits resolved Go `@latest` to `v0.29.31` both before and after adding `rust/v1.0.0`. The bare `v1.0.0` control resolved Rust instead. The witness receipt SHA-256 is `1e7213d981fb184c23d5ce194a79dba6db67e419a530c5b77fd6702d87714de0`. The public browser, API and module proxy checks still returned `v0.29.31` before any Rust publication.
+
+## Live Mac cutover
+
+The copied Homebrew installer verified the exact Rust archive members, switched the two Go aliases to the single Rust alias and restored both original Go binaries and its receipt on rollback. The installed Rust Cask launcher failed first execution under quarantine. [Cask evidence](rust-mac-cutover.md#homebrew-cask-ownership-rehearsal)
+
+Production remains Homebrew-owned Go `0.29.31`. The live owner controls this Codex session and other agent sessions, including an agy session and the Discord manager. On the December 5 read-only intake, the original Discord owner had pending admissions and an uncertain native job. Complete the switch in an independent login terminal after the live sessions and shared Discord work have a qualified handoff, the Cask first launch passes Gatekeeper, and rollback is available. Preserve the original state and resume evidence. [Mac cutover and recovery](rust-mac-cutover.md#production-activation-and-reversal-hold)
