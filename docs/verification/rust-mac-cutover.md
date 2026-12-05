@@ -84,7 +84,7 @@ For an enumerated PID, `/usr/sbin/lsof -a -p PID -d txt -Fn` identifies its actu
 
 ## Production activation and reversal hold
 
-The Mac stays on Go under its current Cask ownership. Beads `agents-tracker-8fp1.11.2.3` tracks the owning package path. The bridge explicitly refuses package-owned launchers. The Cask trial used the released Go archive and a local fixture tap in a copied Homebrew prefix under a no-network, scratch-only sandbox. Homebrew hit `sandbox_apply: Operation not permitted` when nesting its unpack sandbox. The production tap still serves Go, and the Rust archive uses a disposable test key. The exact production Cask upgrade and downgrade commands remain gated on a signed Rust Cask and a successful isolated Cask rehearsal.
+The Mac stays on Go under its current Cask ownership. Beads `agents-tracker-8fp1.11.2.3` tracks the owning package path. The bridge explicitly refuses package-owned launchers. The first Cask trial failed on nested sandbox setup. The later isolated Homebrew-ownership rehearsal completed installer activation and rollback. The downloaded-style first launch still failed macOS assessment, and the production tap still serves Go. The production handoff remains gated on a qualified Rust Cask build, release signing and live state checks.
 
 | Order | Required operator evidence |
 | --- | --- |
@@ -94,3 +94,17 @@ The Mac stays on Go under its current Cask ownership. Beads `agents-tracker-8fp1
 | Reverse if needed | Stop new Rust admissions, drain the daemon and shims, and prove that the stopped state and outstanding effects remain representable in Go. Apply the pinned Go Cask recovery route, verify both aliases and Go owner identity, then restore the exact saved Go launchd registrations and verify dispatch stays single-owner. Retain the current state and both packages for reconciliation if the state or effect check holds rollback. |
 
 The [self-managed operations runbook](../operations/rust-preview-release.md#reversible-self-managed-macos-switch) gives the exact qualified fixture commands. The live maintenance window and Discord coordination are separate from local verification.
+
+### Homebrew Cask ownership rehearsal
+
+A new Homebrew 7.0.19 copy used a dedicated prefix, home, cache and exact local archive URLs. The wrapper checked its prefix, Caskroom and cache before each package command and disabled auto-updates and API fallback. Running Homebrew in its ordinary mode let it use its own macOS sandbox. The original Go tap and installed Cask remained untouched.
+
+The Go fixture used the existing Cask recipe and the released universal Go `0.29.31` archive (`fe0a044b7f0f726b3e71e0d2e738db60cb72d9714d4aa217c70b1fe751303968`). The existing Go recipe's `postflight` reported deprecation but remained usable for the copied third-party Cask. The Rust Cask had its own token `swarm-rust`, declared a conflict with `swarm`, and linked only `swarm`. It was pinned to the fixture-key-authenticated Rust `1.0.0` universal archive (`926c8c949d0d8de5c16566d7260356ef8b201d123e9543cee4ec3c20ff9e0aba`).
+
+In that isolated test, Homebrew refused to install Rust while Go owned the launcher. The temporary Go uninstall removed both `swarm` and `swarm-remote`. The Rust Cask installed a single launcher that resolved into the correct Caskroom and recorded the corresponding package receipt. All 3,570 installed archive members verified against the signed payload's manifest, including the native media helper trees. Rust uninstall removed its link. Reinstalling the pinned Go Cask restored both original executable hashes and the Go package receipt.
+
+The package transaction passed. The downloaded-style first launch remained blocked. With quarantine intact, macOS rejected the ad hoc Rust executable during assessment and the installed launcher failed to return its version within 12 seconds. That launch never reached the packaged media check. The detached, previously qualified archive execution has a different provenance path. This Mac's keychain reported zero eligible Developer ID Application signing identities. Qualify a Developer ID-signed and notarized candidate, or an explicitly approved macOS trust path, before attempting this Cask operation on a live installation.
+
+A production-ready route also needs its own maintenance window, suspended Go updater and compatibility checks on the real roster, queued work, and Discord obligations. The standalone installed candidate can inspect the stopped roster through its canonical state root, but the passing package transaction did not hand off any active provider or Discord writer.
+
+[Machine-readable execution receipt](rust-migration/mac-cutover-cask-v1.json). Receipt SHA-256 `39ba7b7e5a72ac966e849f1543762b8e49a79ed70bebd461ae10befc604de035`. Combined Homebrew handoff log SHA-256 `803f9a4f6cd5d14ea6f2f44261642570c61ce32fef6115c94da2af5ec721d121`.

@@ -1,0 +1,13 @@
+{
+  "version": "1.0.0",
+  "installed_payload_files_verified": 3570,
+  "installed_binary_sha256": "17b45b46d0c9a92d9769a65644c2b9b8020f5b7815b63dfc9b423dac924c1fe2",
+  "macos_signature_assessment": {
+    "returncode": 3,
+    "out": "",
+    "error": "/private/tmp/swarm-cask-owner.dOOhXR/brew/Caskroom/swarm-rust/1.0.0/swarm: rejected"
+  },
+  "cask_launcher_version": {
+    "timeout_seconds": 12
+  }
+}
