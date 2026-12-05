@@ -358,7 +358,7 @@ func main() {
 		return
 	}
 	if lease != nil {
-		defer lease.Close()
+		defer func() { _ = lease.Close() }()
 	}
 	stateDir := os.Getenv(daemon.EnvStateDir)
 	if stateDir == "" {

@@ -94,7 +94,7 @@ func HoldGoLauncher(args []string) (*os.File, error) {
 	}
 	if err := pathAbsent(filepath.Join(bin, cutoverJournal)); err != nil {
 		_ = lock.Close()
-		return nil, errors.New("Go launcher is fenced by a pending or active Rust cutover; use the recorded rollback launcher")
+		return nil, errors.New("the Go launcher is fenced by a pending or active Rust cutover; use the recorded rollback launcher")
 	}
 	return lock, nil
 }
@@ -105,7 +105,7 @@ func CutoverRust(opts RustCutover) (RustCutoverResult, error) {
 
 func cutoverRust(opts RustCutover, verify func([]byte, []byte) error, serviceCheck func(string) error, beforeSwap func() error) (RustCutoverResult, error) {
 	if owner := ClassifyOwner(opts.BinPath); owner != OwnerSelf {
-		return RustCutoverResult{}, fmt.Errorf("Rust cutover requires a self-managed Go launcher (found %s)", owner)
+		return RustCutoverResult{}, fmt.Errorf("the Rust cutover requires a self-managed Go launcher (found %s)", owner)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -115,7 +115,7 @@ func cutoverRust(opts RustCutover, verify func([]byte, []byte) error, serviceChe
 	if err != nil {
 		return RustCutoverResult{}, err
 	}
-	defer homeDir.Close()
+	defer func() { _ = homeDir.Close() }()
 	if name := filepath.Base(opts.BinPath); name != "swarm" && name != parkedGo {
 		return RustCutoverResult{}, errors.New("use the installed Go launcher or its reserved rollback executable")
 	}
@@ -127,12 +127,12 @@ func cutoverRust(opts RustCutover, verify func([]byte, []byte) error, serviceChe
 	if err != nil {
 		return RustCutoverResult{}, err
 	}
-	defer binDir.Close()
+	defer func() { _ = binDir.Close() }()
 	stateDir, err := canonicalCutoverDir(opts.StateDir)
 	if err != nil {
 		return RustCutoverResult{}, err
 	}
-	defer stateDir.Close()
+	defer func() { _ = stateDir.Close() }()
 	if opts.LockPath != filepath.Join(opts.StateDir, "daemon.lock") || opts.SocketPath != filepath.Join(opts.StateDir, "daemon.sock") {
 		return RustCutoverResult{}, errors.New("cutover requires the canonical Go daemon socket and lock")
 	}
@@ -148,12 +148,12 @@ func cutoverRust(opts RustCutover, verify func([]byte, []byte) error, serviceChe
 	if err != nil {
 		return RustCutoverResult{}, err
 	}
-	defer lock.Close()
+	defer func() { _ = lock.Close() }()
 	legacy, err := cutoverFileLock(filepath.Join(opts.StateDir, "upgrade.lock"), true, unix.LOCK_EX)
 	if err != nil {
 		return RustCutoverResult{}, err
 	}
-	defer legacy.Close()
+	defer func() { _ = legacy.Close() }()
 	var plan cutoverIntent
 	hasPlan, err := readCutoverJSON(planPath, &plan)
 	if err != nil {
@@ -175,19 +175,19 @@ func cutoverRust(opts RustCutover, verify func([]byte, []byte) error, serviceChe
 	if err != nil {
 		return RustCutoverResult{}, err
 	}
-	defer prefixDir.Close()
+	defer func() { _ = prefixDir.Close() }()
 	markerPath := filepath.Join(opts.RustPrefix, rustMarker)
 	var existing goCutoverBinding
 	hasMarker, err := readCutoverJSON(markerPath, &existing)
 	if err != nil || (hasMarker && existing != binding) {
-		return RustCutoverResult{}, errors.New("Rust cutover marker is unreadable or bound to another install")
+		return RustCutoverResult{}, errors.New("the Rust cutover marker is unreadable or bound to another install")
 	}
 	for _, name := range []string{"admin.lock", "writers.lock"} {
 		lease, err := cutoverFileLock(filepath.Join(opts.RustPrefix, name), false, unix.LOCK_EX)
 		if err != nil {
 			return RustCutoverResult{}, err
 		}
-		defer lease.Close()
+		defer func() { _ = lease.Close() }()
 	}
 	if err := serviceCheck(home); err != nil {
 		return RustCutoverResult{}, err
@@ -250,13 +250,13 @@ func cutoverRust(opts RustCutover, verify func([]byte, []byte) error, serviceChe
 	if err != nil {
 		return RustCutoverResult{}, err
 	}
-	defer daemon.Close()
+	defer func() { _ = daemon.Close() }()
 	rustStateLease, err := cutoverFileLock(filepath.Join(opts.StateDir, ".rust-state-writer.lock"), false, unix.LOCK_EX)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return RustCutoverResult{}, err
 	}
 	if rustStateLease != nil {
-		defer rustStateLease.Close()
+		defer func() { _ = rustStateLease.Close() }()
 	}
 	if err := checkCutoverSocket(opts.SocketPath, opts.Rollback); err != nil {
 		return RustCutoverResult{}, err
@@ -464,7 +464,7 @@ func cutoverHash(path string) (string, error) {
 		return "", err
 	}
 	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil || !privateCutoverFile(info) || info.Size() > rustContentLimit {
 		return "", fmt.Errorf("unsafe signed or parked file %s", path)
@@ -509,7 +509,7 @@ func requireEmptyDir(path string) error {
 	if err != nil {
 		return err
 	}
-	defer read.Close()
+	defer func() { _ = read.Close() }()
 	if _, err = read.Readdirnames(1); err == io.EOF {
 		return nil
 	}
@@ -528,7 +528,7 @@ func readCutoverJSON(path string, target any) (bool, error) {
 		return false, err
 	}
 	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil || !privateCutoverFile(info) || info.Mode().Perm() != 0o600 || info.Size() > 16384 {
 		return false, fmt.Errorf("unsafe cutover record %s", path)
@@ -551,7 +551,7 @@ func publishCutoverJSON(dir *os.File, path string, value any) error {
 		return err
 	}
 	f := os.NewFile(uintptr(fd), name)
-	defer unix.Unlinkat(int(dir.Fd()), name, 0)
+	defer func() { _ = unix.Unlinkat(int(dir.Fd()), name, 0) }()
 	_, writeErr := f.Write(append(raw, '\n'))
 	if err := errors.Join(writeErr, f.Sync(), f.Close()); err != nil {
 		return err
@@ -609,7 +609,7 @@ func removeCutoverSeal(prefix string) error {
 	if err != nil {
 		return err
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	return d.Sync()
 }
 
@@ -643,7 +643,7 @@ func verifyPinnedCutoverKey(prefix string, prepared RustPreparation) error {
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	raw, err := readRustAsset(dir, "public.pem", 4096)
 	if err != nil {
 		return err
@@ -685,7 +685,7 @@ func verifyCutoverSlot(prefix, generation string, members map[string]string) err
 	if err != nil {
 		return err
 	}
-	defer directory.Close()
+	defer func() { _ = directory.Close() }()
 	raw, err = readRustAsset(directory, ".members.json", rustMetaLimit)
 	var installed map[string]string
 	if err != nil || json.Unmarshal(raw, &installed) != nil || !maps.Equal(installed, members) {
