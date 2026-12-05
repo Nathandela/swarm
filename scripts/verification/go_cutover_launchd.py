@@ -298,7 +298,8 @@ def verify(args, root):
         assert len((work / "prompts").read_text().splitlines()) == 1
         for row in listed(env):
             if row["status"]["Process"] == "running":
-                assert owner(env, {"op": "kill", "session_id": row["id"]})["op"] == "ok"
+                # The worker can exit on its own between the roster read and kill.
+                owner(env, {"op": "kill", "session_id": row["id"]})
                 await_value(lambda: stopped(row["id"]))
         return {
             "scope": "Darwin launchd, disposable self-managed installation and fixture-only inference",
