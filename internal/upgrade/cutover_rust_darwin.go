@@ -763,7 +763,7 @@ func inspectCutoverState(rust string, opts RustCutover) error {
 }
 
 func checkCutoverLaunchd(home string) error {
-	labels := []string{"com.swarm.upgrade", "com.swarm.schedule", "com.swarm.discord", "com.swarm.remote", "com.swarm.voice"}
+	labels := []string{"com.swarm.upgrade", "com.swarm.schedule", "com.swarm.discord", "com.swarm.remote", "com.swarm.voice", "com.swarm.relay", "com.swarm.relay-tls"}
 	agents := filepath.Join(home, "Library", "LaunchAgents")
 	entries, err := os.ReadDir(agents)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
