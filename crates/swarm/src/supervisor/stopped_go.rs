@@ -2,6 +2,7 @@
 pub(super) mod claude;
 mod codex;
 pub(super) mod export;
+mod lineage;
 pub(super) mod live;
 
 use super::runtime;
@@ -89,11 +90,11 @@ pub(super) fn inspect() -> io::Result<Value> {
     verify()?;
     Ok(json!({
         "scope":"stopped_go_roster",
-        "sessions":rows.into_iter().map(|(id, entry)| json!({
+        "sessions":rows.into_iter().filter(|(_, entry)| entry.projection.superseded_by.is_none()).map(|(id, entry)| json!({
             "id":id,
             "provider":entry.meta["agent_type"],
-            "resume":match field(&entry.meta, "agent_type") {
-                "claude" | "codex" => "requires_native_proof",
+            "resume":match (field(&entry.meta, "agent_type"), entry.projection.supersedes.is_empty()) {
+                ("claude" | "codex", true) => "requires_native_proof",
                 _ => "requires_original_go_owner",
             },
         })).collect::<Vec<_>>(),
@@ -226,12 +227,30 @@ struct Entry {
     meta: Value,
     raw: RawFields,
     needs_sync: bool,
-    exported: bool,
+    origin: Option<export::Origin>,
     live: Option<Arc<live::Owner>>,
     observed_exit: Option<Value>,
+    projection: lineage::Projection,
 }
 
 impl Entry {
+    fn view(&self, endpoint: &str) -> Value {
+        let mut row = view(self.observed_exit.as_ref().unwrap_or(&self.meta), endpoint);
+        if let Some(current) = &self.projection.superseded_by {
+            row["superseded_by"] = json!(format!("{endpoint}/{current}"));
+        }
+        if !self.projection.supersedes.is_empty() {
+            row["supersedes"] = json!(
+                self.projection
+                    .supersedes
+                    .iter()
+                    .map(|previous| format!("{endpoint}/{previous}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        row
+    }
+
     fn set_label(
         &mut self,
         key: &str,
@@ -325,6 +344,10 @@ fn inactive(pid: u32, birth: u64) -> io::Result<()> {
 }
 
 fn qualified_role(meta: &Value) -> io::Result<()> {
+    checked_role(meta, false)
+}
+
+fn checked_role(meta: &Value, stopped_lineage: bool) -> io::Result<()> {
     let schema = meta["schema_version"].as_u64();
     let managed_hermes = live::hermes::managed(meta);
     if schema != Some(1) && !managed_hermes {
@@ -335,10 +358,11 @@ fn qualified_role(meta: &Value) -> io::Result<()> {
     if !matches!(
         field(meta, "agent_type"),
         "claude" | "agy" | "codex" | "opencode" | "hermes"
-    ) || ROLE_TEXT_FIELDS
-        .iter()
-        .any(|key| !meta[*key].is_null() && meta[*key] != "")
-        || ROLE_OBJECT_FIELDS.iter().any(|key| !meta[*key].is_null())
+    ) || ROLE_TEXT_FIELDS.iter().any(|key| {
+        !(stopped_lineage && *key == "resumed_from" && meta[*key].is_string())
+            && !meta[*key].is_null()
+            && meta[*key] != ""
+    }) || ROLE_OBJECT_FIELDS.iter().any(|key| !meta[*key].is_null())
         || ROLE_BOOL_FIELDS.iter().any(|key| {
             !(managed_hermes && *key == "hermes_native")
                 && !meta[*key].is_null()
@@ -851,8 +875,13 @@ fn valid_inspection_status(meta: &Value) -> bool {
     })
 }
 
-fn qualified(root: &Path, file: &File, meta: &Value) -> io::Result<bool> {
-    qualified_role(meta)?;
+fn qualified(
+    root: &Path,
+    file: &File,
+    meta: &Value,
+    mode: GoScan,
+) -> io::Result<Option<export::Origin>> {
+    checked_role(meta, matches!(mode, GoScan::Stopped | GoScan::Inspect))?;
     if meta["agent_type"] == "hermes" {
         return Err(io::Error::other(HERMES_VIEWER_ONLY));
     }
@@ -862,8 +891,19 @@ fn qualified(root: &Path, file: &File, meta: &Value) -> io::Result<bool> {
         ));
     }
     match read_at(file, c"rust-origin.json") {
-        Ok(origin) => export::verify(root, meta, &origin).map(|()| true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => exited(file, meta).map(|_| false),
+        Ok(origin) => export::verify(root, meta, &origin)
+            .map(Some)
+            .map_err(|err| {
+                if mode == GoScan::Inspect {
+                    io::Error::other("unqualified Rust export origin")
+                } else {
+                    err
+                }
+            }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => exited(file, meta).map(|_| None),
+        Err(_) if mode == GoScan::Inspect => {
+            Err(io::Error::other("unqualified Rust export origin"))
+        }
         Err(e) => Err(e),
     }
 }
@@ -897,23 +937,26 @@ fn has_session_evidence(path: &Path) -> io::Result<bool> {
 impl Store {
     fn scan(root: &Path, directory: &File, mode: GoScan) -> io::Result<BTreeMap<String, Entry>> {
         let mut rows = BTreeMap::new();
+        let mut uncertain = false;
         for dir in fs::read_dir(root)? {
             let dir = dir?;
             let kind = dir.file_type()?;
             let file_name = dir.file_name();
             let id = file_name.to_str().filter(|id| local_id(id));
-            let generated = mode == GoScan::Inspect
-                && id.is_some_and(|id| {
-                    id.len() == 16
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
-                });
+            let generated = id.is_some_and(|id| {
+                id.len() == 16
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+            });
             if !kind.is_dir() {
-                if mode == GoScan::Inspect && (generated || id.is_some() && kind.is_symlink()) {
-                    return Err(io::Error::other(format!(
-                        "Go state entry {file_name:?} is not a physical session directory"
-                    )));
+                if generated || id.is_some() && kind.is_symlink() {
+                    if mode == GoScan::Inspect {
+                        return Err(io::Error::other(format!(
+                            "Go state entry {file_name:?} is not a physical session directory"
+                        )));
+                    }
+                    uncertain = true;
                 }
                 continue;
             }
@@ -928,6 +971,9 @@ impl Store {
                         return Err(io::Error::other(format!(
                             "Go session {file_name:?} has no metadata"
                         )));
+                    }
+                    if mode == GoScan::Stopped {
+                        uncertain |= generated || has_session_evidence(&path).unwrap_or(true);
                     }
                     continue;
                 }
@@ -982,27 +1028,21 @@ impl Store {
                 }
                 Err(e) => {
                     eprintln!("daemon: skipped corrupt Go session {id}: {e}");
+                    uncertain = true;
                     continue;
                 }
             };
-            if mode == GoScan::Inspect {
-                absent_sidefiles(&file, &[c"rust-origin.json"]).map_err(|_| {
-                    io::Error::other(format!(
-                        "Go session {id} has unqualified Rust export origin"
-                    ))
-                })?;
-            }
-            let (exported, live, observed_exit) =
+            let (origin, live, observed_exit) =
                 if mode == GoScan::Live && meta["status"]["Process"] == "running" {
                     let adopt = (|| {
                         if !live::open_code::managed(&meta) {
                             qualified_role(&meta)?;
                         }
                         if let Some(ended) = completed(&file, &meta)? {
-                            return Ok((false, None, Some(ended)));
+                            return Ok((None, None, Some(ended)));
                         }
                         let owner = live::Owner::open(path, &file, &meta)?;
-                        Ok::<_, io::Error>((false, Some(Arc::new(owner)), None))
+                        Ok::<_, io::Error>((None, Some(Arc::new(owner)), None))
                     })();
                     adopt.map_err(|err| io::Error::other(format!("Go session {id}: {err}")))?
                 } else if mode == GoScan::Live && meta["agent_type"] == "hermes" {
@@ -1012,11 +1052,11 @@ impl Store {
                     }
                     exited(&file, &meta)
                         .map_err(|err| io::Error::other(format!("Go session {id}: {err}")))?;
-                    (false, None, None)
+                    (None, None, None)
                 } else {
-                    let exported = qualified(root, &file, &meta)
+                    let origin = qualified(root, &file, &meta, mode)
                         .map_err(|err| io::Error::other(format!("Go session {id}: {err}")))?;
-                    (exported, None, None)
+                    (origin, None, None)
                 };
             rows.insert(
                 id.to_owned(),
@@ -1025,11 +1065,24 @@ impl Store {
                     meta,
                     raw,
                     needs_sync: false,
-                    exported,
+                    origin,
                     live,
                     observed_exit,
+                    projection: lineage::Projection::default(),
                 },
             );
+        }
+        if matches!(mode, GoScan::Stopped | GoScan::Inspect) {
+            lineage::project(root, &mut rows, uncertain)?;
+        }
+        if mode == GoScan::Inspect
+            && let Some((id, _)) = rows.iter().find(|(_, entry)| {
+                entry.origin.is_some() && entry.projection.superseded_by.is_none()
+            })
+        {
+            return Err(io::Error::other(format!(
+                "Go session {id} has unqualified Rust export origin"
+            )));
         }
         Ok(rows)
     }
@@ -1062,12 +1115,7 @@ impl Store {
             .lock()
             .unwrap()
             .values()
-            .map(|entry| {
-                view(
-                    entry.observed_exit.as_ref().unwrap_or(&entry.meta),
-                    endpoint,
-                )
-            })
+            .map(|entry| entry.view(endpoint))
             .collect()
     }
 
@@ -1099,13 +1147,20 @@ impl Store {
             return Err(io::Error::other("Go resume agent differs from the source"));
         }
         let thread = field(&entry.meta, "conversation_id");
+        if entry.projection.superseded_by.is_some() || !entry.projection.supersedes.is_empty() {
+            return Err(io::Error::other(
+                "Go resume lineage requires the original Go owner",
+            ));
+        }
         if entry.live.is_some()
             || entry.observed_exit.is_some()
-            || entry.exported
+            || entry.origin.is_some()
             || rows.iter().any(|(other, row)| {
                 row.meta["agent_type"] == agent
                     && (row.live.is_some()
-                        || other != id && !row.exported && row.meta["conversation_id"] == thread)
+                        || other != id
+                            && row.origin.is_none()
+                            && row.meta["conversation_id"] == thread)
             })
         {
             return Err(io::Error::other(
@@ -1165,7 +1220,7 @@ impl Store {
 
     pub(super) fn exported(&self, id: &str) -> io::Result<bool> {
         match self.rows.lock().unwrap().get(id) {
-            Some(entry) if entry.exported => Ok(true),
+            Some(entry) if entry.origin.is_some() => Ok(true),
             Some(_) => Err(io::Error::other("Go and Rust session IDs collide")),
             None => Ok(false),
         }
@@ -1287,7 +1342,7 @@ impl Store {
                 "stopped Go session changed outside the supervisor",
             ));
         }
-        if qualified(&self.root, &entry.dir, &entry.meta)? != entry.exported {
+        if qualified(&self.root, &entry.dir, &entry.meta, GoScan::Stopped)? != entry.origin {
             return Err(io::Error::other(
                 "stopped Go origin changed outside the supervisor",
             ));
@@ -1300,7 +1355,7 @@ impl Store {
             }
             dir.sync_all()
         })?;
-        Ok(updated.then(|| view(&entry.meta, endpoint)))
+        Ok(updated.then(|| entry.view(endpoint)))
     }
 }
 
@@ -1462,7 +1517,9 @@ mod tests {
         let launch = json!({"argv":["/bin/hermes", "chat", "--cli"]});
         assert!(classic_hermes(&meta, &launch));
         assert_eq!(
-            qualified(&root, &directory, &meta).unwrap_err().to_string(),
+            qualified(&root, &directory, &meta, GoScan::Stopped)
+                .unwrap_err()
+                .to_string(),
             HERMES_VIEWER_ONLY
         );
         let projected = view(&meta, "local");
@@ -1488,9 +1545,10 @@ mod tests {
             meta: raw.parsed().unwrap(),
             raw,
             needs_sync: false,
-            exported: false,
+            origin: None,
             live: None,
             observed_exit: None,
+            projection: lineage::Projection::default(),
         };
         replace_meta(&entry.dir, &entry.raw, || {}).unwrap();
         let error = entry.set_label("tag", "new".into(), |_| {

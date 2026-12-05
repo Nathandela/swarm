@@ -185,7 +185,7 @@ def inspect_stopped(go, rust, base, state, env, local):
         for patch, reason in [
             ({"status": {"Process": "running"}}, "live or has uncertain custody"),
             ({"status": fixture_status | {"NativeWorkUnknown": "true"}}, "malformed or unsafe metadata"),
-            ({"resumed_from": local}, "unqualified Go role"),
+            ({"resumed_from": local}, "unqualified Go resume lineage"),
         ]:
             private(meta, json.loads(data) | patch)
             run(reason)
@@ -519,6 +519,24 @@ def new_attempt(go, rust, base, tools, copied, go_env, rust_env, on_export):
         finally:
             assert owner(go_env, {"op":"kill", "session_id":resumed})["op"] == "ok"
         await_value(lambda: next(row for row in listed(go_env) if row["id"] == resumed)["status"]["Process"] == "exited")
+        current = {row["id"]: row for row in listed(go_env)}
+    reentry = {p: (p.stat().st_ino, p.read_bytes()) for folder in (source, target, resumed_meta.parent)
+               for p in folder.iterdir() if p.is_file()}
+    with daemon(rust, rust_env, base / "reentry-rust.log"):
+        rows = {row["id"]: row for row in listed(rust_env)}
+        assert rows == current, (rows, current)
+        cli = subprocess.check_output([rust, "ls", "--json"], env=rust_env)
+        assert {row["id"] for row in json.loads(cli)} == set(current) - {session}
+        for attempt in (session, resumed):
+            denied = owner(rust_env, {"op":"launch", "launch":launch | {"options":{"resume_from":attempt}}})
+            assert denied["op"] == "error" and "Go resume lineage requires the original Go owner" in denied["error"], denied
+    assert reentry == {p: (p.stat().st_ino, p.read_bytes()) for p in reentry}
+    inspected = subprocess.check_output([rust, "daemon", "inspect-stopped-go"], env=rust_env)
+    assert {row["id"]: row["resume"] for row in json.loads(inspected)["sessions"]} == {
+        next(i.split("/")[1] for i in current if i not in (session, resumed)): "requires_native_proof",
+        resumed.split("/")[1]: "requires_original_go_owner",
+    }
+    with daemon(go, go_env, base / "copy-go.log"):
         reply = owner(go_env, {"op": "delete", "session_id": resumed})
         assert reply["op"] == "ok", reply
         remaining, = listed(go_env)
@@ -531,6 +549,7 @@ def new_attempt(go, rust, base, tools, copied, go_env, rust_env, on_export):
     with daemon(rust, rust_env, base / "rust-mixed.log"):
         assert all(row["id"] != session for row in listed(rust_env))
     print("PASS classic Rust start: live restart, staged crash recovery, Go native resume and durable deletion")
+    print("PASS Go → Rust → Go → Rust Claude roster: Rust export superseded, writer admission fenced")
 
 
 if __name__ == "__main__":

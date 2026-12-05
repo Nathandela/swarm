@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run live Claude turns in one transcript through stopped Go, Rust and Go."""
 import argparse
+import concurrent.futures
 import contextlib
 import http.server
 import io
@@ -74,7 +75,10 @@ def verify(go, rust, installed, root):
             try:
                 def ready():
                     assert process.poll() is None, log.name
-                    return owner(env)
+                    try:
+                        return owner(env, timeout=0.5)
+                    except TimeoutError:
+                        return None
                 await_value(ready)
                 yield
             finally:
@@ -98,7 +102,10 @@ def verify(go, rust, installed, root):
 
     def turn(binary, env, sid, index, transcript=None):
         def ready():
-            display = cli(binary, env, "peek", sid)
+            peek = run(binary, env, "peek", sid)
+            if peek.returncode:
+                return None
+            display = peek.stdout
             if b"I am using this for local development" in display:
                 cli(binary, env, "send", sid, "--key", "down")
                 cli(binary, env, "send", sid, "--key", "enter")
@@ -169,12 +176,18 @@ def verify(go, rust, installed, root):
                    error="account")
             launch(rust_env, resume | {"options":{"resume_from":"wrong/" + source.split("/")[-1]}},
                    error="ordinary local source")
-            successor = launch(rust_env, resume)
-            try:
-                launch(rust_env, resume, error="already has a live or unconfirmed writer")
-                turn(rust_bin, rust_env, successor, 1, transcript)
-            finally:
-                kill(rust_bin, rust_env, successor)
+            # The resumed launch waits for an authenticated hook. A restored
+            # idle Claude UI can require real input before emitting that hook.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                pending = executor.submit(launch, rust_env, resume)
+                successor = await_value(lambda: next((row["id"] for row in listed(rust_env)
+                                                       if row["id"] != source), None))
+                try:
+                    turn(rust_bin, rust_env, successor, 1, transcript)
+                    assert pending.result() == successor
+                    launch(rust_env, resume, error="already has a live or unconfirmed writer")
+                finally:
+                    kill(rust_bin, rust_env, successor)
         successor_dir = state / "rust-v1" / successor.split("/")[-1]
         adoption = successor_dir / "claude-go-resume-observed.json"
         held = adoption.with_suffix(".held")
@@ -217,7 +230,28 @@ def verify(go, rust, installed, root):
                 kill(go_bin, go_env, restored)
         assert (transcript.stat().st_dev, transcript.stat().st_ino) == birth
         assert all((origin / name).read_bytes() == content for name, content in original.items())
-        print("PASS Go v0.29.24 → Rust → Go retained Claude 2.1.329 conversation, transcript inode and options")
+        # A roster cutover must preserve the stopped records and native transcript.
+        records = [state / ident.split("/")[-1] for ident in (source, successor, restored)]
+        before = {p: (p.stat().st_ino, p.read_bytes()) for folder in [*records, successor_dir]
+                  for p in folder.iterdir() if p.is_file()}
+        before[transcript] = (transcript.stat().st_ino, transcript.read_bytes())
+        projected = json.loads(cli(rust_bin, rust_env, "daemon", "inspect-stopped-go"))
+        assert projected["sessions"] == [{"id":restored.split("/")[-1], "provider":"claude",
+                                          "resume":"requires_original_go_owner"}]
+        with daemon(rust_bin, rust_env, "reentry-rust"):
+            rows = {row["id"]: row for row in listed(rust_env)}
+            assert set(rows) == {source, successor, restored}
+            assert rows[restored]["supersedes"] == sorted([source, successor])
+            for previous in (source, successor):
+                assert rows[previous]["superseded_by"] == restored
+            assert json.loads(cli(rust_bin, rust_env, "ls", "--json")) == [rows[restored]]
+            for attempt in (source, successor, restored):
+                launch(rust_env, request | {"options":{"resume_from":attempt}},
+                       error="Go resume lineage requires the original Go owner")
+        assert before == {p: (p.stat().st_ino, p.read_bytes()) for p in before}
+        version = cli(go_bin, go_env, "--version").decode().strip()
+        print(f"PASS {version} → Rust → Go retained Claude 2.1.329 conversation, transcript inode and options")
+        print("PASS final Rust roster admits the stopped chain while keeping native writer admission fenced")
     finally:
         model.shutdown()
         model.server_close()

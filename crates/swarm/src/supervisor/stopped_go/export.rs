@@ -216,8 +216,7 @@ pub(in crate::supervisor) fn legacy_identity(
 }
 
 fn configuration(dir: &Path, id: &str) -> io::Result<Value> {
-    fs::symlink_metadata(dir)?;
-    runtime::private_dir(dir)?;
+    reopen_dir(dir)?;
     let config = runtime::read_json(&dir.join("session.json"))?;
     let provider = &config["provider"];
     let admitted_provider = match ipc::field(provider, "name") {
@@ -378,6 +377,7 @@ struct Attempt {
     id: String,
     token: String,
     meta: Value,
+    claude_predecessor: Option<String>,
 }
 
 impl Attempt {
@@ -660,6 +660,9 @@ fn validate(dir: &Path) -> io::Result<Attempt> {
         dir: dir.to_owned(),
         id: id.into(),
         token: token.into(),
+        claude_predecessor: config["claude_resume"]
+            .is_object()
+            .then(|| ipc::field(&config["claude_resume"], "resumed_from").to_owned()),
         meta: json!({
             "schema_version":1, "id":id, "agent_type":agent, "name":config["name"],
             "name_set_at":config["name_set_at"].as_str().or_else(|| created.as_str()),
@@ -680,14 +683,40 @@ fn validate(dir: &Path) -> io::Result<Attempt> {
     Ok(attempt)
 }
 
-pub(super) fn verify(root: &Path, meta: &Value, origin: &Value) -> io::Result<()> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Origin {
+    pub(super) claude_predecessor: Option<String>,
+}
+
+pub(super) fn verify_claude_predecessor(root: &Path, meta: &Value, source: &str) -> io::Result<()> {
+    let id = ipc::field(meta, "id");
+    let dir = root.join("rust-v1").join(id);
+    let config = configuration(&dir, id)?;
+    let resumed = &config["claude_resume"];
+    if resumed["resumed_from"] != source
+        || resumed["conversation_id"] != meta["conversation_id"]
+        || !resumed["path"]
+            .as_str()
+            .is_some_and(|path| Path::new(path).is_absolute())
+        || !super::claude::confirmed_adoption(
+            &dir,
+            &config,
+            &meta["conversation_id"],
+            &resumed["path"],
+        )
+    {
+        return Err(io::Error::other("unproved Rust export predecessor"));
+    }
+    Ok(())
+}
+
+pub(super) fn verify(root: &Path, meta: &Value, origin: &Value) -> io::Result<Origin> {
     let id = ipc::field(meta, "id");
     if !runtime::valid_id(id) {
         return Err(io::Error::other("invalid Rust origin ID"));
     }
     let rust = root.join("rust-v1");
-    fs::symlink_metadata(&rust)?;
-    runtime::private_dir(&rust)?;
+    reopen_dir(&rust)?;
     let attempt = validate(&rust.join(id))?;
     let immutable = [
         "schema_version",
@@ -717,5 +746,7 @@ pub(super) fn verify(root: &Path, meta: &Value, origin: &Value) -> io::Result<()
             "Rust rollback metadata does not match its recorded origin",
         ));
     }
-    Ok(())
+    Ok(Origin {
+        claude_predecessor: attempt.claude_predecessor,
+    })
 }

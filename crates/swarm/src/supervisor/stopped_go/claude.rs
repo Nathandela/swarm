@@ -14,7 +14,7 @@ use std::{
 
 const RELEASE: &str = "2.1.329";
 
-fn fresh_argv(meta: &Value, evidence: &Value) -> bool {
+pub(super) fn ordinary_argv(meta: &Value, evidence: &Value, continued: bool) -> bool {
     let Some(args) = evidence["argv"].as_array() else {
         return false;
     };
@@ -56,7 +56,8 @@ fn fresh_argv(meta: &Value, evidence: &Value) -> bool {
     if !options.is_null()
         && options.as_object().is_none_or(|options| {
             options.iter().any(|(key, value)| {
-                !matches!(key.as_str(), "model" | "dangerously-skip-permissions")
+                !(matches!(key.as_str(), "model" | "dangerously-skip-permissions")
+                    || continued && key == "resume_from")
                     || !value.is_string()
             })
         })
@@ -70,6 +71,9 @@ fn fresh_argv(meta: &Value, evidence: &Value) -> bool {
     }
     if options["dangerously-skip-permissions"] == "true" {
         expected.push(json!("--dangerously-skip-permissions"));
+    }
+    if continued {
+        expected.extend([json!("--resume"), meta["conversation_id"].clone()]);
     }
     tail == expected
 }
@@ -146,7 +150,7 @@ pub(super) fn prepare(
         || !super::executable_binding(meta, evidence, "claude")
         || meta["shim_wire_version"] != 2
         || !meta["auth_identity"].is_null()
-        || !fresh_argv(meta, evidence)
+        || !ordinary_argv(meta, evidence, false)
     {
         return Err(io::Error::other(
             "Go Claude resume requires a fresh ordinary source in its original checkout",
@@ -242,12 +246,7 @@ pub(super) fn export_proof(dir: &Path, config: &Value, conversation: &Value) -> 
     let home = Path::new(field(&profile, "home"));
     let (path, transcript) =
         claude::literal_transcript(home, cwd, field(resume, "conversation_id"))?;
-    let adoption = runtime::read_json(&dir.join("claude-go-resume-observed.json"));
-    if !matches!(dir.join("claude-thread-changed.json").symlink_metadata(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound)
-        || adoption.ok()
-            != Some(json!({"token":config["token"],"conversation_id":conversation,"path":path}))
-    {
+    if !confirmed_adoption(dir, config, conversation, &json!(path)) {
         return Err(io::Error::other(
             "Go Claude rollback requires a confirmed native transcript adoption",
         ));
@@ -273,4 +272,16 @@ pub(super) fn export_proof(dir: &Path, config: &Value, conversation: &Value) -> 
     Ok(
         json!({"conversation":conversation,"cwd":cwd,"profile":profile,"transcript":resume["transcript"]}),
     )
+}
+
+pub(super) fn confirmed_adoption(
+    dir: &Path,
+    config: &Value,
+    conversation: &Value,
+    path: &Value,
+) -> bool {
+    matches!(dir.join("claude-thread-changed.json").symlink_metadata(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound)
+        && runtime::read_json(&dir.join("claude-go-resume-observed.json")).ok()
+            == Some(json!({"token":config["token"],"conversation_id":conversation,"path":path}))
 }

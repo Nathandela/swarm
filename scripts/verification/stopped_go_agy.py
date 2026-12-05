@@ -97,7 +97,45 @@ def exercise(go, rust, base):
         finally:
             assert owner(ge,{"op":"kill","session_id":resumed})["op"]=="ok"
             await_value(lambda:any(r["id"]==resumed and r["status"]["Process"]=="exited" for r in listed(ge)))
+        expected_rows = {row["id"]:row for row in listed(ge)}
+    newest = resumed.split("/")[1]
+    before = {p: (p.stat().st_ino, p.read_bytes()) for ident in (local, newest)
+              for p in (copy / ident).iterdir() if p.is_file()}
+    inspected = subprocess.run([rust, "daemon", "inspect-stopped-go"], env=re,
+                               capture_output=True, check=True)
+    assert json.loads(inspected.stdout)["sessions"] == [
+        {"id":newest, "provider":"agy", "resume":"requires_original_go_owner"}]
+    with daemon(rust, re, base / "reentry-rust.log"):
+        assert {row["id"]:row for row in listed(re)} == expected_rows
+        assert json.loads(subprocess.check_output([rust,"ls","--json"],env=re)) == [
+            expected_rows[resumed]]
+    assert before == {p: (p.stat().st_ino, p.read_bytes()) for p in before}
+    child_meta = copy / newest / "meta.json"
+    child_launch = copy / newest / "shim-launch.json"
+    for path, patch in (
+        (child_meta, {"resumed_from":"missing"}),
+        (child_meta, {"resumed_from":newest}),
+        (child_meta, {"created_at":disk(metadata)["created_at"]}),
+        (child_launch, {"argv":[str(agy),"--conversation","11111111-2222-4333-8444-aaaaaaaaaaaa"]}),
+    ):
+        content = path.read_bytes()
+        private(path, disk(path) | patch)
+        try:
+            refused(rust, re, "unqualified Go resume lineage")
+        finally:
+            path.write_bytes(content)
+    with daemon(go, ge, base/"copy-go.log"):
+        reply = owner(ge, {"op":"launch","launch":launch|{"options":{"resume_from":id}}})
+        assert reply["op"] == "launch", reply
+        branch = reply["session"]["id"]
+        assert owner(ge, {"op":"kill","session_id":branch})["op"] == "ok"
+        await_value(lambda:any(row["id"]==branch and row["status"]["Process"]=="exited"
+                               for row in listed(ge)))
+    assert disk(copy / branch.split("/")[1] / "meta.json")["resumed_from"] == local
+    refused(rust, re, "unqualified Go resume lineage")
+    assert before == {p: (p.stat().st_ino, p.read_bytes()) for p in before}
     print("PASS stopped classic agy: copied Go custody, Rust labels, pinned Go native resume")
+    print("PASS Go → Rust → Go → Rust agy roster: current attempt, addressable history, intact files and rejected ambiguity")
 
 
 if __name__=="__main__":
