@@ -249,9 +249,16 @@ def verify(args, root):
         assert "independent qualification" in blocked_tick and "independent qualification" in blocked_discord
         assert digest(catalog) == queued_hash
 
+        seal = prefix / ".swarm-go-rollback-seal"
+        assert not os.path.lexists(seal)
+        busy_seal = run(public, "upgrade", "seal-go-rollback", ok=False)
+        assert busy_seal.returncode == 2 and "holds the installation lease" in busy_seal.stdout, busy_seal
+        assert not os.path.lexists(seal) and rust.status() and fixtures.generation(rust_pid) == rust.identity[1]
+
         rust.stop()
         rust.move(park)
         run(public, "upgrade", "seal-go-rollback")
+        assert not seal.is_symlink() and seal.read_bytes() == b"1\n"
         rollback = public.with_name(".swarm-go-rollback")
         run(rollback, "upgrade", "--rollback-rust", "--json")
         assert not public.is_symlink() and (public.stat().st_ino, digest(public)) == go_original
@@ -304,6 +311,8 @@ def verify(args, root):
             "native_owner_pids": [go_pid, rust_pid, restored_pid],
             "live_cutover_refusal": refused.returncode,
             "autostart_cutover_refusal": refusal.returncode,
+            "live_rollback_seal_refusal": busy_seal.returncode,
+            "no_seal_created_while_writer_active": True,
             "retired_jobs_absent_during_rust_ownership": len(old),
             "stopped_session_bytes_preserved": True, "queued_db_sha256": queued_hash,
             "rust_dispatch_deferred": True, "rust_connector_deferred": True,
