@@ -29,6 +29,9 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 	rustDist := fs.String("dist", "", "local signed Rust release directory (requires --prepare-rust)")
 	rustStageDir := fs.String("stage-dir", "", "new directory for the verified bundle (requires --prepare-rust)")
 	dryRun := fs.Bool("dry-run", false, "verify without staging (requires --prepare-rust)")
+	activateRust := fs.Bool("activate-rust", false, "switch a drained self-managed Mac launcher to a verified Rust prefix")
+	rollbackRust := fs.Bool("rollback-rust", false, "recover the Go launcher from its reserved rollback executable")
+	rustPrefix := fs.String("rust-prefix", "", "verified native managed prefix (requires --activate-rust)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -39,6 +42,45 @@ func runUpgrade(args []string, stdout, stderr io.Writer) int {
 		// instead of exec-looping.
 		_, _ = fmt.Fprintln(stderr, "upgrade: refusing to run inside an activation handoff")
 		return 1
+	}
+	if *activateRust || *rollbackRust || *rustPrefix != "" {
+		validActivate := *activateRust && args[0] == "--activate-rust" && *rustPrefix != "" && *rustDist != ""
+		validRollback := *rollbackRust && args[0] == "--rollback-rust" && *rustPrefix == "" && *rustDist == ""
+		if *activateRust == *rollbackRust || (!validActivate && !validRollback) || *prepareRust ||
+			*stage || *activate || *rollback || *unattended || *allowDowngrade || *dryRun || *rustStageDir != "" || fs.NArg() != 0 {
+			_, _ = fmt.Fprintln(stderr, "usage: swarm upgrade --activate-rust --dist DIR --rust-prefix PREFIX [--json] or .swarm-go-rollback upgrade --rollback-rust [--json]")
+			return 2
+		}
+		cc, err := clientConfig()
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "upgrade:", err)
+			return 1
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "upgrade:", err)
+			return 1
+		}
+		out, err := upgrade.CutoverRust(upgrade.RustCutover{
+			BinPath: exe, StateDir: cc.StateDir, SocketPath: cc.SocketPath, LockPath: cc.LockPath,
+			Dist: *rustDist, RustPrefix: *rustPrefix, Rollback: *rollbackRust,
+		})
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "upgrade:", err)
+			return 1
+		}
+		if *asJSON {
+			if err := writeJSON(stdout, out); err != nil {
+				_, _ = fmt.Fprintln(stderr, "upgrade:", err)
+				return 1
+			}
+		} else {
+			_, _ = fmt.Fprintf(stdout, "%s: %s\n", out.Outcome, out.Launcher)
+			if out.RollbackLauncher != "" {
+				_, _ = fmt.Fprintf(stdout, "rollback: %s upgrade --rollback-rust\n", out.RollbackLauncher)
+			}
+		}
+		return 0
 	}
 	var rustOptions bool
 	fs.Visit(func(f *flag.Flag) {

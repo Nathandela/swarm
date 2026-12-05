@@ -109,12 +109,15 @@ func prepareRust(dist, stage string, verify func([]byte, []byte) error) (RustPre
 			return RustPreparation{}, err
 		}
 	}
-	if err := inspectRustArchive(bundle[archive], version, source); err != nil {
+	var members map[string]string
+	if err := inspectRustArchive(bundle[archive], version, source, &members); err != nil {
 		return RustPreparation{}, err
 	}
+	members[rustInstaller], members[rustInstructions] = sums[rustInstaller], sums[rustInstructions]
 	result := RustPreparation{
 		Outcome: "verified", Channel: rustChannel, Version: version, Source: source,
-		Archive: archive, SHA256: sums[archive],
+		Archive: archive, SHA256: sums[archive], members: members,
+		checksums: checksums, signature: bundle["checksums.txt.sig"],
 	}
 	if stage != "" {
 		staged, err := writeRustStage(stage, bundle)
@@ -167,7 +170,7 @@ func rustAssetChecksums(data []byte, expected []string) (map[string]string, erro
 	return sums, nil
 }
 
-func inspectRustArchive(data []byte, version, source string) error {
+func inspectRustArchive(data []byte, version, source string, members *map[string]string) error {
 	gz, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return err
@@ -250,6 +253,7 @@ func inspectRustArchive(data []byte, version, source string) error {
 		card.ManagedFormat != 1 || card.Runtime != 2 || card.StateABI == 0 || card.MediaPins != sums["media-pins.json"] {
 		return errors.New("the Rust archive compatibility differs from the signed native channel")
 	}
+	*members = sums
 	return nil
 }
 

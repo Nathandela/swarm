@@ -22,6 +22,7 @@ import (
 	"github.com/Nathandela/swarm/internal/remote/relayv2"
 	"github.com/Nathandela/swarm/internal/remote/supervise"
 	"github.com/Nathandela/swarm/internal/remotegw"
+	"github.com/Nathandela/swarm/internal/upgrade"
 )
 
 // serviceConfigFromParams copies a resolved gatewayParams (slice G1) plus a
@@ -351,6 +352,14 @@ func report(msg string, err error) {
 }
 
 func main() {
+	lease, err := upgrade.HoldGoLauncher(nil)
+	if err != nil {
+		exit(err)
+		return
+	}
+	if lease != nil {
+		defer lease.Close()
+	}
 	stateDir := os.Getenv(daemon.EnvStateDir)
 	if stateDir == "" {
 		var err error

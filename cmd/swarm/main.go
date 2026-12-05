@@ -37,6 +37,7 @@ import (
 	"github.com/Nathandela/swarm/internal/shim"
 	"github.com/Nathandela/swarm/internal/skeleton"
 	"github.com/Nathandela/swarm/internal/tui"
+	"github.com/Nathandela/swarm/internal/upgrade"
 	"github.com/Nathandela/swarm/internal/version"
 	"golang.org/x/sys/unix"
 )
@@ -107,6 +108,7 @@ const usage = `usage: swarm [--pilot|pilot|daemon|shim|hook|discord|setup-trust|
   swarm refresh    report automatic CLI refresh progress [--json]
                    ([--auto on|off]; waits for safe idle sessions, retains history)
   swarm upgrade    check, --stage, --activate, --rollback, --unattended, or --prepare-rust
+                   macOS self-managed launcher: --activate-rust or --rollback-rust
                    (signature + checksum verified; activation defers around
                     live sessions and hands off to the new binary's converge;
                     never starts a daemon) [--json]
@@ -120,7 +122,16 @@ const shimUsage = `usage: swarm shim --config <path>
 `
 
 func main() {
-	os.Exit(dispatch(os.Args[1:], os.Stdout, os.Stderr))
+	lease, err := upgrade.HoldGoLauncher(os.Args[1:])
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	code := dispatch(os.Args[1:], os.Stdout, os.Stderr)
+	if lease != nil {
+		_ = lease.Close()
+	}
+	os.Exit(code)
 }
 
 // dispatch routes args to the appropriate role and returns the process

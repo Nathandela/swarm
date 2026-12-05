@@ -38,11 +38,17 @@ func fixtureRustVerifier(pub ed25519.PublicKey) func([]byte, []byte) error {
 
 func writeFixtureRustRelease(t *testing.T, archiveSource string) (string, func([]byte, []byte) error) {
 	t.Helper()
+	dist, verifier, _ := fixtureRustRelease(t, archiveSource, []byte("fixture binary"))
+	return dist, verifier
+}
+
+func fixtureRustRelease(t *testing.T, archiveSource string, binary []byte) (string, func([]byte, []byte) error, ed25519.PublicKey) {
+	t.Helper()
 	var compressed bytes.Buffer
 	gzipWriter := gzip.NewWriter(&compressed)
 	tarWriter := tar.NewWriter(gzipWriter)
 	members := map[string][]byte{
-		"swarm": []byte("fixture binary"), "LICENSE": []byte("fixture license"), "media-pins.json": []byte("{}"),
+		"swarm": binary, "LICENSE": []byte("fixture license"), "media-pins.json": []byte("{}"),
 	}
 	members["compat.json"] = fmt.Appendf(nil, `{"format":1,"managed_format":1,"upgrade_runtime":2,"state_abi":1,"channel":%q,"version":"0.1.0","source":%q,"media_pins_sha256":"%x"}`,
 		rustChannel, archiveSource, sha256.Sum256(members["media-pins.json"]))
@@ -94,7 +100,7 @@ func writeFixtureRustRelease(t *testing.T, archiveSource string) (string, func([
 			t.Fatal(err)
 		}
 	}
-	return dist, fixtureRustVerifier(pub)
+	return dist, fixtureRustVerifier(pub), pub
 }
 
 func TestPrepareRustDryRunAndStage(t *testing.T) {
