@@ -1003,7 +1003,7 @@ mod tests {
             run(
                 &root,
                 &root.join("swarm"),
-                &Options {
+                Options {
                     step: "seal-go-rollback",
                     dist: None,
                     json: false,
