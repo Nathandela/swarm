@@ -83,6 +83,21 @@ This preview install command refuses any existing prefix, including a package-ma
 
 The old Go updater looks for `swarm_<version>_darwin_all.tar.gz`, `swarm_<version>_linux_amd64.tar.gz`, or `swarm_<version>_linux_arm64.tar.gz`. It ignores media files even if presented with a compatible-looking archive. The Rust names intentionally yield no match for the old updater, including single-binary installations. Never alias the assets to the Go filenames. Verify actual stable and preview release metadata before publishing. Keep Brew, dpkg, rpm and Cargo ownership intact. A Rust source build from the frozen commit can be compiled with `cargo build --locked --release --bin swarm` and used from its target directory with separate state. Its default media bundle is absent until built and installed through the release tool. The historical Go source install stays pinned to its old release tag.
 
+### Reopen provider conversations after a Go cutover
+
+Archive the Go roster, native conversation IDs, checkouts, and exit and writer-stop evidence before reopening any sessions. Check each original terminal and provider worker has stopped and that no other Rust supervisor is already running the same conversation. Use the original checkout and compare the current native account with the saved provider identity when Go recorded one. Keep the Go archive available for historical Swarm state and receipts.
+
+Swarm 1.0.2 and later can reopen a Go-managed Codex conversation saved by the App Server. Use its native UUID. Run the dry run first and confirm that it lists the expected checkout.
+
+```sh
+swarm reattach --cli codex --session UUID --app-server --dry-run
+swarm reattach --cli codex --session UUID --app-server --take-over
+```
+
+Record the new Swarm ID and restore the name and tag on the Rust board. Reopened managers, delegates, and handoffs are ordinary terminal sessions with their native conversation history. Keep old Discord bindings and receipts in the archive and leave uncertain jobs held without replay. These recovery launches supply no prompt. If a session has no saved native UUID, create a blank session in its original checkout and restore its label.
+
+For Antigravity, use an ordinary Rust owner `launch` request with agent `agy`, the original checkout, and the native UUID in `launch.options.resume_conversation_id`. Negotiate `external-resume` and use the verified current Antigravity login. Confirm that the new session's `observation.json` records the same `conversation_id` and `native_joined: true` before counting it as recovered.
+
 ### Reversible self-managed macOS switch
 
 Use a canonical, owner-private `HOME`, a private `bin` containing the installed Go bridge, a separate private Rust prefix, and the canonical Go `daemon.sock` and `daemon.lock` in its selected state directory. The bridge classifies installation ownership before it writes. The qualified private profile has an empty `~/Library/LaunchAgents` after its inventoried jobs are safely withdrawn. An unrelated plist also holds this profile. Keep unrelated jobs in place and use a separately qualified installer route for a shared login home. A Homebrew Cask launcher must use a separately qualified Cask transaction. The commands below apply to self-managed fixtures.
