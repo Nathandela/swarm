@@ -1566,7 +1566,19 @@ mod tests {
             .open(bin.join("codex"))
             .unwrap();
         let cold_start = if rust.is_some() {
-            "app-server) /bin/sleep 5 ;;"
+            r#"app-server)
+                case "$*" in
+                    *mcp_servers.swarm_voice*) printf '%s\n' "$@" >> .fixture-manager-app-server-args ;;
+                esac
+                /bin/sleep 5 ;;
+            --remote)
+                case "$*" in
+                    *mcp_servers.swarm_voice*) printf '%s\n' "$@" > .fixture-manager-fresh-viewer-args ;;
+                esac ;;
+            resume)
+                case "$*" in
+                    *mcp_servers.swarm_voice*) printf '%s\n' "$@" > .fixture-manager-resumed-viewer-args ;;
+                esac ;;"#
         } else {
             ""
         };
@@ -2539,6 +2551,25 @@ mod tests {
                         assert_eq!(
                             std::fs::read_to_string(root.join(".fixture-resumed-thread")).unwrap(),
                             field(&native["binding"], "native_session_id")
+                        );
+                        let network = crate::providers::codex::WORKSPACE_NETWORK_OVERRIDE;
+                        let args = |name| fs::read_to_string(root.join(name)).unwrap();
+                        assert_eq!(
+                            args(".fixture-manager-app-server-args")
+                                .lines()
+                                .filter(|arg| *arg == network)
+                                .count(),
+                            2
+                        );
+                        assert!(
+                            args(".fixture-manager-fresh-viewer-args")
+                                .lines()
+                                .any(|arg| arg == network)
+                        );
+                        assert!(
+                            !args(".fixture-manager-resumed-viewer-args")
+                                .lines()
+                                .any(|arg| arg == network)
                         );
                         dispatcher
                     } else {

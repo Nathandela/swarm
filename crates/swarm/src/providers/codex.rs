@@ -4,6 +4,8 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+pub(crate) const WORKSPACE_NETWORK_OVERRIDE: &str = "sandbox_workspace_write.network_access=true";
+
 pub(crate) fn version(output: &str) -> io::Result<&str> {
     let reported = output
         .split_whitespace()
@@ -185,10 +187,7 @@ pub(crate) fn argv(request: &Value) -> io::Result<Vec<String>> {
         }
         args.extend(["--sandbox".into(), sandbox.to_owned()]);
     }
-    args.extend([
-        "-c".into(),
-        "sandbox_workspace_write.network_access=true".into(),
-    ]);
+    args.extend(["-c".into(), WORKSPACE_NETWORK_OVERRIDE.into()]);
     let prompt = field(request, "initial_prompt");
     if !prompt.is_empty() {
         if prompt.starts_with('-') {

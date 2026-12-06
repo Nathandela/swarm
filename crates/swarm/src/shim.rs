@@ -312,7 +312,7 @@ fn serve(dir: &Path) -> io::Result<()> {
     }
     let mut app_args = vec![
         "-c".into(),
-        "sandbox_workspace_write.network_access=true".into(),
+        providers::codex::WORKSPACE_NETWORK_OVERRIDE.into(),
     ];
     if let Some(binding) = &schedule {
         let transport = &bootstrap["schedule"];
@@ -562,6 +562,13 @@ fn serve(dir: &Path) -> io::Result<()> {
                 // The remote terminal looks up the thread before requesting its own resume.
                 connection.bind_resume(native, cwd, None)?;
                 command.args(argv.drain(..2));
+                // The App Server owns this policy. Codex rejects permission overrides
+                // on the remote resume viewer.
+                if let Some(index) = argv.windows(2).position(|pair| {
+                    pair == ["-c", providers::codex::WORKSPACE_NETWORK_OVERRIDE]
+                }) {
+                    argv.drain(index..index + 2);
+                }
             } else if restored.is_object() {
                 if codex_continuity::profile(&environment,cwd,&config["codex_options"])?!=restored["profile"] || !same_rollout(&restored["profile"],true)?{
                     return Err(io::Error::other("Codex resume authority changed during app-server startup"));
