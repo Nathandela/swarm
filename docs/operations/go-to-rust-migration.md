@@ -1,6 +1,6 @@
 # Move from Go Swarm to Rust Swarm
 
-Rust Swarm 1.0.4 supports a fresh supervisor and explicit native conversation recovery. Use a cold cutover. Back up the Go installation, stop its writers, and start Rust with fresh Swarm state. Native provider history and project files stay in their existing locations.
+Rust Swarm 1.0.5 supports a fresh supervisor and explicit native conversation recovery. Use a cold cutover. Back up the Go installation, stop its writers, and start Rust with fresh Swarm state. Native provider history and project files stay in their existing locations.
 
 ## 1. Inventory and drain Go
 
@@ -12,7 +12,7 @@ Rust Swarm 1.0.4 supports a fresh supervisor and explicit native conversation re
 
 ## 2. Install and verify Rust
 
-The [final Go release, v0.29.32](https://github.com/Nathandela/swarm/releases/tag/v0.29.32), stays available by explicit tag. The legacy `swarm` Cask stays on Go. Choose the [Rust 1.0.4 release](https://github.com/Nathandela/swarm/releases/tag/rust/v1.0.4) or a newer Rust release for the cutover. Perform this migration in a maintenance window. The Go updater cannot migrate the state or switch runtimes.
+The [final Go release, v0.29.32](https://github.com/Nathandela/swarm/releases/tag/v0.29.32), stays available by explicit tag. The legacy `swarm` Cask stays on Go. Choose the [Rust 1.0.5 release](https://github.com/Nathandela/swarm/releases/tag/rust/v1.0.5) or a newer Rust release for the cutover. Perform this migration in a maintenance window. The Go updater cannot migrate the state or switch runtimes.
 
 - **macOS with Homebrew.** After the drain and backup, replace the Go Cask with the Rust Cask. Use plain uninstall to preserve the archive and user data.
 
@@ -22,7 +22,7 @@ The [final Go release, v0.29.32](https://github.com/Nathandela/swarm/releases/ta
   ```
 
   Verify that Homebrew owns the new `swarm` link and the bundled media files are present. Cask installations update through Homebrew.
-- **Ubuntu or a manually managed installation.** Use the matching signed Rust archive. Asset suffixes are `linux_amd64`, `linux_arm64` and `darwin_all`. Obtain the release verifier and public key independently from the trusted source revision. Download the matching archive, `checksums.txt`, `checksums.txt.sig`, `rust-native-preview.json`, `swarm-rust-install.py` and `swarm-rust-install.md` from that release into `$dist`. Set `$asset` to the archive's filename, for example `swarm-rust_1.0.4_linux_amd64.tar.gz`. Use Python 3.10+ and OpenSSL 3.
+- **Ubuntu or a manually managed installation.** Use the matching signed Rust archive. Asset suffixes are `linux_amd64`, `linux_arm64` and `darwin_all`. Obtain the release verifier and public key independently from the trusted source revision. Download the matching archive, `checksums.txt`, `checksums.txt.sig`, `rust-native-preview.json`, `swarm-rust-install.py` and `swarm-rust-install.md` from that release into `$dist`. Set `$asset` to the archive's filename, for example `swarm-rust_1.0.5_linux_amd64.tar.gz`. Use Python 3.10+ and OpenSSL 3.
 
   ```sh
   python3 /trusted/swarm/scripts/release-rust.py verify "$dist" "$asset" \
@@ -32,7 +32,7 @@ The [final Go release, v0.29.32](https://github.com/Nathandela/swarm/releases/ta
 
   The prefix must be new, with an existing owner-controlled private parent. Keep the managed launcher at `$new_prefix/swarm` and make it the only active `swarm` on PATH. Use the existing package manager for separately packaged installations.
 
-Run `swarm version` and confirm it reports Rust 1.0.4 or later. Start the Rust supervisor with `swarm daemon restart` or open the board with `swarm`. Verify `swarm ls --json` answers through the new state root and socket and confirm the old Go daemon and services stay stopped. Review the fresh setup before allowing queued work or a Discord connector to run.
+Run `swarm version` and confirm it reports Rust 1.0.5 or later. Start the Rust supervisor with `swarm daemon restart` or open the board with `swarm`. Verify `swarm ls --json` answers through the new state root and socket and confirm the old Go daemon and services stay stopped. Review the fresh setup before allowing queued work or a Discord connector to run.
 
 ## 3. Reopen sessions and reconnect services
 
