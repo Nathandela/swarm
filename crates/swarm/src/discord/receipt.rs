@@ -1518,15 +1518,11 @@ impl Inbox {
             .is_some_and(|instance| self.pending_startup_matches(instance))
     }
 
-    pub(super) fn recheck_exited_manager_startup(
-        &mut self,
-        instance: &str,
-        exact_pending: bool,
-    ) -> bool {
+    pub(super) fn recheck_exited_manager_startup(&mut self, instance: Option<&str>) -> bool {
         let Some(exit) = self.current_startup_exit() else {
             return false;
         };
-        if (!exact_pending || exit.instance.as_deref() != Some(instance))
+        if exit.instance.as_deref() != instance
             && let Some(exit) = self.exited_manager_startup.as_mut()
         {
             // A conflicting incarnation cannot requalify this launch.

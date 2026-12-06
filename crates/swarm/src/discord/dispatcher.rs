@@ -263,7 +263,10 @@ impl Dispatcher {
         }
         let session = field(&state, "session").to_owned();
         let row = match self.owner.session(&session, &state["binding"]) {
-            Ok(ManagerSession::Running(row)) => row,
+            Ok(ManagerSession::Running(row)) => {
+                inbox.recheck_exited_manager_startup(None);
+                row
+            }
             Ok(ManagerSession::BoundExited) => {
                 inbox.hold_exited_manager();
                 return Ok(());
@@ -271,8 +274,8 @@ impl Dispatcher {
             Ok(ManagerSession::StartupExited(instance)) => {
                 let operation = field(&state, "launch_operation");
                 let exact_pending = inbox.pending_startup_matches(&instance);
-                let already_observed =
-                    inbox.recheck_exited_manager_startup(&instance, exact_pending);
+                let already_observed = inbox
+                    .recheck_exited_manager_startup(exact_pending.then_some(instance.as_str()));
                 if state["input"].is_null()
                     && exact_pending
                     && !already_observed
@@ -285,6 +288,7 @@ impl Dispatcher {
                 return Ok(());
             }
             Err(err) if state["binding"].is_null() && err.kind() == io::ErrorKind::InvalidInput => {
+                inbox.recheck_exited_manager_startup(None);
                 return Ok(());
             }
             Err(err) => return Err(err),
@@ -3538,6 +3542,16 @@ mod tests {
                 dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
             }
             let held = inbox.manager_exit_held();
+            state.lock().unwrap().row["status"]["Process"] = json!("lost");
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            assert!(!inbox.manager_startup_exit_held());
+
+            state.lock().unwrap().row["status"]["Process"] = json!("exited");
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            assert!(!inbox.manager_startup_exit_held());
+            let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            assert!(inbox.manager_startup_exit_held());
             {
                 let mut observed = state.lock().unwrap();
                 observed.row["capabilities"]["session_instance"] = json!("different-incarnation");
