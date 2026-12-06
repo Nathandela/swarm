@@ -97,6 +97,57 @@ const OWNER: &str = ".rust-offline-owner.json";
 const ENROLLMENTS: &str = "discord-enrollments-v1.json";
 const VM_GRANT: &str = ".rust-vm-manager-grant-v1.json";
 
+#[cfg(target_os = "macos")]
+fn open_vm_checkout(cwd: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(cwd)
+}
+
+#[cfg(target_os = "macos")]
+fn volume_uuid(directory: &File) -> io::Result<[u8; 16]> {
+    #[repr(C)]
+    struct Volume {
+        length: u32,
+        uuid: [u8; 16],
+    }
+
+    let mut request = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut volume = Volume {
+        length: 0,
+        uuid: [0; 16],
+    };
+    // SAFETY: the descriptor is open and both buffers have the Darwin ABI layouts.
+    let status = unsafe {
+        libc::fgetattrlist(
+            directory.as_raw_fd(),
+            (&raw mut request).cast(),
+            (&raw mut volume).cast(),
+            size_of::<Volume>(),
+            0,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if volume.length as usize != size_of::<Volume>() || volume.uuid == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "workspace volume has no UUID",
+        ));
+    }
+    Ok(volume.uuid)
+}
+
 #[derive(Debug)]
 pub(super) struct LockDescription(pub(super) File);
 
@@ -311,37 +362,131 @@ impl Place {
         })
     }
 
-    fn vm_grant(&self, cfg: &Config) -> io::Result<Value> {
-        use std::os::unix::fs::MetadataExt;
+    fn physical_vm_checkout(cfg: &Config) -> io::Result<(&Path, fs::Metadata)> {
         let cwd = Path::new(cfg.text("work_dir"));
         let identity = cwd.metadata()?;
         if cwd.canonicalize()? != cwd || !identity.is_dir() {
             return Err(invalid("VM grant requires the enrolled physical checkout"));
         }
+        Ok((cwd, identity))
+    }
+
+    fn vm_grant(&self, cfg: &Config, schema: u64) -> io::Result<Value> {
+        let (cwd, identity) = Self::physical_vm_checkout(cfg)?;
+        let cwd_identity = match schema {
+            1 => json!([identity.dev(), identity.ino()]),
+            // Darwin can assign the same volume a different device number after reboot.
+            #[cfg(target_os = "macos")]
+            2 => {
+                let directory = open_vm_checkout(cwd)?;
+                json!([volume_uuid(&directory)?, directory.metadata()?.ino()])
+            }
+            _ => return Err(invalid("unknown VM grant schema")),
+        };
+        self.vm_grant_record(cfg, cwd, schema, cwd_identity)
+    }
+
+    fn vm_grant_record(
+        &self,
+        cfg: &Config,
+        cwd: &Path,
+        schema: u64,
+        cwd_identity: Value,
+    ) -> io::Result<Value> {
         Ok(
-            json!({"schema":1,"authority":"discord-connect","installation_id":cfg.text("installation_id"),
+            json!({"schema":schema,"authority":"discord-connect","installation_id":cfg.text("installation_id"),
             "application_id":cfg.text("application_id"),"owner_id":cfg.text("owner_id"),
             "mode":cfg.text("mode"),"personal_channel":cfg.text("dm_channel_id"),
             "guilds":cfg.0["guild_ids"],"channels":cfg.0["channel_ids"],
             "supervisor":self.supervisor.canonicalize()?,"socket":cfg.text("daemon_socket"),
-            "place":self.dir.canonicalize()?,"cwd":cwd,"cwd_identity":[identity.dev(),identity.ino()]}),
+            "place":self.dir.canonicalize()?,"cwd":cwd,"cwd_identity":cwd_identity}),
         )
     }
 
+    fn issue_vm_grant(&self, cfg: &Config) -> io::Result<Value> {
+        #[cfg(target_os = "macos")]
+        match self.vm_grant(cfg, 2) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+                ) => {}
+            result => return result,
+        }
+        self.vm_grant(cfg, 1)
+    }
+
     fn verified_vm_grant(&self, cfg: &Config) -> bool {
-        self.vm_grant(cfg).is_ok_and(|expected| {
-            runtime::read_json(&self.dir.join(VM_GRANT)).is_ok_and(|record| record == expected)
+        runtime::read_json(&self.dir.join(VM_GRANT)).is_ok_and(|record| {
+            record["schema"].as_u64().is_some_and(|schema| {
+                self.vm_grant(cfg, schema)
+                    .is_ok_and(|expected| record == expected)
+            })
         })
     }
 
-    pub(super) fn load(&self) -> io::Result<Config> {
+    #[cfg(target_os = "macos")]
+    fn upgrade_vm_grant(&self, cfg: &Config) -> io::Result<()> {
+        let file = self.dir.join(VM_GRANT);
+        let saved = runtime::read_json(&file)?;
+        if saved["schema"] != 1 {
+            return Ok(());
+        }
+        let (cwd, _) = Self::physical_vm_checkout(cfg)?;
+        let checkout = match open_vm_checkout(cwd) {
+            Ok(checkout) => checkout,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let metadata = checkout.metadata()?;
+        let legacy = self.vm_grant_record(cfg, cwd, 1, json!([metadata.dev(), metadata.ino()]))?;
+        if saved != legacy {
+            return Err(invalid("VM workspace approval changed during startup"));
+        }
+        // Verify and replace the prior approval using the same open directory.
+        let uuid = match volume_uuid(&checkout) {
+            Ok(uuid) => uuid,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let durable = self.vm_grant_record(cfg, cwd, 2, json!([uuid, metadata.ino()]))?;
+        runtime::write_json(&file, &durable)
+    }
+
+    fn load_saved(&self) -> io::Result<Config> {
         let meta = fs::symlink_metadata(&self.dir)?;
         // SAFETY: geteuid takes no arguments.
         if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
             return Err(invalid("invalid private state directory"));
         }
-        let mut cfg = Config(runtime::read_json(&self.dir.join(CONFIG))?);
+        let cfg = Config(runtime::read_json(&self.dir.join(CONFIG))?);
         cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub(super) fn check_vm_grant(&self) -> io::Result<&'static str> {
+        let cfg = self.load_saved()?;
+        if cfg.text("project_access") != "vm" {
+            return Ok("enrolled project access");
+        }
+        self.ensure_owned(&cfg)?;
+        if !self.verified_vm_grant(&cfg) {
+            return Err(invalid(
+                "saved workspace approval could not be verified. Confirm the workspace and renew it with swarm discord connect --project-access vm",
+            ));
+        }
+        Ok("approved VM project access")
+    }
+
+    pub(super) fn load(&self) -> io::Result<Config> {
+        let mut cfg = self.load_saved()?;
         if cfg.text("project_access") == "vm"
             && self.ensure_owned(&cfg).is_ok()
             && !self.verified_vm_grant(&cfg)
@@ -424,6 +569,10 @@ impl Place {
                 .join(format!(".discord-app-{}.lock", cfg.text("application_id"))),
         )
         .map_err(|_| invalid("Discord application already has an active Gateway lease"))?;
+        #[cfg(target_os = "macos")]
+        if cfg.text("project_access") == "vm" {
+            self.upgrade_vm_grant(cfg)?;
+        }
         let path = self.dir.join("bridge.sock");
         runtime::reclaim_socket(&path)?;
         Ok((lease, app_lease, runtime::bind(&path)?))
@@ -617,7 +766,7 @@ impl Place {
         }
         let issue_vm = cfg.text("project_access") == "vm"
             && (previous.is_none() || req.get("project-access") == Some("vm"));
-        let grant = issue_vm.then(|| self.vm_grant(&cfg)).transpose()?;
+        let grant = issue_vm.then(|| self.issue_vm_grant(&cfg)).transpose()?;
         if cfg.text("project_access") == "vm" && grant.is_none() && !self.verified_vm_grant(&cfg) {
             cfg.0["project_access"] = json!("enrolled");
         }
@@ -975,6 +1124,62 @@ impl Config {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[test]
+    fn vm_grant_uses_the_workspace_identity_without_reauthorizing_legacy_records() {
+        let root =
+            std::env::temp_dir().join(format!("swarm-grant-{}", runtime::random_id().unwrap()));
+        runtime::private_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let checkout = root.join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        let place = Place::fixture(root.clone());
+        let cfg = Config(json!({"version":1,"enabled":true,"mode":"personal",
+            "name":"Fixture","installation_id":"fixture","manager_cli":"codex",
+            "owner_id":"10","application_id":"20","dm_channel_id":"30",
+            "token_file":root.join("token"),"daemon_socket":root.join("daemon"),
+            "work_dir":checkout,"project_access":"vm"}));
+        let grant_file = root.join(VM_GRANT);
+        runtime::write_json(&root.join(CONFIG), &cfg.0).unwrap();
+        runtime::write_json(&root.join(OWNER), &json!("fixture")).unwrap();
+
+        let mut legacy = place.vm_grant(&cfg, 1).unwrap();
+        runtime::write_json(&grant_file, &legacy).unwrap();
+        assert_eq!(place.load().unwrap().text("project_access"), "vm");
+        #[cfg(target_os = "macos")]
+        if volume_uuid(&File::open(&checkout).unwrap()).is_ok() {
+            place.upgrade_vm_grant(&cfg).unwrap();
+            assert_eq!(runtime::read_json(&grant_file).unwrap()["schema"], 2);
+        }
+        legacy["cwd_identity"][0] = json!(checkout.metadata().unwrap().dev() ^ 1);
+        runtime::write_json(&grant_file, &legacy).unwrap();
+        assert_eq!(place.load().unwrap().text("project_access"), "enrolled");
+        assert!(place.check_vm_grant().is_err());
+        #[cfg(target_os = "macos")]
+        assert!(place.upgrade_vm_grant(&cfg).is_err());
+
+        let grant = place.issue_vm_grant(&cfg).unwrap();
+        #[cfg(target_os = "macos")]
+        if let Ok(uuid) = volume_uuid(&File::open(&checkout).unwrap()) {
+            assert_eq!(grant["schema"], 2);
+            assert_eq!(grant["cwd_identity"][0], json!(uuid));
+            let mut other_volume = grant.clone();
+            other_volume["cwd_identity"][0][0] = json!(uuid[0] ^ 1);
+            runtime::write_json(&grant_file, &other_volume).unwrap();
+            assert!(place.check_vm_grant().is_err());
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(grant["schema"], 1);
+
+        runtime::write_json(&grant_file, &grant).unwrap();
+        assert_eq!(place.load().unwrap().text("project_access"), "vm");
+        assert!(place.check_vm_grant().is_ok());
+        fs::rename(&checkout, root.join("original-checkout")).unwrap();
+        fs::create_dir(&checkout).unwrap();
+        assert_eq!(place.load().unwrap().text("project_access"), "enrolled");
+        assert!(place.check_vm_grant().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn releasing_configuration_custody_unlocks_inherited_descriptions() {

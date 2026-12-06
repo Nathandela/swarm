@@ -60,6 +60,8 @@ swarm discord status --state-dir "$new_discord_state"
 
 After status reports connected, ask the owner to send one new DM. Verify that Rust accepted it and Discord acknowledged one final reply. Fresh enrollment starts after the latest existing DM. Preserve the old manager, queue and receipts in the archive and keep uncertain deliveries held.
 
+On macOS, approvals on volumes with a UUID survive device renumbering after a reboot. The connector upgrades an existing approval at startup when it can still verify the workspace. If `swarm discord doctor` reports an unverifiable approval, confirm the original workspace, stop the connector, then run `swarm discord connect --state-dir "$existing_discord_state" --project-access vm --install` with the same state directory. This renews the approval and keeps the existing manager and delivery receipts. A rollback to an older Swarm version may require renewing the approval with that version.
+
 **Schedules.** Re-create intended schedules after reconciling their last run and pending effects. Verify that Rust is the sole timer and connector owner.
 
 ## Rollback and Go-only features

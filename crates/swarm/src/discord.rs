@@ -820,6 +820,10 @@ fn doctor(place: &Place, cfg: &Config, channel: Option<&str>) -> io::Result<bool
         "default workspace",
         check_path(root).map(|_| root),
     ));
+    findings.push(doctor::finding(
+        "workspace approval",
+        place.check_vm_grant(),
+    ));
     if let Some(projects) = cfg.0["projects"].as_object() {
         let mut projects: Vec<_> = projects.iter().collect();
         projects.sort_by_key(|(name, _)| *name);
