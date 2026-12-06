@@ -5,7 +5,10 @@ use super::receipt::{
     publication_nonce, verify_publication,
 };
 use super::rest::{Discord, Post};
-use super::{mail_wake, manager::Manager};
+use super::{
+    mail_wake,
+    manager::{Manager, ManagerSession},
+};
 use crate::{
     ipc::field,
     socket::DeadlineReader,
@@ -259,8 +262,12 @@ impl Dispatcher {
             inbox.set_manager(state.clone())?;
         }
         let session = field(&state, "session").to_owned();
-        let row = match self.owner.session(&session) {
-            Ok(row) => row,
+        let row = match self.owner.session(&session, &state["binding"]) {
+            Ok(ManagerSession::Running(row)) => row,
+            Ok(ManagerSession::BoundExited) => {
+                inbox.hold_exited_manager();
+                return Ok(());
+            }
             Err(err) if state["binding"].is_null() && err.kind() == io::ErrorKind::InvalidInput => {
                 return Ok(());
             }
@@ -322,6 +329,7 @@ impl Dispatcher {
         if state["binding"] != status["binding"] || status["turn"]["externally_steered"] == true {
             return Err(invalid("native manager requires owner reconciliation"));
         }
+        inbox.clear_exited_manager_hold();
         if status["provider_exhausted"] == true {
             return self.checkpoint_quota(inbox, state, &status);
         }
@@ -2360,6 +2368,11 @@ mod tests {
     }
 
     #[test]
+    fn exited_bound_manager_holds_exact_input_and_newly_queued_dm() {
+        owner_dm_after_draft(ReplyFixture::BoundExit);
+    }
+
+    #[test]
     fn activation_direct_input_holds_the_prepared_message_and_surfaces_the_child_once() {
         let dir =
             crate::test_temp::root().join(format!("a-{}", &runtime::random_id().unwrap()[..12]));
@@ -2521,6 +2534,7 @@ mod tests {
 
     enum ReplyFixture {
         Final,
+        BoundExit,
         Edited,
         Ordered(bool),
         Files,
@@ -3534,6 +3548,9 @@ mod tests {
         state.lock().unwrap().input_observed = true;
         assert!(api.posted.borrow().is_empty());
         match fixture {
+            ReplyFixture::BoundExit => {
+                bound_exit_holds_receipts(&dispatcher, &cfg, inbox, &api, &state, &dir);
+            }
             ReplyFixture::Ordered(final_reply) => {
                 ordered_publications(&dispatcher, &cfg, inbox, &api, &state, &dir, final_reply);
             }
@@ -3549,6 +3566,45 @@ mod tests {
         let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
         server.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn bound_exit_holds_receipts(
+        dispatcher: &Dispatcher,
+        cfg: &Config,
+        mut inbox: Inbox,
+        api: &MockDiscord,
+        state: &Mutex<Record>,
+        dir: &Path,
+    ) {
+        dispatcher.tick(cfg, &mut inbox, api).unwrap();
+        assert_eq!(inbox.manager()["input"]["turn_id"], "authorized-turn");
+
+        state.lock().unwrap().row["status"]["Process"] = json!("lost");
+        assert!(dispatcher.tick(cfg, &mut inbox, api).is_err());
+        assert!(!inbox.manager_exit_held());
+        {
+            let mut state = state.lock().unwrap();
+            state.row["status"]["Process"] = json!("exited");
+            state.row["capabilities"]["session_instance"] = json!("different-instance");
+        }
+        assert!(dispatcher.tick(cfg, &mut inbox, api).is_err());
+        assert!(!inbox.manager_exit_held());
+        state.lock().unwrap().row["capabilities"]["session_instance"] = json!("incarnation");
+
+        dispatcher.tick(cfg, &mut inbox, api).unwrap();
+        assert!(inbox.manager_exit_held());
+        api.admit(cfg, &mut inbox, &source(cfg, "102")).unwrap();
+        assert_eq!(inbox.next_prepared().unwrap()["route"]["message_id"], "102");
+        let ledger = dir.join("rust-text-v1.json");
+        let prepared = fs::read(&ledger).unwrap();
+        let mut inbox = Inbox::open(dir, cfg).unwrap();
+        for _ in 0..2 {
+            dispatcher.tick(cfg, &mut inbox, api).unwrap();
+            assert!(inbox.manager_exit_held());
+        }
+        assert_eq!(fs::read(&ledger).unwrap(), prepared);
+        assert_eq!(state.lock().unwrap().sends, 2);
+        assert!(api.posted.borrow().is_empty());
     }
 
     fn legacy_publication(

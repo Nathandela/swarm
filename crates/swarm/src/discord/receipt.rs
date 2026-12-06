@@ -49,6 +49,7 @@ pub(super) struct Inbox {
     data: Value,
     checking_publication: bool,
     pending_roster: Option<PendingRoster>,
+    exited_manager_binding: Option<Value>,
 }
 
 struct PendingRoster {
@@ -210,6 +211,7 @@ impl Inbox {
             data,
             checking_publication: false,
             pending_roster: None,
+            exited_manager_binding: None,
         };
         inbox.verify_team_gap_notices()?;
         if inbox.manager()["input"].get("publication_nonces").is_some() {
@@ -1472,6 +1474,25 @@ impl Inbox {
 
     pub(super) fn manager(&self) -> &Value {
         &self.data["manager"]
+    }
+
+    pub(super) fn manager_exit_held(&self) -> bool {
+        self.exited_manager_binding
+            .as_ref()
+            .is_some_and(|binding| self.manager()["binding"] == *binding)
+    }
+
+    pub(super) fn hold_exited_manager(&mut self) {
+        if !self.manager_exit_held() {
+            eprintln!(
+                "discord: bound native manager exited; admissions await owner reconciliation"
+            );
+            self.exited_manager_binding = Some(self.manager()["binding"].clone());
+        }
+    }
+
+    pub(super) fn clear_exited_manager_hold(&mut self) {
+        self.exited_manager_binding = None;
     }
 
     pub(super) fn note_pending_roster(&mut self, generation: u64, session: &str, instance: &str) {

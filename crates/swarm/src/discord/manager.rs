@@ -21,6 +21,11 @@ pub(super) struct Manager {
     route: Option<super::team_thread::Route>,
 }
 
+pub(super) enum ManagerSession {
+    Running(Value),
+    BoundExited,
+}
+
 impl Manager {
     pub(super) fn new(cfg: &Config) -> io::Result<Self> {
         let route = super::team_thread::Route::configured(cfg)?;
@@ -187,7 +192,7 @@ impl Manager {
         Ok(reply["operation_outcome"].clone())
     }
 
-    pub(super) fn session(&self, id: &str) -> io::Result<Value> {
+    pub(super) fn session(&self, id: &str, binding: &Value) -> io::Result<ManagerSession> {
         let mut client = self.dial()?;
         let endpoint = client.endpoint().to_owned();
         let rows = client.sessions()?;
@@ -202,14 +207,29 @@ impl Manager {
             || row["manager_conversation_id"] != self.conversation
             || row["agent"] != self.cfg.text("manager_cli")
             || row["cwd"] != self.cfg.text("work_dir")
-            || row["status"]["Process"] != "running"
             || !valid(field(&row["capabilities"], "session_instance"))
         {
             return Err(invalid(
                 "session does not prove the enrolled manager incarnation",
             ));
         }
-        Ok(row)
+        match field(&row["status"], "Process") {
+            "running" => Ok(ManagerSession::Running(row)),
+            "exited"
+                if id
+                    .split_once('/')
+                    .is_some_and(|(owner, _)| owner == endpoint)
+                    && binding["session"] == id
+                    && binding["session_instance"] == row["capabilities"]["session_instance"]
+                    && binding["conversation_id"] == self.conversation
+                    && binding["provider"] == row["agent"] =>
+            {
+                Ok(ManagerSession::BoundExited)
+            }
+            _ => Err(invalid(
+                "session does not prove the enrolled manager incarnation",
+            )),
+        }
     }
 
     pub(super) fn runtime(
@@ -1660,7 +1680,7 @@ mod tests {
         let id = field(&session, "id");
         let deadline = Instant::now() + Duration::from_secs(7);
         let row = loop {
-            if let Ok(row) = manager.session(id) {
+            if let Ok(ManagerSession::Running(row)) = manager.session(id, &Value::Null) {
                 assert!(valid(field(&row["capabilities"], "session_instance")));
                 break row;
             }
@@ -2454,7 +2474,10 @@ mod tests {
                                     && row["status"]["Process"] == "running")
                         );
                         let deadline = Instant::now() + Duration::from_secs(3);
-                        while manager.session(&old_id).is_ok() {
+                        while matches!(
+                            manager.session(&old_id, &Value::Null),
+                            Ok(ManagerSession::Running(_))
+                        ) {
                             assert!(
                                 Instant::now() < deadline,
                                 "supervisor did not project its confirmed manager exit"
