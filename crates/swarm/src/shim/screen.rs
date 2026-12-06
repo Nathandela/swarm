@@ -16,7 +16,10 @@ pub(super) fn terminal(screen: &Screen) -> Value {
     json!({"cols": cols.get(), "rows": rows.get(), "lines": lines})
 }
 
-pub(super) fn snapshot(screen: &Screen, mouse: Value) -> io::Result<Vec<u8>> {
+pub(super) fn snapshot(
+    screen: &Screen,
+    mouse: &crate::terminal_mouse::Tracker,
+) -> io::Result<Vec<u8>> {
     let (rows, cols) = screen.size();
     let (cursor_y, cursor_x) = screen.cursor_position();
     let lines: Vec<_> = (0..rows.get())
@@ -46,11 +49,13 @@ pub(super) fn snapshot(screen: &Screen, mouse: Value) -> io::Result<Vec<u8>> {
             json!({"runs": runs})
         })
         .collect();
+    let mut input_modes = input_modes(screen);
+    mouse.extend_input_modes(&mut input_modes);
     Ok(serde_json::to_vec(&json!({
         "version": 1, "cols": cols.get(), "rows": rows.get(),
         "altScreen": screen.alternate_screen(), "cursorX": cursor_x,
         "cursorY": cursor_y, "cursorVisible": !screen.hide_cursor(), "lines": lines,
-        "inputModes": input_modes(screen), "mouse": mouse,
+        "inputModes": input_modes, "mouse": mouse.snapshot(),
     }))?)
 }
 
@@ -67,7 +72,6 @@ fn input_modes(screen: &Screen) -> Value {
         MouseProtocolEncoding::Utf8 => 1005,
         MouseProtocolEncoding::Sgr => 1006,
     };
-    // shortcut: vt100 exposes these DEC states but has no focus or alternate-scroll state.
     json!({"known":true, "tracking":tracking, "encoding":encoding,
            "paste":screen.bracketed_paste(), "cursorKeys":screen.application_cursor()})
 }
@@ -200,7 +204,8 @@ mod tests {
         parser.process(b"\x1b[");
         parser.process("31m年X\u{202e}\x1b[0m".as_bytes());
         let screen = parser.screen();
-        let snap: Value = serde_json::from_slice(&snapshot(screen, Value::Null).unwrap()).unwrap();
+        let modes = crate::terminal_mouse::Tracker::default();
+        let snap: Value = serde_json::from_slice(&snapshot(screen, &modes).unwrap()).unwrap();
         assert_eq!(snap["lines"][0]["runs"][0]["width"], 3);
         assert_eq!(snap["lines"][0]["runs"][0]["fg"], "#800000");
         assert_eq!(snap["lines"][0]["runs"][0]["text"], "年X ");

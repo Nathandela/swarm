@@ -2405,7 +2405,7 @@ fn attach(mut stream: UnixStream, state: &State, agy_permission: bool) -> io::Re
             return Err(io::Error::other("manager retirement owns the terminal"));
         }
         let mut screen = state.screen.lock().unwrap();
-        snap = screen::snapshot(screen.parser.screen(), screen.mouse.snapshot())?;
+        snap = screen::snapshot(screen.parser.screen(), &screen.mouse)?;
         if let Some(previous) = screen.subscriber.replace(Subscriber {
             generation,
             output: tx,

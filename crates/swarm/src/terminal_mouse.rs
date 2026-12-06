@@ -1,4 +1,4 @@
-//! Tracks DEC mouse modes across worker terminal control boundaries.
+//! Tracks DEC mouse modes, focus and alternate scroll across worker terminal controls.
 use serde_json::{Value, json};
 use std::io;
 
@@ -11,6 +11,8 @@ pub(crate) struct Modes {
     pub(crate) tracking: u16,
     pub(crate) encoding: u16,
     observed_encoding: u16,
+    focus: Option<bool>,
+    alt_scroll: Option<bool>,
 }
 
 #[derive(Default)]
@@ -62,6 +64,19 @@ impl Tracker {
         matches!(self.state, Output::Ground)
     }
 
+    pub(crate) fn extend_input_modes(&self, input_modes: &mut Value) {
+        if matches!(self.state, Output::Ground | Output::Utf8(_)) {
+            for (key, value) in [
+                ("focus", self.modes.focus),
+                ("altScroll", self.modes.alt_scroll),
+            ] {
+                if let Some(value) = value {
+                    input_modes[key] = json!(value);
+                }
+            }
+        }
+    }
+
     pub(crate) fn feed(
         &mut self,
         bytes: &[u8],
@@ -85,7 +100,7 @@ impl Tracker {
             if let Output::String { escaped, utf8, .. } = self.state
                 && (escaped && b != b'\\' || utf8 > 0 && b == 0x9c)
             {
-                self.modes.known = false;
+                self.modes.forget_input_modes();
                 on_control(
                     &self.modes,
                     Change {
@@ -97,7 +112,7 @@ impl Tracker {
             }
             self.advance(b);
             if self.pending.len() > 64 * 1024 {
-                self.modes.known = false;
+                self.modes.forget_input_modes();
                 self.control_start = 0;
                 on_control(
                     &self.modes,
@@ -240,7 +255,7 @@ impl Tracker {
                             .any(|p| p.len() > 5 || !p.is_empty() && decimal(p).is_none())
                         || final_byte == b'r' && params.is_empty())
                 {
-                    self.modes.known = false;
+                    self.modes.forget_input_modes();
                     change.modes = true;
                     return change;
                 }
@@ -256,6 +271,19 @@ impl Tracker {
                     let Some(mode) = decimal(parameter) else {
                         continue;
                     };
+                    if let Some(flag) = match mode {
+                        1004 => Some(&mut self.modes.focus),
+                        1007 => Some(&mut self.modes.alt_scroll),
+                        _ => None,
+                    } {
+                        match final_byte {
+                            b'h' => *flag = Some(true),
+                            b'l' => *flag = Some(false),
+                            b'r' => *flag = None, // We do not track XTerm's saved mode slots.
+                            _ => {}
+                        }
+                        continue;
+                    }
                     let mask = mode_bit_from_number(mode, TRACKING);
                     let (bits, bit) = if mask > 0 {
                         (&mut self.modes.tracking, mask)
@@ -289,6 +317,12 @@ impl Tracker {
     }
 }
 impl Modes {
+    fn forget_input_modes(&mut self) {
+        self.known = false;
+        self.focus = None;
+        self.alt_scroll = None;
+    }
+
     pub(crate) fn from_snapshot(value: &Value) -> Self {
         let mouse = &value["mouse"];
         let modes = &value["inputModes"];
@@ -397,6 +431,39 @@ pub(crate) fn utf8_continuations(b: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_split_focus_and_alternate_scroll_controls() {
+        let mut tracker = Tracker::new(Modes::at_reset());
+        let original_mouse = tracker.snapshot();
+        let snapshot = |tracker: &Tracker| {
+            let mut input_modes = json!({"known":true,"paste":true,"cursorKeys":true});
+            tracker.extend_input_modes(&mut input_modes);
+            input_modes
+        };
+
+        tracker.feed(b"\x1b[?100", None, |_, _, _| Ok(())).unwrap();
+        assert!(snapshot(&tracker)["focus"].is_null());
+        tracker.feed(b"4;1007h", None, |_, _, _| Ok(())).unwrap();
+        assert_eq!(
+            snapshot(&tracker),
+            json!({"known":true,"paste":true,"cursorKeys":true,"focus":true,"altScroll":true})
+        );
+
+        tracker
+            .feed(b"\x1b[?1004;1007l", None, |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(snapshot(&tracker)["focus"], false);
+        assert_eq!(snapshot(&tracker)["altScroll"], false);
+        tracker
+            .feed(b"\x1b[?1004r", None, |_, _, _| Ok(()))
+            .unwrap();
+        assert!(snapshot(&tracker)["focus"].is_null());
+        assert_eq!(snapshot(&tracker)["altScroll"], false);
+        tracker.feed(b"\x1bc", None, |_, _, _| Ok(())).unwrap();
+        assert!(snapshot(&tracker)["altScroll"].is_null());
+        assert_eq!(tracker.snapshot(), original_mouse);
+    }
 
     #[test]
     fn tracks_split_modes_without_treating_string_payloads_as_controls() {
