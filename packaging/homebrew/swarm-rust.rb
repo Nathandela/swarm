@@ -1,3 +1,5 @@
+# Frozen 1.0.0 fixture for the documented Homebrew migration rehearsal.
+# The production recipe with the current release checksum lives in the tap.
 cask "swarm-rust" do
   version "1.0.0"
   sha256 "926c8c949d0d8de5c16566d7260356ef8b201d123e9543cee4ec3c20ff9e0aba"

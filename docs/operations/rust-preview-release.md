@@ -1,6 +1,10 @@
-# Manual Rust preview release
+# Rust release runbook
 
-The Rust preview uses separate `swarm-rust_…` archive names. Native managed releases use the signed `rust-native-preview` channel. The Go release channel and Homebrew tap continue to own existing installations. Keep the preview on a separate distribution channel and leave the Go release as the repository's latest stable release. Before making any public tag, inspect its commit and the destination's default branch for GitHub Actions release workflows. Use a disposable test installation until the state-transition gates in the [Rust transition plan](../specifications/rust-migration/transition.md) pass.
+Publish the final legacy Go package before marking the versioned Rust release as GitHub Latest. Keep the existing `swarm` Homebrew Cask on Go for legacy upgrades. Publish the verified Rust Cask as `swarm-rust` in the same tap. The two packages share a command name and use an explicit uninstall/install cutover.
+
+Use a namespaced version tag such as `rust/v1.0.4` for Rust. Bare numeric `v*` tags belong to Go and trigger the Go release workflow on the legacy branch. Inspect the exact release commit and current default branch before pushing tags. [Go-to-Rust migration](go-to-rust-migration.md)
+
+Rust managed installations fetch the fixed `rust-native-preview` release. Mirror the same signed Rust assets and installer files there as a prerelease outside GitHub Latest. When refreshing the mirror, upload the new versioned archives before replacing signed metadata and publish the new `checksums.txt` last. A client that sees mismatched signatures or assets refuses staging. Upload the versioned Rust release's assets to a draft, verify the downloaded artifacts, and publish the complete release. Bind the public Rust Cask to the released Darwin archive's exact SHA-256. The checked-in Cask is the 1.0.0 installation fixture.
 
 [Rust 1.0.0 release candidate checks and opt-in publication route](../verification/rust-v1-release.md)
 
@@ -26,7 +30,7 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 python3 scripts/release-rust.py build \
-  --source "$(git rev-parse HEAD)" --version 0.1.0 \
+  --source "$(git rev-parse HEAD)" --version 1.0.4 \
   --node-archives /path/to/verified/node-archives \
   --davey-source /path/to/davey-source.tar.gz \
   --target-dir /path/to/scratch/cargo-target --output /path/to/new/artifacts
@@ -45,7 +49,7 @@ python3 scripts/release-rust.py sign /path/to/artifacts --private-key /offline/r
 The signing command reads a PEM Ed25519 private key and writes the legacy wire format, base64 of the raw signature over `checksums.txt`. Use the trusted verifier from your independently authenticated source checkout and obtain the public key from a trusted channel. A verifier downloaded beside an archive cannot authenticate itself.
 
 ```sh
-python3 scripts/release-rust.py verify /path/to/artifacts swarm-rust_0.1.0_darwin_all.tar.gz \
+python3 scripts/release-rust.py verify /path/to/artifacts swarm-rust_1.0.4_darwin_all.tar.gz \
   --public-key /trusted/release-ed25519-public.pem
 ```
 
@@ -53,7 +57,7 @@ On each target, repeat verification with `--prefix /path/to/new/preview --check-
 
 ## Managed Rust updates
 
-Use `verify --prefix /path/to/new/preview --managed` with a native-channel archive for a self-updating preview. The installed updater is native Rust. Python and OpenSSL are only needed for offline packaging and bootstrap installation. The trusted public key is pinned at installation. Keep using `/path/to/new/preview/swarm` as the launcher and in user services. Existing unmanaged copies keep the installer, Brew, dpkg, rpm, Go or Cargo as their owner and are refused by self-update. Use a new private prefix if you explicitly choose a managed install. The previous Python-managed preview uses a separate channel and installation marker. Its administrator cannot switch a native installation, and native staging accepts native release cards only.
+Use `verify --prefix /path/to/new/preview --managed` with a native-channel archive for a self-updating Rust installation. The installed updater is native Rust. Python and OpenSSL are only needed for offline packaging and bootstrap installation. The trusted public key is pinned at installation. Keep using `/path/to/new/preview/swarm` as the launcher and in user services. Existing unmanaged copies keep the installer, Brew, dpkg, rpm, Go or Cargo as their owner and are refused by self-update. Use a new private prefix if you explicitly choose a managed install. The previous Python-managed preview uses a separate channel and installation marker. Its administrator cannot switch a native installation, and native staging accepts native release cards only.
 
 ```sh
 swarm upgrade --json --dist /path/to/local/signed-release
@@ -63,7 +67,7 @@ swarm upgrade status
 swarm upgrade --rollback
 ```
 
-A default check verifies the checksums signature and the checksum-covered `rust-native-preview.json` channel, version and source record. It reads those files from the dedicated native preview tag and changes no files. A missing or unpublished preview channel is an offline result. The updater never consults the stable Go latest endpoint. `--dist` selects a local signed artifact set. Point `SWARM_UPGRADE_DIST` at a previously obtained signed Rust artifact directory to skip the option on repeat runs. Stage verifies the pinned signature, selected archive and members, CLI identity and release ABI. Stage works with live processes. Activation requires the installation's exclusive writer lease and verified immutable generations. A single pointer switch installs the app and its matching media, with the prior generation recorded in that same route. An interrupted switch leaves either complete route addressable. `swarm upgrade --unattended` combines stage and safe activation for an explicit wrapper. It defers while managed writers are live. It neither launches services nor restarts a daemon. An older signed release needs `--allow-downgrade` for manual staging and cold activation.
+A default check verifies the checksums signature and the checksum-covered `rust-native-preview.json` channel, version and source record. It reads those files from the dedicated Rust feed tag and changes no files. A missing or unpublished Rust feed is an offline result. The feed is independent of GitHub Latest. `--dist` selects a local signed artifact set. Point `SWARM_UPGRADE_DIST` at a previously obtained signed Rust artifact directory to skip the option on repeat runs. Stage verifies the pinned signature, selected archive and members, CLI identity and release ABI. Stage works with live processes. Activation requires the installation's exclusive writer lease and verified immutable generations. A single pointer switch installs the app and its matching media, with the prior generation recorded in that same route. An interrupted switch leaves either complete route addressable. `swarm upgrade --unattended` combines stage and safe activation for an explicit wrapper. It defers while managed writers are live. It neither launches services nor restarts a daemon. An older signed release needs `--allow-downgrade` for manual staging and cold activation.
 
 A potentially effectful command creates a durable generation marker. After that, an older release may only replace the current one when the current signed build explicitly lists the target source in its qualified rollback sources. Session stores, provider data, worktrees and externally published effects remain in place. A killed shim, connector or schedule writer leaves an unfinished identity record. Status shows it, and activation and rollback defer until writer custody and any external effects have been reconciled offline. The current allowlist is empty pending a tested comparable reader pair, so rollback works before the new generation admits writes. The rollback route holds the abandoned release version until another release is selected. A read-only doctor, version or upgrade check does not mark potential effects.
 

@@ -9,6 +9,7 @@ Use the [migration roadmap](docs/specifications/rust-migration/README.md) for sc
 | Need | Read |
 |---|---|
 | Everything, one hop away | [docs/INDEX.md](docs/INDEX.md) |
+| Install Rust or migrate a Go installation | [Installation](docs/install.md) · [Go-to-Rust migration guide](docs/operations/go-to-rust-migration.md) |
 | Current implementation milestones and ownership | [Rust migration roadmap](docs/specifications/rust-migration/README.md) |
 | Rust architecture and module boundaries | [Rust design](docs/specifications/rust-migration/rust-design.md) |
 | Behavioral oracle, comparisons and release gates | [Qualification contract](docs/specifications/rust-migration/qualification.md) |
