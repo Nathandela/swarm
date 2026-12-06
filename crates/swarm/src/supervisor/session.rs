@@ -304,6 +304,21 @@ impl Session {
     }
 
     pub(super) fn prepare_bound(request: &Value, source: Option<&Self>) -> io::Result<Prepared> {
+        Self::prepare_with_executable(request, source, None)
+    }
+
+    pub(super) fn prepare_go_codex(
+        request: &Value,
+        executable: Option<&Path>,
+    ) -> io::Result<Prepared> {
+        Self::prepare_with_executable(request, None, executable)
+    }
+
+    fn prepare_with_executable(
+        request: &Value,
+        source: Option<&Self>,
+        executable: Option<&Path>,
+    ) -> io::Result<Prepared> {
         let req = &request["launch"];
         if !req.is_object() {
             return Err(io::Error::other("missing request"));
@@ -408,12 +423,13 @@ impl Session {
             }
             source.hermes_resume(&mut launch, &mut cwd)?;
         }
-        let provider = providers::prepare(
+        let provider = providers::prepare_with_executable(
             field(req, "agent"),
             &cwd,
             &label,
             &launch,
             runtime::launch_env(&req["env"]),
+            executable,
         )?;
         let claude_profile = if provider.agent == "claude" {
             providers::claude::profile(&provider.env, &req["env"], &req["options"])

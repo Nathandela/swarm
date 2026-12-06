@@ -41,7 +41,18 @@ pub(crate) fn prepare(
     cwd: &Path,
     label: &str,
     request: &Value,
+    environment: Vec<(String, String)>,
+) -> io::Result<LaunchPlan> {
+    prepare_with_executable(agent, cwd, label, request, environment, None)
+}
+
+pub(crate) fn prepare_with_executable(
+    agent: &str,
+    cwd: &Path,
+    label: &str,
+    request: &Value,
     mut environment: Vec<(String, String)>,
+    executable: Option<&Path>,
 ) -> io::Result<LaunchPlan> {
     let agent = match agent {
         "claude" | "claude-code" => "claude",
@@ -84,7 +95,10 @@ pub(crate) fn prepare(
         .find(|(name, _)| name == "PATH")
         .map(|(_, value)| value)
         .ok_or_else(|| io::Error::other("provider launch requires PATH"))?;
-    let executable = resolve(agent, cwd, path)?;
+    let executable = match executable {
+        Some(executable) => executable.to_owned(),
+        None => resolve(agent, cwd, path)?,
+    };
     let before = identity(&executable)?;
     let output = version_banner(agent, &executable, cwd, &environment)?;
     let version = admitted_version(agent, &output)?.to_owned();

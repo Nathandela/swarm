@@ -17,7 +17,7 @@ from parity_codex import model_fixture
 from stopped_go_state import await_value, daemon, disk, fixture_env, listed, owner, refused
 
 
-def exercise(go, rust, root):
+def exercise(go, rust, root, retarget_launcher=False):
     tools, state, home, work = (root / name for name in ("bin", "state", "home", "work"))
     for directory in (state, home, home / ".codex", work):
         directory.mkdir(mode=0o700)
@@ -39,7 +39,13 @@ def exercise(go, rust, root):
     rust_env = fixture_env(root, state, tools, compat=True) | {"TERM":"xterm-256color"}
     guard = None
     try:
-        vendor = tools / "codex"
+        launcher = tools / "codex"
+        vendor = launcher
+        if retarget_launcher:
+            vendor = root / "original" / "codex"
+            vendor.parent.mkdir(mode=0o700)
+            launcher.rename(vendor)
+            launcher.symlink_to(vendor)
         if sys.platform == "darwin":
             guard = fixture.Guard(root, state, model.server_port, True)
             go, rust = guard.wrap(go, "go"), guard.wrap(rust, "rust")
@@ -83,6 +89,15 @@ def exercise(go, rust, root):
                 kill(go_env, source)
         original_meta = disk(original / "meta.json")
         assert original_meta["auth_identity"] and original_meta["launch_options"] == launch["options"]
+        if retarget_launcher:
+            assert original_meta["cli_identity"]["path"] == str(launcher)
+            replacement = root / "replacement" / "codex"
+            replacement.parent.mkdir(mode=0o700)
+            replacement.write_text("#!/bin/sh\nprintf '%s\\n' 'codex-cli 0.172.0'\n")
+            replacement.chmod(0o700)
+            launcher.unlink()
+            launcher.symlink_to(replacement)
+            rust_env["SWARM_DAEMON_STOPPED_GO_CODEX_BINARY"] = str(launcher.resolve())
         [rollout] = list((home / ".codex/sessions").rglob(f"*-{thread}.jsonl"))
         rollout_identity = rollout.stat().st_ino
         source_files = {entry.name: entry.read_bytes() for entry in original.iterdir() if entry.is_file()}
@@ -153,6 +168,11 @@ def exercise(go, rust, root):
                              "env":[f"HOME={home}", "PATH=/usr/bin:/bin"]}
         auth = home / ".codex/auth.json"
         saved_auth = auth.read_bytes()
+        if retarget_launcher:
+            with daemon(rust, rust_env, root / "rust-wrong-executable.log"):
+                reply = owner(rust_env, {"op":"launch", "launch":settings})
+                assert reply["op"] == "error" and "executable differs from saved identity" in reply["error"], reply
+            rust_env["SWARM_DAEMON_STOPPED_GO_CODEX_BINARY"] = str((root / "original" / "codex").resolve())
         with daemon(rust, rust_env, root / "rust.log"):
             def reject(changes, detail):
                 reply = owner(rust_env, {"op":"launch", "launch": settings | changes})
@@ -188,8 +208,13 @@ def exercise(go, rust, root):
         if stale:
             assert coordinates() == socket_identity
         exported = disk(state / local / "meta.json")
+        expected = original_meta.copy()
+        if retarget_launcher:
+            expected["cli_identity"] = original_meta["cli_identity"] | {"path":rust_env["SWARM_DAEMON_STOPPED_GO_CODEX_BINARY"]}
+            launcher.unlink()
+            launcher.symlink_to(expected["cli_identity"]["path"])
         for key in ("conversation_id", "auth_identity", "cli_identity", "launch_options", "env"):
-            assert exported[key] == original_meta[key], key
+            assert exported[key] == expected[key], key
 
         if guard:
             go_env["SWARM_FIXTURE_SESSION_ID"] = fixture.RESUMED_GO_ID
@@ -219,7 +244,7 @@ def exercise(go, rust, root):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        sys.exit("usage: stopped_go_codex_resume.py PINNED_GO RUST SCRATCH")
+    if len(sys.argv) not in (4, 5) or len(sys.argv) == 5 and sys.argv[4] != "--retarget-launcher":
+        sys.exit("usage: stopped_go_codex_resume.py PINNED_GO RUST SCRATCH [--retarget-launcher]")
     os.umask(0o077)
-    exercise(*(Path(value).resolve(strict=True) for value in sys.argv[1:]))
+    exercise(*(Path(value).resolve(strict=True) for value in sys.argv[1:4]), retarget_launcher=len(sys.argv) == 5)
