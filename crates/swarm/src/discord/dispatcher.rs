@@ -268,6 +268,22 @@ impl Dispatcher {
                 inbox.hold_exited_manager();
                 return Ok(());
             }
+            Ok(ManagerSession::StartupExited(instance)) => {
+                let operation = field(&state, "launch_operation");
+                let exact_pending = inbox.pending_startup_matches(&instance);
+                let already_observed =
+                    inbox.recheck_exited_manager_startup(&instance, exact_pending);
+                if state["input"].is_null()
+                    && exact_pending
+                    && !already_observed
+                    && self.owner.launch_status(operation).is_ok_and(|receipt| {
+                        receipt["state"] == "applied" && receipt["session_id"] == session
+                    })
+                {
+                    inbox.hold_exited_manager_startup(instance);
+                }
+                return Ok(());
+            }
             Err(err) if state["binding"].is_null() && err.kind() == io::ErrorKind::InvalidInput => {
                 return Ok(());
             }
@@ -2225,6 +2241,7 @@ mod tests {
         wrong_binding: bool,
         snapshot_busy: bool,
         completed: bool,
+        startup_receipt: Option<Value>,
     }
 
     impl Record {
@@ -2232,7 +2249,10 @@ mod tests {
             let mut response = match field(&request, "op") {
                 "owner_launch_status" => json!({
                     "op":"owner_launch_status", "subject_operation_id":request["subject_operation_id"],
-                    "operation_outcome":{"state":"unknown_operation"}
+                    "operation_outcome":self.startup_receipt.as_ref()
+                        .filter(|receipt| receipt.is_object())
+                        .cloned()
+                        .unwrap_or_else(|| json!({"state":"unknown_operation"}))
                 }),
                 "owner_launch" => {
                     assert!(self.launch.is_null(), "manager launched more than once");
@@ -2245,7 +2265,7 @@ mod tests {
                     let conversation = &self.launch["manager"]["conversation_id"];
                     self.row = json!({"id":format!("{endpoint}/local"),"endpoint_id":endpoint,
                         "agent":"codex","role":"manager","manager_conversation_id":conversation,
-                        "cwd":self.launch["cwd"],"status":{"Process":"running"},
+                        "cwd":self.launch["cwd"],"status":{"Process":if self.startup_receipt.is_some() {"exited"} else {"running"}},
                         "capabilities":{"session_instance":"incarnation"}});
                     self.binding = json!({"session":self.row["id"],"session_instance":"incarnation",
                         "conversation_id":conversation,"provider":"codex","native_session_id":"provider-thread",
@@ -2373,6 +2393,11 @@ mod tests {
     }
 
     #[test]
+    fn exited_startup_manager_reports_hold_only_with_exact_applied_launch() {
+        owner_dm_after_draft(ReplyFixture::StartupExit);
+    }
+
+    #[test]
     fn activation_direct_input_holds_the_prepared_message_and_surfaces_the_child_once() {
         let dir =
             crate::test_temp::root().join(format!("a-{}", &runtime::random_id().unwrap()[..12]));
@@ -2401,6 +2426,7 @@ mod tests {
             wrong_binding: false,
             snapshot_busy: false,
             completed: false,
+            startup_receipt: None,
         }));
         let server = {
             let done = done.clone();
@@ -2535,6 +2561,7 @@ mod tests {
     enum ReplyFixture {
         Final,
         BoundExit,
+        StartupExit,
         Edited,
         Ordered(bool),
         Files,
@@ -3428,6 +3455,7 @@ mod tests {
             wrong_binding: false,
             snapshot_busy: false,
             completed: false,
+            startup_receipt: None,
         }));
         let server = {
             let done = done.clone();
@@ -3463,6 +3491,9 @@ mod tests {
         };
         let mut inbox = Inbox::open(&dir, &cfg).unwrap();
         inbox.checkpoint("99").unwrap();
+        if matches!(fixture, ReplyFixture::StartupExit) {
+            state.lock().unwrap().startup_receipt = Some(Value::Null);
+        }
         if matches!(fixture, ReplyFixture::Directed) {
             inbox.checkpoint_team("99").unwrap();
         }
@@ -3473,6 +3504,64 @@ mod tests {
             outcome: RefCell::new(Post::RateLimited(60_000)),
             posted: RefCell::new(Vec::new()),
         };
+        if matches!(fixture, ReplyFixture::StartupExit) {
+            api.admit(&cfg, &mut inbox, &source(&cfg, "101")).unwrap();
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            assert!(inbox.manager()["binding"].is_null());
+            assert!(inbox.manager()["input"].is_null());
+            assert!(!inbox.manager_exit_held());
+            let session = inbox.manager()["session"].clone();
+            assert!(session.is_string());
+
+            state.lock().unwrap().startup_receipt =
+                Some(json!({"state":"applied","session_id":"foreign-session"}));
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            assert!(!inbox.manager_exit_held());
+
+            state.lock().unwrap().startup_receipt =
+                Some(json!({"state":"applied","session_id":session}));
+            let mut mismatched = inbox.manager().clone();
+            mismatched["pending_manager_session"] = session.clone();
+            mismatched["pending_manager_instance"] = json!("different-incarnation");
+            inbox.set_manager(mismatched.clone()).unwrap();
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            assert!(!inbox.manager_exit_held());
+
+            mismatched["pending_manager_instance"] = json!("incarnation");
+            inbox.set_manager(mismatched).unwrap();
+            api.admit(&cfg, &mut inbox, &source(&cfg, "102")).unwrap();
+            let path = dir.join("rust-text-v1.json");
+            let ledger = fs::read(&path).unwrap();
+            drop(inbox);
+            let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+            for _ in 0..2 {
+                dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            }
+            let held = inbox.manager_exit_held();
+            {
+                let mut observed = state.lock().unwrap();
+                observed.row["capabilities"]["session_instance"] = json!("different-incarnation");
+            }
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            assert!(!inbox.manager_exit_held());
+            state.lock().unwrap().row["capabilities"]["session_instance"] = json!("incarnation");
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            assert!(!inbox.manager_exit_held());
+            assert_eq!(inbox.next_prepared().unwrap()["route"]["message_id"], "101");
+            assert_eq!(fs::read(&path).unwrap(), ledger);
+            assert_eq!(state.lock().unwrap().sends, 0);
+            assert!(api.posted.borrow().is_empty());
+            done.store(true, Ordering::Relaxed);
+            let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            server.join().unwrap();
+            drop(dispatcher);
+            fs::remove_dir_all(dir).unwrap();
+            assert!(
+                held,
+                "the exact applied launch exited but still looks like startup"
+            );
+            return;
+        }
         api.admit(&cfg, &mut inbox, &source(&cfg, "100")).unwrap();
         api.admit(&cfg, &mut inbox, &source(&cfg, "101")).unwrap();
         dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
@@ -3548,6 +3637,7 @@ mod tests {
         state.lock().unwrap().input_observed = true;
         assert!(api.posted.borrow().is_empty());
         match fixture {
+            ReplyFixture::StartupExit => unreachable!("startup fixture ends before admission"),
             ReplyFixture::BoundExit => {
                 bound_exit_holds_receipts(&dispatcher, &cfg, inbox, &api, &state, &dir);
             }

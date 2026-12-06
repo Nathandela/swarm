@@ -936,6 +936,7 @@ fn request(
                 "sending_admissions": sending,
                 "manager_input": manager_input,
                 "manager_exit_held": inbox.manager_exit_held(),
+                "manager_startup_exit_held": inbox.manager_startup_exit_held(),
                 "worker_deliveries":inbox.worker_status()
             });
             if let Some(watch) = notices {
@@ -1027,7 +1028,10 @@ fn native_manager_status(inbox: &Inbox) -> Option<Value> {
     } else if manager["binding"].is_object() {
         if manager["retirement"].is_object() {"parking"} else {"active"}
     } else if manager["resume_request"].is_object() {"parked"} else {"starting"}});
-    if inbox.manager_exit_held() {
+    if inbox.manager_startup_exit_held() {
+        native["diagnostic"] =
+            json!("The manager exited during startup. Queued messages are saved.");
+    } else if inbox.manager_exit_held() {
         native["diagnostic"] =
             json!("The bound manager exited. Queued messages await owner reconciliation.");
     }
@@ -1040,7 +1044,8 @@ fn native_manager_status(inbox: &Inbox) -> Option<Value> {
     let pending_session = manager["pending_manager_session"]
         .as_str()
         .unwrap_or_default();
-    if manager["binding"].is_null()
+    if !inbox.manager_startup_exit_held()
+        && manager["binding"].is_null()
         && manager["session"] == pending_session
         && valid_session(pending_session)
     {

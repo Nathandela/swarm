@@ -50,6 +50,14 @@ pub(super) struct Inbox {
     checking_publication: bool,
     pending_roster: Option<PendingRoster>,
     exited_manager_binding: Option<Value>,
+    exited_manager_startup: Option<StartupExit>,
+}
+
+struct StartupExit {
+    generation: u64,
+    operation: String,
+    session: String,
+    instance: Option<String>,
 }
 
 struct PendingRoster {
@@ -212,6 +220,7 @@ impl Inbox {
             checking_publication: false,
             pending_roster: None,
             exited_manager_binding: None,
+            exited_manager_startup: None,
         };
         inbox.verify_team_gap_notices()?;
         if inbox.manager()["input"].get("publication_nonces").is_some() {
@@ -1477,9 +1486,71 @@ impl Inbox {
     }
 
     pub(super) fn manager_exit_held(&self) -> bool {
-        self.exited_manager_binding
-            .as_ref()
-            .is_some_and(|binding| self.manager()["binding"] == *binding)
+        self.manager_startup_exit_held()
+            || self
+                .exited_manager_binding
+                .as_ref()
+                .is_some_and(|binding| self.manager()["binding"] == *binding)
+    }
+
+    fn current_startup_exit(&self) -> Option<&StartupExit> {
+        let manager = self.manager();
+        self.exited_manager_startup.as_ref().filter(|exit| {
+            manager["binding"].is_null()
+                && manager["input"].is_null()
+                && manager["generation"] == exit.generation
+                && manager["launch_operation"] == exit.operation
+                && manager["session"] == exit.session
+        })
+    }
+
+    pub(super) fn pending_startup_matches(&self, instance: &str) -> bool {
+        let manager = self.manager();
+        let session = &manager["pending_manager_session"];
+        let pending_instance = &manager["pending_manager_instance"];
+        session.is_null() && pending_instance.is_null()
+            || session == &manager["session"] && pending_instance == instance
+    }
+
+    pub(super) fn manager_startup_exit_held(&self) -> bool {
+        self.current_startup_exit()
+            .and_then(|exit| exit.instance.as_deref())
+            .is_some_and(|instance| self.pending_startup_matches(instance))
+    }
+
+    pub(super) fn recheck_exited_manager_startup(
+        &mut self,
+        instance: &str,
+        exact_pending: bool,
+    ) -> bool {
+        let Some(exit) = self.current_startup_exit() else {
+            return false;
+        };
+        if (!exact_pending || exit.instance.as_deref() != Some(instance))
+            && let Some(exit) = self.exited_manager_startup.as_mut()
+        {
+            // A conflicting incarnation cannot requalify this launch.
+            exit.instance = None;
+        }
+        true
+    }
+
+    pub(super) fn hold_exited_manager_startup(&mut self, instance: String) {
+        let manager = self.manager();
+        if let (Some(generation), Some(operation), Some(session)) = (
+            manager["generation"].as_u64(),
+            manager["launch_operation"].as_str(),
+            manager["session"].as_str(),
+        ) {
+            eprintln!("discord: native manager exited during startup. Queued messages are saved.");
+            self.exited_manager_startup = Some(StartupExit {
+                generation,
+                operation: operation.into(),
+                session: session.into(),
+                instance: Some(instance),
+            });
+            self.pending_roster = None;
+        }
     }
 
     pub(super) fn hold_exited_manager(&mut self) {
@@ -1493,6 +1564,7 @@ impl Inbox {
 
     pub(super) fn clear_exited_manager_hold(&mut self) {
         self.exited_manager_binding = None;
+        self.exited_manager_startup = None;
     }
 
     pub(super) fn note_pending_roster(&mut self, generation: u64, session: &str, instance: &str) {

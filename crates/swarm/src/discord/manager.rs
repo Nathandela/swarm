@@ -24,6 +24,7 @@ pub(super) struct Manager {
 pub(super) enum ManagerSession {
     Running(Value),
     BoundExited,
+    StartupExited(String),
 }
 
 impl Manager {
@@ -213,14 +214,19 @@ impl Manager {
                 "session does not prove the enrolled manager incarnation",
             ));
         }
+        let exact_endpoint = id
+            .split_once('/')
+            .is_some_and(|(owner, _)| owner == endpoint);
+        let instance = field(&row["capabilities"], "session_instance");
         match field(&row["status"], "Process") {
             "running" => Ok(ManagerSession::Running(row)),
+            "exited" if exact_endpoint && binding.is_null() => {
+                Ok(ManagerSession::StartupExited(instance.to_owned()))
+            }
             "exited"
-                if id
-                    .split_once('/')
-                    .is_some_and(|(owner, _)| owner == endpoint)
+                if exact_endpoint
                     && binding["session"] == id
-                    && binding["session_instance"] == row["capabilities"]["session_instance"]
+                    && binding["session_instance"] == instance
                     && binding["conversation_id"] == self.conversation
                     && binding["provider"] == row["agent"] =>
             {
