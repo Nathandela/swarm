@@ -129,11 +129,11 @@ func TestTUI_OpensAndRestoresOverPTY(t *testing.T) {
 	out := &lockedBuf{}
 	go func() { _, _ = copyUntilClosed(ptmx, out) }()
 
-	// The general view header "swarm" must appear — proof the real TUI opened.
+	// The legacy header must appear on the actual board.
 	deadline := time.Now().Add(10 * time.Second)
 	painted := false
 	for time.Now().Before(deadline) {
-		if bytes.Contains([]byte(out.String()), []byte("swarm")) {
+		if bytes.Contains([]byte(out.String()), []byte("Legacy Go")) {
 			painted = true
 			break
 		}

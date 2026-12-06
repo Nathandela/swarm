@@ -39,7 +39,7 @@ type Decision struct {
 	Latest string // the resolved tag, when resolution succeeded
 	Owner  Owner
 	// RefuseOutcome is the machine-readable refusal class ("refused-dev",
-	// "refused-owner", "refused-downgrade"), set exactly where the refusal is
+	// "refused-owner", "refused-downgrade", "refused-legacy"), set where the refusal is
 	// decided -- outcomes must never be re-derived from prose (Fable L4).
 	RefuseOutcome string
 }
@@ -64,6 +64,10 @@ func Check(ctx context.Context, opts Options) (Decision, error) {
 	latest, err := LatestVersion(ctx, base)
 	if err != nil {
 		return Decision{Owner: owner}, err
+	}
+	if tag, ok := strings.CutPrefix(latest, "rust/"); ok && ValidateReleaseTag(tag) == nil {
+		return Decision{Action: "refuse", RefuseOutcome: "refused-legacy", Latest: latest, Owner: owner,
+			Reason: "Go Swarm is legacy. Run swarm migration-guide to install Rust Swarm."}, nil
 	}
 	latestV, err := parseSemver(latest)
 	if err != nil {

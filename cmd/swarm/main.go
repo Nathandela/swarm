@@ -61,9 +61,11 @@ const envFakeAgentBin = "SWARM_FAKE_AGENT_BIN"
 // fails loudly instead of re-exec'ing again.
 const shimSessionEnv = "SWARM_SHIM_SESSION"
 
-const usage = `usage: swarm [--pilot|pilot|daemon|shim|hook|discord|setup-trust|dispatcher-guide|teammate|schedule|voice|handoff|spawn|reattach|ls|watch|kill|send|message|requests|decide|peek|doctor|clean|relogin|refresh|upgrade|version]
+const usage = `usage: swarm [--pilot|pilot|daemon|shim|hook|discord|setup-trust|dispatcher-guide|migration-guide|teammate|schedule|voice|handoff|spawn|reattach|ls|watch|kill|send|message|requests|decide|peek|doctor|clean|relogin|refresh|upgrade|version]
 
+  This is the legacy Go version. Run swarm migration-guide to move to Rust Swarm.
   swarm            open the TUI
+  swarm migration-guide    show the Go-to-Rust migration steps
   swarm --pilot    enter a private pilot context and show the discussion roster
   swarm pilot      operate discussions (--context <path> roster|open|view|send|await|create|resume|exit)
   swarm daemon     run the session daemon
@@ -134,6 +136,13 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "-h", "--help", "help":
 		_, _ = fmt.Fprint(stdout, usage)
+		return 0
+	case "migration-guide":
+		if len(args) != 1 {
+			_, _ = fmt.Fprintln(stderr, "usage: swarm migration-guide")
+			return misuseExit
+		}
+		_, _ = fmt.Fprint(stdout, migrationGuide)
 		return 0
 	case "--pilot":
 		if len(args) != 1 {

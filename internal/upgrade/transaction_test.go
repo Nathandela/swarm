@@ -294,3 +294,34 @@ func TestLatestVersionReadsTheRedirect(t *testing.T) {
 		t.Errorf("LatestVersion = %q, want v1.2.3", got)
 	}
 }
+
+func TestStageRefusesToReplaceGoWithRust(t *testing.T) {
+	for _, redirectTag := range []string{"rust/v1.0.4", "rust%2Fv1.0.4"} {
+		t.Run(redirectTag, func(t *testing.T) {
+			var downloads atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/releases/latest" {
+					downloads.Add(1)
+					http.NotFound(w, r)
+					return
+				}
+				http.Redirect(w, r, "/Nathandela/swarm/releases/tag/"+redirectTag, http.StatusFound)
+			}))
+			t.Cleanup(server.Close)
+			state := t.TempDir()
+			st, err := Stage(context.Background(), Options{
+				StateDir: state, BinPath: selfOwnedBin(t), Installed: "0.29.32",
+				BaseURL: server.URL, AllowDowngrade: true,
+			})
+			if err != nil || st.Outcome != "refused-legacy" || st.Latest != "rust/v1.0.4" || st.StagedVersion != "" {
+				t.Fatalf("Stage returned %+v, %v, want refused-legacy for rust/v1.0.4", st, err)
+			}
+			if downloads.Load() != 0 {
+				t.Error("Stage requested release assets after finding a Rust release")
+			}
+			if _, err := os.Stat(StageDir(state)); !os.IsNotExist(err) {
+				t.Errorf("stage directory stat returned %v, want nonexistent", err)
+			}
+		})
+	}
+}

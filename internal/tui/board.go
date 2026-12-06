@@ -437,13 +437,20 @@ func (m rootModel) boardHeader() string {
 		}
 	}
 	counts := itoa(needs) + " input · " + itoa(review) + " review"
-	title := "swarm · "
+	title := "swarm · Legacy Go · "
+	if m.width > 0 && ansi.StringWidth(title+counts) > m.width {
+		title = "Legacy Go · "
+	}
 	if m.width > 0 && ansi.StringWidth(title+counts) > m.width {
 		title = ""
 	}
 	text := styleTitle.Render(title) + styleDim.Render(counts)
 	if m.width >= 72 {
 		text += styleDim.Render(" · " + m.general.layoutLabel())
+	}
+	const guide = " · swarm migration-guide"
+	if m.width <= 0 || ansi.StringWidth(text+guide) <= m.width {
+		text += styleDim.Render(guide)
 	}
 	return ellipsis(text, m.width)
 }

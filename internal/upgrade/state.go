@@ -18,7 +18,7 @@ type State struct {
 	Latest    string    `json:"latest,omitempty"`
 	Owner     string    `json:"owner,omitempty"`
 	// Outcome: "current", "staged", "offline", "busy", or "refused-dev",
-	// "refused-owner", "refused-downgrade", "failed-<step>". The fetch half's
+	// "refused-owner", "refused-downgrade", "refused-legacy", "failed-<step>". The fetch half's
 	// outcome ONLY -- activation (R3) records its own, separately, because
 	// merging them is how a checksum failure once hid behind a green converge.
 	Outcome string `json:"outcome"`

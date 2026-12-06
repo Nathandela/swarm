@@ -181,7 +181,7 @@ func reportUpgradeState(st upgrade.State, err error, asJSON bool, stdout, stderr
 func upgradeExitCode(outcome string) int {
 	switch outcome {
 	case "staged", "current", "busy", "offline", "held",
-		"refused-owner", "refused-dev", "refused-downgrade", "refused-schema",
+		"refused-owner", "refused-dev", "refused-downgrade", "refused-schema", "refused-legacy",
 		"deferred-wirebump", "rolled-back", "activated":
 		return 0
 	default:

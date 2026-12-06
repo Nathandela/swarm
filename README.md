@@ -1,5 +1,8 @@
 # swarm
 
+This branch contains legacy Go Swarm. Run `swarm migration-guide` for the cutover
+steps, or open the [Go-to-Rust migration guide](https://github.com/Nathandela/swarm/blob/v0.29.32/docs/operations/go-to-rust-migration.md).
+
 <p align="center">
   <img src="docs/assets/swarm-hero-flightwritten.png" alt="swarm — its name written by autonomous light trails across a blue-hour landscape toward a persistent relay" width="960">
 </p>
@@ -69,10 +72,10 @@ install both.
 brew install --cask Nathandela/swarm/swarm
 
 # Go · terminal only; see docs/install.md for remote-capable source installs
-go install github.com/Nathandela/swarm/cmd/swarm@latest
+go install github.com/Nathandela/swarm/cmd/swarm@v0.29.32
 ```
 
-Or download a platform archive from the [releases page](https://github.com/Nathandela/swarm/releases). See [docs/install.md](docs/install.md) for archive contents, platform details and upgrade notes.
+Or download a platform archive from the [final Go release](https://github.com/Nathandela/swarm/releases/tag/v0.29.32). See [docs/install.md](docs/install.md) for archive contents, platform details and upgrade notes.
 
 ```sh
 swarm version

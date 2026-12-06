@@ -53,6 +53,10 @@ func LatestVersion(ctx context.Context, baseURL string) (string, error) {
 			loc = l
 		}
 	}
+	// Preserve the Rust namespace so the Go updater can recognize the migration.
+	if _, tag, ok := strings.Cut(loc, "/releases/tag/"); ok && strings.HasPrefix(tag, "rust/") {
+		return tag, nil
+	}
 	tag := path.Base(loc)
 	if tag == "" || tag == "latest" || tag == "/" || tag == "." {
 		return "", fmt.Errorf("upgrade: /releases/latest did not redirect to a tag (status %d)", resp.StatusCode)

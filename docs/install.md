@@ -1,5 +1,9 @@
 # Installing swarm
 
+These instructions install legacy Go Swarm. For the current Rust release and
+steps to preserve your sessions, history, and services, see the
+[Go-to-Rust migration guide](https://github.com/Nathandela/swarm/blob/v0.29.32/docs/operations/go-to-rust-migration.md).
+
 The `swarm` terminal app is a static binary with no runtime dependencies. Remote
 control also needs the companion `swarm-remote` binary beside it; the release
 archives and Homebrew cask install both. Three ways to install the terminal app:
@@ -10,10 +14,9 @@ archives and Homebrew cask install both. Three ways to install the terminal app:
 brew install --cask Nathandela/swarm/swarm
 ```
 
-This pulls from the `Nathandela/homebrew-swarm` tap, published by the release
-pipeline (`.goreleaser.yaml`'s `homebrew_casks:` section) alongside every
-tagged release. See [`packaging/homebrew/swarm.rb`](../packaging/homebrew/swarm.rb)
-for an example of the formula the pipeline generates.
+The legacy Go cask in the `Nathandela/homebrew-swarm` tap stays on v0.29.32.
+See [`packaging/homebrew/swarm.rb`](../packaging/homebrew/swarm.rb) for an
+example of the cask the release pipeline generates.
 
 Homebrew casks only install on macOS (`brew install --cask` errors on Linux —
 "Installing casks is supported only on macOS"). On Linux, use `go install` or
@@ -22,7 +25,7 @@ the static binary download below.
 ## `go install`
 
 ```sh
-go install github.com/Nathandela/swarm/cmd/swarm@latest
+go install github.com/Nathandela/swarm/cmd/swarm@v0.29.32
 ```
 
 Builds the terminal app from source with the Go toolchain already on your
@@ -55,7 +58,7 @@ go install github.com/Nathandela/swarm/cmd/swarm-remote@vX.Y.Z
 ## Static binary download
 
 Download the Swarm archive for your platform from the
-[GitHub releases page](https://github.com/Nathandela/swarm/releases). The
+[final Go release](https://github.com/Nathandela/swarm/releases/tag/v0.29.32). The
 release has three Swarm archives: one universal macOS archive and Linux
 `amd64` and `arm64` archives. Each contains `swarm`, `swarm-remote`, and the
 release compatibility card. Verify the archive against `checksums.txt`:
@@ -83,6 +86,9 @@ prints the build version and Go toolchain version, e.g. `swarm 0.20.0
 (go1.26.10)`. Source builds report `dev`.
 
 ## Upgrading: the version/`swarm daemon restart` note (D-8)
+
+These steps apply to upgrades between Go releases. Use `swarm migration-guide`
+to move from Go to Rust.
 
 `swarm` auto-starts a background daemon on first use, and that daemon keeps
 running (independent of your terminal) across upgrades of the `swarm` binary

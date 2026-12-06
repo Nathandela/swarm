@@ -363,7 +363,7 @@ func doctorUpgradeCheck(stateDir string) doctorFinding {
 	case strings.HasPrefix(st.Outcome, "failed"):
 		return doctorFinding{Check: "auto-update", Status: "fail", Detail: detail + ": " + st.Detail,
 			Fix: "swarm upgrade --stage (and read the detail)"}
-	case st.Outcome == "refused-owner":
+	case st.Outcome == "refused-owner" || st.Outcome == "refused-legacy":
 		return doctorFinding{Check: "auto-update", Status: "ok", Detail: detail + ": " + st.Detail}
 	default:
 		return doctorFinding{Check: "auto-update", Status: "ok", Detail: detail}
