@@ -935,6 +935,7 @@ fn request(
                 "prepared_admissions": prepared,
                 "sending_admissions": sending,
                 "manager_input": manager_input,
+                "manager_exit_held": inbox.manager_exit_held(),
                 "worker_deliveries":inbox.worker_status()
             });
             if let Some(watch) = notices {
@@ -1021,9 +1022,15 @@ fn native_manager_status(inbox: &Inbox) -> Option<Value> {
     if binding.is_object() && binding["conversation_id"] != conversation {
         return None;
     }
-    let mut native = json!({"state":if manager["binding"].is_object() {
+    let mut native = json!({"state":if inbox.manager_exit_held() {
+        "held"
+    } else if manager["binding"].is_object() {
         if manager["retirement"].is_object() {"parking"} else {"active"}
     } else if manager["resume_request"].is_object() {"parked"} else {"starting"}});
+    if inbox.manager_exit_held() {
+        native["diagnostic"] =
+            json!("The bound manager exited. Queued messages await owner reconciliation.");
+    }
     let session = binding["session"].as_str().unwrap_or_default();
     let instance = binding["session_instance"].as_str().unwrap_or_default();
     if valid_session(session) && valid_instance(instance) {
@@ -1710,6 +1717,7 @@ mod tests {
         assert_eq!(status["connector"]["pending_admissions"], 2);
         assert_eq!(status["connector"]["prepared_admissions"], 1);
         assert_eq!(status["connector"]["sending_admissions"], 1);
+        assert_eq!(status["connector"]["manager_exit_held"], false);
         assert_eq!(
             status["connector"]["manager_input"],
             "awaiting_native_admission"
