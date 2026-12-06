@@ -56,6 +56,15 @@ impl Ledger {
                 .is_some_and(|prepared| prepared.is_empty())
     }
 
+    pub(crate) fn observe_joined_idle(&mut self) -> io::Result<()> {
+        if self.data["thread_state"] == "unknown" && self.is_virgin() {
+            let mut next = self.data.clone();
+            next["thread_state"] = json!("idle");
+            self.commit(next)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn quota_retirement_turn(&self) -> Option<Value> {
         let nonce = field(&self.data["turns"][field(&self.data, "current")], "nonce");
         if self.data["blocked"] != false

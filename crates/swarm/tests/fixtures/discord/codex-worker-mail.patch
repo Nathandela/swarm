@@ -2,19 +2,33 @@
 +++ b/cmd/swarm-fake-codex/main.go
 @@ -20,0 +21 @@
 +	"crypto/sha256"
-@@ -91,0 +93,4 @@
+@@ -73,0 +75 @@
++	loaded  bool
+@@ -91,0 +94,4 @@
 +	if _, err := os.Stat(".fixture-parked-manager"); err == nil {
 +		s.rollout = true
 +		s.turnStarts = 1
 +	}
-@@ -135,0 +141 @@
+@@ -96 +102,11 @@
+-		s.broadcastThreadStarted()
++		if _, err := os.Stat(".fixture-parked-manager"); err == nil {
++			s.mu.Lock()
++			loaded := s.loaded
++			s.mu.Unlock()
++			if !loaded {
++				w.WriteHeader(http.StatusNotFound)
++				return
++			}
++		} else {
++			s.broadcastThreadStarted()
++		}
+@@ -135,0 +152 @@
 +			Params map[string]any  `json:"params"`
-@@ -143 +149,2 @@
+@@ -143 +160,2 @@
 -		reply, err := json.Marshal(s.answer(fr.ID, fr.Method))
 +		answer := s.answer(fr.ID, fr.Method)
 +		reply, err := json.Marshal(answer)
-@@ -151,0 +159,60 @@
-+		}
+@@ -152,0 +171,60 @@
 +		if fr.Method == "turn/start" {
 +			nonce, _ := fr.Params["clientUserMessageId"].(string)
 +			input, _ := fr.Params["input"].([]any)
@@ -74,14 +88,21 @@
 +						"item": map[string]any{"id": tool.id, "type": "mcpToolCall", "server": "swarm_voice", "tool": tool.name, "arguments": tool.args}})
 +				}
 +			}
-@@ -175 +242 @@
++		}
+@@ -166,0 +245,3 @@
++	case "thread/name/set":
++		s.rollout = true
++		out["result"] = map[string]any{}
+@@ -175 +256,3 @@
 -		out["result"] = map[string]any{"thread": map[string]any{"id": fakeThreadID}}
-+		out["result"] = map[string]any{"thread": map[string]any{"id": fakeThreadID, "status": map[string]any{"type": "idle"}}}
-@@ -179 +246,2 @@
++		s.loaded = true
++		cwd, _ := os.Getwd()
++		out["result"] = map[string]any{"thread": map[string]any{"id": fakeThreadID, "cwd": cwd, "status": map[string]any{"type": "idle"}}}
+@@ -179 +262,2 @@
 -		out["result"] = map[string]any{"turn": map[string]any{"id": "01a0033b-d0be-77e1-88e7-584ddeea562d", "status": "inProgress"}}
 +		turn := fmt.Sprintf("01a0033b-d0be-77e1-88e7-%012x", 0x584ddeea562c+s.turnStarts)
 +		out["result"] = map[string]any{"turn": map[string]any{"id": turn, "status": "inProgress"}}
-@@ -198,0 +267,7 @@
+@@ -198,0 +283,7 @@
 +	cwd, _ := os.Getwd()
 +	s.broadcast("thread/started", map[string]any{"thread": map[string]any{
 +		"id": fakeThreadID, "cwd": cwd, "status": map[string]any{"type": "idle"},
@@ -89,12 +110,16 @@
 +}
 +
 +func (s *fakeAppServer) broadcast(method string, params map[string]any) {
-@@ -200,3 +275 @@
+@@ -200,3 +291 @@
 -		"jsonrpc": "2.0",
 -		"method":  "thread/started",
 -		"params":  map[string]any{"thread": map[string]any{"id": fakeThreadID}},
 +		"jsonrpc": "2.0", "method": method, "params": params,
-@@ -228,0 +302,3 @@
+@@ -228,0 +318,3 @@
 +	if len(args) >= 2 && args[0] == "resume" {
 +		_ = os.WriteFile(".fixture-resumed-thread", []byte(args[1]), 0600)
 +	}
+@@ -232,0 +325,3 @@
++			if len(args) >= 2 && args[0] == "resume" {
++				return 1
++			}

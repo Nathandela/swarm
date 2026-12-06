@@ -16,7 +16,15 @@
 +						"arguments": map[string]any{"output_id": "final", "sequence": 1, "text": "go-fixture text", "final": true}}})
 +			}
 +		}
-@@ -198,0 +213,7 @@
+@@ -166,0 +181,3 @@
++	case "thread/name/set":
++		s.rollout = true
++		out["result"] = map[string]any{}
+@@ -175 +192,2 @@
+-		out["result"] = map[string]any{"thread": map[string]any{"id": fakeThreadID}}
++		cwd, _ := os.Getwd()
++		out["result"] = map[string]any{"thread": map[string]any{"id": fakeThreadID, "cwd": cwd, "status": map[string]any{"type": "idle"}}}
+@@ -198,0 +217,7 @@
 +	cwd, _ := os.Getwd()
 +	s.broadcast("thread/started", map[string]any{"thread": map[string]any{
 +		"id": fakeThreadID, "cwd": cwd, "status": map[string]any{"type": "idle"},
@@ -24,7 +32,7 @@
 +}
 +
 +func (s *fakeAppServer) broadcast(method string, params map[string]any) {
-@@ -200,3 +221 @@
+@@ -200,3 +225 @@
 -		"jsonrpc": "2.0",
 -		"method":  "thread/started",
 -		"params":  map[string]any{"thread": map[string]any{"id": fakeThreadID}},

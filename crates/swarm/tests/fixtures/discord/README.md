@@ -95,4 +95,6 @@ Set `SWARM_NATIVE_MAIL_PARK_FIXTURE=1` alongside `SWARM_NATIVE_MAIL_FIXTURE=1`
 to prove the old manager and its backend exit while a delegated worker stays
 live. The worker queues its completion with the connector closed. A fresh
 connector reloads the checkpoint, resumes the exact native conversation under
-a new session incarnation, ingests the completion, and confirms its reply.
+a new session incarnation, ingests the completion, and confirms its reply. This
+fixture requires the app server to load the saved native thread before the
+resumed terminal attaches, and emits no new thread-started notification.

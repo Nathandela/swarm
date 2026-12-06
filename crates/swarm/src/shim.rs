@@ -554,13 +554,16 @@ fn serve(dir: &Path) -> io::Result<()> {
                 {
                     return Err(io::Error::other("manager resume arguments differ from retirement custody"));
                 }
+                // The remote terminal looks up the thread before requesting its own resume.
+                connection.bind_resume(native, cwd, None)?;
                 command.args(argv.drain(..2));
             } else if restored.is_object() {
                 if codex_continuity::profile(&environment,cwd,&config["codex_options"])?!=restored["profile"] || !same_rollout(&restored["profile"],true)?{
                     return Err(io::Error::other("Codex resume authority changed during app-server startup"));
                 }
                 let rollout = restored.get("external_rollout").unwrap_or(&restored["rollout"]);
-                connection.bind_resume(field(restored,"thread"),cwd,Path::new(field(rollout,"path")),restored["source_cwd"].is_string())?;
+                let relocated_path = restored["source_cwd"].is_string().then(|| Path::new(field(rollout,"path")));
+                connection.bind_resume(field(restored,"thread"),cwd,relocated_path)?;
                 let expected = &restored["profile"];
                 if codex_continuity::profile(&environment,cwd,&config["codex_options"])?!=*expected
                     || !same_rollout(expected,false)? {

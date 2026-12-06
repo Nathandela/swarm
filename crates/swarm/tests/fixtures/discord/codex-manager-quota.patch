@@ -16,16 +16,15 @@
 +						"item": map[string]any{"id": "fixture-native-call", "type": "mcpToolCall", "server": "swarm_voice", "tool": "publish",
 +							"arguments": map[string]any{"output_id": "final", "sequence": 1, "text": "go-fixture text", "final": true}}})
 +				}
-@@ -181,0 +191,6 @@
+@@ -184,0 +194,7 @@
 +		if _, err := os.Stat(".fixture-quota-starts"); err == nil {
++			cwd, _ := os.Getwd()
 +			out["result"] = map[string]any{"thread": map[string]any{
-+				"id": fakeThreadID, "status": map[string]any{"type": "idle"},
++				"id": fakeThreadID, "cwd": cwd, "status": map[string]any{"type": "idle"},
 +			}}
 +			return out
 +		}
-@@ -197,0 +213,25 @@
-+}
-+
+@@ -203,0 +220,25 @@
 +func (s *fakeAppServer) fixtureQuota(turn string) {
 +	wait := func(path string) bool {
 +		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); {
@@ -49,10 +48,12 @@
 +	if wait(".fixture-quota-clear") {
 +		s.broadcast("serverRequest/resolved", map[string]any{"threadId": fakeThreadID, "requestId": 700})
 +	}
-@@ -220 +260 @@
++}
++
+@@ -224 +265 @@
 -	frame, err := json.Marshal(map[string]any{
 +	s.broadcastFrame(map[string]any{
-@@ -222,0 +263,4 @@
+@@ -226,0 +268,4 @@
 +}
 +
 +func (s *fakeAppServer) broadcastFrame(message map[string]any) {

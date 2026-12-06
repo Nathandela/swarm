@@ -96,11 +96,10 @@ impl Channel {
         &mut self,
         thread: &str,
         cwd: &Path,
-        path: &Path,
-        relocated: bool,
+        relocated_path: Option<&Path>,
     ) -> io::Result<()> {
         let mut params = json!({"threadId":thread,"excludeTurns":true});
-        if relocated {
+        if relocated_path.is_some() {
             params["cwd"] = json!(cwd);
         }
         send(
@@ -125,7 +124,8 @@ impl Channel {
             let restored = &frame["result"]["thread"];
             let live = field(restored, "cwd");
             if restored["id"] != thread
-                || relocated && restored["path"].as_str().map(Path::new) != Some(path)
+                || relocated_path
+                    .is_some_and(|path| restored["path"].as_str().map(Path::new) != Some(path))
                 || live.is_empty()
                 || Path::new(live).canonicalize()?.as_path() != cwd
                 || restored["status"]["type"] != "idle"
@@ -685,6 +685,47 @@ fn observe_frame(observation: &mut Observation, message: &Value, target: &Semant
     }
 }
 
+fn bind_manager_proof(
+    observation: &mut Observation,
+    target: &SemanticTarget<'_>,
+    channel: &Channel,
+) -> io::Result<()> {
+    let manager = target.manager;
+    if manager.is_null() || observation.thread.is_empty() {
+        return Ok(());
+    }
+    if manager["resume_request"]["binding"]["native_session_id"]
+        .as_str()
+        .is_some_and(|expected| expected != observation.thread)
+    {
+        return Err(io::Error::other("manager joined a different native thread"));
+    }
+    if observation.proof.is_some() {
+        return Ok(());
+    }
+    let binding = json!({
+        "session":format!("{}/{}", field(manager,"endpoint_id"),field(manager,"session_id")),
+        "session_instance":codex_receipt::instance(target.token),
+        "conversation_id":manager["launch"]["manager"]["conversation_id"],
+        "provider":"codex","native_session_id":observation.thread,
+        "native_generation":format!("{}:{}",channel.pid,channel.birth),
+        "observation_generation":codex_receipt::hash(&format!("{}:{}:{}",target.token,channel.pid,channel.birth)),
+        "login_epoch":manager["account"]
+    });
+    let mut proof = codex_proof::Ledger::open(target.dir, &binding)?;
+    if observation.manager_ingress_ready() {
+        proof.observe_joined_idle()?;
+    }
+    runtime::write_json(
+        &target.dir.join("manager-binding.json"),
+        &json!({
+            "binding":binding,"pid":channel.pid,"birth":channel.birth,"token":target.token
+        }),
+    )?;
+    observation.proof = Some(proof);
+    Ok(())
+}
+
 fn submit(
     ws: &mut WebSocket<UnixStream>,
     observation: &mut Observation,
@@ -966,6 +1007,9 @@ pub(super) fn observe(
         state: Some(&state),
     };
     if resumed {
+        if bind_manager_proof(&mut observation, &target, &channel).is_err() {
+            return;
+        }
         persist_observation(&mut observation, &target);
     }
     let mut serial = 10;
@@ -1187,39 +1231,16 @@ pub(super) fn observe(
                 } else {
                     let quota_before = observation.quota_retirement_turn();
                     observe_frame(&mut observation, &message, &target);
-                    if !manager.is_null() && !observation.thread.is_empty() {
-                        if manager["resume_request"]["binding"]["native_session_id"]
-                            .as_str()
-                            .is_some_and(|expected| expected != observation.thread)
-                        {
-                            break;
-                        }
-                        if observation.proof.is_none() {
-                            let binding = json!({
-                                "session":format!("{}/{}", field(&manager,"endpoint_id"),field(&manager,"session_id")),
-                                "session_instance":codex_receipt::instance(token),
-                                "conversation_id":manager["launch"]["manager"]["conversation_id"],
-                                "provider":"codex","native_session_id":observation.thread,
-                                "native_generation":format!("{}:{}",channel.pid,channel.birth),
-                                "observation_generation":codex_receipt::hash(&format!("{}:{}:{}",token,channel.pid,channel.birth)),
-                                "login_epoch":manager["account"]
-                            });
-                            let Ok(proof) = codex_proof::Ledger::open(dir, &binding) else {
-                                break;
-                            };
-                            if runtime::write_json(&dir.join("manager-binding.json"),&json!({
-                                "binding":binding,"pid":channel.pid,"birth":channel.birth,"token":token
-                            })).is_err() { break; }
-                            observation.proof = Some(proof);
-                        }
-                        if let Some(proof) = observation.proof.as_mut()
-                            && proof.observe(&message).is_err()
-                        {
-                            break;
-                        }
-                        if observation.quota_retirement_turn() != quota_before {
-                            persist_observation(&mut observation, &target);
-                        }
+                    if bind_manager_proof(&mut observation, &target, &channel).is_err()
+                        || observation
+                            .proof
+                            .as_mut()
+                            .is_some_and(|proof| proof.observe(&message).is_err())
+                    {
+                        break;
+                    }
+                    if observation.quota_retirement_turn() != quota_before {
+                        persist_observation(&mut observation, &target);
                     }
                 }
             }
