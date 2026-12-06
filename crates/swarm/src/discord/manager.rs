@@ -63,10 +63,7 @@ impl Manager {
     }
 
     fn dial(&self) -> io::Result<Client> {
-        let mut caps = CAPS.to_vec();
-        if self.cfg.text("project_access") == "vm" {
-            caps.push(crate::supervisor::manager::NATIVE_CLI_CAP);
-        }
+        let caps = self.cfg.manager_capabilities();
         let client = Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)?;
         self.cfg.check_supervisor(&client, &caps)?;
         Ok(client)

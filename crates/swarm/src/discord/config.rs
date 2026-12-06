@@ -933,22 +933,9 @@ impl Config {
     }
 
     pub(super) fn manager_capabilities(&self) -> Vec<&'static str> {
-        let mut caps = vec![
-            "manager-launch",
-            "manager-provenance",
-            "manager-retire",
-            "teammate-worker-bridge",
-            "owner-launch",
-            "message-origin",
-            "journal-subscribe-from",
-            "logins.manage.v1",
-        ];
+        let mut caps = super::manager::CAPS.to_vec();
         if self.text("project_access") == "vm" {
-            caps.extend([
-                "manager-retire-cancel",
-                "dispatcher-worker-mail",
-                crate::supervisor::manager::NATIVE_CLI_CAP,
-            ]);
+            caps.push(crate::supervisor::manager::NATIVE_CLI_CAP);
         }
         caps
     }

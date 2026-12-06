@@ -551,6 +551,41 @@ fn doctor_confirms_native_manager_login_only_for_the_selected_executable() {
     let fixture = Place::new("manager-doctor");
     let connector = fixture.installed();
     fs::remove_file(fixture.0.join("token")).unwrap();
+    let supervisor = UnixListener::bind(fixture.0.join("daemon.sock")).unwrap();
+    let digest = Sha256::digest(
+        fixture
+            .0
+            .canonicalize()
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
+    let endpoint = format!(
+        "ep-{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    );
+    let handshake = thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut peer, _) = supervisor.accept().unwrap();
+            let mut length = [0; 4];
+            peer.read_exact(&mut length).unwrap();
+            let mut hello = vec![0; u32::from_be_bytes(length) as usize];
+            peer.read_exact(&mut hello).unwrap();
+            assert_eq!(hello[0], 1);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&hello[1..]).unwrap()["op"],
+                "hello"
+            );
+            let reply = serde_json::to_vec(&json!({"op":"hello","protocol_version":1,
+                "endpoint_id":endpoint,"capabilities":["owner-launch","manager-launch",
+                    "manager-provenance","semantic-send","message-origin"]}))
+            .unwrap();
+            peer.write_all(&((reply.len() + 1) as u32).to_be_bytes())
+                .unwrap();
+            peer.write_all(&[1]).unwrap();
+            peer.write_all(&reply).unwrap();
+        }
+    });
     let bin = fixture.0.join("bin");
     fs::create_dir(&bin).unwrap();
     let executable = bin.join("codex");
@@ -580,6 +615,10 @@ fn doctor_confirms_native_manager_login_only_for_the_selected_executable() {
     let rows = check();
     assert!(
         rows.iter()
+            .any(|r| r["check"] == "home daemon" && r["status"] == "ok")
+    );
+    assert!(
+        rows.iter()
             .any(|r| r["check"] == "native manager CLI" && r["detail"] == "codex 0.170.0")
     );
     assert!(
@@ -600,6 +639,7 @@ fn doctor_confirms_native_manager_login_only_for_the_selected_executable() {
             .any(|r| r["check"] == "native manager CLI" && r["status"] == "fail")
     );
     assert!(!fixture.0.join("login-probes").exists());
+    handshake.join().unwrap();
     assert_eq!(
         fs::read_to_string(service_home.join("login-probes")).unwrap(),
         "checked\n"
