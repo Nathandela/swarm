@@ -2,7 +2,7 @@
 
 Publish the final legacy Go package before marking the versioned Rust release as GitHub Latest. Keep the existing `swarm` Homebrew Cask on Go for legacy upgrades. Publish the verified Rust Cask as `swarm-rust` in the same tap. The two packages share a command name and use an explicit uninstall/install cutover.
 
-Use a namespaced version tag such as `rust/v1.0.5` for Rust. Bare numeric `v*` tags belong to Go and trigger the Go release workflow on the legacy branch. Inspect the exact release commit and current default branch before pushing tags. [Go-to-Rust migration](go-to-rust-migration.md)
+Use a namespaced version tag such as `rust/v1.0.6` for Rust. Bare numeric `v*` tags belong to Go and trigger the Go release workflow on the legacy branch. Inspect the exact release commit and current default branch before pushing tags. [Go-to-Rust migration](go-to-rust-migration.md)
 
 Rust managed installations fetch the fixed `rust-native-preview` release. Mirror the same signed Rust assets and installer files there as a prerelease outside GitHub Latest. When refreshing the mirror, upload the new versioned archives before replacing signed metadata and publish the new `checksums.txt` last. A client that sees mismatched signatures or assets refuses staging. Upload the versioned Rust release's assets to a draft, verify the downloaded artifacts, and publish the complete release. Bind the public Rust Cask to the released Darwin archive's exact SHA-256. The checked-in Cask is the 1.0.0 installation fixture.
 
@@ -30,7 +30,7 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 python3 scripts/release-rust.py build \
-  --source "$(git rev-parse HEAD)" --version 1.0.5 \
+  --source "$(git rev-parse HEAD)" --version 1.0.6 \
   --node-archives /path/to/verified/node-archives \
   --davey-source /path/to/davey-source.tar.gz \
   --target-dir /path/to/scratch/cargo-target --output /path/to/new/artifacts
@@ -49,7 +49,7 @@ python3 scripts/release-rust.py sign /path/to/artifacts --private-key /offline/r
 The signing command reads a PEM Ed25519 private key and writes the legacy wire format, base64 of the raw signature over `checksums.txt`. Use the trusted verifier from your independently authenticated source checkout and obtain the public key from a trusted channel. A verifier downloaded beside an archive cannot authenticate itself.
 
 ```sh
-python3 scripts/release-rust.py verify /path/to/artifacts swarm-rust_1.0.5_darwin_all.tar.gz \
+python3 scripts/release-rust.py verify /path/to/artifacts swarm-rust_1.0.6_darwin_all.tar.gz \
   --public-key /trusted/release-ed25519-public.pem
 ```
 
