@@ -1,6 +1,8 @@
 //! Interactive board auto-start. Scripting commands only dial an existing daemon.
 use crate::{ipc, supervisor::runtime};
+use std::collections::BTreeMap;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsFd;
@@ -353,9 +355,50 @@ fn converge() -> io::Result<(u8, String)> {
     }
 }
 
+fn matches_prepared_environment(
+    expected: &BTreeMap<OsString, OsString>,
+    mut actual: BTreeMap<OsString, OsString>,
+) -> bool {
+    let encoding = OsStr::new("__CF_USER_TEXT_ENCODING");
+    // CoreFoundation adds this per-user locale setting after exec, even after env_clear.
+    if cfg!(target_os = "macos")
+        && !expected.contains_key(encoding)
+        && actual
+            .get(encoding)
+            .is_some_and(|value| darwin_text_encoding(value, runtime::uid()))
+    {
+        actual.remove(encoding);
+    }
+    actual == *expected
+}
+
+fn darwin_text_encoding(value: &OsStr, uid: u32) -> bool {
+    let Some(value) = value.to_str() else {
+        return false;
+    };
+    let mut fields = value.split(':');
+    let [Some(owner), Some(script), Some(region), None] =
+        [fields.next(), fields.next(), fields.next(), fields.next()]
+    else {
+        return false;
+    };
+    let number = |field: &str| {
+        if let Some(hex) = field.strip_prefix("0x") {
+            hex.bytes().all(|byte| byte.is_ascii_hexdigit()) && u32::from_str_radix(hex, 16).is_ok()
+        } else {
+            field.bytes().all(|byte| byte.is_ascii_digit()) && field.parse::<u32>().is_ok()
+        }
+    };
+    owner
+        .strip_prefix("0x")
+        .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        == Some(uid)
+        && number(script)
+        && number(region)
+}
+
 fn prepared_environment(root: &Path) -> io::Result<bool> {
-    use std::collections::BTreeMap;
-    use std::ffi::OsString;
     let saved = crate::environment::restore(root)?;
     let expected: BTreeMap<_, _> = saved
         .iter()
@@ -377,7 +420,7 @@ fn prepared_environment(root: &Path) -> io::Result<bool> {
             )
         })
         .collect();
-    if actual != expected {
+    if !matches_prepared_environment(&expected, actual) {
         return Ok(false);
     }
     let path = ipc::env_path("SWARM_DAEMON_LOG").unwrap_or_else(|| root.join("daemon.log"));
@@ -431,5 +474,43 @@ pub(crate) fn replace_idle(pid: u32, birth: u64) -> io::Result<bool> {
             Ok(true)
         }
         _ => Err(io::Error::other("unexpected idle restart response")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepared_environment_only_tolerates_the_darwin_locale_for_this_uid() {
+        let encoding = OsString::from("__CF_USER_TEXT_ENCODING");
+        let expected = BTreeMap::from([(OsString::from("HOME"), OsString::from("/fixture"))]);
+        let mut actual = expected.clone();
+        assert!(matches_prepared_environment(&expected, actual.clone()));
+
+        let valid = OsString::from(format!("0x{:X}:0:0xA", runtime::uid()));
+        actual.insert(encoding.clone(), valid.clone());
+        assert_eq!(
+            matches_prepared_environment(&expected, actual.clone()),
+            cfg!(target_os = "macos"),
+        );
+
+        actual.insert("UNKNOWN_NATIVE_SELECTOR".into(), "1".into());
+        assert!(!matches_prepared_environment(&expected, actual.clone()));
+        actual.remove(OsStr::new("UNKNOWN_NATIVE_SELECTOR"));
+
+        for invalid in [
+            format!("0x{:X}:0:0", runtime::uid() ^ 1),
+            format!("0x{:X}:not-an-encoding:0", runtime::uid()),
+            format!("0x{:X}:0:0:extra", runtime::uid()),
+        ] {
+            actual.insert(encoding.clone(), invalid.into());
+            assert!(!matches_prepared_environment(&expected, actual.clone()));
+        }
+
+        let mut explicit = expected;
+        explicit.insert(encoding.clone(), valid);
+        assert!(!matches_prepared_environment(&explicit, actual));
+        assert!(matches_prepared_environment(&explicit, explicit.clone()));
     }
 }
