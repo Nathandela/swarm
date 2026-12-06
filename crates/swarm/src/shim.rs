@@ -15,11 +15,12 @@ use crate::providers::{
 };
 use crate::schedule::worker;
 use crate::supervisor::runtime::{self, DATA_IN, DATA_OUT, SHIM_VERSION, SNAPSHOT};
+use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -161,6 +162,10 @@ struct Subscriber {
 
 fn serve(dir: &Path) -> io::Result<()> {
     runtime::private_dir(dir)?;
+    let session_dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
     let config_file = dir.join("session.json");
     let config = runtime::read_json(&config_file)?;
     let token = field(&config, "token");
@@ -186,7 +191,7 @@ fn serve(dir: &Path) -> io::Result<()> {
         .mode(0o600)
         .open(dir.join("claimed"))?
         .sync_all()?;
-    File::open(dir)?.sync_all()?;
+    session_dir.sync_all()?;
     let socket = dir.join("p");
     let listener = runtime::bind(&socket)?;
     let scope = &config["manager"];
@@ -900,8 +905,8 @@ fn serve(dir: &Path) -> io::Result<()> {
     if rollback {
         exit["finished_at"] = json!(runtime::timestamp_now());
     }
-    runtime::write_json(&dir.join("exit.json"), &exit)?;
-    let _ = fs::remove_file(socket);
+    persist_terminal_report(dir, &session_dir, "exit.json", &exit)?;
+    let _ = unlinkat(&session_dir, "p", AtFlags::empty());
     if rollback {
         // Keep the ordinary Rust exit report even if containment is uncertain.
         let containment = stopped_rollback_containment(worker_pid)?;
@@ -911,14 +916,119 @@ fn serve(dir: &Path) -> io::Result<()> {
         if let Some(resumed) = rollback_claude_resumed {
             proof["claude_resumed"] = json!(resumed);
         }
-        runtime::write_json(&dir.join("go-stop-proof.json"), &proof)?;
+        persist_terminal_report(dir, &session_dir, "go-stop-proof.json", &proof)?;
     }
     if state.provider == "agy" {
-        let _ = fs::remove_file(dir.join("h"));
+        let _ = unlinkat(&session_dir, "h", AtFlags::empty());
     }
     // Do not wait for a provider-owned descendant that holds the slave open.
     drop(output);
     Ok(())
+}
+
+fn persist_terminal_report(
+    dir: &Path,
+    session_dir: &File,
+    name: &str,
+    report: &Value,
+) -> io::Result<()> {
+    let check_custody = || {
+        let pinned = session_dir.metadata()?;
+        let current = fs::symlink_metadata(dir)?;
+        if pinned.uid() != runtime::uid()
+            || pinned.mode() & 0o077 != 0
+            || (pinned.dev(), pinned.ino()) != (current.dev(), current.ino())
+        {
+            return Err(io::Error::other(
+                "session directory custody changed before terminal report",
+            ));
+        }
+        Ok(())
+    };
+    let mut bytes = serde_json::to_vec(report)?;
+    bytes.push(b'\n');
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        check_custody()?;
+        let temp = format!(".save-{}", runtime::random_id()?);
+        let attempt = (|| {
+            let fd = openat(
+                session_dir,
+                temp.as_str(),
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?;
+            let mut file = File::from(fd);
+            let written = (|| {
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+                check_custody()?;
+                renameat(session_dir, temp.as_str(), session_dir, name)?;
+                session_dir.sync_all()
+            })();
+            if written.is_err() {
+                let _ = unlinkat(session_dir, temp.as_str(), AtFlags::empty());
+            }
+            written
+        })();
+        match attempt {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(
+                        libc::EACCES
+                            | libc::EAGAIN
+                            | libc::EDQUOT
+                            | libc::EINTR
+                            | libc::EIO
+                            | libc::ENOSPC
+                            | libc::EPERM
+                            | libc::EROFS
+                    )
+                ) && Instant::now() < deadline =>
+            {
+                thread::sleep(
+                    Duration::from_millis(50)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_report_refuses_a_replacement_session_directory() {
+    let root =
+        crate::test_temp::root().join(format!("shim-exit-{}", runtime::random_id().unwrap()));
+    let session = root.join("session");
+    let former = root.join("former");
+    runtime::private_dir(&session).unwrap();
+    let pinned = File::open(&session).unwrap();
+    let receipt = json!({"token":"fixture","code":null,"signal":15});
+    persist_terminal_report(&session, &pinned, "exit.json", &receipt).unwrap();
+    assert_eq!(
+        runtime::read_json(&session.join("exit.json")).unwrap(),
+        receipt
+    );
+
+    fs::rename(&session, &former).unwrap();
+    runtime::private_dir(&session).unwrap();
+    let replacement = json!({"token":"different","code":0,"signal":null});
+    runtime::write_json(&session.join("exit.json"), &replacement).unwrap();
+    let error = persist_terminal_report(&session, &pinned, "exit.json", &receipt).unwrap_err();
+    assert!(error.to_string().contains("custody changed"));
+    assert_eq!(
+        runtime::read_json(&session.join("exit.json")).unwrap(),
+        replacement
+    );
+    assert_eq!(
+        runtime::read_json(&former.join("exit.json")).unwrap(),
+        receipt
+    );
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(target_os = "linux")]

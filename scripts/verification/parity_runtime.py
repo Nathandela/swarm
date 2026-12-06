@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import signal
 import shutil
 import socket
@@ -10,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -81,7 +83,7 @@ def screen_text(snapshot):
     return "\n".join(text)
 
 
-def drive(root, guard):
+def drive(root, guard, exit_receipt_fault=False):
     daemon = None
     previous = {}
     try:
@@ -300,8 +302,27 @@ def drive(root, guard):
             print("same shim PID and birth token, same worker PID, same screen after daemon SIGKILL")
             assert fixtures.generation(child_pid) == child_birth
 
-            invoke("kill", identity)
+            if exit_receipt_fault:
+                shim_birth = fixtures.generation(owner["pid"])
+                original = (state / "session.json").read_bytes()
+                state.chmod(0o500)
+                try:
+                    invoke("kill", identity)
+                    fixtures.wait_for(lambda: fixtures.generation(worker) is None, "provider reaped with receipt blocked")
+                    time.sleep(0.15)
+                    assert not (state / "exit.json").exists()
+                    assert shim_birth is not None and fixtures.generation(owner["pid"]) == shim_birth
+                finally:
+                    state.chmod(0o700)
+            else:
+                invoke("kill", identity)
             assert json.loads(invoke("watch", identity, "--until", "completed", "--timeout", "4s"))["group"] == "completed"
+            if exit_receipt_fault:
+                exit_report = json.loads((state / "exit.json").read_text())
+                assert exit_report == {"token": owner["token"], "code": None, "signal": int(signal.SIGTERM)}
+                assert (state / "session.json").read_bytes() == original
+                assert not list(state.glob(".save-*"))
+                print("restored storage published the original reaped provider exit receipt")
             def child_released():
                 row = fixtures.table().get(child_pid)
                 return row is None or row[2].startswith("Z") or fixtures.generation(child_pid) != child_birth
@@ -468,7 +489,7 @@ def drive(root, guard):
             raise RuntimeError(f"fixture processes survived cleanup at {root}")
 
 
-def smoke(candidate, scratch):
+def smoke(candidate, scratch, exit_receipt_fault=False):
     root = Path(tempfile.mkdtemp(prefix="st-", dir=scratch))
     remove_root = False
     try:
@@ -556,10 +577,11 @@ exec /usr/bin/git "$@"
             parity = root / "bin/parity"
             parity.mkdir()
             shutil.copyfile(fixtures.__file__, parity / "swarm-parity")
-            subprocess.run([*guard, "/usr/bin/python3", "-u", driver, "--isolated-root", root],
+            fault = ["--exit-receipt-fault"] if exit_receipt_fault else []
+            subprocess.run([*guard, "/usr/bin/python3", "-u", driver, "--isolated-root", root, *fault],
                            check=True, timeout=40)
         else:
-            drive(root, guard)
+            drive(root, guard, exit_receipt_fault)
         remove_root = True
     finally:
         if remove_root:
@@ -573,10 +595,13 @@ if __name__ == "__main__":
     parser.add_argument("--candidate", type=fixtures.binary_path)
     parser.add_argument("--scratch", type=Path, default=Path("/tmp").resolve())
     parser.add_argument("--isolated-root", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--exit-receipt-fault", action="store_true", help="inject a temporary session-directory write failure")
     args = parser.parse_args()
+    if args.exit_receipt_fault and os.geteuid() == 0:
+        parser.error("--exit-receipt-fault requires an unprivileged fixture UID")
     if args.isolated_root and not args.candidate:
-        drive(args.isolated_root, [])
+        drive(args.isolated_root, [], args.exit_receipt_fault)
     elif args.candidate and not args.isolated_root:
-        smoke(args.candidate, args.scratch.resolve())
+        smoke(args.candidate, args.scratch.resolve(), args.exit_receipt_fault)
     else:
         parser.error("--candidate is required")
