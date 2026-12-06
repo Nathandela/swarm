@@ -1,3 +1,4 @@
+use super::super::StoppedUse;
 use super::{Process, read_at};
 use crate::{ipc::field, providers::codex_receipt::canonical_thread, supervisor::runtime};
 use serde_json::{Value, json};
@@ -143,10 +144,18 @@ fn short_socket(endpoint: &Path, uid: u32) -> io::Result<PathBuf> {
     Ok(root.join(name))
 }
 
+pub(in crate::supervisor::stopped_go) fn short_listener_version(
+    version: &str,
+    usage: StoppedUse,
+) -> bool {
+    version == "0.172.0" || usage == StoppedUse::History && version == "0.174.0"
+}
+
 pub(in crate::supervisor::stopped_go) fn verify_stopped_socket(
     directory: &File,
     launch: &Value,
     version: &str,
+    usage: StoppedUse,
 ) -> io::Result<Option<File>> {
     use rustix::fs::{AtFlags, FileType, OFlags, fstat, open, readlinkat, statat};
     let flags = AtFlags::SYMLINK_NOFOLLOW;
@@ -156,10 +165,10 @@ pub(in crate::supervisor::stopped_go) fn verify_stopped_socket(
         Ok(alias) => Some(alias),
     };
     let uid = directory.metadata()?.uid();
-    if version != "0.172.0" && alias.is_none() {
+    if !short_listener_version(version, usage) && alias.is_none() {
         return Ok(None);
     }
-    if version != "0.172.0"
+    if !short_listener_version(version, usage)
         || alias.as_ref().is_some_and(|alias| {
             FileType::from_raw_mode(alias.st_mode) != FileType::Symlink || alias.st_uid != uid
         })
@@ -209,7 +218,7 @@ pub(in crate::supervisor::stopped_go) fn verify_stopped_socket(
         Err(error) => return Err(error.into()),
         Ok(listener) => Some(listener),
     };
-    let lock = prove_inert_listener(&handle, &expected, listener.as_ref(), uid)?;
+    let lock = prove_inert_listener(&handle, &expected, listener.as_ref(), uid, usage)?;
     if !same_entry(&parent, &statat(rustix::fs::CWD, root, flags)?) || !alias_matches()? {
         return Err(io::Error::other(
             "Go Codex stopped socket alias or directory changed",
@@ -233,6 +242,7 @@ fn prove_inert_listener(
     expected: &Path,
     listener: Option<&rustix::fs::Stat>,
     uid: u32,
+    usage: StoppedUse,
 ) -> io::Result<Option<File>> {
     use rustix::fs::{
         AtFlags, FileType, FlockOperation, Mode, OFlags, flock, fstat, openat, statat,
@@ -257,20 +267,30 @@ fn prove_inert_listener(
         Mode::empty(),
     ) {
         Err(rustix::io::Errno::NOENT) if listener.is_none() => return Ok(None),
+        Err(rustix::io::Errno::NOENT) if usage == StoppedUse::History => None,
         Err(_) => return Err(unproved()),
-        Ok(lock) => File::from(lock),
+        Ok(fd) => {
+            let lock = File::from(fd);
+            runtime::validate_file(&lock).map_err(|_| unproved())?;
+            flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
+                io::Error::other("Go Codex short listener lock is held or unproved")
+            })?;
+            Some(lock)
+        }
     };
-    runtime::validate_file(&lock).map_err(|_| unproved())?;
-    let held = fstat(&lock)?;
-    flock(&lock, FlockOperation::NonBlockingLockExclusive)
-        .map_err(|_| io::Error::other("Go Codex short listener lock is held or unproved"))?;
+    let held = lock.as_ref().map(fstat).transpose()?;
     let unchanged = || -> io::Result<bool> {
         let socket_stable = match (listener, statat(directory, name, flags)) {
             (Some(before), Ok(after)) => same_entry(before, &after),
             (None, Err(rustix::io::Errno::NOENT)) => true,
             _ => false,
         };
-        Ok(socket_stable && same_entry(&held, &statat(directory, &lock_name, flags)?))
+        let lock_stable = match (&held, statat(directory, &lock_name, flags)) {
+            (Some(held), Ok(current)) => same_entry(held, &current),
+            (None, Err(rustix::io::Errno::NOENT)) => true,
+            _ => false,
+        };
+        Ok(socket_stable && lock_stable)
     };
     if !unchanged()? {
         return Err(unproved());
@@ -285,9 +305,8 @@ fn prove_inert_listener(
             return Err(unproved());
         }
     }
-    // The new backend uses a separate socket. Holding the vendor lock proves
-    // this stale coordinate without making any change to the old files.
-    Ok(Some(lock))
+    // Writer admission keeps the vendor lock. A history-only row never reopens the backend.
+    Ok(lock)
 }
 
 fn send(wire: &mut WebSocket<UnixStream>, request: Value) -> io::Result<()> {
@@ -342,7 +361,15 @@ mod tests {
         let candidate = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let original = statat(&directory, "listener", flags)?;
-        let prove = || prove_inert_listener(&directory, &path, Some(&original), runtime::uid());
+        let prove = || {
+            prove_inert_listener(
+                &directory,
+                &path,
+                Some(&original),
+                runtime::uid(),
+                StoppedUse::Ordinary,
+            )
+        };
         assert!(prove().is_err());
         drop(candidate);
 
@@ -358,12 +385,65 @@ mod tests {
         drop(replacement);
         assert!(prove().is_err());
         let current = statat(&directory, "listener", flags)?;
-        assert!(prove_inert_listener(&directory, &path, Some(&current), runtime::uid()).is_ok());
+        assert!(
+            prove_inert_listener(
+                &directory,
+                &path,
+                Some(&current),
+                runtime::uid(),
+                StoppedUse::Ordinary
+            )
+            .is_ok()
+        );
         fs::remove_file(&path)?;
         flock(&other, FlockOperation::NonBlockingLockExclusive)?;
-        assert!(prove_inert_listener(&directory, &path, None, runtime::uid()).is_err());
+        assert!(
+            prove_inert_listener(
+                &directory,
+                &path,
+                None,
+                runtime::uid(),
+                StoppedUse::Ordinary
+            )
+            .is_err()
+        );
         drop(other);
-        assert!(prove_inert_listener(&directory, &path, None, runtime::uid())?.is_some());
+        assert!(
+            prove_inert_listener(
+                &directory,
+                &path,
+                None,
+                runtime::uid(),
+                StoppedUse::Ordinary
+            )?
+            .is_some()
+        );
+        fs::remove_file(&lock_path)?;
+        let listener = UnixListener::bind(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let original = statat(&directory, "listener", flags)?;
+        let history = || {
+            prove_inert_listener(
+                &directory,
+                &path,
+                Some(&original),
+                runtime::uid(),
+                StoppedUse::History,
+            )
+        };
+        assert!(history().is_err());
+        drop(listener);
+        assert!(history()?.is_none());
+        assert!(
+            prove_inert_listener(
+                &directory,
+                &path,
+                Some(&original),
+                runtime::uid(),
+                StoppedUse::Ordinary
+            )
+            .is_err()
+        );
         fs::remove_dir_all(root)?;
         Ok(())
     }

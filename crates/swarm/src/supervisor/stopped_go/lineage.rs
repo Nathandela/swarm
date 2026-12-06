@@ -44,7 +44,7 @@ pub(super) fn project(
     for (id, entry) in rows.iter() {
         let meta = &entry.meta;
         let parent = field(meta, "resumed_from");
-        if parent.is_empty() {
+        if parent.is_empty() || super::retained::kind(meta).is_some() {
             continue;
         }
         let Some(source) = rows.get(parent).filter(|_| parent != id) else {

@@ -4,6 +4,7 @@ mod codex;
 pub(super) mod export;
 mod lineage;
 pub(super) mod live;
+mod retained;
 
 use super::runtime;
 use crate::ipc::field;
@@ -110,11 +111,15 @@ pub(super) fn inspect() -> io::Result<Value> {
                 "id": id,
                 "provider": entry.meta["agent_type"],
                 "resume": match (field(&entry.meta, "agent_type"), previous.is_empty()) {
+                    _ if retained::kind(&entry.meta).is_some() => "requires_original_go_owner",
                     ("claude" | "codex", true) => "requires_native_proof",
                     ("claude", false) if continued_claude => "requires_native_proof",
                     _ => "requires_original_go_owner",
                 },
             });
+            if let Some(kind) = retained::kind(&entry.meta) {
+                row["retained_go_kind"] = json!(kind);
+            }
             if !previous.is_empty() {
                 row["supersedes"] = json!(previous);
             }
@@ -405,6 +410,16 @@ fn checked_role(meta: &Value, stopped_lineage: bool) -> io::Result<()> {
 }
 
 fn exited(file: &File, meta: &Value) -> io::Result<Option<File>> {
+    stopped_custody(file, meta, StoppedUse::Ordinary)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoppedUse {
+    Ordinary,
+    History,
+}
+
+fn stopped_custody(file: &File, meta: &Value, usage: StoppedUse) -> io::Result<Option<File>> {
     let exit = read_at(file, c"exit.json")
         .map_err(|e| io::Error::other(format!("Go exit evidence unavailable: {e}")))?;
     if meta["exit_code"].as_i64().is_none()
@@ -427,11 +442,14 @@ fn exited(file: &File, meta: &Value) -> io::Result<Option<File>> {
         file,
         &[c"shim.sock", c"hooks.sock", c"hook.sock", c"backend.json"],
     )?;
-    let launch = launch_evidence(file, meta)?;
+    let launch = match usage {
+        StoppedUse::Ordinary => launch_evidence(file, meta)?,
+        StoppedUse::History => retained::launch(file, meta)?,
+    };
     let managed_codex =
         meta["agent_type"] == "codex" && !field(&launch, "backend_program").is_empty();
     let codex_version = field(&meta["cli_identity"], "version");
-    if !managed_codex || codex_version != "0.172.0" {
+    if !managed_codex || !live::codex::short_listener_version(codex_version, usage) {
         absent_sidefiles(file, &[c"codex.sock"])?;
     }
     if matches!(field(meta, "agent_type"), "agy" | "opencode" | "hermes") {
@@ -511,7 +529,7 @@ fn exited(file: &File, meta: &Value) -> io::Result<Option<File>> {
             return Err(io::Error::other("missing Go Codex backend exit"));
         }
         inactive(backend, epoch)?;
-        live::codex::verify_stopped_socket(file, &launch, codex_version)
+        live::codex::verify_stopped_socket(file, &launch, codex_version, usage)
     } else if !native["backend_pid"].is_null()
         || !native["backend_start_time"].is_null()
         || !exit["backend_exit"].is_null()
@@ -904,6 +922,10 @@ fn qualified(
     meta: &Value,
     mode: GoScan,
 ) -> io::Result<Option<export::Origin>> {
+    if retained::kind(meta).is_some() {
+        retained::verify(file, meta)?;
+        return Ok(None);
+    }
     checked_role(meta, matches!(mode, GoScan::Stopped | GoScan::Inspect))?;
     if meta["agent_type"] == "hermes" {
         return Err(io::Error::other(HERMES_VIEWER_ONLY));
@@ -1162,6 +1184,9 @@ impl Store {
         let entry = rows
             .get(id)
             .ok_or_else(|| io::Error::other("unknown Go resume source"))?;
+        if retained::kind(&entry.meta).is_some() {
+            return Err(io::Error::other(retained::READ_ONLY));
+        }
         let agent = field(&entry.meta, "agent_type");
         if agent != field(launch, "agent")
             && !(agent == "claude" && launch["agent"] == "claude-code")
@@ -1392,6 +1417,9 @@ impl Store {
         let entry = rows
             .get_mut(id)
             .ok_or_else(|| io::Error::other("unknown stopped Go session"))?;
+        if retained::kind(&entry.meta).is_some() {
+            return Err(io::Error::other(retained::READ_ONLY));
+        }
         if entry.meta["agent_type"] == "hermes" {
             return Err(io::Error::other(HERMES_VIEWER_ONLY));
         }
@@ -1505,6 +1533,15 @@ fn view(meta: &Value, endpoint: &str) -> Value {
         row["provider_mode"] = json!("shared-native");
         row["summary"] =
             json!("Read-only Hermes viewer. Restore the original Go supervisor for input.");
+    }
+    if let Some(kind) = retained::kind(meta) {
+        row["retained_go_kind"] = json!(kind);
+        row["resume_error"] = json!(retained::READ_ONLY);
+        for key in ["spawned_from", "resumed_from"] {
+            if !field(meta, key).is_empty() {
+                row[key] = meta[key].clone();
+            }
+        }
     }
     if hermes_viewer_ended {
         row["resume_error"] = json!(HERMES_VIEWER_ONLY);
