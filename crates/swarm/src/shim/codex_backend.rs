@@ -338,7 +338,6 @@ struct Observation {
     joined: bool,
     missing_rollout: bool,
     scheduled_turn: Option<ScheduledTurn>,
-    fresh_no_rollout: bool,
     requests_unverified: bool,
     pilot_final: Option<Value>,
     pilot_user: Option<Value>,
@@ -369,14 +368,32 @@ impl Observation {
         self.proof.as_ref()?.quota_retirement_turn()
     }
 
-    fn can_enter_joined_thread(&self, managed: bool) -> bool {
+    fn initial_manager_name<'a>(&self, manager: &'a Value) -> Option<&'a str> {
+        if manager.is_null()
+            || !manager["resume_request"].is_null()
+            || self.joined
+            || !self.missing_rollout
+            || !self.schedule_ready()
+            || !self.proof.as_ref().is_some_and(|proof| {
+                proof.binding()["native_session_id"] == self.thread && proof.is_virgin()
+            })
+        {
+            return None;
+        }
+        let name = field(&manager["launch"], "name").trim();
+        Some(if name.is_empty() {
+            "Swarm manager"
+        } else {
+            name
+        })
+    }
+
+    fn manager_ingress_ready(&self) -> bool {
         self.joined
-            || managed
-                && self.fresh_no_rollout
-                && self
-                    .proof
-                    .as_ref()
-                    .is_some_and(codex_proof::Ledger::is_virgin)
+            && self.idle
+            && !self.ambiguous
+            && !self.requests_unverified
+            && self.requests.is_empty()
     }
 
     fn apply(&mut self, message: &Value, cwd: &Path) -> bool {
@@ -419,10 +436,6 @@ impl Observation {
         }
         let turn = field(&payload["turn"], "id");
         let parent = field(&payload["turn"], "rootTurnId");
-        let revoked = matches!(method, "turn/started" | "turn/completed")
-            && !turn.is_empty()
-            && (parent.is_empty() || parent == turn)
-            && std::mem::take(&mut self.fresh_no_rollout);
         match method {
             "turn/started" => {
                 let id = field(&payload["turn"], "id");
@@ -434,7 +447,7 @@ impl Observation {
             }
             "turn/completed" => {
                 if self.turn.as_deref() != Some(turn) {
-                    return revoked;
+                    return false;
                 }
                 self.turn = None;
                 self.idle = true;
@@ -554,8 +567,7 @@ fn persist_observation(observation: &mut Observation, target: &SemanticTarget<'_
         "backend_available":!observation.ambiguous, "requests_available":observation.joined && !observation.ambiguous && !observation.requests_unverified,
         "schedule_ready":target.schedule.is_some() && observation.schedule_ready(),
         "manager_quota_turn":observation.quota_retirement_turn(),
-        "manager_ingress_ready": observation.can_enter_joined_thread(true) && observation.idle
-            && !observation.ambiguous && !observation.requests_unverified && observation.requests.is_empty(),
+        "manager_ingress_ready": observation.manager_ingress_ready(),
     });
     if let Some(guard) = &observation.guard {
         view["context_guard"] = guard.view();
@@ -722,7 +734,7 @@ fn submit(
     }
     if observation.thread.is_empty()
         || observation.ambiguous
-        || !(observation.can_enter_joined_thread(manager_nonce.is_some())
+        || !(observation.joined
             || launch.is_some() && observation.missing_rollout && manager_nonce.is_none())
         || observation.requests_unverified
         || !observation.idle
@@ -827,7 +839,6 @@ fn submit(
     if let Some(guard) = observation.guard.as_mut() {
         guard.owner_input();
     }
-    observation.fresh_no_rollout = false;
     observation.idle = false;
     let mut params = json!({"threadId":observation.thread,
         "input":[{"type":"text","text":action.text,"text_elements":[]}]});
@@ -958,7 +969,12 @@ pub(super) fn observe(
         persist_observation(&mut observation, &target);
     }
     let mut serial = 10;
+    enum JoinRequest {
+        Resume,
+        SetName,
+    }
     let mut join = None;
+    let mut tried_manager_name = false;
     let mut history = None;
     let mut next_history = Instant::now();
     let mut next_join = Some(Instant::now());
@@ -987,7 +1003,6 @@ pub(super) fn observe(
         if !observation.thread.is_empty()
             && !observation.ambiguous
             && !observation.joined
-            && !observation.fresh_no_rollout
             && join.is_none()
             && next_join.is_some_and(|at| Instant::now() >= at)
         {
@@ -995,10 +1010,16 @@ pub(super) fn observe(
             if send(&mut channel.connection,json!({
                 "id":serial,"method":"thread/resume","params":{"threadId":observation.thread,"excludeTurns":true}
             })).is_err() { break; }
-            observation.fresh_no_rollout = false;
-            join = Some((serial, Instant::now() + Duration::from_secs(3)));
+            join = Some((
+                serial,
+                Instant::now() + Duration::from_secs(3),
+                JoinRequest::Resume,
+            ));
         }
-        if join.is_some_and(|(_, deadline)| Instant::now() >= deadline) {
+        if join
+            .as_ref()
+            .is_some_and(|(_, deadline, _)| Instant::now() >= *deadline)
+        {
             join = None;
             next_join = None;
         }
@@ -1109,11 +1130,18 @@ pub(super) fn observe(
                         observation.scheduled_turn = None;
                         persist_observation(&mut observation, &target);
                     }
-                } else if join.is_some_and(|(id, _)| message["id"] == id)
+                } else if join.as_ref().is_some_and(|(id, _, _)| message["id"] == *id)
                     && message["method"].is_null()
                 {
-                    join = None;
-                    if message["error"].is_null()
+                    let (_, _, request) = join.take().expect("matched native join request");
+                    if matches!(request, JoinRequest::SetName) {
+                        next_join = (message["error"].is_null()
+                            && message["result"]
+                                .as_object()
+                                .is_some_and(|result| result.is_empty())
+                            && !observation.ambiguous)
+                            .then(Instant::now);
+                    } else if message["error"].is_null()
                         && field(&message["result"]["thread"], "id") == observation.thread
                     {
                         observation.joined = true;
@@ -1128,13 +1156,30 @@ pub(super) fn observe(
                             == format!("no rollout found for thread id {}", observation.thread)
                     {
                         observation.missing_rollout = true;
-                        observation.fresh_no_rollout = manager["resume_request"].is_null()
-                            && observation
-                                .proof
-                                .as_ref()
-                                .is_some_and(|proof| proof.is_virgin());
-                        persist_observation(&mut observation, &target);
                         next_join = Some(Instant::now() + Duration::from_secs(1));
+                        if !tried_manager_name
+                            && let Some(name) = observation.initial_manager_name(&manager)
+                        {
+                            // Naming persists the virgin TUI thread so this client can subscribe.
+                            tried_manager_name = true;
+                            serial += 1;
+                            if send(
+                                &mut channel.connection,
+                                json!({
+                                    "id":serial,"method":"thread/name/set",
+                                    "params":{"threadId":observation.thread,"name":name}
+                                }),
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                            join = Some((
+                                serial,
+                                Instant::now() + Duration::from_secs(3),
+                                JoinRequest::SetName,
+                            ));
+                        }
                         persist_observation(&mut observation, &target);
                     } else {
                         next_join = None;
@@ -1252,66 +1297,52 @@ mod tests {
     }
 
     #[test]
-    fn manager_nonce_does_not_bypass_failed_or_unknown_join() {
-        let mut observation = Observation::default();
-        assert!(!observation.can_enter_joined_thread(true));
-        observation.fresh_no_rollout = true;
-        assert!(
-            !observation.can_enter_joined_thread(true),
-            "volatile exception requires authoritative proof"
-        );
-    }
-
-    #[test]
-    fn observed_turn_permanently_revokes_unjoined_manager_exception() {
+    fn virgin_manager_requires_native_join_before_ingress() {
         let root =
             crate::test_temp::root().join(format!("virgin-{}", runtime::random_id().unwrap()));
         runtime::private_dir(&root).unwrap();
-        let binding = json!({"native_session_id":"native-thread"});
-        let frame = |method, thread| {
-            json!({"method":method,"params":{"threadId":thread,
-            "turn":{"id":"exact-turn","rootTurnId":"exact-turn","status":"completed"}}})
+        let thread = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+        let binding = json!({"native_session_id":thread});
+        let manager = json!({"launch":{"name":"Personal dispatcher"}});
+        let mut observation = Observation {
+            thread: thread.into(),
+            idle: true,
+            proof: Some(codex_proof::Ledger::open(&root, &binding).unwrap()),
+            ..Observation::default()
         };
-        for methods in [
-            &["turn/started", "turn/completed"][..],
-            &["turn/completed"][..],
-        ] {
-            let mut observation = Observation {
-                thread: "native-thread".into(),
-                idle: true,
-                fresh_no_rollout: true,
-                proof: Some(codex_proof::Ledger::open(&root, &binding).unwrap()),
-                ..Observation::default()
-            };
-            assert!(observation.can_enter_joined_thread(true));
-            let foreign = frame("turn/completed", "other-thread");
-            assert!(!observation.apply(&foreign, &root));
-            observation
-                .proof
-                .as_mut()
-                .unwrap()
-                .observe(&foreign)
-                .unwrap();
-            assert!(observation.can_enter_joined_thread(true));
+        assert_eq!(observation.initial_manager_name(&manager), None);
+        observation.missing_rollout = true;
+        assert!(!observation.manager_ingress_ready());
+        assert!(observation.schedule_ready());
+        assert_eq!(
+            observation.initial_manager_name(&manager),
+            Some("Personal dispatcher")
+        );
+        assert_eq!(
+            observation.initial_manager_name(&json!({"launch":{}})),
+            Some("Swarm manager")
+        );
+        assert_eq!(observation.initial_manager_name(&Value::Null), None);
+        assert_eq!(
+            observation.initial_manager_name(&json!({"resume_request":{"binding":binding}})),
+            None
+        );
+        observation.joined = true;
+        assert!(observation.manager_ingress_ready());
+        assert_eq!(observation.initial_manager_name(&manager), None);
 
-            for method in methods {
-                let event = frame(*method, "native-thread");
-                assert!(observation.apply(&event, &root));
-                observation.proof.as_mut().unwrap().observe(&event).unwrap();
-                assert!(!observation.fresh_no_rollout);
-                assert!(!observation.can_enter_joined_thread(true));
-            }
-            assert!(observation.idle);
-            observation.proof = Some(codex_proof::Ledger::open(&root, &binding).unwrap());
-            observation.fresh_no_rollout = true;
-            assert!(
-                !observation.can_enter_joined_thread(true),
-                "reopened ledger must veto a stale exception"
-            );
-            observation.joined = true;
-            assert!(observation.can_enter_joined_thread(true));
-            std::fs::remove_file(root.join("manager-proof.json")).unwrap();
-        }
+        observation.joined = false;
+        observation
+            .proof
+            .as_mut()
+            .unwrap()
+            .observe(&json!({
+                "method":"turn/completed","params":{"threadId":thread,
+                    "turn":{"id":"exact-turn","rootTurnId":"exact-turn","status":"completed"}}
+            }))
+            .unwrap();
+        assert_eq!(observation.initial_manager_name(&manager), None);
+        assert!(!observation.manager_ingress_ready());
         std::fs::remove_dir_all(root).unwrap();
     }
 
