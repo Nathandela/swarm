@@ -776,9 +776,11 @@ impl Session {
         use providers::codex_continuity;
         let options = &launch["options"];
         let thread = field(options, "resume_conversation_id");
-        if !options
-            .as_object()
-            .is_some_and(|options| options.len() == 1)
+        let app_server = options.get("resume_app_server").is_some();
+        let sandbox = options.get("sandbox").filter(|_| app_server);
+        if !options.as_object().is_some_and(|options| {
+            options.len() == 1 + usize::from(app_server) + usize::from(sandbox.is_some())
+        }) || app_server && options["resume_app_server"] != "true"
             || launch.as_object().is_none_or(|keys| {
                 keys.keys().any(|key| {
                     !matches!(
@@ -792,17 +794,20 @@ impl Session {
             return Err(io::Error::other("invalid external Codex resume request"));
         }
         let mut request = launch.clone();
-        request["options"] = Value::Null;
+        request["options"] = sandbox.map_or(Value::Null, |mode| json!({"sandbox":mode}));
         let mut prepared = Self::prepare(&json!({"launch":request}))?;
-        let profile =
-            codex_continuity::profile(&prepared.provider.env, &prepared.cwd, &Value::Null)?;
+        let profile = codex_continuity::profile(
+            &prepared.provider.env,
+            &prepared.cwd,
+            &prepared.codex_options,
+        )?;
         let native = Path::new(field(&profile, "native_home"));
         if native != Path::new(field(&profile, "home")).join(".codex") {
             return Err(io::Error::other(
                 "external Codex resume requires the default native home",
             ));
         }
-        let proof = codex_continuity::discover_external(native, true, thread)?
+        let proof = codex_continuity::discover_external(native, true, thread, app_server)?
             .into_iter()
             .next()
             .filter(|record| record["archived"] == false)

@@ -263,7 +263,13 @@ pub(crate) fn discover_external(
     home: &Path,
     archived: bool,
     selected: &str,
+    app_server: bool,
 ) -> io::Result<Vec<Value>> {
+    if app_server && selected.is_empty() {
+        return Err(io::Error::other(
+            "Codex app-server recovery requires an exact conversation ID",
+        ));
+    }
     if !selected.is_empty() && !codex_receipt::canonical_thread(selected) {
         return Err(io::Error::other("invalid Codex conversation ID"));
     }
@@ -282,6 +288,7 @@ pub(crate) fn discover_external(
     let mut items = std::collections::BTreeMap::new();
     let mut visited = 0;
     let mut bytes = 0;
+    let source = if app_server { "vscode" } else { "cli" };
     for (root, is_archived) in [("sessions", false), ("archived_sessions", true)] {
         if is_archived && !archived {
             continue;
@@ -328,7 +335,7 @@ pub(crate) fn discover_external(
                 if node["type"] != "session_meta" || info["id"] != id || info["source"].is_null() {
                     return Err(io::Error::other("invalid Codex external rollout metadata"));
                 }
-                if info["source"] != "cli" {
+                if info["source"] != source {
                     continue;
                 }
                 let cwd = Path::new(field(info, "cwd"));
@@ -337,10 +344,13 @@ pub(crate) fn discover_external(
                         "Codex external rollout checkout is not physically rooted",
                     ));
                 }
-                let proof = json!({"id":id,"cwd":cwd,"archived":is_archived,
+                let mut proof = json!({"id":id,"cwd":cwd,"archived":is_archived,
                     "version":info["cli_version"],"path":path,"identity":[meta.dev(),meta.ino()],
                     "mtime":[meta.mtime(),meta.mtime_nsec()],"size":meta.len(),
                     "header":format!("{:x}",Sha256::digest(&header))});
+                if app_server {
+                    proof["source"] = json!(source);
+                }
                 if items.insert(id.to_owned(), proof).is_some() {
                     return Err(io::Error::other("ambiguous Codex external rollout"));
                 }
@@ -978,6 +988,41 @@ mod tests {
                 }),
             )?;
             assert_eq!(go_rollout(&home, &cwd, id, "0.172.0").is_ok(), admitted);
+        }
+        fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn external_discovery_requires_a_selected_app_server_id() -> io::Result<()> {
+        let home = crate::test_temp::root()
+            .canonicalize()?
+            .join(format!("codex-app-server-{}", runtime::random_id()?));
+        let cwd = home.join("work");
+        let sessions = home.join("sessions");
+        runtime::private_dir(&cwd)?;
+        runtime::private_dir(&sessions)?;
+        let id = "01a21552-fdc6-7e60-94f0-3311a05424eb";
+        let file = sessions.join(format!("rollout-2026-11-26T00-48-10-{id}.jsonl"));
+        for source in ["vscode", "cli"] {
+            runtime::write_json(
+                &file,
+                &json!({"type":"session_meta",
+                    "payload":{"cwd":cwd,"id":id,"source":source,"cli_version":"0.172.0"}
+                }),
+            )?;
+            assert!(discover_external(&home, false, "", true).is_err());
+            let app_server = discover_external(&home, false, id, true)?;
+            let default = discover_external(&home, false, id, false)?;
+            if source == "vscode" {
+                assert!(default.is_empty());
+                assert_eq!(app_server.len(), 1);
+                assert_eq!(app_server[0]["source"], "vscode");
+            } else {
+                assert!(app_server.is_empty());
+                assert_eq!(default.len(), 1);
+                assert!(default[0]["source"].is_null());
+            }
         }
         fs::remove_dir_all(home)?;
         Ok(())

@@ -504,7 +504,7 @@ fn serve(dir: &Path) -> io::Result<()> {
                 let home=Path::new(field(profile,"native_home"));
                 let thread=field(restored,"thread");
                 if let Some(external) = restored.get("external_rollout") {
-                    Ok(codex_continuity::discover_external(home,true,thread)?.first().is_some_and(|current| {
+                    Ok(codex_continuity::discover_external(home,true,thread,external["source"]=="vscode")?.first().is_some_and(|current| {
                         if before_resume {
                             current == external
                         } else {

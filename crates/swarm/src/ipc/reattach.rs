@@ -7,8 +7,15 @@ pub(super) fn run(client: &mut Client, args: &[String]) -> CliResult {
     let mut flags = std::collections::BTreeMap::new();
     let remaining = options(
         args,
-        &["cli", "session", "all", "take-over", "dry-run"],
-        &["all", "take-over", "dry-run"],
+        &[
+            "cli",
+            "session",
+            "all",
+            "take-over",
+            "dry-run",
+            "app-server",
+        ],
+        &["all", "take-over", "dry-run", "app-server"],
         |key, value| {
             flags.insert(key.to_owned(), value);
             Ok(())
@@ -25,6 +32,7 @@ pub(super) fn run(client: &mut Client, args: &[String]) -> CliResult {
             .map_err(|err| (2, err))
     };
     let selected = get("session");
+    let app_server = flag("app-server")?;
     if !remaining.is_empty()
         || !matches!(get("cli"), "codex" | "claude")
         || !selected.is_empty()
@@ -33,9 +41,12 @@ pub(super) fn run(client: &mut Client, args: &[String]) -> CliResult {
     {
         return Err((
             2,
-            "use swarm reattach --cli claude|codex [--session ID] [--all] [--take-over] [--dry-run]"
+            "use swarm reattach --cli claude|codex [--session ID] [--app-server] [--all] [--take-over] [--dry-run]"
                 .into(),
         ));
+    }
+    if app_server && (get("cli") != "codex" || selected.is_empty()) {
+        return Err((2, "--app-server requires --cli codex --session ID".into()));
     }
     if !client.supports("external-resume") {
         return Err((
@@ -61,7 +72,8 @@ pub(super) fn run(client: &mut Client, args: &[String]) -> CliResult {
     if !dry && native != home.join(".codex") {
         return Err((1,"external Codex resume requires the default ~/.codex home; custom homes can be inspected with --dry-run".into()));
     }
-    let sessions = codex_continuity::discover_external(&native, all, selected).map_err(report)?;
+    let sessions =
+        codex_continuity::discover_external(&native, all, selected, app_server).map_err(report)?;
     if !selected.is_empty() && sessions.is_empty() {
         return Err((
             1,
@@ -107,11 +119,15 @@ pub(super) fn run(client: &mut Client, args: &[String]) -> CliResult {
     let mut failures = 0;
     for row in &sessions {
         let id = field(row, "id");
+        let mut options = json!({"resume_conversation_id":id});
+        if app_server {
+            options["resume_app_server"] = json!("true");
+        }
         match client.exchange(
             json!({"op":"launch","launch":{
                 "agent":"codex","name":format!("codex {}",&id[..8]),"cwd":row["cwd"],
                 "env":environment,"cols":80,"rows":24,
-                "options":{"resume_conversation_id":id},
+                "options":options,
             }}),
             "launch",
             super::launch_timeout("codex"),
