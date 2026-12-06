@@ -1950,6 +1950,7 @@ mod tests {
                 return;
             }
             let park_fixture = std::env::var_os("SWARM_NATIVE_MAIL_PARK_FIXTURE").is_some();
+            let queue_fixture = std::env::var_os("SWARM_NATIVE_DM_QUEUE_FIXTURE").is_some();
             let wake_fixture =
                 park_fixture || std::env::var_os("SWARM_NATIVE_MAIL_WAKE_FIXTURE").is_some();
             let publish_files_fixture =
@@ -1957,7 +1958,7 @@ mod tests {
             if publish_files_fixture {
                 std::fs::write(root.join(".fixture-mail-publish-files"), "").unwrap();
             }
-            if wake_fixture {
+            if wake_fixture || queue_fixture {
                 std::fs::write(root.join(".fixture-mail-wake-enabled"), "").unwrap();
             }
             manager.send(&operation, &composer).unwrap();
@@ -2280,8 +2281,122 @@ mod tests {
                 let posts = fake.posts.borrow();
                 assert_eq!(posts.len(), 1);
                 assert_eq!(posts[0].1, "go-fixture text");
-                assert_eq!(inbox.publication(&posts[0].0)["rest_acknowledged"], true);
+                let original_publication = posts[0].0.clone();
+                assert_eq!(
+                    inbox.publication(&original_publication)["rest_acknowledged"],
+                    true
+                );
                 drop(posts);
+                if queue_fixture {
+                    assert_eq!(manager.input_status(&composer).unwrap()["state"], "running");
+                    let mut follow_up = fake.source.clone();
+                    follow_up["id"] = json!("409");
+                    follow_up["content"] = json!("Please answer this follow-up");
+                    inbox.admit(&follow_up).unwrap().unwrap();
+
+                    for _ in 0..3 {
+                        dispatcher.tick(&cfg, &mut inbox, &fake).unwrap();
+                        assert_eq!(inbox.next_prepared().unwrap()["route"]["message_id"], "409");
+                        assert_eq!(inbox.manager()["input"]["operation"], operation);
+                        assert_eq!(inbox.manager()["generation"], 1);
+                        assert!(inbox.manager()["retirement"].is_null());
+                    }
+                    let read_notes =
+                        |dispatcher: &super::super::dispatcher::Dispatcher,
+                         inbox: &mut super::super::receipt::Inbox,
+                         audience: &FixtureAudience| {
+                            let mut authority = host.clone();
+                            authority["callId"] = json!("fixture-mail-list");
+                            let mut proxy = Command::new(binary)
+                                .arg("manager-mcp")
+                                .arg(&bridge_socket)
+                                .arg(&auth)
+                                .arg(field(&native["binding"], "conversation_id"))
+                                .arg(local)
+                                .stdin(Stdio::piped())
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::null())
+                                .spawn()
+                                .unwrap();
+                            writeln!(
+                                proxy.stdin.take().unwrap(),
+                                "{}",
+                                json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                            "params":{"name":"swarm_read_note","arguments":{},"_meta":authority}})
+                            )
+                            .unwrap();
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while proxy.try_wait().unwrap().is_none() {
+                                dispatcher.tick(&cfg, inbox, audience).unwrap();
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "authenticated read did not answer"
+                                );
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            let output = proxy.wait_with_output().unwrap();
+                            assert!(output.status.success());
+                            let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+                            assert!(reply["result"]["isError"].is_null(), "{reply}");
+                            serde_json::from_str::<Value>(
+                                reply["result"]["content"][0]["text"].as_str().unwrap(),
+                            )
+                            .unwrap()
+                        };
+                    let first = read_notes(&dispatcher, &mut inbox, &fake);
+                    assert!(first["notes"].is_array(), "{first}");
+                    assert_eq!(
+                        first["dispatcher_notice"],
+                        "A new Discord message is waiting. Finish this turn at the next safe point so it can be delivered."
+                    );
+                    assert_eq!(inbox.next_prepared().unwrap()["route"]["message_id"], "409");
+                    assert_eq!(inbox.manager()["input"]["operation"], operation);
+                    assert_eq!(fake.posts.borrow().len(), 1);
+                    drop(dispatcher);
+                    drop(inbox);
+                    let mut inbox = super::super::receipt::Inbox::open(&enrollment, &cfg).unwrap();
+                    let dispatcher = super::super::dispatcher::Dispatcher::open(&cfg, &enrollment)
+                        .unwrap()
+                        .unwrap();
+                    let following = FixtureAudience {
+                        source: follow_up,
+                        posts: Default::default(),
+                        file_ack: Default::default(),
+                        forwarded_revocation: None,
+                        source_deletion: None,
+                    };
+                    let repeated = read_notes(&dispatcher, &mut inbox, &following);
+                    assert!(repeated["notes"].is_array(), "{repeated}");
+                    assert!(repeated.get("dispatcher_notice").is_none(), "{repeated}");
+                    assert_eq!(inbox.next_prepared().unwrap()["route"]["message_id"], "409");
+                    assert_eq!(inbox.manager()["input"]["operation"], operation);
+                    assert!(following.posts.borrow().is_empty());
+
+                    std::fs::write(root.join(".fixture-mail-complete"), "").unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        dispatcher.tick(&cfg, &mut inbox, &following).unwrap();
+                        let next = &inbox.manager()["input"];
+                        if next["source_id"] == "409" && !next["turn_id"].is_null() {
+                            assert_ne!(next["operation"], operation);
+                            assert_ne!(next["turn_id"], turn["native_turn_id"]);
+                            assert_eq!(inbox.manager()["generation"], 1);
+                            assert_eq!(inbox.publication(&original_publication)["state"], "sent");
+                            assert!(following.posts.borrow().is_empty());
+                            assert!(inbox.next_prepared().is_none());
+                            eprintln!(
+                                "witness: acknowledged publication, pending DM and active turn survive dispatcher restart; exact native completion releases the pending DM into a distinct turn"
+                            );
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "follow-up did not start after exact native completion"
+                        );
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                    return;
+                }
                 if wake_fixture {
                     drop(dispatcher);
                     std::fs::write(root.join(".fixture-mail-complete"), "").unwrap();

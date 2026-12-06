@@ -1317,7 +1317,7 @@ impl Dispatcher {
         };
         let result = read_tool(&stream, &self.credential)
             .and_then(|request| self.tool(cfg, inbox, api, &request));
-        let reply = match result {
+        let mut reply = match result {
             Ok(data) => json!({"data":data}),
             Err(err)
                 if matches!(
@@ -1332,7 +1332,26 @@ impl Dispatcher {
             }
             Err(err) => return Err(err),
         };
-        let body = serde_json::to_vec(&reply)?;
+        let mut body = serde_json::to_vec(&reply)?;
+        if inbox.manager()["input"]["turn_id"].is_string()
+            && inbox.manager()["input"]["waiting_notice_issued"] != true
+            && inbox.next_prepared().is_some()
+            && let Some(data) = reply.get_mut("data").and_then(Value::as_object_mut)
+        {
+            data.insert(
+                "dispatcher_notice".into(),
+                json!("A new Discord message is waiting. Finish this turn at the next safe point so it can be delivered."),
+            );
+            let with_notice = serde_json::to_vec(&reply)?;
+            // Keep the optional hint within the existing bridge limit, including the HTTP header.
+            if with_notice.len() + 128 <= crate::manager_mcp::BRIDGE_RESPONSE_LIMIT {
+                let mut manager = inbox.manager().clone();
+                manager["input"]["waiting_notice_issued"] = json!(true);
+                if inbox.set_manager(manager).is_ok() {
+                    body = with_notice;
+                }
+            }
+        }
         if stream
             .set_write_timeout(Some(Duration::from_secs(2)))
             .is_err()

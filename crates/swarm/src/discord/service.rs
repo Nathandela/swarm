@@ -920,9 +920,21 @@ fn request(
             if let Some(discussion) = native_manager_status(inbox) {
                 status["teammate"]["discussions"] = json!([discussion]);
             }
+            let (prepared, sending) = inbox.pending_counts();
+            let input = &inbox.manager()["input"];
+            let manager_input = if input.is_null() {
+                "none"
+            } else if input["turn_id"].is_string() {
+                "awaiting_turn_settlement"
+            } else {
+                "awaiting_native_admission"
+            };
             status["connector"] = json!({
                 "state": if native { "scoped_dispatcher" } else { "receipt_only" },
-                "pending_admissions": inbox.pending_count(),
+                "pending_admissions": prepared + sending,
+                "prepared_admissions": prepared,
+                "sending_admissions": sending,
+                "manager_input": manager_input,
                 "worker_deliveries":inbox.worker_status()
             });
             if let Some(watch) = notices {
@@ -1664,6 +1676,19 @@ mod tests {
         let dir = fixture_dir();
         let cfg = config();
         let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("400").unwrap();
+        let first = inbox.admit(&owner_source("401", "first")).unwrap().unwrap();
+        inbox
+            .cutover(
+                "401",
+                first["revision"].as_str().unwrap(),
+                json!({"input":{"composer":{"manager_admission":{"nonce":"a".repeat(64)}}}}),
+            )
+            .unwrap();
+        inbox
+            .admit(&owner_source("402", "queued"))
+            .unwrap()
+            .unwrap();
         let socket = dir.join("bridge.sock");
         let listener = runtime::bind(&socket).unwrap();
         let bridge = Bridge::new(socket.clone(), listener).unwrap();
@@ -1682,7 +1707,14 @@ mod tests {
         });
         let status = super::super::local::call(&dir, "status", "", None).unwrap();
         assert_eq!(status["connector"]["state"], "receipt_only");
-        assert_eq!(status["teammate"]["pending"], 0);
+        assert_eq!(status["connector"]["pending_admissions"], 2);
+        assert_eq!(status["connector"]["prepared_admissions"], 1);
+        assert_eq!(status["connector"]["sending_admissions"], 1);
+        assert_eq!(
+            status["connector"]["manager_input"],
+            "awaiting_native_admission"
+        );
+        assert_eq!(status["teammate"]["pending"], 2);
         assert_eq!(status["teammate"]["gateway_sequence"], 12);
         let target = "ep-1234abcd/1234567890abcdef12345678";
         let change = json!({"target_id":target});

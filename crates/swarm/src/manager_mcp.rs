@@ -9,6 +9,10 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub(crate) const BRIDGE_RESPONSE_LIMIT: usize = 16_384;
+
+const TURN_GUIDANCE: &str = "A progress reply does not finish the current turn. After a direct reply or a handoff to a linked worker, finish the turn so later Discord messages can be delivered. When work is delegated, let worker mailbox notes wake you instead of repeatedly polling for them.";
+
 pub(crate) fn run(args: &[String]) -> u8 {
     match args {
         [socket, auth, conversation, session] => {
@@ -62,10 +66,10 @@ fn serve(socket: &Path, auth: &Path, conversation: &str, session: &str) -> io::R
                     })
                     .unwrap_or("2025-03-26");
                 json!({"result":{"protocolVersion":version,"capabilities":{"tools":{}},
-                    "serverInfo":{"name":"swarm_voice","version":"1"}}})
+                    "serverInfo":{"name":"swarm_voice","version":"1"},"instructions":TURN_GUIDANCE}})
             }
             Some("tools/list") => json!({"result":{"tools":[{
-                "name":"publish", "description":"Publish to the discussion. Acknowledge longer work with final=false. Use a distinct output_id and increasing sequence for each post, and final=true for the last reply. Reuse the original arguments on an exact retry. Select file_ids from the exact worker completion you read. In a linked guild text discussion, use recipient_id for a direct reply and include the verified participant's recipient_message_id if they did not start this turn.",
+                "name":"publish", "description":"Publish to the discussion. Acknowledge longer work with final=false. Use a distinct output_id and increasing sequence for each post, and final=true for the last reply before finishing the turn. Reuse the original arguments on an exact retry. Select file_ids from the exact worker completion you read. In a linked guild text discussion, use recipient_id for a direct reply and include the verified participant's recipient_message_id if they did not start this turn.",
                 "inputSchema":{"type":"object","additionalProperties":false,
                     "properties":{"output_id":{"type":"string"},"sequence":{"type":"integer","minimum":1},
                         "text":{"type":"string"},"final":{"type":"boolean"},
@@ -222,13 +226,13 @@ fn bridge_call(socket: &Path, credential: &str, call: &Value) -> io::Result<Valu
     stream.write_all(&body)?;
     let mut output = Vec::new();
     DeadlineReader(&stream, Instant::now() + response_budget(call))
-        .take(16_385)
+        .take((BRIDGE_RESPONSE_LIMIT + 1) as u64)
         .read_to_end(&mut output)?;
     let separator = output
         .windows(4)
         .position(|bytes| bytes == b"\r\n\r\n")
         .ok_or_else(|| refusal("manager bridge response is incomplete"))?;
-    if output.len() > 16_384
+    if output.len() > BRIDGE_RESPONSE_LIMIT
         || !(output.starts_with(b"HTTP/1.0 200 ") || output.starts_with(b"HTTP/1.1 200 "))
     {
         return Err(refusal("manager bridge rejected the tool call"));

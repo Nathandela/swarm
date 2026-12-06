@@ -1206,12 +1206,19 @@ impl Inbox {
     }
 
     pub(super) fn pending_count(&self) -> usize {
-        self.data["messages"]
-            .as_object()
-            .unwrap()
-            .values()
-            .filter(|row| matches!(row["state"].as_str(), Some("prepared" | "sending")))
-            .count()
+        let (prepared, sending) = self.pending_counts();
+        prepared + sending
+    }
+
+    pub(super) fn pending_counts(&self) -> (usize, usize) {
+        self.data["messages"].as_object().unwrap().values().fold(
+            (0, 0),
+            |(prepared, sending), row| match row["state"].as_str() {
+                Some("prepared") => (prepared + 1, sending),
+                Some("sending") => (prepared, sending + 1),
+                _ => (prepared, sending),
+            },
+        )
     }
 }
 
