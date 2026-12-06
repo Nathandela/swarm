@@ -1375,8 +1375,10 @@ impl Dispatcher {
             if with_notice.len() + 128 <= crate::manager_mcp::BRIDGE_RESPONSE_LIMIT {
                 let mut manager = inbox.manager().clone();
                 manager["input"]["waiting_notice_issued"] = json!(true);
-                if inbox.set_manager(manager).is_ok() {
-                    body = with_notice;
+                match inbox.set_manager(manager) {
+                    Ok(()) => body = with_notice,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(error),
                 }
             }
         }
