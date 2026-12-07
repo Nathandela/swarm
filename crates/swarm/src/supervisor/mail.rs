@@ -18,6 +18,28 @@ fn refused(detail: &str) -> io::Error {
     io::Error::other(detail.to_owned())
 }
 
+pub(super) fn name_dispatcher_worker(launch: &mut Value, scope: Option<&Value>) {
+    if !scope.is_some_and(|scope| field(scope, "discussion").starts_with("discord-teammate-"))
+        || !field(&launch["options"], "resume_conversation_id").is_empty()
+        || !(launch["name"].is_null() || launch["name"].is_string())
+    {
+        return;
+    }
+    let name = super::session::sanitize_name(field(launch, "name"));
+    if name.starts_with("DSP-") {
+        return;
+    }
+    let name = if name.is_empty() {
+        match field(launch, "agent") {
+            "claude-code" => "claude",
+            agent => agent,
+        }
+    } else {
+        &name
+    };
+    launch["name"] = json!(format!("DSP-{name}"));
+}
+
 pub(super) fn launch_scope(
     state: &State,
     launch: &Value,
@@ -157,4 +179,56 @@ pub(super) fn matches_binding(manager: &Value, token: &str, proof_token: &str) -
 
 pub(crate) fn parent_hash(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+
+#[cfg(test)]
+mod dispatcher_name_tests {
+    use super::*;
+    use crate::supervisor::session::sanitize_name;
+
+    #[test]
+    fn names_fresh_discord_workers() {
+        let scope = json!({"discussion":"discord-teammate-fixture"});
+        for (name, expected) in [
+            (Value::Null, "DSP-claude"),
+            (json!(""), "DSP-claude"),
+            (json!("\n"), "DSP-claude"),
+            (json!("Review"), "DSP-Review"),
+            (json!("\nDSP-Review"), "DSP-Review"),
+        ] {
+            let mut launch = json!({"agent":"claude-code","name":name,"tag":"review"});
+            name_dispatcher_worker(&mut launch, Some(&scope));
+            assert_eq!(sanitize_name(field(&launch, "name")), expected);
+            assert_eq!(launch["tag"], "review");
+        }
+        let mut launch = json!({"agent":"agy","options":{"resume_conversation_id":""}});
+        name_dispatcher_worker(&mut launch, Some(&scope));
+        assert_eq!(launch["name"], "DSP-agy");
+
+        let mut launch = json!({"agent":"codex","name":"界".repeat(64)});
+        name_dispatcher_worker(&mut launch, Some(&scope));
+        assert_eq!(
+            sanitize_name(field(&launch, "name")),
+            format!("DSP-{}", "界".repeat(60))
+        );
+    }
+
+    #[test]
+    fn keeps_names_outside_fresh_discord_worker_scope() {
+        let scope = json!({"discussion":"discord-teammate-fixture"});
+        let other = json!({"discussion":"other-fixture"});
+        for (mut launch, mailbox) in [
+            (json!({"agent":"claude","name":"Review"}), None),
+            (json!({"agent":"codex","name":"Review"}), Some(&other)),
+            (json!({"agent":"codex","name":123}), Some(&scope)),
+            (
+                json!({"agent":"agy","name":"Review","options":{"resume_conversation_id":"previous"}}),
+                Some(&scope),
+            ),
+        ] {
+            let before = launch.clone();
+            name_dispatcher_worker(&mut launch, mailbox);
+            assert_eq!(launch, before);
+        }
+    }
 }

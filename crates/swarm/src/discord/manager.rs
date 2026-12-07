@@ -1158,6 +1158,10 @@ mod tests {
             let workers: Vec<_> = rows.iter().filter(|row| row["role"] == "worker").collect();
             assert_eq!(workers.len(), 1);
             assert_eq!(workers[0]["cwd"], json!(root.join("approved")));
+            assert_eq!(
+                workers[0]["name"],
+                format!("DSP-{}", field(workers[0], "agent"))
+            );
             let local = field(workers[0], "id").rsplit('/').next().unwrap();
             let metadata =
                 runtime::read_json(&root.join("s/rust-v1").join(local).join("session.json"))
@@ -1174,6 +1178,7 @@ mod tests {
                 .into_iter()
                 .find(|row| row["role"] == "worker" && row["cwd"] == json!(root.join("child")))
                 .unwrap();
+            assert_eq!(worker["name"], "DSP-claude");
             assert_eq!(
                 worker["worker_discussion"],
                 runtime["binding"]["conversation_id"]
@@ -3007,6 +3012,8 @@ done
                             .arg("--dir")
                             .arg(&root)
                             .args([
+                                "--name",
+                                "fixture-worker",
                                 "--worktree=false",
                                 "--delegate",
                                 document.to_str().unwrap(),
@@ -3034,6 +3041,7 @@ done
                             .join("session.json"),
                     )
                     .unwrap();
+                    assert_eq!(meta["name"], "DSP-fixture-worker");
                     assert_eq!(meta["mailbox"]["attempt"], attempt);
                     assert_eq!(meta["mailbox"]["parent"], local);
                     let worker_proof =

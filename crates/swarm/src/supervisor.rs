@@ -504,7 +504,7 @@ impl State {
             }
             session.expand_agy_resume(&mut request, &source)?;
         }
-        let (bound, source) = if mailbox.is_some() {
+        let (mut bound, source) = if mailbox.is_some() {
             (request, None)
         } else {
             handoff::bind(self, &request)?
@@ -518,6 +518,10 @@ impl State {
                 std::path::Path::new(field(&scope["launch"], "cwd")),
                 &scope["project_authority"],
             )?;
+        }
+        // The mailbox is bound by the reliable launch protocol before provider setup.
+        if !resume && managed.is_none() {
+            mail::name_dispatcher_worker(&mut bound["launch"], mailbox.as_ref());
         }
         let mut prepared = Session::prepare(&bound)?;
         prepared.durable_checkout = source.is_some();
