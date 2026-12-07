@@ -18,6 +18,7 @@ pub(crate) fn timestamp_now() -> String {
 
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const SHIM_VERSION: u64 = 1;
+pub(crate) const MAX_PTY_DIMENSION: u16 = 300;
 pub(crate) const DATA_OUT: u8 = 2;
 pub(crate) const DATA_IN: u8 = 3;
 pub(crate) const SNAPSHOT: u8 = 4;
@@ -254,7 +255,7 @@ pub(crate) fn write_control(writer: &mut impl Write, control: &Value) -> io::Res
 
 pub(crate) fn dims(value: &Value) -> (u16, u16) {
     let dimension = |key, default| match value[key].as_u64() {
-        Some(n) if n > 0 => n.min(300) as u16,
+        Some(n) if n > 0 => n.min(u64::from(MAX_PTY_DIMENSION)) as u16,
         _ => default,
     };
     (dimension("cols", 80), dimension("rows", 24))

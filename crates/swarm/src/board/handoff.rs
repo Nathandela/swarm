@@ -269,6 +269,7 @@ impl Handoff {
         if !selection.model.is_empty() {
             options["model"] = json!(selection.model);
         }
+        let (cols, rows) = super::term::launch_size((cols, rows));
         Action::Request(
             json!({"op":"launch","launch":{
                 "agent":selection.agent, "cwd":self.cwd, "options":options,

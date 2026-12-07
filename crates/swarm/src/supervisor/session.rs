@@ -348,7 +348,9 @@ impl Session {
         }
         if !["cols", "rows"].into_iter().all(|key| {
             valid_optional(key, |value| {
-                value.as_i64().is_some_and(|n| (0..=300).contains(&n))
+                value
+                    .as_u64()
+                    .is_some_and(|n| n <= u64::from(runtime::MAX_PTY_DIMENSION))
             })
         }) {
             return Err(io::Error::other("cols/rows out of range"));

@@ -587,6 +587,7 @@ impl Launch {
             "{agent}-{}",
             cwd.file_name().and_then(|n| n.to_str()).unwrap_or("root")
         );
+        let (cols, rows) = super::term::launch_size((cols, rows));
         let mut launch = json!({
             "agent":agent, "cwd":cwd, "name":if name.is_empty() { &default_name } else { name },
             "options":options, "env":caller_launch_environment(agent), "cols":cols, "rows":rows,
@@ -1197,6 +1198,33 @@ mod tests {
         let mut editor = Editor::new("界e\u{301}X");
         editor.apply(Key::Left);
         assert_eq!(block_cursor(&editor, 4), "界e\u{301}█");
+    }
+
+    #[test]
+    fn claude_launch_limits_worker_geometry_on_large_terminals() {
+        let detected = PROVIDERS.map(|provider| {
+            if provider == "claude" {
+                Detection::Ready
+            } else {
+                Detection::Disabled {
+                    reason: "missing".into(),
+                    installed: false,
+                }
+            }
+        });
+        let mut form = Launch::with_detection(env::temp_dir(), Some(&detected));
+        for (geometry, expected) in [((308, 95), (300, 95)), ((95, 308), (95, 300))] {
+            let viewport = FormViewport {
+                geometry,
+                notice: None,
+            };
+            let Action::Request(payload, "launch") = form.update(Key::Enter, viewport) else {
+                panic!("expected launch")
+            };
+            assert_eq!(payload["launch"]["agent"], "claude");
+            assert_eq!(payload["launch"]["cols"], expected.0);
+            assert_eq!(payload["launch"]["rows"], expected.1);
+        }
     }
 
     #[test]

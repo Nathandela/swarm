@@ -86,6 +86,11 @@ pub(super) fn size() -> (u16, u16) {
     (80, 24)
 }
 
+pub(super) fn launch_size((cols, rows): (u16, u16)) -> (u16, u16) {
+    use crate::supervisor::runtime::MAX_PTY_DIMENSION;
+    (cols.min(MAX_PTY_DIMENSION), rows.min(MAX_PTY_DIMENSION))
+}
+
 fn syscall(result: libc::c_int) -> io::Result<()> {
     if result == -1 {
         Err(io::Error::last_os_error())

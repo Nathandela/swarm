@@ -80,11 +80,12 @@ impl Request {
         if self.relocate {
             options["resume_relocate"] = json!("true");
         }
+        let (cols, rows) = super::term::launch_size(self.geometry);
         json!({"op":"launch", "launch":{
             "agent":self.source.agent,
             "name":self.source.label,
             "cwd":self.cwd,
-            "cols":self.geometry.0, "rows":self.geometry.1,
+            "cols":cols, "rows":rows,
             "env":caller_launch_environment(&self.source.agent),
             "options":options,
         }})
