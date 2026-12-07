@@ -37,8 +37,47 @@ impl Row<'_> {
 pub(super) const GROUPS: [&str; 3] = ["status", "repo", "tag"];
 pub(super) const ORDERS: [&str; 4] = ["arrival", "activity", "created", "name"];
 
+#[derive(Default)]
+pub(super) struct RosterFocus {
+    index: usize,
+    visible: bool,
+}
+
 impl Board {
     pub(super) fn rebuild_sections(&mut self) {
+        self.rebuild_sections_at(0);
+    }
+
+    pub(super) fn roster_focus(&self, height: u16) -> RosterFocus {
+        let Some(focus) = self.current_focus() else {
+            return RosterFocus::default();
+        };
+        let mut index = 0;
+        let viewport = self.top..self.top + self.body_capacity(height);
+        for (line, row) in self.display_rows().into_iter().enumerate() {
+            if row.selectable() {
+                if row.focus().as_ref() == Some(&focus) {
+                    return RosterFocus {
+                        index,
+                        visible: viewport.contains(&line),
+                    };
+                }
+                index += 1;
+            }
+        }
+        RosterFocus::default()
+    }
+
+    pub(super) fn rebuild_roster(&mut self, focus: RosterFocus, height: u16) {
+        self.roster_revision = self.roster_revision.wrapping_add(1);
+        if self.rebuild_sections_at(focus.index) && focus.visible {
+            self.reveal_focus(height);
+        } else {
+            self.clamp_top(height);
+        }
+    }
+
+    fn rebuild_sections_at(&mut self, fallback_index: usize) -> bool {
         let mut sections = BTreeMap::<String, Vec<usize>>::new();
         for (index, row) in self.rows.iter().enumerate() {
             sections.entry(self.section(row)).or_default().push(index);
@@ -72,16 +111,22 @@ impl Board {
         {
             self.focused_section = None;
         }
-        if self.current_focus().is_none() {
-            let first = self
-                .display_rows()
-                .into_iter()
-                .find(Row::selectable)
-                .and_then(|row| row.focus());
-            if let Some(first) = first {
-                self.set_focus(first);
-            }
+        if self.current_focus().is_some() {
+            return false;
         }
+        let fallback = self
+            .display_rows()
+            .into_iter()
+            .filter(Row::selectable)
+            .take(fallback_index + 1)
+            .last()
+            .and_then(|row| row.focus());
+        if let Some(fallback) = fallback {
+            self.set_focus(fallback);
+        } else {
+            self.selected.clear();
+        }
+        true
     }
 
     fn section(&self, row: &Value) -> String {
@@ -307,5 +352,94 @@ pub(super) fn truncation(text: &str, cols: u16) -> String {
         clipped
     } else {
         format!("{}…", clip(text, cols.saturating_sub(1)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::{Action, Key};
+    use serde_json::json;
+
+    fn remove_row(board: &mut Board, id: &str, height: u16) {
+        let focus = board.roster_focus(height);
+        board.rows.retain(|row| field(row, "id") != id);
+        board.rebuild_roster(focus, height);
+    }
+
+    #[test]
+    fn deleting_selected_session_keeps_its_position_in_the_roster() {
+        let geometry = (80, 12);
+        let mut board = Board {
+            columns: geometry.0,
+            rows: (0..16)
+                .map(|index| {
+                    json!({
+                        "id":format!("{index:02}"),
+                        "group":"completed",
+                        "status":{"Process":"exited"},
+                    })
+                })
+                .collect(),
+            ..Board::default()
+        };
+        board.rebuild_sections();
+        board.set_focus(Focus::Session("05".into()));
+        board.top = 4;
+        assert!(matches!(
+            board.update(Key::CtrlX, geometry, true),
+            Action::None
+        ));
+        let Action::Request(request, "ok") = board.update(Key::Text('y'), geometry, true) else {
+            panic!("deletion did not submit");
+        };
+        assert_eq!(request, json!({"op":"delete","session_id":"05"}));
+        assert_eq!(board.selected, "05");
+
+        remove_row(&mut board, "05", geometry.1);
+        assert_eq!(board.selected, "06");
+        assert_eq!(board.top, 4);
+        assert!(board.visible(geometry.1));
+
+        remove_row(&mut board, "03", geometry.1);
+        assert_eq!(board.selected, "06");
+
+        board.set_focus(Focus::Session("15".into()));
+        board.reveal_focus(geometry.1);
+        remove_row(&mut board, "15", geometry.1);
+        assert_eq!(board.selected, "14");
+        assert!(board.visible(geometry.1));
+    }
+
+    #[test]
+    fn disappearance_uses_visible_rows_and_folded_headers_for_fallback() {
+        let height = 12;
+        let mut board = Board {
+            columns: 120,
+            rows: vec![
+                json!({"id":"a","group":"needs_input"}),
+                json!({"id":"b","group":"working"}),
+                json!({"id":"c","group":"ready_for_review"}),
+                json!({"id":"d","group":"completed"}),
+            ],
+            ..Board::default()
+        };
+        board.rebuild_sections();
+        board.fold(Some("ready_for_review".into()), true, height);
+        board.set_focus(Focus::Session("b".into()));
+
+        remove_row(&mut board, "b", height);
+        assert_eq!(
+            board.current_focus(),
+            Some(Focus::Section("ready_for_review".into()))
+        );
+
+        remove_row(&mut board, "c", height);
+        assert_eq!(board.current_focus(), Some(Focus::Session("d".into())));
+
+        remove_row(&mut board, "a", height);
+        remove_row(&mut board, "d", height);
+        assert_eq!(board.current_focus(), None);
+        assert_eq!(board.top, 0);
     }
 }

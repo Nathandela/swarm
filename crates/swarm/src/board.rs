@@ -272,7 +272,7 @@ fn board(path: &Path) -> io::Result<()> {
             if socket || client.has_push() {
                 match client.push(Instant::now() + Duration::from_secs(1)) {
                     Ok(event) if field(&event, "op") == "event" => {
-                        if board.refresh(client).is_err() {
+                        if board.refresh(client, geometry.1).is_err() {
                             connection = None;
                         }
                         needs_paint = true;
@@ -298,7 +298,7 @@ fn board(path: &Path) -> io::Result<()> {
         } else if upgrade.is_none() && Instant::now() >= retry {
             match Client::dial(path, ROSTER_CAPS).and_then(|mut client| {
                 subscribe(&mut client)?;
-                board.refresh(&mut client)?;
+                board.refresh(&mut client, geometry.1)?;
                 Ok(client)
             }) {
                 Ok(client) => {
@@ -563,7 +563,7 @@ fn board(path: &Path) -> io::Result<()> {
                             if label.is_some() && !id.is_empty() {
                                 board.set_focus(Focus::Session(id.to_owned()));
                             }
-                            if board.refresh(client).is_err() {
+                            if board.refresh(client, geometry.1).is_err() {
                                 connection = None;
                                 linked_poll = discussions::Poll::default();
                                 board.update_linked(None, geometry.1);
@@ -737,7 +737,7 @@ impl Board {
             Ok(settings) => board.layout = settings,
             Err(error) => board.notice = format!("board layout: {error}"),
         }
-        board.refresh(client)?;
+        board.refresh(client, term::size().1)?;
         Ok(board)
     }
 
@@ -798,15 +798,15 @@ impl Board {
             .find(|row| field(row, "id") == self.selected)
     }
 
-    fn refresh(&mut self, client: &mut Client) -> io::Result<()> {
+    fn refresh(&mut self, client: &mut Client, height: u16) -> io::Result<()> {
         let mut rows = discussions::project(client.sessions()?, client.endpoint(), false);
         if let Some(linked) = &self.linked {
             rows.extend(linked.rows.iter().cloned());
         }
+        let focus = self.roster_focus(height);
         self.note_attention(roster::attention_change(&self.rows, &rows));
         self.rows = rows;
-        self.roster_revision = self.roster_revision.wrapping_add(1);
-        self.rebuild_sections();
+        self.rebuild_roster(focus, height);
         Ok(())
     }
 
@@ -830,6 +830,7 @@ impl Board {
         {
             return false;
         }
+        let focus = self.roster_focus(height);
         if let Some(next) = &next {
             self.note_attention(roster::attention_change(&self.rows, &next.rows));
         }
@@ -857,8 +858,7 @@ impl Board {
             self.rows.extend(linked.rows.iter().cloned());
         }
         self.press = None;
-        self.roster_revision = self.roster_revision.wrapping_add(1);
-        self.rebuild_sections();
+        self.rebuild_roster(focus, height);
         if !at_top {
             self.reveal_focus(height);
         }
