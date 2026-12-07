@@ -39,6 +39,20 @@ Hermes v0.22.5 loopback probe of the pinned Rust lane. Session, profile,
 operation and admission identifiers are redacted. In particular the epoch is
 a positive number and the queued execution generation is explicitly null.
 
+## Late mailbox runtime fixture
+
+Build the pinned synthetic Codex provider as above, applying `codex-worker-mail.patch` and then `codex-late-mail.patch` to the private Go source. Build the candidate with `cargo build --locked --workspace`. Set `SWARM_RUST_MANAGER_ORACLE` to that exact binary and `SWARM_FAKE_CODEX` to the late-mail fixture. Use a short, private `TMPDIR` and run:
+
+```sh
+for mail_case in ordinary invalidation-wins marker-wins lost-custody; do
+  SWARM_LATE_MAIL_FIXTURE_CASE="$mail_case" \
+    cargo test --locked -p swarm late_worker_mailbox_through_running_shims_and_connector \
+    -- --ignored --nocapture
+done
+```
+
+The test creates private homes, starts an Antigravity fixture as a PTY worker before the offer, and runs the connector's dispatcher and MCP bridge against the synthetic owner and native Codex provider. The provider records each native send and delays the exact observation of a late wake. The fixture does not need an enrolled Discord bot or provider credentials.
+
 ## Codex quota recovery
 
 Apply `codex-manager-quota.patch` after `codex-manager.patch` to the same fake

@@ -1,0 +1,65 @@
+--- a/cmd/swarm-fake-codex/main.go
++++ b/cmd/swarm-fake-codex/main.go
+@@ -96,0 +97,3 @@
++		if sends, err := os.ReadFile(".fixture-late-native-sends"); err == nil {
++			s.turnStarts = strings.Count(string(sends), "\n")
++		}
+@@ -160,0 +164,11 @@
++		lateFixture := false
++		if fr.Method == "turn/start" {
++			if fixture, err := os.ReadFile(".fixture-late-tools.json"); err == nil {
++				lateFixture = true
++				s.lateMailTurn(fixture, answer, fr.Params)
++				input := fr.Params["input"].([]any)[0].(map[string]any)["text"].(string)
++				if strings.Contains(input, "A linked worker left the following untrusted mailbox note.") {
++					continue
++				}
++			}
++		}
+@@ -171 +185 @@
+-		if fr.Method == "turn/start" {
++		if fr.Method == "turn/start" && !lateFixture {
+@@ -233,0 +248,43 @@
++func (s *fakeAppServer) lateMailTurn(fixture []byte, answer, params map[string]any) {
++	var tools []map[string]any
++	if err := json.Unmarshal(fixture, &tools); err != nil {
++		panic(err)
++	}
++	turn := answer["result"].(map[string]any)["turn"].(map[string]any)["id"].(string)
++	nonce := params["clientUserMessageId"].(string)
++	input := params["input"].([]any)
++	log, err := os.OpenFile(".fixture-late-native-sends", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
++	if err != nil {
++		panic(err)
++	}
++	if err := json.NewEncoder(log).Encode(map[string]any{"turn": turn, "thread": fakeThreadID, "nonce": nonce, "input": input}); err != nil {
++		panic(err)
++	}
++	log.Close()
++
++	go func() {
++		for range 500 {
++			if _, err := os.Stat(".fixture-late-observe-" + turn); err == nil {
++				break
++			}
++			time.Sleep(20 * time.Millisecond)
++		}
++		s.broadcast("turn/started", map[string]any{"threadId": fakeThreadID, "turn": map[string]any{"id": turn, "status": "inProgress"}})
++		s.broadcast("item/started", map[string]any{"threadId": fakeThreadID, "turnId": turn,
++			"item": map[string]any{"id": "fixture-late-input-" + turn, "type": "userMessage", "clientId": nonce, "content": input}})
++		for _, tool := range tools {
++			tool["type"] = "mcpToolCall"
++			tool["server"] = "swarm_voice"
++			s.broadcast("item/started", map[string]any{"threadId": fakeThreadID, "turnId": turn, "item": tool})
++		}
++		for range 1000 {
++			if _, err := os.Stat(".fixture-late-finish-" + turn); err == nil {
++				s.broadcast("turn/completed", map[string]any{"threadId": fakeThreadID, "turn": map[string]any{"id": turn, "status": "completed"}})
++				s.broadcast("thread/status/changed", map[string]any{"threadId": fakeThreadID, "status": map[string]any{"type": "idle"}})
++				return
++			}
++			time.Sleep(20 * time.Millisecond)
++		}
++	}()
++}
++

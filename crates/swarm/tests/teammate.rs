@@ -187,3 +187,67 @@ fn ordinary_teammate_cli_uses_exact_go_wire_receipts_and_rejects_uncorrelated_ac
     server.join().unwrap();
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn late_client_sends_only_hello_to_an_old_or_unproved_custom_socket_peer() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Duration;
+    let root = test_temp::root().join(format!("late-peer-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let root = root.canonicalize().unwrap();
+    let socket = root.join("different.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let meta = root.metadata().unwrap();
+    let hash = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    let endpoint = format!(
+        "ep-{:02x}{:02x}{:02x}{:02x}",
+        hash[0], hash[1], hash[2], hash[3]
+    );
+    let route =
+        json!({"root":root,"socket":socket,"endpoint":endpoint,"identity":[meta.dev(),meta.ino()]});
+    let claimed = route.clone();
+    let server = std::thread::spawn(move || {
+        for capability in [false, true] {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let request = frame(&mut peer);
+            assert_eq!(request["op"], "hello");
+            assert!(request["session_id"].is_null());
+            let mut hello =
+                json!({"op":"hello","protocol_version":1,"endpoint_id":claimed["endpoint"]});
+            if capability {
+                hello["capabilities"] = json!(["late-worker-mail-v1"]);
+                hello["late_mail_route"] = claimed.clone();
+            }
+            write_frame(&mut peer, hello);
+            assert_eq!(
+                peer.read(&mut [0]).unwrap(),
+                0,
+                "client sent worker data to an unproved peer"
+            );
+        }
+    });
+    let attempt = format!("late-v1-{}", "a".repeat(64));
+    for _ in 0..2 {
+        let output = Command::new(support::executable())
+            .args([
+                "teammate",
+                "message",
+                "--attempt",
+                &attempt,
+                "--text",
+                "fixture private note",
+            ])
+            .env_clear()
+            .env("SWARM_LATE_MAIL_ROUTE", route.to_string())
+            .env("SWARM_SESSION_ID", "a".repeat(24))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+    }
+    server.join().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}

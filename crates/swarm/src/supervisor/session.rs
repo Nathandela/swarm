@@ -1352,6 +1352,16 @@ impl Session {
         if self.owner_interactive || !self.manager.is_null() || !self.mailbox.is_null() {
             transient["owner_socket"] = json!(crate::ipc::socket_path()?);
         }
+        if self.late_candidate() {
+            let root = self
+                .dir
+                .parent()
+                .and_then(Path::parent)
+                .ok_or_else(|| io::Error::other("missing worker supervisor root"))?;
+            if let Ok(route) = super::late_mail_peer::route(root, &crate::ipc::socket_path()?) {
+                transient["late_mail_route"] = route;
+            }
+        }
         if self.manager["launch"]["manager"]["native_cli"] == true {
             let root = self
                 .dir
@@ -1455,7 +1465,11 @@ impl Session {
         self.dial_owner(self.owner_identity()?)
     }
 
-    fn dial_owner(&self, (pid, birth): (u32, u64)) -> io::Result<UnixStream> {
+    fn dial_owner(&self, owner: (u32, u64)) -> io::Result<UnixStream> {
+        self.dial_capabilities(owner).map(|(stream, _)| stream)
+    }
+
+    fn dial_capabilities(&self, (pid, birth): (u32, u64)) -> io::Result<(UnixStream, Value)> {
         let mut stream = UnixStream::connect(self.dir.join("p"))?;
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -1476,7 +1490,7 @@ impl Session {
             return Err(io::Error::other("shim custody handshake refused"));
         }
         self.proven_owner.get_or_init(|| (pid, birth));
-        Ok(stream)
+        Ok((stream, reply["capabilities"].clone()))
     }
 
     pub(super) fn is_shared_hermes(&self) -> bool {
@@ -2662,6 +2676,45 @@ impl Session {
             }
         }
         Err(io::Error::other("worker checkout identity unavailable"))
+    }
+
+    fn late_candidate(&self) -> bool {
+        self.agent == "agy"
+            && self.owner_interactive
+            && self.schedule.is_none()
+            && self.mailbox.is_null()
+            && self.manager.is_null()
+    }
+
+    pub(super) fn late_incarnation(&self) -> String {
+        codex_receipt::provider_instance(&self.agent, &self.token)
+    }
+
+    pub(super) fn late_worker(&self, full: &str, caller: Option<u32>) -> io::Result<Value> {
+        let refused = || io::Error::other("worker is ineligible for a late mailbox");
+        if !self.late_candidate() || !self.is_live() {
+            return Err(refused());
+        }
+        let shim = self.owner_identity()?;
+        let owner = runtime::read_json(&self.dir.join("owner.json"))?;
+        let (_, caps) = self.dial_capabilities(shim)?;
+        if !caps
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|cap| cap == super::late_mail_peer::CAP))
+            || owner["token"] != self.token
+            || owner["pid"] != shim.0
+            || owner["birth"] != shim.1
+            || owner["late_worker"]["pid"] != owner["worker_pid"]
+        {
+            return Err(refused());
+        }
+        let (path, identity) = self.mail_checkout()?;
+        let worker = json!({
+            "session":full,"incarnation":self.late_incarnation(),
+            "shim":shim,"process":owner["late_worker"],"checkout":path,"checkout_identity":identity,
+        });
+        super::late_mail_peer::verify(&worker, caller)?;
+        Ok(worker)
     }
 
     pub(super) fn mail_binding(&self, session: &str, proof: &str) -> io::Result<Value> {

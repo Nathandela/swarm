@@ -1,5 +1,9 @@
 //! Worker CLI for the owner mailbox and historical per-worker bridge.
-use crate::{flags, ipc, socket::DeadlineReader};
+use crate::{
+    flags, ipc,
+    socket::DeadlineReader,
+    supervisor::{late_mail_peer, mail_store::late},
+};
 use serde_json::{Value, json};
 use std::env;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -17,7 +21,7 @@ pub(crate) const PROOF_ENV: &str = "SWARM_WORKER_MAILBOX_PROOF";
 const BRIDGE_ENV: &str = "SWARM_TEAMMATE_WORKER_BRIDGE";
 const SESSION_ENV: &str = "SWARM_SESSION_ID";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const USAGE: &str = "swarm teammate message --text TEXT [--kind needs-input|complete] [--id MESSAGE_ID]\nswarm teammate message --kind complete --file PATH [--file PATH ...] [--text CAPTION] [--id MESSAGE_ID]\nswarm teammate receipt --id MESSAGE_ID\nswarm teammate reply --id MESSAGE_ID [--wait 90s]\nswarm dispatcher-guide    read the dispatcher workflow";
+const USAGE: &str = "swarm teammate message --text TEXT [--kind needs-input|complete] [--id MESSAGE_ID]\nswarm teammate message --kind complete --file PATH [--file PATH ...] [--text CAPTION] [--id MESSAGE_ID]\nswarm teammate receipt --id MESSAGE_ID\nswarm teammate reply --id MESSAGE_ID [--wait 90s]\nswarm teammate pending\nswarm teammate accept --attempt ATTEMPT --discussion DISCUSSION [--wait 15s]\nAdd --attempt ATTEMPT to message, receipt or reply for a late mailbox.\nswarm dispatcher-guide    read the dispatcher workflow";
 const MESSAGE_HELP: &str = concat!(
     "Usage of teammate message:\n",
     "  -file value\n    \tattach a file from this worker's checkout, such as PDF, image, CSV, Office, ZIP or text; programs, scripts and web pages are refused (repeatable, up to 10 files, 8 MiB total)\n",
@@ -55,9 +59,11 @@ pub(crate) fn run(args: &[String]) -> u8 {
         return 0;
     }
     let names = match action.as_str() {
-        "message" => &["id", "text", "kind", "file"][..],
-        "receipt" => &["id"],
-        "reply" => &["id", "wait"],
+        "message" => &["id", "text", "kind", "file", "attempt"][..],
+        "receipt" => &["id", "attempt"],
+        "reply" => &["id", "wait", "attempt"],
+        "pending" => &[],
+        "accept" => &["attempt", "discussion", "wait"],
         _ => {
             eprintln!("teammate: expected message --text TEXT or reply --id MESSAGE_ID");
             return 2;
@@ -67,10 +73,18 @@ pub(crate) fn run(args: &[String]) -> u8 {
     let mut kind = "";
     let mut text = "";
     let mut files = Vec::new();
-    let mut wait = Duration::ZERO;
+    let mut attempt = None;
+    let mut discussion = "";
+    let mut wait = if action == "accept" {
+        Duration::from_secs(15)
+    } else {
+        Duration::ZERO
+    };
     let result = flags::options(args, names, &[], |key, value| {
         match key {
             "id" => id = value,
+            "attempt" => attempt = Some(value),
+            "discussion" => discussion = value,
             "kind" => kind = value,
             "text" => text = value,
             "file" => {
@@ -87,7 +101,7 @@ pub(crate) fn run(args: &[String]) -> u8 {
             "wait" => {
                 let nanos = ipc::duration::parse(value)
                     .filter(|n| (0..=120_000_000_000).contains(n))
-                    .ok_or_else(|| "expected reply --id MESSAGE_ID [--wait 90s]".to_owned())?;
+                    .ok_or_else(|| "--wait must be between 0s and 120s".to_owned())?;
                 wait = Duration::from_nanos(nanos as u64);
             }
             _ => unreachable!(),
@@ -125,6 +139,23 @@ pub(crate) fn run(args: &[String]) -> u8 {
             return 2;
         }
     }
+    if attempt.is_some_and(|attempt| !late::is_attempt(attempt) || !files.is_empty())
+        || action == "accept" && (attempt.is_none() || !historical_text(discussion, 256))
+    {
+        eprintln!("teammate: late mailbox requires an exact attempt and only supports text");
+        return 2;
+    }
+    if matches!(action.as_str(), "pending" | "accept") {
+        let result = if let Some(attempt) = attempt {
+            wait_accept(attempt, discussion, wait)
+        } else {
+            call(
+                &json!({"action":"pending"}),
+                Instant::now() + REQUEST_TIMEOUT,
+            )
+        };
+        return print_result(result);
+    }
     if action != "message" && id.is_empty() {
         eprintln!("teammate: expected {action} --id MESSAGE_ID");
         return 2;
@@ -160,9 +191,12 @@ pub(crate) fn run(args: &[String]) -> u8 {
         return 1;
     }
     let result = if action == "reply" {
-        wait_reply(&id, wait)
+        wait_reply(&id, attempt, wait)
     } else {
         let mut req = json!({"action":action,"id":id});
+        if let Some(attempt) = attempt {
+            req["attempt"] = json!(attempt);
+        }
         if !kind.is_empty() {
             req["kind"] = json!(kind);
         }
@@ -192,28 +226,88 @@ pub(crate) fn run(args: &[String]) -> u8 {
     }
 }
 
-fn wait_reply(id: &str, wait: Duration) -> io::Result<Value> {
+fn print_result(result: io::Result<Value>) -> u8 {
+    match result {
+        Ok(result) => {
+            let mut out = io::stdout().lock();
+            u8::from(
+                serde_json::to_writer(&mut out, &result).is_err() || out.write_all(b"\n").is_err(),
+            )
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            1
+        }
+    }
+}
+
+fn wait_accept(attempt: &str, discussion: &str, wait: Duration) -> io::Result<Value> {
+    let start = Instant::now();
+    let deadline = start
+        + if wait.is_zero() {
+            REQUEST_TIMEOUT
+        } else {
+            wait
+        };
+    let request = json!({"action":"accept","attempt":attempt,"discussion":discussion});
+    let mut receipt = call(&request, deadline.min(start + REQUEST_TIMEOUT))?;
+    while receipt["state"] == "pending confirmation" && !wait.is_zero() && Instant::now() < deadline
+    {
+        std::thread::sleep(
+            Duration::from_millis(400).min(deadline.saturating_duration_since(Instant::now())),
+        );
+        if Instant::now() >= deadline {
+            break;
+        }
+        match call(&request, deadline.min(Instant::now() + REQUEST_TIMEOUT)) {
+            Ok(result) => receipt = result,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                break;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(receipt)
+}
+
+fn wait_reply(id: &str, attempt: Option<&str>, wait: Duration) -> io::Result<Value> {
     let deadline = Instant::now() + wait;
-    let req = json!({"action":"reply","id":id});
+    let mut req = json!({"action":"reply","id":id});
+    if let Some(attempt) = attempt {
+        req["attempt"] = json!(attempt);
+    }
     loop {
-        let attempt = Instant::now() + REQUEST_TIMEOUT;
+        let request_deadline = Instant::now() + REQUEST_TIMEOUT;
         let result = call(
             &req,
             if wait.is_zero() {
-                attempt
+                request_deadline
             } else {
-                attempt.min(deadline)
+                request_deadline.min(deadline)
             },
         );
         match result {
             Ok(result) if result["state"] == "superseded" => {
-                return Ok(json!({"id":id,"state":"superseded"}));
+                return Ok(if attempt.is_some() {
+                    result
+                } else {
+                    json!({"id":id,"state":"superseded"})
+                });
             }
             Ok(result)
                 if result["state"] == "available"
                     && result["text"].as_str().is_some_and(valid_text) =>
             {
-                return Ok(json!({"id":id,"state":"available","text":result["text"]}));
+                return Ok(if attempt.is_some() {
+                    result
+                } else {
+                    json!({"id":id,"state":"available","text":result["text"]})
+                });
             }
             Ok(result) if result["state"] == "pending" => {}
             Ok(_) => return Err(error("teammate: manager reply receipt unavailable")),
@@ -230,11 +324,24 @@ fn wait_reply(id: &str, wait: Duration) -> io::Result<Value> {
             Duration::from_secs(1).min(deadline.saturating_duration_since(Instant::now())),
         );
     }
-    Ok(json!({"id":id,"state":"pending"}))
+    let mut receipt = json!({"id":id,"state":"pending"});
+    if let Some(attempt) = attempt {
+        receipt["attempt"] = json!(attempt);
+    }
+    Ok(receipt)
 }
 
 fn call(request: &Value, deadline: Instant) -> io::Result<Value> {
     let session = env::var(SESSION_ENV).unwrap_or_default();
+    if !request["attempt"].is_null() || request["action"] == "pending" {
+        if [SOCKET_ENV, BRIDGE_ENV]
+            .iter()
+            .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+        {
+            return Err(error("late mailbox is unavailable on a delegated worker"));
+        }
+        return late_mailbox(&session, request, deadline);
+    }
     if let Some(socket) = env::var_os(SOCKET_ENV).filter(|s| !s.is_empty()) {
         let proof = env::var(PROOF_ENV).unwrap_or_default();
         return mailbox(&PathBuf::from(socket), &session, &proof, request, deadline);
@@ -245,6 +352,41 @@ fn call(request: &Value, deadline: Instant) -> io::Result<Value> {
         request,
         deadline,
     )
+}
+
+fn late_mailbox(session: &str, req: &Value, deadline: Instant) -> io::Result<Value> {
+    if !crate::supervisor::runtime::valid_id(session) || !req["paths"].is_null() {
+        return Err(error(
+            "run this command inside the offered worker's tool shell",
+        ));
+    }
+    let route: Value = serde_json::from_str(
+        &env::var(late_mail_peer::ROUTE_ENV)
+            .map_err(|_| error("late mailbox route unavailable"))?,
+    )?;
+    let mut client = late_mail_peer::connect(&route, deadline)?;
+    let session_id = format!("{}/{session}", client.endpoint());
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let reply = client.exchange(
+        json!({"op":"late_worker_mail","session_id":session_id,
+        "late_worker_mail":req}),
+        "late_worker_mail",
+        remaining,
+    )?;
+    let receipt = &reply["late_worker_mail_receipt"];
+    if reply["endpoint_id"] != client.endpoint()
+        || reply["session_id"] != session_id
+        || !receipt.is_object()
+        || receipt["attempt"] != req["attempt"]
+        || receipt["id"] != req["id"]
+        || req["action"] == "accept" && receipt["discussion"] != req["discussion"]
+    {
+        return Err(error("late mailbox receipt is uncorrelated"));
+    }
+    Ok(receipt.clone())
 }
 
 fn historical_text(value: &str, maximum: usize) -> bool {

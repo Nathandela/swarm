@@ -1,0 +1,43 @@
+# Late worker mailbox verification
+
+Local qualification on 2026-12-07 used the isolated branch `feature/link-existing-worker-mailbox` at base `a747ae380fd3dd83fde3a209abf6b7bcd5a90d25`. The approved plan SHA-256 was `61e57e01968ac46a70bcb8c8bd6d78cced0656ce6c727a43166a45c24c3cd156` before implementation and after verification. Neon, Astra and Sol approved that revision. Beads issue `agents-tracker-weqf` remains open for the dispatcher. [Approved plan](../specifications/late-worker-mailbox.md)
+
+## Local gates
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo build --locked --workspace` | Pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | Pass |
+| `cargo test --locked --workspace` | 340 passed, 0 failed, 28 opt-in tests ignored by default |
+| `python3 scripts/verification/test_release_rust.py` | 5 passed |
+| `python3 scripts/verification/rust_agy_native_input.py "$candidate"` and the same command with `--guild` | Both passed native registration, exact delivery, daemon recovery and ambiguous non-replay |
+
+The workspace run used a short, private `TMPDIR`, an isolated Cargo target directory, offline dependencies and cleared inherited live Swarm selectors. The first workspace run inherited `SWARM_DAEMON_SOCK` and failed the existing Go cutover test with a conflict against its isolated fixture binding. The isolated run passed that test.
+
+## Isolated native witnesses
+
+Built the synthetic Codex provider from Go reference `f26648d69086e329132ac7849954d2f29a895387` with the two mailbox fixture patches. The candidate ran the actual supervisor, both shims, Antigravity PTY worker tool shell, private MCP bridge, connector admission loop and durable stores on macOS arm64. The DM audience and provider service were synthetic. [Fixture setup and commands](../../crates/swarm/tests/fixtures/discord/README.md#late-mailbox-runtime-fixture)
+
+Ran `cargo test --locked -p swarm --bin swarm late_worker_mailbox_through_running_shims_and_connector -- --ignored --nocapture` once per case below with its corresponding `SWARM_LATE_MAIL_FIXTURE_CASE`. Each case passed one test.
+
+| Case | Observed result |
+| --- | --- |
+| `ordinary` | The PTY worker ran before the offer and rejected a pre-accept note, a copied-environment sibling and a wrong discussion. The connector refused a swapped incarnation and an offer from an unrelated owner DM. Attempt replay kept its receipt. The delayed source response and occupied effect lock left the operation pending. The runtime recorded one question wake and its verified answer, one completion wake after a same-root supervisor restart, and one completion wake after a separate acceptance while parked and a verified same-thread manager replacement. Worker and shim PID and birth records matched through restart and replacement. Revocation denied a new note and retained the admitted answer receipt. The full trace contained seven native sends. |
+| `invalidation-wins` | The connector committed the exact revision invalidation ahead of the late handoff. The shim wrote no possible-send marker and sent no note. Recovery preserved the unrelated prior fence and admitted the following owner DM. The trace contained two ordinary native sends. |
+| `marker-wins` | The late send crossed the marker before source invalidation. The connector restarted with the same binding and held the original operation until the exact nonce, thread and turn were observed. It preserved that admission and then admitted the following DM. The trace contained four native sends, including one late wake. |
+| `lost-custody` | Killing the bound manager shim and fixture backend without an authenticated exit preserved the possible-effect evidence and original fence. The next DM stayed prepared. The trace stayed at three native sends with zero resends, replacement launches or later DMs. |
+
+The pre-effect probe held the real ledger writer while the live Codex shim reserved its semantic fence. The shim durably prepared the late intent and returned before writing the possible-send marker. Restarting the connector produced an exact rejection, released that fence and admitted an unrelated DM. The receiver never saw the failed note.
+
+## Compatibility and queue checks
+
+- The workspace suite covered the hello-only negative controls for an older or unproved same-UID custom socket peer, normal legacy receipts, exact DM text and source revision, observed edit and bulk deletion, competing offers, concurrent acceptance and revocation racing worker IPC. The queue test admitted 133 unread notes against a 128-slot late queue without involving a manager read.
+- Ran the pinned Go reader against a database whose first write was a late grant. It saw an empty legacy pending queue while Rust retained the late note. Two further Go/Rust comparisons passed the legacy note, reply, ordering and immutable file receipt checks. The three ignored filters were `old_go_reader_sees_an_empty_legacy_queue_after_a_late_first_write`, `go_and_rust_share_worker_notes_answers_and_pending_order` and `go_reads_the_exact_rust_pinned_worker_files`.
+- The native Rust spawn mailbox fixture passed `pinned_go_owner_protocol_and_scoped_launch` with `SWARM_NATIVE_MAIL_FIXTURE=1` and `SWARM_NATIVE_MAIL_WAKE_FIXTURE=1`. It kept the existing spawn question, reply and wake path through the pinned synthetic Codex provider.
+
+## Open release gates
+
+The private installed-archive trial with real Discord, personal Codex and Antigravity accounts remains open. The macOS result covers the actual Unix peer route under fixture providers. The Linux SSH or VM runtime witness remains open. The local `cargo check --locked --workspace --target aarch64-unknown-linux-musl` stopped in `ring` because `aarch64-linux-musl-gcc` was unavailable.
+
+Archive freeze and target builds, installed media and terminal smoke tests, signing, Gatekeeper and public distribution verification remain with the release owner. [Release runbook](../operations/rust-preview-release.md)

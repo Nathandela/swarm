@@ -19,6 +19,7 @@ pub(super) struct Manager {
     discussion: String,
     conversation: String,
     route: Option<super::team_thread::Route>,
+    late_route: Value,
 }
 
 pub(super) enum ManagerSession {
@@ -43,12 +44,25 @@ impl Manager {
         let digest = format!("{:x}", Sha256::digest(coordinate));
         let discussion = format!("dt_{}", &digest[..32]);
         let conversation = format!("discord-teammate-{discussion}");
-        Ok(Self {
+        let mut manager = Self {
             cfg: cfg.clone(),
             discussion,
             conversation,
             route,
-        })
+            late_route: Value::Null,
+        };
+        if super::late_mail::configured(cfg) {
+            manager.late_route = manager
+                .mailbox_root()
+                .and_then(|root| {
+                    crate::supervisor::late_mail_peer::route(
+                        &root,
+                        Path::new(cfg.text("daemon_socket")),
+                    )
+                })
+                .unwrap_or(Value::Null);
+        }
+        Ok(manager)
     }
 
     pub(super) fn channel(&self) -> &str {
@@ -62,10 +76,21 @@ impl Manager {
 
     pub(super) fn supervisor_root(&self) -> io::Result<std::path::PathBuf> {
         let _ = self.dial()?;
+        self.mailbox_root()
+    }
+
+    pub(super) fn mailbox_root(&self) -> io::Result<std::path::PathBuf> {
         match self.cfg.0["supervisor"]["state_dir"].as_str() {
             Some(root) => std::fs::canonicalize(root),
             None => std::fs::canonicalize(crate::ipc::state_path()?),
         }
+    }
+
+    pub(super) fn late_route(&self) -> io::Result<&Value> {
+        self.late_route
+            .as_object()
+            .map(|_| &self.late_route)
+            .ok_or_else(|| invalid("late mailbox supervisor route is unproved"))
     }
 
     fn dial(&self) -> io::Result<Client> {
@@ -319,10 +344,11 @@ impl Manager {
             binding,
             &runtime["turn"]["external_input"],
         )?;
-        let text = crate::manager_prompt::render_dispatch(
+        let text = crate::manager_prompt::render_version(
             starting_prompt,
             field(input, "text"),
             self.cfg.text("project_access") == "vm",
+            crate::manager_prompt::rendering_version(binding),
         )?;
         let mut composer = json!({
             "session": binding["session"], "session_instance": binding["session_instance"],
@@ -410,16 +436,59 @@ impl Manager {
         arguments_hash: &str,
         meta: &Value,
     ) -> io::Result<Value> {
-        let mut client = self.dial()?;
+        self.prove_call(composer, tool, arguments_hash, meta, None)
+    }
+
+    pub(super) fn prove_mailbox(
+        &self,
+        composer: &Value,
+        arguments_hash: &str,
+        meta: &Value,
+        deadline: std::time::Instant,
+    ) -> io::Result<Value> {
+        self.prove_call(
+            composer,
+            "swarm_mailbox",
+            arguments_hash,
+            meta,
+            Some(deadline),
+        )
+    }
+
+    fn prove_call(
+        &self,
+        composer: &Value,
+        tool: &str,
+        arguments_hash: &str,
+        meta: &Value,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<Value> {
+        let mut client = if let Some(deadline) = deadline {
+            use crate::supervisor::late_mail_peer::{self, CAP};
+            let mut caps = self.cfg.manager_capabilities();
+            caps.push(CAP);
+            let client = late_mail_peer::connect_with(self.late_route()?, &caps, deadline)?;
+            self.cfg.check_supervisor(&client, &caps)?;
+            client
+        } else {
+            self.dial()?
+        };
         let admission = &composer["manager_admission"];
         let coordinates = super::provenance::coordinates(&admission["binding"], meta)?;
-        let reply = client.request_body(
+        let timeout = deadline.map_or(std::time::Duration::from_secs(10), |at| {
+            at.saturating_duration_since(std::time::Instant::now())
+        });
+        if timeout.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let reply = client.exchange(
             json!({
                 "op":"manager_resolve_call", "session_id":composer["session"], "body_version":1,
                 "manager_call":{"binding":admission["binding"],"tool_name":tool,
                                 "arguments_hash":arguments_hash,"host_meta":meta}
             }),
             "manager_resolve_call",
+            timeout,
         )?;
         self.verify_endpoint(&client, &reply)?;
         let proof = &reply["manager_call_proof"];
@@ -1540,6 +1609,839 @@ mod tests {
                 "{hold}"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires the built Rust candidate and the pinned synthetic Codex late-mail provider"]
+    fn late_worker_mailbox_through_running_shims_and_connector() {
+        use super::super::{
+            dispatcher::{Audience, Dispatcher},
+            receipt::Inbox,
+            rest::Post,
+        };
+        use crate::supervisor::{late_mail_peer, mail_store::late};
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Path;
+
+        let case = std::env::var("SWARM_LATE_MAIL_FIXTURE_CASE").unwrap_or_default();
+        type LateRead = std::sync::mpsc::Receiver<io::Result<Option<Value>>>;
+        #[derive(Default)]
+        struct Owner {
+            sources: std::cell::RefCell<std::collections::BTreeMap<String, Value>>,
+            delayed: std::cell::RefCell<Option<LateRead>>,
+        }
+        impl Audience for Owner {
+            fn late_read(&self, cfg: &Config, id: &str) -> LateRead {
+                if let Some(delayed) = self.delayed.take() {
+                    return delayed;
+                }
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                tx.send(self.current(cfg, id)).unwrap();
+                rx
+            }
+            fn current(&self, _: &Config, id: &str) -> io::Result<Option<Value>> {
+                Ok(self.sources.borrow().get(id).cloned())
+            }
+            fn verify(&self, _: &Config) -> io::Result<()> {
+                Ok(())
+            }
+            fn post(
+                &self,
+                _: &Config,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: &[crate::supervisor::mail_files::Captured],
+            ) -> Post {
+                panic!("fixture did not authorize an external publication")
+            }
+        }
+        #[track_caller]
+        fn until(mut check: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            while !check() {
+                assert!(Instant::now() < deadline, "late mailbox fixture timed out");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+        fn sends(root: &Path) -> Vec<Value> {
+            fs::read_to_string(root.join(".fixture-late-native-sends"))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+        fn tools(root: &Path, calls: &[(&str, &str, Value)]) {
+            runtime::write_json(
+                &root.join(".fixture-late-tools.json"),
+                &json!(
+                    calls
+                        .iter()
+                        .map(|(id, name, args)| json!({"id":id,"tool":name,"arguments":args}))
+                        .collect::<Vec<_>>()
+                ),
+            )
+            .unwrap();
+        }
+
+        let binary =
+            std::path::PathBuf::from(std::env::var_os("SWARM_RUST_MANAGER_ORACLE").unwrap())
+                .canonicalize()
+                .unwrap();
+        let fake = std::path::PathBuf::from(std::env::var_os("SWARM_FAKE_CODEX").unwrap())
+            .canonicalize()
+            .unwrap();
+        let root =
+            crate::test_temp::root().join(format!("lm-{}", &runtime::random_id().unwrap()[..10]));
+        runtime::private_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let bin = root.join("bin");
+        let state = root.join("s");
+        let place = state.join("discord");
+        let sock = root.join("d");
+        let home = root.join(".codex");
+        for path in [&bin, &state, &place, &home] {
+            runtime::private_dir(path).unwrap();
+        }
+        runtime::write_json(
+            &home.join("auth.json"),
+            &json!({"auth_mode":"chatgpt","tokens":{"account_id":"synthetic-mail-account"}}),
+        )
+        .unwrap();
+        let codex = bin.join("codex");
+        fs::write(
+            &codex,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+--version) echo 'codex-cli 0.167.0'; exit 0 ;;
+app-server) /bin/sleep 3 ;;
+esac
+exec '{}' "$@"
+"#,
+                fake.display()
+            ),
+        )
+        .unwrap();
+        let agy = bin.join("agy");
+        fs::write(
+            &agy,
+            r#"#!/bin/sh
+case "$1" in
+--version) echo '1.4.7'; exit 0 ;;
+--help) exit 0 ;;
+esac
+printf '%s\n' "$SWARM_LATE_MAIL_ROUTE" > "$HOME/worker-route"
+printf 'worker conversation fixture: 11111111-1111-4111-8111-111111111111\n'
+while true; do
+    if [ -f "$HOME/worker-request" ]; then
+        /bin/mv "$HOME/worker-request" "$HOME/worker-running"
+        /bin/sh "$HOME/worker-running" > "$HOME/worker-stdout" 2> "$HOME/worker-stderr"
+        printf '%s\n' "$?" > "$HOME/worker-result-next"
+        /bin/mv "$HOME/worker-result-next" "$HOME/worker-result"
+    fi
+    /bin/sleep .025
+done
+"#,
+        )
+        .unwrap();
+        for path in [&codex, &agy] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cfg = Config(
+            json!({"version":1,"enabled":true,"mode":"personal","installation_id":"fixture",
+            "application_id":"200","owner_id":"300","dm_channel_id":"400","name":"fixture",
+            "manager_cli":"codex","project_access":"vm","daemon_socket":sock,"work_dir":root,
+            "token_file":root.join("synthetic-token"),"supervisor":{"state_dir":state,"lock":state.join("daemon.lock"),"log":root.join("daemon.log")}}),
+        );
+        runtime::write_json(&place.join("config.json"), &cfg.0).unwrap();
+        runtime::write_json(&place.join(".rust-offline-owner.json"), &json!("fixture")).unwrap();
+        let physical = root.metadata().unwrap();
+        runtime::write_json(&place.join(".rust-vm-manager-grant-v1.json"), &json!({
+            "schema":1,"authority":"discord-connect","installation_id":"fixture","application_id":"200",
+            "owner_id":"300","mode":"personal","personal_channel":"400","guilds":null,"channels":null,
+            "supervisor":state,"socket":sock,"place":place,"cwd":root,"cwd_identity":[physical.dev(),physical.ino()]
+        })).unwrap();
+        let start = || {
+            Command::new(&binary)
+                .arg("daemon")
+                .env_clear()
+                .env("HOME", &root)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("SWARM_DAEMON_STATE", &state)
+                .env("SWARM_DAEMON_SOCK", &sock)
+                .env("SWARM_DAEMON_LOG", root.join("daemon.log"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(File::create(root.join("daemon-stderr")).unwrap())
+                .spawn()
+                .unwrap()
+        };
+        let mut daemon = OwnedFixture {
+            child: start(),
+            root: root.clone(),
+            socket: sock.clone(),
+        };
+        until(|| Client::dial(&sock, &[late_mail_peer::CAP]).is_ok());
+        let mut client = Client::dial(&sock, &["owner-launch", late_mail_peer::CAP]).unwrap();
+        assert!(client.supports(late_mail_peer::CAP));
+        let op = format!("launch:{}:{}", crate::ipc::spawn::now_ms(), "1".repeat(32));
+        let launched = client
+            .exchange(
+                json!({"op":"owner_launch","operation_id":op,
+            "launch":{"agent":"agy","cwd":root,"options":{},"env":null,"cols":100,"rows":30}}),
+                "launch",
+                Duration::from_secs(12),
+            )
+            .unwrap();
+        let worker = launched["session"].clone();
+        let id = field(&worker, "id");
+        let local = id.split_once('/').unwrap().1;
+        let owner_file = state.join("rust-v1").join(local).join("owner.json");
+        let birth = runtime::read_json(&owner_file).unwrap();
+        until(|| root.join("worker-route").is_file());
+        let route = fs::read_to_string(root.join("worker-route")).unwrap();
+        let worker_call = |args: &[&str]| -> (i32, Value) {
+            let pending = root.join("worker-request-next");
+            let done = root.join("worker-result");
+            let _ = fs::remove_file(&done);
+            let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
+            let command = std::iter::once(quote(binary.to_str().unwrap()))
+                .chain(std::iter::once("teammate".into()))
+                .chain(args.iter().map(|arg| quote(arg)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            fs::write(&pending, format!("{command}\n")).unwrap();
+            fs::rename(pending, root.join("worker-request")).unwrap();
+            until(|| done.is_file());
+            let status = fs::read_to_string(done).unwrap().trim().parse().unwrap();
+            if status != 0 {
+                eprintln!(
+                    "worker refusal: {}",
+                    fs::read_to_string(root.join("worker-stderr")).unwrap()
+                );
+            }
+            (
+                status,
+                serde_json::from_slice(&fs::read(root.join("worker-stdout")).unwrap())
+                    .unwrap_or(Value::Null),
+            )
+        };
+        assert_eq!(worker_call(&["pending"]), (0, json!({"offers":[]})));
+        assert!(
+            !Command::new(&binary)
+                .args(["teammate", "pending"])
+                .env_clear()
+                .env("SWARM_SESSION_ID", local)
+                .env("SWARM_LATE_MAIL_ROUTE", route.trim())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let target = client
+            .request_body(
+                json!({"op":"late_mail_target","session_id":id}),
+                "late_mail_target",
+            )
+            .unwrap();
+        let incarnation = field(&target, "incarnation");
+        assert_eq!(target["worker"]["incarnation"], incarnation, "{target}");
+        let audience = Owner::default();
+        let mut inbox = Inbox::open(&place, &cfg).unwrap();
+        inbox.checkpoint("400").unwrap();
+        cfg.validate().unwrap();
+        Manager::new(&cfg).unwrap().verify_supervisor().unwrap();
+        let mut dispatcher = Dispatcher::open(&cfg, &place).unwrap().unwrap();
+        let mut count = 0;
+        let mut next_source = |inbox: &mut Inbox, text: &str| {
+            count += 1;
+            let id =
+                (((crate::ipc::spawn::now_ms() - 1_420_070_400_000) << 22) + count).to_string();
+            let source = json!({"id":id,"type":0,"content":text,"attachments":[],"channel_id":"400","author":{"id":"300"}});
+            audience
+                .sources
+                .borrow_mut()
+                .insert(id.clone(), source.clone());
+            inbox.admit(&source).unwrap().unwrap();
+            id
+        };
+        let tick =
+            |inbox: &mut Inbox, owner: &Dispatcher| owner.tick(&cfg, inbox, &audience).unwrap();
+        let observable = |row: &Value, event| {
+            fs::write(
+                root.join(format!(".fixture-late-{event}-{}", field(row, "turn"))),
+                "",
+            )
+            .unwrap()
+        };
+        let invoke = |inbox: &mut Inbox,
+                      owner: &Dispatcher,
+                      row: &Value,
+                      name: &str,
+                      call: &str,
+                      args: &Value|
+         -> Value {
+            let binding = &inbox.manager()["binding"];
+            let native = &row["thread"];
+            let mut proxy = Command::new(&binary)
+                .arg("manager-mcp")
+                .arg(place.join("manager-v1/bridge.sock"))
+                .arg(place.join("manager-v1/bridge.auth"))
+                .arg(field(binding, "conversation_id"))
+                .arg(field(binding, "session").split_once('/').unwrap().1)
+                .env_clear()
+                .env("SWARM_MANAGER_VM_CLI", "1")
+                .env("SWARM_MANAGER_LATE_MAIL", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(proxy.stdin.take().unwrap(),"{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":args,"_meta":{"callId":call,"threadId":native,"sessionId":native,
+                "x-codex-turn-metadata":{"turn_id":row["turn"],"thread_id":native,"session_id":native}}}})).unwrap();
+            until(|| {
+                tick(inbox, owner);
+                proxy.try_wait().unwrap().is_some()
+            });
+            let output = proxy.wait_with_output().unwrap();
+            let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if reply["result"]["isError"] == true {
+                return Value::Null;
+            }
+            serde_json::from_str(field(&reply["result"]["content"][0], "text")).unwrap()
+        };
+
+        let offer = json!({"action":"offer","session":id,"incarnation":incarnation});
+        let inspect = json!({"action":"inspect","session":id});
+        tools(
+            &root,
+            &[
+                ("fixture-inspect", "swarm_mailbox", inspect.clone()),
+                ("fixture-offer", "swarm_mailbox", offer.clone()),
+            ],
+        );
+        let offer_id = next_source(&mut inbox, &format!("mailbox offer {id} {incarnation}"));
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            sends(&root).len() == 1
+        });
+        let parent = sends(&root).remove(0);
+        observable(&parent, "observe");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            inbox.late_source(&offer_id)["state"] == "accepted"
+        });
+        assert_eq!(inbox.manager()["binding"]["late_mail"], late_mail_peer::CAP);
+        let inspected = invoke(
+            &mut inbox,
+            &dispatcher,
+            &parent,
+            "swarm_mailbox",
+            "fixture-inspect",
+            &inspect,
+        );
+        assert_eq!(inspected["incarnation"], incarnation);
+        assert_eq!(inspected["eligible"], true);
+        let mut swapped = offer.clone();
+        swapped["incarnation"] = json!("a".repeat(64));
+        assert!(
+            invoke(
+                &mut inbox,
+                &dispatcher,
+                &parent,
+                "swarm_mailbox",
+                "fixture-offer",
+                &swapped
+            )
+            .is_null()
+        );
+        let hold = crate::discord::lock_manager_mail_effect(&dispatcher.scope(&cfg)).unwrap();
+        let (finish_read, delayed) = std::sync::mpsc::sync_channel(1);
+        audience.delayed.replace(Some(delayed));
+        let staged = invoke(
+            &mut inbox,
+            &dispatcher,
+            &parent,
+            "swarm_mailbox",
+            "fixture-offer",
+            &offer,
+        );
+        assert_eq!(staged["state"], "pending verification");
+        assert_eq!(
+            invoke(
+                &mut inbox,
+                &dispatcher,
+                &parent,
+                "swarm_mailbox",
+                "fixture-offer",
+                &offer
+            ),
+            staged
+        );
+        assert_eq!(worker_call(&["pending"]), (0, json!({"offers":[]})));
+        tick(&mut inbox, &dispatcher);
+        assert!(late::grants(&state).unwrap().is_empty());
+        finish_read.send(audience.current(&cfg, &offer_id)).unwrap();
+        tick(&mut inbox, &dispatcher);
+        assert!(late::grants(&state).unwrap().is_empty());
+        drop(hold);
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            !late::grants(&state).unwrap().is_empty()
+        });
+        let granted = late::grants(&state).unwrap().remove(0);
+        let attempt = field(&granted, "attempt");
+        let discussion = field(&granted["binding"], "Discussion");
+        assert_eq!(worker_call(&["pending"]).1["offers"][0]["attempt"], attempt);
+        assert_ne!(
+            worker_call(&["message", "--attempt", attempt, "--text", "too early"]).0,
+            0
+        );
+        assert_ne!(
+            worker_call(&[
+                "accept",
+                "--attempt",
+                attempt,
+                "--discussion",
+                "wrong",
+                "--wait",
+                "0s"
+            ])
+            .0,
+            0
+        );
+        let accept = [
+            "accept",
+            "--attempt",
+            attempt,
+            "--discussion",
+            discussion,
+            "--wait",
+            "0s",
+        ];
+        assert_eq!(worker_call(&accept).1["state"], "pending confirmation");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            late::grant(&state, attempt).unwrap()["state"] == "accepted"
+        });
+        assert_eq!(worker_call(&accept).1["state"], "accepted");
+        assert_eq!(sends(&root).len(), 1);
+
+        let failed = worker_call(&[
+            "message",
+            "--attempt",
+            attempt,
+            "--text",
+            "Pre-effect witness",
+        ])
+        .1;
+        let failed_id = field(&failed, "id");
+        let invalidation_wins = case == "invalidation-wins";
+        dispatcher.reject_late_before_effect.set(!invalidation_wins);
+        dispatcher
+            .invalidate_late_before_effect
+            .set(invalidation_wins);
+        observable(&parent, "finish");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            inbox.manager()["input"]["worker_wake"]["id"] == failed_id
+        });
+        let failed_operation = field(&inbox.manager()["input"], "operation").to_owned();
+        let manager_local = field(&inbox.manager()["binding"], "session")
+            .split_once('/')
+            .unwrap()
+            .1;
+        let manager_dir = state.join("rust-v1").join(manager_local);
+        let event =
+            super::super::late_mail::read_native_intent(&manager_dir, &failed_operation).unwrap();
+        let prior_fence = runtime::read_json(&manager_dir.join("semantic/pending.json")).unwrap();
+        if invalidation_wins {
+            assert!(event.is_none());
+            assert_ne!(prior_fence, failed_operation);
+            assert!(inbox.late_invalidated(&offer_id, &inbox.late_source(&offer_id)["revision"]));
+        } else {
+            assert_eq!(event.unwrap()["effect"], false);
+            assert_eq!(
+                runtime::read_json(&manager_dir.join("semantic/pending.json")).unwrap(),
+                failed_operation
+            );
+        }
+        assert_eq!(sends(&root).len(), 1);
+        drop(dispatcher);
+        inbox = Inbox::open(&place, &cfg).unwrap();
+        dispatcher = Dispatcher::open(&cfg, &place).unwrap().unwrap();
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            inbox.manager()["input"].is_null()
+        });
+        if invalidation_wins {
+            assert_eq!(
+                runtime::read_json(&manager_dir.join("semantic/pending.json")).unwrap(),
+                prior_fence
+            );
+            assert!(late::pending(&state, discussion).unwrap().is_empty());
+        } else {
+            assert!(!manager_dir.join("semantic/pending.json").exists());
+            assert_eq!(
+                worker_call(&["receipt", "--attempt", attempt, "--id", failed_id]).1["state"],
+                "superseded"
+            );
+        }
+        let status = json!({"action":"status","operation":staged["operation"]});
+        tools(
+            &root,
+            &[
+                ("fixture-unrelated-offer", "swarm_mailbox", offer.clone()),
+                ("fixture-operation", "swarm_mailbox", status.clone()),
+            ],
+        );
+        let unrelated = next_source(&mut inbox, "Unrelated owner DM after proved refusal");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            sends(&root).len() == 2
+        });
+        let independent = sends(&root).remove(1);
+        observable(&independent, "observe");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            inbox.late_source(&unrelated)["state"] == "accepted"
+        });
+        assert!(
+            invoke(
+                &mut inbox,
+                &dispatcher,
+                &independent,
+                "swarm_mailbox",
+                "fixture-unrelated-offer",
+                &offer
+            )
+            .is_null()
+        );
+        let receipt = invoke(
+            &mut inbox,
+            &dispatcher,
+            &independent,
+            "swarm_mailbox",
+            "fixture-operation",
+            &status,
+        );
+        assert_eq!(receipt["result"]["attempt"], attempt);
+        assert_eq!(receipt["state"], "verified");
+        if invalidation_wins {
+            assert_eq!(sends(&root).len(), 2);
+            return;
+        }
+
+        let question = worker_call(&[
+            "message",
+            "--attempt",
+            attempt,
+            "--kind",
+            "needs-input",
+            "--text",
+            "Which path?",
+        ])
+        .1;
+        let note = field(&question, "id");
+        assert_eq!(question["state"], "queued");
+        let read = json!({"id":note,"attempt":attempt});
+        let reply = json!({"id":note,"attempt":attempt,"text":"Use src"});
+        tools(
+            &root,
+            &[
+                ("fixture-late-read", "swarm_read_note", read.clone()),
+                ("fixture-late-answer", "swarm_reply", reply.clone()),
+            ],
+        );
+        observable(&independent, "finish");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            sends(&root).len() == 3
+        });
+        let wake = sends(&root).remove(2);
+        let cutover = inbox.manager()["input"].clone();
+        let manager_local = field(&inbox.manager()["binding"], "session")
+            .split_once('/')
+            .unwrap()
+            .1;
+        let manager_dir = state.join("rust-v1").join(manager_local);
+        let event =
+            super::super::late_mail::read_native_intent(&manager_dir, field(&cutover, "operation"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(event["effect"], true);
+        assert_eq!(event["nonce"], wake["nonce"]);
+        if case == "marker-wins" {
+            inbox.invalidate_late(&offer_id).unwrap();
+        }
+        if case == "lost-custody" {
+            let shim = runtime::read_json(&manager_dir.join("owner.json")).unwrap();
+            let backend = runtime::read_json(&manager_dir.join("manager-binding.json")).unwrap();
+            for owner in [&shim, &backend] {
+                let pid = owner["pid"].as_u64().unwrap() as u32;
+                assert!(pid > 1);
+                assert_eq!(
+                    runtime::birth(pid).unwrap(),
+                    owner["birth"].as_u64().unwrap()
+                );
+                assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+            }
+            let waiting = next_source(&mut inbox, "Owner DM remains behind lost custody");
+            drop(dispatcher);
+            inbox = Inbox::open(&place, &cfg).unwrap();
+            dispatcher = Dispatcher::open(&cfg, &place).unwrap().unwrap();
+            for _ in 0..3 {
+                let _ = dispatcher.tick(&cfg, &mut inbox, &audience);
+            }
+            assert_eq!(inbox.manager()["input"]["operation"], cutover["operation"]);
+            assert_eq!(inbox.late_source(&waiting)["state"], "prepared");
+            assert_eq!(sends(&root).len(), 3);
+            assert_eq!(
+                runtime::read_json(&manager_dir.join("semantic/pending.json")).unwrap(),
+                cutover["operation"]
+            );
+            return;
+        }
+        drop(dispatcher);
+        inbox = Inbox::open(&place, &cfg).unwrap();
+        dispatcher = Dispatcher::open(&cfg, &place).unwrap().unwrap();
+        tick(&mut inbox, &dispatcher);
+        assert_eq!(inbox.manager()["input"]["operation"], cutover["operation"]);
+        assert!(inbox.manager()["input"]["turn_id"].is_null());
+        assert_eq!(sends(&root).len(), 3);
+        observable(&wake, "observe");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            inbox.manager()["input"]["turn_id"] == wake["turn"]
+        });
+        if case == "marker-wins" {
+            assert_eq!(sends(&root).len(), 3);
+            let admitted = worker_call(&["receipt", "--attempt", attempt, "--id", note]);
+            assert_eq!(admitted.0, 0);
+            assert!(late::pending(&state, discussion).unwrap().is_empty());
+            tools(&root, &[]);
+            let waiting = next_source(&mut inbox, "Owner DM after the original marked wake");
+            observable(&wake, "finish");
+            until(|| {
+                tick(&mut inbox, &dispatcher);
+                sends(&root).len() == 4
+            });
+            let next = sends(&root).remove(3);
+            observable(&next, "observe");
+            until(|| {
+                tick(&mut inbox, &dispatcher);
+                inbox.late_source(&waiting)["state"] == "accepted"
+            });
+            assert_eq!(sends(&root).len(), 4);
+            return;
+        }
+        assert_eq!(
+            invoke(
+                &mut inbox,
+                &dispatcher,
+                &wake,
+                "swarm_read_note",
+                "fixture-late-read",
+                &read
+            )["text"],
+            "Which path?"
+        );
+        assert_eq!(
+            invoke(
+                &mut inbox,
+                &dispatcher,
+                &wake,
+                "swarm_reply",
+                "fixture-late-answer",
+                &reply
+            )["state"],
+            "answered"
+        );
+        assert_eq!(
+            worker_call(&["reply", "--attempt", attempt, "--id", note]).1["text"],
+            "Use src"
+        );
+        assert!(late::pending(&state, discussion).unwrap().is_empty());
+
+        daemon.child.kill().unwrap();
+        daemon.child.wait().unwrap();
+        daemon.child = start();
+        until(|| {
+            late_mail_peer::connect(
+                &serde_json::from_str(&route).unwrap(),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .is_ok()
+        });
+        assert_eq!(runtime::read_json(&owner_file).unwrap(), birth);
+        let completion = worker_call(&[
+            "message",
+            "--attempt",
+            attempt,
+            "--kind",
+            "complete",
+            "--text",
+            "Done",
+        ])
+        .1;
+        assert_eq!(completion["state"], "queued");
+        tools(&root, &[]);
+        observable(&wake, "finish");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            sends(&root).len() == 4
+        });
+        let done = sends(&root).remove(3);
+        observable(&done, "observe");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            inbox.manager()["input"]["turn_id"] == done["turn"]
+        });
+        let revoke = json!({"action":"revoke","session":id,"attempt":attempt});
+        tools(
+            &root,
+            &[("fixture-revoke", "swarm_mailbox", revoke.clone())],
+        );
+        let revoked_id = next_source(&mut inbox, &format!("mailbox revoke {id} {attempt}"));
+        observable(&done, "finish");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            sends(&root).len() == 5
+        });
+        let cutoff = sends(&root).remove(4);
+        observable(&cutoff, "observe");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            inbox.late_source(&revoked_id)["state"] == "accepted"
+        });
+        let staged = invoke(
+            &mut inbox,
+            &dispatcher,
+            &cutoff,
+            "swarm_mailbox",
+            "fixture-revoke",
+            &revoke,
+        );
+        assert_eq!(staged["state"], "pending verification");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            late::grant(&state, attempt).unwrap()["state"] == "revoked"
+        });
+        assert_eq!(worker_call(&accept).1["state"], "revoked");
+        assert_eq!(
+            worker_call(&["receipt", "--attempt", attempt, "--id", note]).1["state"],
+            "answered"
+        );
+        assert_ne!(
+            worker_call(&[
+                "message",
+                "--attempt",
+                attempt,
+                "--text",
+                "denied after revoke"
+            ])
+            .0,
+            0
+        );
+        assert_eq!(sends(&root).len(), 5);
+        assert_eq!(runtime::read_json(&owner_file).unwrap(), birth);
+        observable(&cutoff, "finish");
+        let new_offer = next_source(&mut inbox, &format!("mailbox offer {id} {incarnation}"));
+        tools(
+            &root,
+            &[("fixture-new-offer", "swarm_mailbox", offer.clone())],
+        );
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            sends(&root).len() == 6
+        });
+        let before_parking = sends(&root).remove(5);
+        observable(&before_parking, "observe");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            inbox.late_source(&new_offer)["state"] == "accepted"
+        });
+        let staged = invoke(
+            &mut inbox,
+            &dispatcher,
+            &before_parking,
+            "swarm_mailbox",
+            "fixture-new-offer",
+            &offer,
+        );
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            inbox.late_operations()[field(&staged, "operation")]["state"] == "verified"
+        });
+        let second = inbox.late_operations()[field(&staged, "operation")]["result"]["attempt"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(second, attempt);
+        let old = inbox.manager()["binding"].clone();
+        eprintln!("fixture observed the replacement offer before parking");
+        observable(&before_parking, "finish");
+        until(|| {
+            dispatcher.fixture_idle_elapsed();
+            tick(&mut inbox, &dispatcher);
+            let checkpoint = &inbox.manager()["retirement"];
+            checkpoint.is_object()
+                && dispatcher.owner.retirement(checkpoint, true).unwrap() == "retired"
+        });
+        assert_eq!(
+            worker_call(&[
+                "accept",
+                "--attempt",
+                &second,
+                "--discussion",
+                discussion,
+                "--wait",
+                "0s"
+            ])
+            .1["state"],
+            "pending confirmation"
+        );
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            late::grant(&state, &second).unwrap()["state"] == "accepted"
+        });
+        assert_eq!(inbox.manager()["binding"], old);
+        assert_eq!(sends(&root).len(), 6);
+        eprintln!("fixture accepted the second attempt while the manager was parked");
+        fs::write(root.join(".fixture-parked-manager"), "").unwrap();
+        tools(&root, &[]);
+        let completion = worker_call(&[
+            "message",
+            "--attempt",
+            &second,
+            "--kind",
+            "complete",
+            "--text",
+            "Completed while parked",
+        ]);
+        assert_eq!(completion.1["state"], "queued");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            sends(&root).len() == 7
+        });
+        let after_parking = sends(&root).remove(6);
+        eprintln!("fixture sent the first late wake to the replacement manager");
+        observable(&after_parking, "observe");
+        until(|| {
+            tick(&mut inbox, &dispatcher);
+            inbox.manager()["input"]["turn_id"] == after_parking["turn"]
+        });
+        assert_eq!(inbox.manager()["generation"], 2);
+        assert_eq!(
+            inbox.manager()["binding"]["native_session_id"],
+            old["native_session_id"]
+        );
+        assert_ne!(inbox.manager()["binding"]["session"], old["session"]);
+        assert_eq!(inbox.manager()["history"][0]["binding"], old);
+        assert_eq!(runtime::read_json(&owner_file).unwrap(), birth);
+        assert_eq!(sends(&root).len(), 7);
     }
 
     #[test]

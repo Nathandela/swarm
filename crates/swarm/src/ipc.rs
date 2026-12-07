@@ -163,6 +163,7 @@ pub(crate) struct Client {
     build_version: String,
     pushes: VecDeque<Value>,
     capabilities: Vec<String>,
+    late_route: Value,
 }
 
 impl Client {
@@ -188,6 +189,7 @@ impl Client {
             build_version: String::new(),
             pushes: VecDeque::new(),
             capabilities: Vec::new(),
+            late_route: Value::Null,
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -228,6 +230,7 @@ impl Client {
             .ok_or_else(|| io::Error::other("protocol: handshake reply has no endpoint id"))?
             .to_owned();
         client.build_version = field(&reply, "build_version").to_owned();
+        client.late_route = reply["late_mail_route"].clone();
         client.capabilities = reply["capabilities"]
             .as_array()
             .into_iter()
@@ -366,6 +369,10 @@ impl Client {
 
     pub(crate) fn build_version(&self) -> &str {
         &self.build_version
+    }
+
+    pub(crate) fn late_route(&self) -> &Value {
+        &self.late_route
     }
 
     pub(crate) fn endpoint(&self) -> &str {

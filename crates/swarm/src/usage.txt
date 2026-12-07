@@ -27,6 +27,8 @@ usage: swarm [--pilot|pilot|daemon|shim|hook|discord|setup-trust|dispatcher-guid
   swarm setup-trust on|off|status /absolute/workspace   configure automatic native setup
   swarm dispatcher-guide    read how to delegate and handle worker replies
   swarm teammate message --text s   send a note to your own Swarm manager
+  swarm teammate pending            inspect an offer in your existing worker
+  swarm teammate accept --attempt ID --discussion ID [--wait 15s]
   swarm message    submit a semantic message <session> --text s [--operation-id id]
                    or read its receipt with --status --operation-id id
   swarm requests   list native pending requests <session>, or inspect one with

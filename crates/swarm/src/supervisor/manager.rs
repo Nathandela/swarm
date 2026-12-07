@@ -148,12 +148,16 @@ pub(crate) fn mcp_args(scope: &Value, session: &str) -> io::Result<Vec<String>> 
     ]);
     let binary = std::env::current_exe()?;
     let native_cli = manager["native_cli"] == true;
+    let late_mail = scope["late_mail"] == super::late_mail_peer::CAP;
     let mut transport = vec![
         "publish",
         "swarm_read_note",
         "swarm_reply",
         "swarm_read_attachment",
     ];
+    if late_mail {
+        transport.push("swarm_mailbox");
+    }
     if !native_cli {
         transport.extend([
             "swarm_create",
@@ -193,7 +197,12 @@ pub(crate) fn mcp_args(scope: &Value, session: &str) -> io::Result<Vec<String>> 
             .map(|tool| format!(r#"{tool}={{approval_mode="approve"}}"#))
             .collect::<Vec<_>>()
             .join(",");
-        format!(r#",env={{SWARM_MANAGER_VM_CLI="1"}},tools={{{approvals}}}"#)
+        let late = if late_mail {
+            r#",SWARM_MANAGER_LATE_MAIL="1""#
+        } else {
+            ""
+        };
+        format!(r#",env={{SWARM_MANAGER_VM_CLI="1"{late}}},tools={{{approvals}}}"#)
     } else {
         String::new()
     };

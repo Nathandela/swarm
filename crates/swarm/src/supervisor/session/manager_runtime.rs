@@ -58,7 +58,7 @@ impl Session {
         {
             return Err(refuse("manager account custody was replaced"));
         }
-        self.dial()?;
+        let (_, capabilities) = self.dial_capabilities(self.owner_identity()?)?;
         let owner = runtime::read_json(&self.dir.join("manager-binding.json"))?;
         let observed = runtime::read_json(&self.dir.join("observation.json"))?;
         let binding = &owner["binding"];
@@ -66,7 +66,14 @@ impl Session {
             .as_u64()
             .and_then(|n| n.try_into().ok())
             .ok_or_else(|| refuse("manager backend custody is unknown"))?;
-        if owner["token"] != self.token
+        if !binding["late_mail"].is_null()
+            && (binding["late_mail"] != super::super::late_mail_peer::CAP
+                || self.manager["late_mail"] != binding["late_mail"]
+                || current["late_mail"] != binding["late_mail"]
+                || !capabilities
+                    .as_array()
+                    .is_some_and(|caps| caps.contains(&binding["late_mail"])))
+            || owner["token"] != self.token
             || observed["token"] != self.token
             || observed["backend_available"] != true
             || observed["conversation_id"] != binding["native_session_id"]

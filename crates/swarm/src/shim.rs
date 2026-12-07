@@ -292,6 +292,13 @@ fn serve(dir: &Path) -> io::Result<()> {
             ));
         }
     }
+    if provider["name"] == "agy" && !agy_acp && bootstrap["late_mail_route"].is_object() {
+        environment.push((
+            crate::supervisor::late_mail_peer::ROUTE_ENV.into(),
+            bootstrap["late_mail_route"].to_string(),
+        ));
+        environment.push(("SWARM_SESSION_ID".into(), field(&config, "id").into()));
+    }
     if provider["name"] == "hermes" {
         environment.extend(native::origins(&Value::Null, hermes_native)?);
     }
@@ -723,6 +730,11 @@ fn serve(dir: &Path) -> io::Result<()> {
             "worker_pid": child.id(),
             "worker_birth": opencode.as_ref().map(|backend| backend.worker_birth()),
         });
+        if bootstrap["late_mail_route"].is_object()
+            && let Ok(process) = crate::supervisor::late_mail_peer::snapshot(child.id())
+        {
+            owner["late_worker"] = serde_json::to_value(process)?;
+        }
         if let Some((_, descriptor)) = &hermes {
             owner["hermes_descriptor_sha256"] = json!(native::descriptor_hash(descriptor));
         }
@@ -1321,7 +1333,8 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
     runtime::write_control(
         &mut stream,
         &json!({
-            "type": "hello", "wire_version": SHIM_VERSION, "token": state.token
+            "type": "hello", "wire_version": SHIM_VERSION, "token": state.token,
+            "capabilities": [crate::supervisor::late_mail_peer::CAP]
         }),
     )?;
     let request = runtime::read_control(&mut stream)?;

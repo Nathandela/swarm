@@ -23,6 +23,7 @@ mod doctor;
 pub(crate) mod enrolled_worker;
 mod gateway;
 mod guild;
+pub(crate) mod late_mail;
 mod legacy_discussions;
 mod legacy_ingress;
 mod legacy_state;
@@ -166,6 +167,9 @@ fn manager_scope(directory: &Path, cfg: &Config) -> io::Result<Value> {
     let mut scope = json!({"launch":owner.launch_request(&bridge.join("bridge.sock"), &bridge.join("bridge.auth")),
         "installation_id":cfg.text("installation_id"),"application_id":cfg.text("application_id"),
         "owner_id":cfg.text("owner_id"),"channel_id":owner.channel(),"supervisor_socket":cfg.text("daemon_socket")});
+    if late_mail::configured(cfg) {
+        scope["late_mail"] = json!(crate::supervisor::late_mail_peer::CAP);
+    }
     if !owner.guild().is_empty() {
         scope["guild_id"] = json!(owner.guild());
     }

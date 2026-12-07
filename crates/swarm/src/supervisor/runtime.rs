@@ -444,6 +444,21 @@ pub(crate) fn peer_pid(socket: &UnixStream) -> io::Result<u32> {
     Ok(credentials.pid as u32)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn peer_uid(socket: &UnixStream) -> io::Result<u32> {
+    Ok(socket_option::<libc::ucred>(socket, libc::SOL_SOCKET, libc::SO_PEERCRED)?.uid)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn peer_uid(socket: &UnixStream) -> io::Result<u32> {
+    let (mut uid, mut gid) = (0, 0);
+    // getpeereid supplies the credentials of the process that opened this connection.
+    if unsafe { libc::getpeereid(socket.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(uid)
+}
+
 pub(crate) fn launch_env(supplied: &Value) -> Vec<(String, String)> {
     let allowed = |key: &str| !key.contains('\0') && crate::environment::child_key(key);
     if let Some(items) = supplied.as_array() {

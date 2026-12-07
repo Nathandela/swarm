@@ -77,11 +77,17 @@ fn serve(socket: &Path, auth: &Path, conversation: &str, session: &str) -> io::R
                         "recipient_id":{"type":"string"},"recipient_message_id":{"type":"string"}},
                     "required":["output_id","sequence","text","final"]}
             },{
+                "name":"swarm_mailbox","description":"Inspect a live Antigravity worker, stage an exact owner mailbox offer or revoke command, or read an operation receipt.",
+                "inputSchema":{"type":"object","additionalProperties":false,
+                    "properties":{"action":{"enum":["inspect","offer","revoke","status"]},"session":{"type":"string"},
+                        "incarnation":{"type":"string"},"attempt":{"type":"string"},"operation":{"type":"string"}},
+                    "required":["action"]}
+            },{
                 "name":"swarm_read_note","description":"List worker notes for the active turn, or ingest one exact selected note.",
-                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string"},"session":{"type":"string"},"session_instance":{"type":"string"}}}
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string"},"session":{"type":"string"},"session_instance":{"type":"string"},"attempt":{"type":"string"}}}
             },{
                 "name":"swarm_reply","description":"Answer a needs-input worker note bound to the active turn.",
-                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string"},"session":{"type":"string"},"session_instance":{"type":"string"},"text":{"type":"string"}},"required":["text"]}
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string"},"session":{"type":"string"},"session_instance":{"type":"string"},"attempt":{"type":"string"},"text":{"type":"string"}},"required":["text"]}
             },{
                 "name":"swarm_read_attachment","description":"Read a pinned received file from the active Discord turn by attachment ID and SHA256. Data is base64 and each read returns the next byte offset.",
                 "inputSchema":{"type":"object","additionalProperties":false,
@@ -125,13 +131,15 @@ fn serve(socket: &Path, auth: &Path, conversation: &str, session: &str) -> io::R
                             | "swarm_read_note"
                             | "swarm_reply"
                             | "swarm_read_attachment"
+                            | "swarm_mailbox"
                             | "swarm_create"
                             | "swarm_status"
                             | "swarm_list"
                             | "swarm_read"
                             | "swarm_send"
                     )
-                ) && params["arguments"].is_object()
+                ) && (params["name"] != "swarm_mailbox" || late_mail())
+                    && params["arguments"].is_object()
                     && params["_meta"].is_object()
                 {
                     let call = json!({"version":1,"conversation_id":conversation,"session_id":session,
@@ -153,6 +161,11 @@ fn serve(socket: &Path, auth: &Path, conversation: &str, session: &str) -> io::R
             _ => json!({"error":{"code":-32601,"message":"Method not found"}}),
         };
         let mut response = response;
+        if !late_mail()
+            && let Some(tools) = response["result"]["tools"].as_array_mut()
+        {
+            tools.retain(|tool| tool["name"] != "swarm_mailbox");
+        }
         if request["method"] == "tools/list"
             && std::env::var("SWARM_MANAGER_VM_CLI").as_deref() == Ok("1")
             && let Some(tools) = response["result"]["tools"].as_array_mut()
@@ -244,8 +257,15 @@ fn bridge_call(socket: &Path, credential: &str, call: &Value) -> io::Result<Valu
     Ok(result["data"].clone())
 }
 
+fn late_mail() -> bool {
+    std::env::var("SWARM_MANAGER_LATE_MAIL").as_deref() == Ok("1")
+}
+
 fn response_budget(request: &Value) -> Duration {
     let call = &request["call"];
+    if call["name"] == "swarm_mailbox" {
+        return Duration::from_secs(15);
+    }
     if call["name"] == "swarm_create"
         && let Some(agent @ ("codex" | "claude")) = call["arguments"]["agent"].as_str()
     {

@@ -24,6 +24,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 pub(super) trait Audience {
+    fn late_read(
+        &self,
+        _cfg: &Config,
+        _id: &str,
+    ) -> std::sync::mpsc::Receiver<io::Result<Option<Value>>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        #[cfg(test)]
+        let _ = tx.send(self.current(_cfg, _id));
+        drop(tx);
+        rx
+    }
     fn current(&self, cfg: &Config, id: &str) -> io::Result<Option<Value>>;
     fn verify(&self, cfg: &Config) -> io::Result<()>;
     fn admit(&self, _: &Config, inbox: &mut Inbox, source: &Value) -> io::Result<Option<Value>> {
@@ -40,6 +51,19 @@ pub(super) trait Audience {
 }
 
 impl Audience for Discord {
+    fn late_read(
+        &self,
+        cfg: &Config,
+        id: &str,
+    ) -> std::sync::mpsc::Receiver<io::Result<Option<Value>>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (self_owned, cfg, id) = (self.clone(), cfg.clone(), id.to_owned());
+        std::thread::spawn(move || {
+            let _ = tx.send(self_owned.late_owner_message(&cfg, &id));
+        });
+        rx
+    }
+
     fn current(&self, cfg: &Config, id: &str) -> io::Result<Option<Value>> {
         self.owner_message(cfg, id)
     }
@@ -98,7 +122,8 @@ pub(super) fn enrolled_source(
 }
 
 pub(super) struct Dispatcher {
-    owner: Manager,
+    pub(super) owner: Manager,
+    late: std::cell::RefCell<super::late_mail::Maintenance>,
     listener: UnixListener,
     launch: Value,
     socket: PathBuf,
@@ -110,6 +135,10 @@ pub(super) struct Dispatcher {
     pub(super) send_issuer: std::cell::RefCell<Value>,
     #[cfg(test)]
     pub(super) lose_enrolled_ack: std::cell::Cell<bool>,
+    #[cfg(test)]
+    pub(super) reject_late_before_effect: std::cell::Cell<bool>,
+    #[cfg(test)]
+    pub(super) invalidate_late_before_effect: std::cell::Cell<bool>,
     idle_since: std::cell::Cell<Option<Instant>>,
     released_pins: std::cell::RefCell<std::collections::HashSet<String>>,
     next_quiet_probe: std::cell::Cell<Option<Instant>>,
@@ -134,6 +163,7 @@ impl Dispatcher {
         let launch = owner.launch_request(&socket, &auth);
         let this = Self {
             owner,
+            late: Default::default(),
             listener,
             launch,
             socket,
@@ -144,6 +174,10 @@ impl Dispatcher {
             send_issuer: Default::default(),
             #[cfg(test)]
             lose_enrolled_ack: std::cell::Cell::new(false),
+            #[cfg(test)]
+            reject_late_before_effect: std::cell::Cell::new(false),
+            #[cfg(test)]
+            invalidate_late_before_effect: std::cell::Cell::new(false),
             idle_since: std::cell::Cell::new(None),
             released_pins: Default::default(),
             next_quiet_probe: std::cell::Cell::new(None),
@@ -168,6 +202,9 @@ impl Dispatcher {
         let mut scope = json!({"launch":self.launch,"installation_id":cfg.text("installation_id"),
             "application_id":cfg.text("application_id"),"owner_id":cfg.text("owner_id"),
             "channel_id":self.owner.channel(),"supervisor_socket":cfg.text("daemon_socket")});
+        if super::late_mail::configured(cfg) {
+            scope["late_mail"] = json!(crate::supervisor::late_mail_peer::CAP);
+        }
         if !self.owner.guild().is_empty() {
             scope["guild_id"] = json!(self.owner.guild());
         }
@@ -195,6 +232,14 @@ impl Dispatcher {
         calls: Option<(&Path, &super::call_runtime::Driver)>,
     ) -> io::Result<()> {
         self.serve_tool(cfg, inbox, api)?;
+        if let Err(error) = self.late.borrow_mut().tick(cfg, inbox, api, self)
+            && !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::NotFound
+            )
+        {
+            return Err(error);
+        }
         if cfg.text("project_access") == "enrolled"
             && self
                 .next_quiet_probe
@@ -350,6 +395,13 @@ impl Dispatcher {
             return Err(invalid("native manager requires owner reconciliation"));
         }
         inbox.clear_exited_manager_hold();
+        let late_wake = super::late_mail::late_note(&state["input"]["worker_wake"]);
+        if late_wake
+            && state["input"]["turn_id"].is_null()
+            && self.reconcile_late(cfg, inbox, &mut state)?
+        {
+            return Ok(());
+        }
         if status["provider_exhausted"] == true {
             return self.checkpoint_quota(inbox, state, &status);
         }
@@ -358,7 +410,8 @@ impl Dispatcher {
             self.idle_since.set(None);
             let had_turn = !state["input"]["turn_id"].is_null();
             let input = &state["input"];
-            if !had_turn
+            if !late_wake
+                && !had_turn
                 && input["draft_retry"] != "prepared"
                 && input["composer"]["manager_admission"]["binding"] == state["binding"]
                 && let Ok(receipt) = self.owner.semantic_receipt(
@@ -385,7 +438,8 @@ impl Dispatcher {
                     .readout
                     .try_send(super::call_runtime::Readout::Acknowledge(origin));
             }
-            if phase == "unknown"
+            if !late_wake
+                && phase == "unknown"
                 && !state["input"]["worker_wake"].is_null()
                 && state["input"]["draft_retry"] != "executing"
             {
@@ -427,7 +481,8 @@ impl Dispatcher {
                         .send(field(input, "operation"), &input["composer"]);
                 }
             }
-            if phase == "unknown"
+            if !late_wake
+                && phase == "unknown"
                 && status["ready_for_input"] == true
                 && state["input"]["draft_retry"] == "prepared"
             {
@@ -469,9 +524,12 @@ impl Dispatcher {
             }
             let publications = self.deliver(cfg, inbox, api, &state, observed_at)?;
             if phase == "completed"
-                && publications
-                    .iter()
-                    .all(|nonce| inbox.publication(nonce)["state"] == "sent")
+                && publications.iter().all(|nonce| {
+                    matches!(
+                        field(&inbox.publication(nonce), "state"),
+                        "sent" | "withdrawn"
+                    )
+                })
             {
                 let input = &state["input"];
                 let nonce = field(input, "final_nonce");
@@ -543,12 +601,14 @@ impl Dispatcher {
         };
         let starting_prompt = crate::manager_prompt::load(&self.owner.supervisor_root()?)?;
         let provider = field(&status["binding"], "provider");
+        let rendering_version = crate::manager_prompt::rendering_version(&status["binding"]);
         let body = field(&current, "text");
         if body.len()
-            > crate::manager_prompt::provider_input_budget(
+            > crate::manager_prompt::input_budget_version(
                 provider,
                 &starting_prompt,
                 cfg.text("project_access") == "vm",
+                rendering_version,
             )
         {
             return inbox.reject_manager_input(
@@ -570,7 +630,7 @@ impl Dispatcher {
         }
         let composer = self.owner.composer(&current, &status, &starting_prompt)?;
         let semantic = operation("semantic")?;
-        state["input"] = json!({"operation":semantic,"composer":composer,"source_id":id,"starting_prompt":starting_prompt});
+        state["input"] = json!({"operation":semantic,"composer":composer,"source_id":id,"starting_prompt":starting_prompt,"rendering_version":rendering_version});
         if !voice && cfg.text("project_access") == "enrolled" && status["native_cli"] == false {
             state["input"]["reply_admitted_at"] = json!(millis()?);
             // This enrolled-only input starts with complete coverage of the scoped worker tool boundary.
@@ -850,6 +910,12 @@ impl Dispatcher {
                             .is_ok_and(|key| state["worker_wakes"][key].is_null())
                 })?
                 .is_empty()
+                || self
+                    .late
+                    .borrow()
+                    .pending(cfg, &self.scope(cfg), inbox, &root, binding)?
+                    .next()
+                    .is_some()
         };
         if phase == "unknown" {
             if queued {
@@ -977,22 +1043,31 @@ impl Dispatcher {
         if notes.is_empty() {
             self.mail_cursor.set(0);
         }
-        for note in notes {
-            self.mail_cursor.set(
-                note["Sequence"]
-                    .as_u64()
-                    .ok_or_else(|| invalid("invalid worker wake order"))?,
-            );
+        let late = self
+            .late
+            .borrow()
+            .pending(cfg, &self.scope(cfg), inbox, &root, binding)?;
+        for note in notes.into_iter().chain(late) {
+            let late = mail_store::late::is_attempt(field(&note, "Attempt"));
+            if !late {
+                self.mail_cursor.set(
+                    note["Sequence"]
+                        .as_u64()
+                        .ok_or_else(|| invalid("invalid worker wake order"))?,
+                );
+            }
             let (id, accepted) = inbox
                 .worker_mail_anchor(binding, &note)
                 .ok_or_else(|| invalid("worker wake has no current owner anchor"))?;
-            match Self::mail_owner_current(cfg, inbox, api, &id, &accepted["revision"])? {
-                Some(true) => {}
-                Some(false) => {
-                    inbox.withdraw(&id)?;
-                    continue;
+            if !late {
+                match Self::mail_owner_current(cfg, inbox, api, &id, &accepted["revision"])? {
+                    Some(true) => {}
+                    Some(false) => {
+                        inbox.withdraw(&id)?;
+                        continue;
+                    }
+                    None => continue,
                 }
-                None => continue,
             }
             let key = mail_wake::key(&note)?;
             let accepted_revision = accepted["revision"].clone();
@@ -1005,12 +1080,14 @@ impl Dispatcher {
             wake_input["operation_id"] = json!(format!("mail_{key}"));
             wake_input["revision"] = json!(key);
             let starting_prompt = crate::manager_prompt::load(&root)?;
+            let rendering_version = crate::manager_prompt::rendering_version(binding);
             wake_input["text"] = json!(mail_wake::text(
                 &note,
-                crate::manager_prompt::provider_input_budget(
+                crate::manager_prompt::input_budget_version(
                     field(binding, "provider"),
                     &starting_prompt,
-                    cfg.text("project_access") == "vm"
+                    cfg.text("project_access") == "vm",
+                    rendering_version,
                 )
             )?);
             let mut composer = self.owner.composer(&wake_input, status, &starting_prompt)?;
@@ -1021,9 +1098,39 @@ impl Dispatcher {
                 wake["voice_origin"] = voice;
                 wake["note_digest"] = json!(mail_wake::note_digest(&note)?);
             }
-            state["input"] = json!({"operation":semantic,"composer":composer,"source_id":id,"worker_wake":wake,"starting_prompt":starting_prompt});
-            state["worker_wakes"][&key] = json!(true);
-            inbox.set_manager(state)?;
+            state["input"] = json!({"operation":semantic,"composer":composer,"source_id":id,"worker_wake":wake,"starting_prompt":starting_prompt,"rendering_version":rendering_version});
+            if late {
+                state["input"]["worker_wake"]["note_digest"] =
+                    json!(mail_wake::note_digest(&note)?);
+                let scope = self.scope(cfg);
+                let _effect = match super::lock_manager_mail_effect(&scope) {
+                    Ok(lock) => lock,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                    Err(error) => return Err(error),
+                };
+                let _writer = match inbox.late_writer() {
+                    Ok(lock) => lock,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                    Err(error) => return Err(error),
+                };
+                if super::late_mail::exact_note(inbox.late_data(), &scope, &root, &note).is_err() {
+                    return Ok(());
+                }
+                inbox.set_manager_locked(state)?;
+            } else {
+                state["worker_wakes"][&key] = json!(true);
+                inbox.set_manager(state)?;
+            }
+            #[cfg(test)]
+            if late && self.invalidate_late_before_effect.replace(false) {
+                inbox.invalidate_late(&id)?;
+            }
+            #[cfg(test)]
+            let _writer_probe = if late && self.reject_late_before_effect.replace(false) {
+                Some(inbox.late_writer()?)
+            } else {
+                None
+            };
             if self.owner.send(&semantic, &composer).is_err() {
                 eprintln!("discord: worker mailbox wake awaits native admission reconciliation");
             }
@@ -1343,10 +1450,31 @@ impl Dispatcher {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
             Err(err) => return Err(err),
         };
-        let result = read_tool(&stream, &self.credential)
-            .and_then(|request| self.tool(cfg, inbox, api, &request));
+        let mut late = false;
+        let result = read_tool(&stream, &self.credential).and_then(|request| {
+            late = request["call"]["name"] == "swarm_mailbox"
+                || super::late_mail::late_note(&inbox.manager()["input"]["worker_wake"])
+                    && matches!(
+                        field(&request["call"], "name"),
+                        "swarm_read_note" | "swarm_reply"
+                    );
+            self.tool(cfg, inbox, api, &request)
+        });
         let mut reply = match result {
             Ok(data) => json!({"data":data}),
+            Err(err)
+                if late
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::NotFound
+                            | io::ErrorKind::Other
+                    ) =>
+            {
+                json!({"data":{"state":"retryable","reason":"mailbox request not confirmed"}})
+            }
             Err(err)
                 if matches!(
                     err.kind(),
@@ -1637,6 +1765,7 @@ impl Dispatcher {
                     | "swarm_read_note"
                     | "swarm_reply"
                     | "swarm_read_attachment"
+                    | "swarm_mailbox"
                     | "swarm_create"
                     | "swarm_status"
                     | "swarm_list"
@@ -1646,8 +1775,17 @@ impl Dispatcher {
         {
             return Err(invalid("unbound manager publication"));
         }
+        if request["call"]["name"] == "swarm_mailbox" {
+            return self.mailbox_tool(cfg, inbox, &request["call"]);
+        }
         if state["input"]["turn_id"].is_null() {
-            let _ = self.reconcile_input(inbox, &mut state)?;
+            if super::late_mail::late_note(&state["input"]["worker_wake"]) {
+                if self.reconcile_late(cfg, inbox, &mut state)? {
+                    return Err(invalid("late note is awaiting exact native admission"));
+                }
+            } else {
+                let _ = self.reconcile_input(inbox, &mut state)?;
+            }
         }
         let input = &state["input"];
         if !input["turn_id"].is_string()
@@ -1699,9 +1837,15 @@ impl Dispatcher {
             if args.as_object().is_none_or(|fields| {
                 fields.keys().any(|key| {
                     if tool == "swarm_reply" {
-                        !matches!(key.as_str(), "id" | "session" | "session_instance" | "text")
+                        !matches!(
+                            key.as_str(),
+                            "id" | "session" | "session_instance" | "text" | "attempt"
+                        )
                     } else {
-                        !matches!(key.as_str(), "id" | "session" | "session_instance")
+                        !matches!(
+                            key.as_str(),
+                            "id" | "session" | "session_instance" | "attempt"
+                        )
                     }
                 })
             }) {
@@ -1718,6 +1862,33 @@ impl Dispatcher {
                 return Err(invalid("native mailbox tool belongs to another turn"));
             }
             let scope = self.owner.supervisor_root()?;
+            let wake = &input["worker_wake"];
+            if super::late_mail::late_note(wake) {
+                let binding = &wake["binding"];
+                if args["attempt"] != binding["Attempt"]
+                    || args["id"] != wake["id"]
+                    || !args["session"].is_null() && args["session"] != binding["Session"]
+                    || !args["session_instance"].is_null()
+                        && args["session_instance"] != binding["Instance"]
+                {
+                    return Err(invalid(
+                        "late mailbox tools require the exact note ID and attempt",
+                    ));
+                }
+                let answer = if tool == "swarm_reply" {
+                    Some(
+                        args["text"]
+                            .as_str()
+                            .ok_or_else(|| invalid("missing late mailbox answer"))?,
+                    )
+                } else {
+                    None
+                };
+                return mail_store::late::manager_note(&scope, binding, field(wake, "id"), answer);
+            }
+            if !args["attempt"].is_null() {
+                return Err(invalid("no exact late note selected"));
+            }
             let session = if input["worker_wake"].is_null() {
                 field(&state, "session")
                     .rsplit('/')

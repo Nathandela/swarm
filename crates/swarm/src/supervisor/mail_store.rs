@@ -1,4 +1,6 @@
 //! Go-compatible worker mailbox. Note, sequence and pending index commit together.
+pub(crate) mod late;
+
 use super::mail_files::{Captured, Descriptor, MAX_BYTES};
 use bbolt_rs::{
     Bolt, BucketApi, BucketRwApi, CursorApi, DbApi, DbRwAPI, TxApi, TxRwApi, TxRwRefApi,

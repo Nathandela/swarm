@@ -89,6 +89,7 @@ fn run_personal(
             "discord: personal Gateway connected. Verified requests are queued locally pending native dispatcher support."
         );
     }
+    let mut pending_event = None;
     let mut worker_read_after = None;
     let mut worker_send = None;
     let mut next = Instant::now();
@@ -102,12 +103,29 @@ fn run_personal(
         )? {
             return Ok(());
         }
+        if let Some(event) = pending_event.take() {
+            match ingest(cfg, &mut inbox, &event, |id| api.owner_message(cfg, id)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    pending_event = Some(event);
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let wait = next
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(200));
         match driver.inbound.recv_timeout(wait) {
             Ok(Ok(super::call_runtime::Ingress::Discord(event))) => {
-                ingest(cfg, &mut inbox, &event, |id| api.owner_message(cfg, id))?;
+                match ingest(cfg, &mut inbox, &event, |id| api.owner_message(cfg, id)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        pending_event = Some(event)
+                    }
+                    Err(error) => return Err(error),
+                }
                 // Drain the ordered Gateway feed before scheduling native work.
                 continue;
             }
@@ -704,6 +722,13 @@ fn repair(
             let newest = snapshots.last_key_value().map(|(id, _)| id.to_string());
             for (&id, row) in &snapshots {
                 inbox.observe(row, Observation::History)?;
+                let key = id.to_string();
+                if inbox.late_source_known(&key) {
+                    if row["edited_timestamp"] != inbox.late_source(&key)["edited_at"] {
+                        inbox.invalidate_late(&key)?;
+                    }
+                    continue;
+                }
                 if inbox.admit(row)?.is_none() && pending.contains(&id) {
                     inbox.withdraw(&id.to_string())?;
                 }
@@ -742,7 +767,11 @@ fn ingest(
                 .filter_map(Value::as_str)
                 .filter(|id| snowflake(id))
             {
-                inbox.withdraw(id)?;
+                if inbox.late_source_known(id) {
+                    inbox.invalidate_late(id)?;
+                } else {
+                    inbox.withdraw(id)?;
+                }
             }
         }
         return Ok(());
@@ -769,6 +798,15 @@ fn ingest(
             }
             inbox.checkpoint(id)?;
         }
+        Some("MESSAGE_UPDATE") if inbox.late_source_known(id) => {
+            let source = inbox.late_source(id);
+            if message["edited_timestamp"].is_string()
+                && message["edited_timestamp"] != source["edited_at"]
+                || message["content"].is_string() && message["content"] != source["text"]
+            {
+                inbox.invalidate_late(id)?;
+            }
+        }
         Some("MESSAGE_UPDATE") => {
             if let Some(source) = current(id)? {
                 if source["id"] != id {
@@ -783,6 +821,7 @@ fn ingest(
                 inbox.withdraw(id)?;
             }
         }
+        Some("MESSAGE_DELETE") if inbox.late_source_known(id) => inbox.invalidate_late(id)?,
         Some("MESSAGE_DELETE") => inbox.withdraw(id)?,
         _ => {}
     }
@@ -1531,6 +1570,59 @@ mod tests {
             .unwrap();
         writer.join().unwrap();
         assert_eq!(Inbox::open(&dir, &config()).unwrap().cursor(), Some("1000"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn late_source_edit_and_bulk_delete_tombstone_only_the_accepted_revision() {
+        let cfg = config();
+        let dir = fixture_dir();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("1000").unwrap();
+        for (id, mark) in [("1001", "a"), ("1002", "b"), ("1003", "c")] {
+            let row = inbox
+                .admit(&owner_source(id, "mailbox offer a-worker incarnation"))
+                .unwrap()
+                .unwrap();
+            let manager = json!({"binding":{"provider":"codex","late_mail":crate::supervisor::late_mail_peer::CAP},
+                "input":{"turn_id":id,"composer":{"manager_admission":{"nonce":mark.repeat(64)}}}});
+            inbox
+                .cutover(id, crate::ipc::field(&row, "revision"), manager.clone())
+                .unwrap();
+            inbox.settled_input(id, manager).unwrap();
+        }
+        let forbidden_rest = |_: &str| panic!("an exact observed invalidation reached REST");
+        ingest(
+            &cfg,
+            &mut inbox,
+            &json!({"t":"MESSAGE_UPDATE","d":{"id":"1001","channel_id":"400",
+            "edited_timestamp":"2026-12-01T00:00:00Z"}}),
+            forbidden_rest,
+        )
+        .unwrap();
+        ingest(
+            &cfg,
+            &mut inbox,
+            &json!({"t":"MESSAGE_DELETE_BULK","d":{"ids":["1002"],"channel_id":"400"}}),
+            forbidden_rest,
+        )
+        .unwrap();
+        ingest(
+            &cfg,
+            &mut inbox,
+            &json!({"t":"MESSAGE_DELETE","d":{"id":"1003","channel_id":"401"}}),
+            forbidden_rest,
+        )
+        .unwrap();
+        drop(inbox);
+        let inbox = Inbox::open(&dir, &cfg).unwrap();
+        for (id, invalidated) in [("1001", true), ("1002", true), ("1003", false)] {
+            let row = inbox.late_source(id);
+            assert_eq!(row["state"], "accepted");
+            assert_eq!(row["native_turn_id"], id);
+            assert_eq!(inbox.late_invalidated(id, &row["revision"]), invalidated);
+            assert!(!inbox.late_invalidated(id, &json!("different-revision")));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

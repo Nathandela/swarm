@@ -12,6 +12,16 @@ const HEADER: &str = "Current owner settings (supersede earlier settings)\n";
 const INPUT: &str = "\n\nCurrent input\n";
 const VM: &str = "Send messages to this discussion through publish. Use swarm dispatcher-guide before delegating. Use swarm spawn to delegate work in the VM, and inspect the exact worker with swarm peek. Ask workers to use swarm teammate for needs-input and completion notes. If an existing session has no mailbox for this discussion, inspect it with swarm peek and explain that automatic updates are unavailable. Never tell workers to send text directly to this dispatcher session.\n\n";
 
+const VM_LATE_MAIL: &str = "Send Discord messages through publish. Use swarm dispatcher-guide. Delegate new work with swarm spawn. Inspect an existing Antigravity worker with swarm_mailbox. Offer or revoke only on the exact owner DM command. Check the returned operation receipt. Let the worker accept in its own tool shell. Read and answer late worker notes by exact attempt and note ID.\n\n";
+
+pub(crate) fn rendering_version(binding: &serde_json::Value) -> u64 {
+    if binding["late_mail"] == crate::supervisor::late_mail_peer::CAP {
+        2
+    } else {
+        1
+    }
+}
+
 pub(crate) fn input_budget(prompt: &str) -> usize {
     if prompt.is_empty() {
         4096
@@ -20,8 +30,22 @@ pub(crate) fn input_budget(prompt: &str) -> usize {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn provider_input_budget(provider: &str, prompt: &str, native_cli: bool) -> usize {
-    let budget = input_budget(prompt).saturating_sub(if native_cli { VM.len() } else { 0 });
+    input_budget_version(provider, prompt, native_cli, 1)
+}
+
+pub(crate) fn input_budget_version(
+    provider: &str,
+    prompt: &str,
+    native_cli: bool,
+    version: u64,
+) -> usize {
+    let budget = input_budget(prompt).saturating_sub(if native_cli {
+        vm_guidance(version).len()
+    } else {
+        0
+    });
     if provider == "claude" {
         budget.saturating_sub(crate::providers::codex_proof::claude::ENVELOPE_OVERHEAD)
     } else {
@@ -29,17 +53,32 @@ pub(crate) fn provider_input_budget(provider: &str, prompt: &str, native_cli: bo
     }
 }
 
+#[cfg(test)]
 pub(crate) fn render_dispatch(prompt: &str, input: &str, native_cli: bool) -> io::Result<String> {
+    render_version(prompt, input, native_cli, 1)
+}
+
+fn vm_guidance(version: u64) -> &'static str {
+    if version == 2 { VM_LATE_MAIL } else { VM }
+}
+
+pub(crate) fn render_version(
+    prompt: &str,
+    input: &str,
+    native_cli: bool,
+    version: u64,
+) -> io::Result<String> {
     let rendered = render(prompt, input)?;
     if !native_cli {
         return Ok(rendered);
     }
-    if VM.len() + rendered.len() > 4096 {
+    let vm = vm_guidance(version);
+    if vm.len() + rendered.len() > 4096 {
         return Err(io::Error::other(
             "manager VM input exceeds native dispatch limit",
         ));
     }
-    Ok(format!("{VM}{rendered}"))
+    Ok(format!("{vm}{rendered}"))
 }
 
 fn validate(text: &str) -> io::Result<()> {
@@ -159,7 +198,19 @@ pub(crate) fn saved_input(
     text: &str,
     native_cli: bool,
 ) -> io::Result<String> {
-    render_dispatch(saved(input)?, text, native_cli)
+    let version = match input
+        .get("rendering_version")
+        .map(serde_json::Value::as_u64)
+    {
+        None | Some(Some(1)) => 1,
+        Some(Some(2)) if native_cli => 2,
+        _ => {
+            return Err(io::Error::other(
+                "unknown saved manager prompt rendering version",
+            ));
+        }
+    };
+    render_version(saved(input)?, text, native_cli, version)
 }
 
 #[cfg(test)]

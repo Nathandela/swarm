@@ -17,6 +17,17 @@ Use `--install` on `connect` to register the per-user service and `swarm discord
 
 When a DM is delayed, inspect the connector status. Use `prepared_admissions` to count queued messages and `sending_admissions` to count admissions awaiting confirmation. `manager_input` distinguishes waiting for native admission from waiting for the current turn and its publications to settle. A progress reply can reach Discord while the manager is still working. When a newer DM is queued, the next authenticated Discord tool result can ask the manager to finish at a safe point. For linked workers, return after delegating and let their mailbox notes wake the manager. If the bound manager exits, `manager_exit_held` reports that the connector is preserving the current admission and queued messages for reconciliation. `manager_startup_exit_held` identifies a confirmed exit before Swarm bound the manager.
 
+## Link a running Antigravity worker
+
+A personal Codex dispatcher enrolled with `--project-access vm` can link a standalone Antigravity PTY worker on the same supervisor. Start the worker on the same link-capable installed generation before making the offer. A managed 1.0.7 shim must stop before activation of the next generation and cannot gain this capability in place.
+
+1. Ask the dispatcher to inspect the worker with `swarm_mailbox`. Check the full session ID, incarnation and eligibility. Send `mailbox offer SESSION INCARNATION` as the entire owner DM. The dispatcher can check the returned operation receipt while the connector verifies the source.
+2. At a normal prompt in the worker, ask it to run `swarm teammate pending` in its own tool shell. The worker can accept with `swarm teammate accept --attempt ATTEMPT --discussion DISCUSSION`. The offer expires after ten minutes. Acceptance waits up to 15 seconds by default. If it reports pending confirmation, repeat that exact command to check the receipt before sending a note.
+3. Send a question with `swarm teammate message --attempt ATTEMPT --kind needs-input --text "Which path?"` or a completion with `--kind complete`. Keep the returned note ID. Use `swarm teammate receipt --attempt ATTEMPT --id NOTE` to check it and `swarm teammate reply --attempt ATTEMPT --id NOTE --wait 90s` to wait for the answer.
+4. Revoke with the entire owner DM `mailbox revoke SESSION ATTEMPT`. Like other owner DMs, it can queue behind an active or uncertain turn. An admitted note keeps its native receipt. A later link requires a new offer and acceptance.
+
+The link grants text notes and answers. It gives the dispatcher no access to the worker's conversation history or files. The worker's native session and work continue through the offer and revocation. The verified DM grants permission, and acceptance proves participation by the existing worker. If the worker cannot reach a normal prompt, the offer can expire without interrupting its turn. [Approved mailbox specification](../specifications/late-worker-mailbox.md)
+
 ## Personal voice room
 
 A signed preview archive includes the pinned Node runtime and Discord media dependencies. Run `swarm release-check-media` from the installed generation before enabling voice. When running from source, install the pinned dependencies under `services/discord-voice` using `umask 077` and `npm ci --omit=dev`, run `./swarm-discord-voice --check`, and set `calls.helper_path` to that executable. The source override uses an installed Node 24.17 or later in the Node 24 series. [Packaged media and installation checks](../verification/rust-installed-pty.md)

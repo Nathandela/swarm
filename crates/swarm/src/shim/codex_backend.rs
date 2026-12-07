@@ -703,7 +703,7 @@ fn bind_manager_proof(
     if observation.proof.is_some() {
         return Ok(());
     }
-    let binding = json!({
+    let mut binding = json!({
         "session":format!("{}/{}", field(manager,"endpoint_id"),field(manager,"session_id")),
         "session_instance":codex_receipt::instance(target.token),
         "conversation_id":manager["launch"]["manager"]["conversation_id"],
@@ -712,6 +712,9 @@ fn bind_manager_proof(
         "observation_generation":codex_receipt::hash(&format!("{}:{}:{}",target.token,channel.pid,channel.birth)),
         "login_epoch":manager["account"]
     });
+    if manager["late_mail"] == crate::supervisor::late_mail_peer::CAP {
+        binding["late_mail"] = manager["late_mail"].clone();
+    }
     let mut proof = codex_proof::Ledger::open(target.dir, &binding)?;
     if observation.manager_ingress_ready() {
         proof.observe_joined_idle()?;
@@ -794,6 +797,7 @@ fn submit(
     let _manager_effect = manager_nonce
         .map(|_| crate::discord::lock_manager_mail_effect(target.manager))
         .transpose()?;
+    let mut late_intent = None;
     if let Some(nonce) = manager_nonce {
         let proof = observation
             .proof
@@ -813,6 +817,33 @@ fn submit(
             &action.composer,
             root.parent(),
         )?;
+        if let Some(wake) = crate::discord::late_mail::wake_intent(
+            target.manager,
+            &action.operation,
+            &action.composer,
+        )? {
+            let supervisor = root
+                .parent()
+                .ok_or_else(|| io::Error::other("missing late supervisor root"))?;
+            let intent = crate::discord::late_mail::native_intent(
+                &action.operation,
+                &action.composer,
+                &wake,
+            );
+            if crate::discord::late_mail::read_native_intent(target.dir, &action.operation)?
+                .is_some()
+            {
+                return Err(io::Error::other("late semantic operation already prepared"));
+            }
+            crate::discord::late_mail::save_native_intent(target.dir, &action.operation, &intent)?;
+            crate::supervisor::mail_store::late::hold(
+                supervisor,
+                &wake["binding"],
+                field(&wake, "id"),
+                &action.operation,
+            )?;
+            late_intent = Some(intent);
+        }
         proof.prepare(&action.operation, nonce, &action.text, external)?;
     }
     let _enrolled = if action.enrolled.is_null() {
@@ -877,10 +908,6 @@ fn submit(
             ));
         }
     }
-    if let Some(guard) = observation.guard.as_mut() {
-        guard.owner_input();
-    }
-    observation.idle = false;
     let mut params = json!({"threadId":observation.thread,
         "input":[{"type":"text","text":action.text,"text_elements":[]}]});
     if let Some(binding) = launch {
@@ -889,6 +916,33 @@ fn submit(
     if let Some(nonce) = manager_nonce.or(enrolled_input.as_deref()) {
         params["clientUserMessageId"] = json!(nonce);
     }
+    if let Some(mut intent) = late_intent {
+        let _writer = crate::discord::late_mail::handoff_lock(target.manager)?;
+        let supervisor = root
+            .parent()
+            .ok_or_else(|| io::Error::other("missing late supervisor root"))?;
+        if Instant::now() >= action.not_after
+            || crate::discord::late_mail::invalidation_pending(
+                target.manager,
+                supervisor,
+                &intent["wake"],
+            )?
+        {
+            return Ok(receipt);
+        }
+        crate::discord::verify_connector_input(
+            target.manager,
+            &action.operation,
+            &action.composer,
+            Some(supervisor),
+        )?;
+        intent["effect"] = json!(true);
+        crate::discord::late_mail::save_native_intent(target.dir, &action.operation, &intent)?;
+    }
+    if let Some(guard) = observation.guard.as_mut() {
+        guard.owner_input();
+    }
+    observation.idle = false;
     if send(ws, json!({"id":rpc,"method":"turn/start","params":params})).is_err() {
         // Prevent a prepared frame from flushing on a later read after the caller's authority ends.
         let _ = ws.get_ref().shutdown(Shutdown::Both);

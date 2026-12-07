@@ -238,6 +238,7 @@ impl Ledger {
                                     | "swarm_read_note"
                                     | "swarm_reply"
                                     | "swarm_read_attachment"
+                                    | "swarm_mailbox"
                                     | "swarm_create"
                                     | "swarm_status"
                                     | "swarm_list"

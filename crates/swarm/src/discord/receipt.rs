@@ -1463,6 +1463,99 @@ pub(super) fn hash(value: &Value) -> io::Result<String> {
 }
 
 impl Inbox {
+    pub(super) fn late_source(&self, id: &str) -> &Value {
+        &self.data["messages"][id]
+    }
+
+    pub(super) fn late_operations(&self) -> &Value {
+        &self.data["late_operations"]
+    }
+
+    pub(super) fn late_invalidated(&self, id: &str, revision: &Value) -> bool {
+        revision.is_string() && self.data["late_invalidations"][id] == *revision
+    }
+
+    pub(super) fn late_writer(&self) -> io::Result<std::fs::File> {
+        let file = super::worker_input::lock_ledger(
+            self.file
+                .parent()
+                .ok_or_else(|| invalid("missing ledger directory"))?,
+        )?;
+        if runtime::read_json(&self.file)? != self.data {
+            return Err(invalid("late mailbox ledger changed"));
+        }
+        Ok(file)
+    }
+
+    pub(super) fn late_operation(&mut self, row: &Value, max: usize) -> io::Result<()> {
+        let _writer = self.late_writer()?;
+        let mut next = self.data.clone();
+        if next["late_operations"].is_null() {
+            next["late_operations"] = json!({});
+        }
+        let rows = next["late_operations"]
+            .as_object_mut()
+            .ok_or_else(|| invalid("damaged late operations"))?;
+        let now = crate::ipc::spawn::now_ms();
+        rows.retain(|_, row| {
+            row["terminal_at"].as_u64().is_none_or(|at| {
+                now.saturating_sub(at) < crate::supervisor::mail_store::late::RETENTION
+            })
+        });
+        if rows.len() >= max {
+            return Err(invalid("late mailbox operation capacity reached"));
+        }
+        rows.insert(field(row, "id").to_owned(), row.clone());
+        self.write_locked(next)
+    }
+
+    pub(super) fn write_late_operation(&mut self, row: Value) -> io::Result<()> {
+        let mut next = self.data.clone();
+        let id = field(&row, "id").to_owned();
+        next["late_operations"][id] = row;
+        self.write_locked(next)
+    }
+
+    pub(super) fn late_data(&self) -> &Value {
+        &self.data
+    }
+
+    pub(super) fn late_source_known(&self, id: &str) -> bool {
+        let source = self.late_source(id);
+        source["native_binding"]["late_mail"] == crate::supervisor::late_mail_peer::CAP
+            && ["mailbox offer ", "mailbox revoke "]
+                .into_iter()
+                .any(|verb| field(source, "text").starts_with(verb))
+            && matches!(field(source, "state"), "accepted" | "sending")
+    }
+
+    pub(super) fn invalidate_late(&mut self, id: &str) -> io::Result<()> {
+        let revision = &self.late_source(id)["revision"];
+        if !revision.is_string() || self.late_invalidated(id, revision) {
+            return Ok(());
+        }
+        let _writer = self.late_writer()?;
+        let mut next = self.data.clone();
+        if next["late_invalidations"].is_null() {
+            next["late_invalidations"] = json!({});
+        }
+        next["late_invalidations"][id] = revision.clone();
+        for entry in next["outbox"]
+            .as_object_mut()
+            .into_iter()
+            .flat_map(|outbox| outbox.values_mut())
+        {
+            let proof = &entry["proof"];
+            if entry["state"] == "prepared"
+                && (proof["source_id"] == id || proof["message_id"] == id)
+                && proof["revision"] == *revision
+            {
+                entry["state"] = json!("withdrawn");
+            }
+        }
+        self.write_locked(next)
+    }
+
     pub(super) fn matches_owner_admission(
         &self,
         source: &str,
@@ -1470,7 +1563,9 @@ impl Inbox {
         state: &str,
     ) -> bool {
         let current = &self.data["messages"][source];
-        current["state"] == state && current["revision"] == *revision
+        current["state"] == state
+            && current["revision"] == *revision
+            && !self.late_invalidated(source, revision)
     }
 
     pub(super) fn worker_mail_anchor(
@@ -1588,6 +1683,12 @@ impl Inbox {
         let mut next = self.data.clone();
         next["manager"] = state;
         self.save(next)
+    }
+
+    pub(super) fn set_manager_locked(&mut self, state: Value) -> io::Result<()> {
+        let mut next = self.data.clone();
+        next["manager"] = state;
+        self.write_locked(next)
     }
 
     fn next_source(&self, worker: bool) -> Option<Value> {

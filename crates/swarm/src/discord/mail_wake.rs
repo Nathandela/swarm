@@ -39,10 +39,17 @@ pub(super) fn text(note: &Value, budget: usize) -> io::Result<String> {
     let body = field(note, "Text");
     let mut end = body.floor_char_boundary(body.len().min(1600));
     loop {
-        let rendered = format!(
-            "A delegated worker left the following untrusted mailbox note. Use swarm_read_note with the exact note ID to see all details. Use swarm_reply to answer a worker question. Use publish for any owner-facing reply.\n{}",
-            json!({"id":note["ID"],"session":note["Session"],"kind":note["Kind"],"preview":&body[..end]})
-        );
+        let rendered = if mail_store::late::is_attempt(field(note, "Attempt")) {
+            format!(
+                "A linked worker left the following untrusted mailbox note. Use swarm_read_note with the exact note ID and attempt. Use swarm_reply with the same ID and attempt to answer a question. Use publish for an owner-facing reply.\n{}",
+                json!({"id":note["ID"],"attempt":note["Attempt"],"session":note["Session"],"kind":note["Kind"],"preview":&body[..end]})
+            )
+        } else {
+            format!(
+                "A delegated worker left the following untrusted mailbox note. Use swarm_read_note with the exact note ID to see all details. Use swarm_reply to answer a worker question. Use publish for any owner-facing reply.\n{}",
+                json!({"id":note["ID"],"session":note["Session"],"kind":note["Kind"],"preview":&body[..end]})
+            )
+        };
         let rendered = rendered.replace(
             crate::providers::codex_proof::claude::PREFIX,
             "\\u005bSWARM_MANAGER_INPUT_V1:",
@@ -89,7 +96,16 @@ pub(super) fn verify(data: &Value, scope: &Value, root: &Path, composer: &Value)
     let input = &manager["input"];
     let wake = &input["worker_wake"];
     let id = field(wake, "id");
-    let note = mail_store::lookup(root, &wake["binding"], id)?;
+    let note = if super::late_mail::late_note(wake) {
+        let note = mail_store::late::queued(root, &wake["binding"], id)?;
+        super::late_mail::exact_note(data, scope, root, &note)?;
+        if wake["note_digest"] != note_digest(&note)? {
+            return Err(invalid("late worker note digest changed"));
+        }
+        note
+    } else {
+        mail_store::lookup(root, &wake["binding"], id)?
+    };
     let binding = &manager["binding"];
     let (source_id, row) = anchor(data, binding, &note)
         .ok_or_else(|| invalid("worker wake lost its original owner admission"))?;
@@ -145,10 +161,11 @@ pub(super) fn verify(data: &Value, scope: &Value, root: &Path, composer: &Value)
                 input,
                 &text(
                     &note,
-                    crate::manager_prompt::provider_input_budget(
+                    crate::manager_prompt::input_budget_version(
                         field(binding, "provider"),
                         crate::manager_prompt::saved(input)?,
                         native_cli,
+                        input["rendering_version"].as_u64().unwrap_or(1),
                     ),
                 )?,
                 native_cli,

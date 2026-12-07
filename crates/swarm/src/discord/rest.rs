@@ -302,6 +302,13 @@ impl Discord {
             return Err(invalid("invalid Discord message ID"));
         }
         self.verify_dm(cfg, None)?;
+        self.late_owner_message(cfg, id)
+    }
+
+    pub(super) fn late_owner_message(&self, cfg: &Config, id: &str) -> io::Result<Option<Value>> {
+        if !snowflake(id) {
+            return Err(invalid("invalid Discord message ID"));
+        }
         let channel = cfg.text("dm_channel_id");
         let message = match self.request(&format!("/channels/{channel}/messages/{id}"), None) {
             Ok(message) => message,

@@ -2,6 +2,8 @@ mod claude_takeover;
 pub(crate) mod context_guard;
 mod handoff;
 pub(crate) use handoff::verify_handoff_artifact;
+mod late_mail;
+pub(crate) mod late_mail_peer;
 pub(crate) mod mail;
 pub(crate) mod mail_files;
 pub(crate) mod mail_store;
@@ -121,6 +123,7 @@ pub(crate) fn run(args: &[String]) -> u8 {
 }
 
 struct State {
+    late_route: Value,
     lock_identity: [u64; 2],
     stopped_go: Option<stopped_go::Store>,
     go_hermes: Option<Mutex<stopped_go::live::hermes_ledger::Ledger>>,
@@ -928,6 +931,11 @@ fn serve(configured: PathBuf) -> io::Result<()> {
         .then(|| crate::clean::DiagnosticLog::open_owner(&crate::clean::DiagnosticLog::path(&root)))
         .transpose()?;
     let listener = runtime::bind(&socket)?;
+    let late_route = if stopped_go.is_none() {
+        late_mail_peer::register(&root, &socket).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
     if stopped_go.is_none() {
         crate::environment::save(&root)?;
     }
@@ -949,6 +957,7 @@ fn serve(configured: PathBuf) -> io::Result<()> {
         )
     });
     let state = Arc::new(State {
+        late_route,
         lock_identity: [lock_meta.dev(), lock_meta.ino()],
         context_guard: context_guard::Store::open(&root),
         stopped_go,
@@ -1077,7 +1086,8 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                     || state.go_hermes.is_some()
                         && matches!(*cap, "semantic-send" | "semantic-target");
             }
-            matches!(*cap, crate::teammate::MAIL_CAP | crate::teammate::FILE_CAP)
+            (*cap == late_mail_peer::CAP && !state.late_route.is_null())
+                || matches!(*cap, crate::teammate::MAIL_CAP | crate::teammate::FILE_CAP)
                 || worker_origin_available
                     && matches!(*cap, "message-origin" | "worker-discord-origin-v1")
                 || guild_worker_available && *cap == "worker-discord-guild-origin-v1"
@@ -1126,6 +1136,9 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
     });
     if !caps.is_empty() {
         welcome["capabilities"] = json!(caps);
+    }
+    if caps.contains(&late_mail_peer::CAP) {
+        welcome["late_mail_route"] = state.late_route.clone();
     }
     reply(&writer, state, welcome)?;
     if caps.contains(&crate::schedule::catalog::UPLOAD_CAP) {
@@ -1484,6 +1497,7 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                     reply(&writer,state,body)
                 }),
             "worker_mail" if caps.contains(&crate::teammate::MAIL_CAP) => mail::request(state,&request).and_then(|body| reply(&writer,state,body)),
+            "late_worker_mail" | "late_mail_target" if caps.contains(&late_mail_peer::CAP) => late_mail::request(state, &request, &stream).and_then(|body| reply(&writer, state, body)),
             "claude_batch_takeover" if caps.contains(&"claude-batch-takeover-v1") => {
                 claude_takeover::acquire(state,&request).and_then(|results|{
                     reply(&writer,state,json!({"op":"claude_batch_takeover","results":results}))
@@ -1916,6 +1930,7 @@ mod manager_reservation_tests {
 
     fn fixture(root: &std::path::Path, rows: BTreeMap<String, Arc<Session>>) -> State {
         State {
+            late_route: Value::Null,
             lock_identity: [0, 0],
             context_guard: context_guard::Store::open(root),
             stopped_go: None,
