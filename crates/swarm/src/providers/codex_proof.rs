@@ -95,6 +95,9 @@ impl Ledger {
 
     pub(crate) fn snapshot(dir: &Path, binding: &Value) -> io::Result<Value> {
         let evidence = Self::runtime_snapshot(dir, binding)?;
+        if evidence["blocked"] != false {
+            return Err(refusal("native manager evidence unavailable"));
+        }
         if evidence["system_error"] == true {
             return Err(refusal(
                 "native manager evidence unavailable after system error",
@@ -107,7 +110,7 @@ impl Ledger {
         let data = read_evidence(&dir.join("manager-proof.json"))?;
         if data["schema"] != 1
             || data["binding"] != *binding
-            || data["blocked"] != false
+            || data["blocked"] != false && !externally_steered(&data)
             || data["system_error"] == true && !provider_exhausted(&data)
         {
             return Err(refusal("native manager evidence unavailable"));
@@ -321,10 +324,29 @@ pub(crate) fn input_status(evidence: &Value, nonce: &str) -> Value {
     };
     let mut result = json!({"native_input_id":nonce,"native_turn_id":turn,
         "state":state,"external_input":evidence["external_input"]});
-    if evidence["externally_steered"] == true {
+    if evidence["externally_steered"] == true || externally_steered(evidence) {
         result["externally_steered"] = json!(true);
     }
     result
+}
+
+/// Owner terminal input fences this ledger for good; only a replacement can resume dispatch.
+fn externally_steered(evidence: &Value) -> bool {
+    evidence["blocked"] == true && evidence["external_input"].as_u64().is_some_and(|n| n > 0)
+}
+
+/// The steered manager may be replaced once nothing it started is still open.
+pub(crate) fn steered_quiescent(evidence: &Value) -> bool {
+    let closed = |key: &str| {
+        evidence[key]
+            .as_object()
+            .is_some_and(|rows| rows.values().all(|row| row["closed"] == true))
+    };
+    externally_steered(evidence)
+        && evidence["system_error"] != true
+        && evidence["thread_state"] == "idle"
+        && closed("turns")
+        && closed("calls")
 }
 
 pub(crate) fn provider_exhausted(evidence: &Value) -> bool {
@@ -494,6 +516,70 @@ mod tests {
         );
         ledger
             .observe(&terminal("thread", "root", "serverOverloaded"))
+            .unwrap();
+        assert!(Ledger::runtime_snapshot(&root, &binding).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn owner_terminal_turn_is_reported_as_steered_and_retirable_only_once_quiet() {
+        let root = crate::test_temp::root().join(runtime::random_id().unwrap());
+        runtime::private_dir(&root).unwrap();
+        let binding = json!({"provider":"codex","native_session_id":"thread"});
+        let event = |method: &str, mut params: Value| {
+            params["threadId"] = json!("thread");
+            json!({"method":method,"params":params})
+        };
+        let idle = event("thread/status/changed", json!({"status":{"type":"idle"}}));
+        let call = |method| {
+            event(
+                method,
+                json!({"turnId":"typed","item":{"type":"mcpToolCall","id":"c1",
+                    "server":"swarm_voice","tool":"publish","arguments":{}}}),
+            )
+        };
+        let mut ledger = Ledger::open(&root, &binding).unwrap();
+        ledger.observe(&idle).unwrap();
+        ledger
+            .observe(&event("turn/started", json!({"turn":{"id":"typed"}})))
+            .unwrap();
+        ledger
+            .observe(&event(
+                "item/started",
+                json!({"turnId":"typed","item":{"type":"userMessage","id":"m1",
+                    "content":[{"type":"text","text":"l"}]}}),
+            ))
+            .unwrap();
+        ledger.observe(&call("item/started")).unwrap();
+        // Every other native manager operation stays fenced after owner terminal input.
+        assert!(Ledger::snapshot(&root, &binding).is_err());
+        let steered = Ledger::runtime_snapshot(&root, &binding).unwrap();
+        assert_eq!(input_status(&steered, "")["externally_steered"], true);
+        assert!(!steered_quiescent(&steered));
+        ledger.observe(&call("item/completed")).unwrap();
+        ledger
+            .observe(&event(
+                "turn/completed",
+                json!({"turn":{"id":"typed","status":"completed"}}),
+            ))
+            .unwrap();
+        assert!(!steered_quiescent(
+            &Ledger::runtime_snapshot(&root, &binding).unwrap()
+        ));
+        ledger.observe(&idle).unwrap();
+        assert!(steered_quiescent(
+            &Ledger::runtime_snapshot(&root, &binding).unwrap()
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // A ledger blocked by anything other than owner input is never retirable this way.
+        runtime::private_dir(&root).unwrap();
+        let mut ledger = Ledger::open(&root, &binding).unwrap();
+        ledger
+            .observe(&event(
+                "thread/status/changed",
+                json!({"status":{"type":"notLoaded"}}),
+            ))
             .unwrap();
         assert!(Ledger::runtime_snapshot(&root, &binding).is_err());
         std::fs::remove_dir_all(root).unwrap();

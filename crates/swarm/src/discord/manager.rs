@@ -160,6 +160,16 @@ impl Manager {
             .is_ok_and(|client| self.cfg.check_supervisor(&client, &caps).is_ok())
     }
 
+    pub(super) fn can_replace_steered(&self) -> bool {
+        let caps = [
+            "manager-retire",
+            "manager-retire-resume-v1",
+            crate::supervisor::manager::STEERED_RETIRE_CAP,
+        ];
+        Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)
+            .is_ok_and(|client| self.cfg.check_supervisor(&client, &caps).is_ok())
+    }
+
     pub(super) fn can_retire(&self) -> bool {
         let caps = ["manager-retire", "manager-retire-resume-v1"];
         Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)
@@ -171,6 +181,9 @@ impl Manager {
         let mut caps = vec!["manager-retire"];
         if request["replacement"] == crate::supervisor::manager::QUOTA_REPLACEMENT {
             caps.push(crate::supervisor::manager::QUOTA_RETIRE_CAP);
+        }
+        if request["replacement"] == crate::supervisor::manager::STEERED_REPLACEMENT {
+            caps.push(crate::supervisor::manager::STEERED_RETIRE_CAP);
         }
         let mut client = Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)?;
         self.cfg.check_supervisor(&client, &caps)?;
@@ -3379,6 +3392,121 @@ done
                     "start\n"
                 );
                 assert!(fake.posts.borrow().is_empty());
+                return;
+            }
+            if std::env::var_os("SWARM_MANAGER_STEERED_FIXTURE").is_some() {
+                assert!(
+                    rust.is_some(),
+                    "steered fixture requires the Rust supervisor"
+                );
+                drop(_listener);
+                let dispatcher = super::super::dispatcher::Dispatcher::open(&cfg, &enrollment)
+                    .unwrap()
+                    .unwrap();
+                let fake = FixtureAudience {
+                    source,
+                    posts: Default::default(),
+                    file_ack: Default::default(),
+                    forwarded_revocation: None,
+                    source_deletion: None,
+                };
+                fs::write(root.join(".fixture-steered"), "").unwrap();
+                manager.send(&operation, &composer).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !inbox.manager()["input"].is_null() {
+                    let tick = dispatcher.tick(&cfg, &mut inbox, &fake);
+                    assert!(
+                        Instant::now() < deadline,
+                        "dispatcher turn did not settle: {tick:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                // An Enter on the empty dispatcher composer holds Discord only for its grace.
+                let marker = state
+                    .join("rust-v1")
+                    .join(id.split_once('/').unwrap().1)
+                    .join("direct-input-unresolved.json");
+                let mut attachment = Client::dial(&socket, &[]).unwrap();
+                let lease = attachment.request("attach", Some(id), "lease").unwrap();
+                attachment
+                    .take_snapshot(lease["snapshot_len"].as_u64().unwrap() as usize)
+                    .unwrap();
+                let mut stream = attachment.stream();
+                crate::ipc::wire::write_frame(&mut stream, runtime::DATA_IN, b"\r").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !marker.exists() {
+                    assert!(Instant::now() < deadline, "shim did not record the Enter");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                drop(stream);
+                drop(attachment);
+                let deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let status = manager.runtime(id, instance, &request);
+                    if status
+                        .as_ref()
+                        .is_ok_and(|status| status["ready_for_input"] == true)
+                    {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "an empty Enter kept the dispatcher held: {status:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                assert!(!marker.exists());
+                // The owner then submits a turn of their own in the dispatcher's terminal.
+                fs::write(root.join(".fixture-steered-type"), "").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if let Ok(status) = manager.runtime(id, instance, &request)
+                        && status["turn"]["externally_steered"] == true
+                    {
+                        assert_eq!(status["ready_for_input"], false);
+                        if status["retirement_ready"] == true {
+                            break;
+                        }
+                    }
+                    assert!(Instant::now() < deadline, "owner turn was not observed");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    let tick = dispatcher.tick(&cfg, &mut inbox, &fake);
+                    let current = inbox.manager();
+                    if current["generation"] == 2 && current["binding"].is_object() {
+                        assert_ne!(current["session"], id);
+                        assert_eq!(
+                            current["binding"]["native_session_id"],
+                            native["binding"]["native_session_id"]
+                        );
+                        assert_eq!(
+                            current["history"][0]["replacement"],
+                            crate::supervisor::manager::STEERED_REPLACEMENT
+                        );
+                        assert!(current["input"].is_null());
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "steered recovery timed out: {tick:?} {current}"
+                    );
+                    std::thread::sleep(Duration::from_millis(75));
+                }
+                assert_eq!(
+                    manager
+                        .dial()
+                        .unwrap()
+                        .sessions()
+                        .unwrap()
+                        .iter()
+                        .filter(
+                            |row| row["role"] == "manager" && row["status"]["Process"] == "running"
+                        )
+                        .count(),
+                    1
+                );
                 return;
             }
             if std::env::var_os("SWARM_DISPATCHER_DRAFT_RACE_FIXTURE").is_some() {

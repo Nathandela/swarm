@@ -11,6 +11,8 @@ use std::path::Path;
 pub(crate) const NATIVE_CLI_CAP: &str = "manager-native-cli";
 pub(crate) const QUOTA_RETIRE_CAP: &str = "manager-quota-retire-v1";
 pub(crate) const QUOTA_REPLACEMENT: &str = "provider_exhausted";
+pub(crate) const STEERED_RETIRE_CAP: &str = "manager-steered-retire-v1";
+pub(crate) const STEERED_REPLACEMENT: &str = "externally_steered";
 
 pub(crate) fn retirement_id(request: &Value) -> io::Result<String> {
     let mut binding = serde_json::Map::new();
