@@ -290,7 +290,8 @@ def build(args):
         bins["darwin_all"] = scratch / "swarm"
         run("lipo", "-create", *(args.target_dir / TARGETS[p] / "release/swarm"
                                 for p in GROUPS["darwin_all"]), "-output", bins["darwin_all"])
-        run("lipo", bins["darwin_all"], "-verify_arch", "arm64", "x86_64")
+        slices = output("lipo", "-archs", bins["darwin_all"]).split()
+        require(sorted(slices) == ["arm64", "x86_64"], f"wrong Darwin executable slices: {slices}")
         # The resulting universal CLI must have a valid ad hoc Mach-O signature.
         run("codesign", "--force", "--timestamp=none", "--sign", "-", bins["darwin_all"])
         check_source(source)
