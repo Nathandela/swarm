@@ -124,7 +124,9 @@ impl Session {
                     });
                 }
                 let exhausted = codex_proof::provider_exhausted(&evidence);
-                let ready = evidence["owned_ingress_ready"] == true
+                let steered = status["externally_steered"] == true;
+                let ready = !steered
+                    && evidence["owned_ingress_ready"] == true
                     && evidence["system_error"] != true
                     && !exhausted
                     && evidence["thread_state"] == "idle"
@@ -136,6 +138,10 @@ impl Session {
                 }
                 let retirement_ready = if exhausted {
                     evidence["observed_quota_turn"] == status
+                } else if steered {
+                    self.agent == "codex"
+                        && evidence["owned_ingress_ready"] == true
+                        && codex_proof::steered_quiescent(&evidence)
                 } else {
                     self.agent != "claude"
                         || field(&status, "state") == "completed"

@@ -56,6 +56,7 @@ impl Session {
         let id = field(input, "operation_id");
         let op = field(input, "op");
         let quota = request["replacement"] == crate::supervisor::manager::QUOTA_REPLACEMENT;
+        let steered = request["replacement"] == crate::supervisor::manager::STEERED_REPLACEMENT;
         if self.manager.is_null()
             || !matches!(self.agent.as_str(), "codex" | "claude")
             || input["body_version"] != 1
@@ -64,7 +65,9 @@ impl Session {
                 != codex_receipt::provider_instance(&self.agent, &self.token)
             || request["binding"]["conversation_id"]
                 != self.manager["launch"]["manager"]["conversation_id"]
-            || !request["replacement"].is_null() && !quota
+            || !request["replacement"].is_null() && !quota && !steered
+            || steered
+                && (self.agent != "codex" || request["expected_turn"]["externally_steered"] != true)
             || quota
                 && (self.agent != "codex"
                     || request["expected_turn"]["reason"] != "error"
@@ -124,6 +127,8 @@ impl Session {
             || status["turn"] != request["expected_turn"]
             || if quota {
                 status["provider_exhausted"] != true || status["retirement_ready"] != true
+            } else if steered {
+                status["retirement_ready"] != true
             } else {
                 status["ready_for_input"] != true
                     || self.agent == "claude" && status["retirement_ready"] != true
