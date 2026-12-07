@@ -4,7 +4,7 @@ Publish the final legacy Go package before marking the versioned Rust release as
 
 Use a namespaced version tag such as `rust/v1.0.7` for Rust. Bare numeric `v*` tags belong to Go and trigger the Go release workflow on the legacy branch. Inspect the exact release commit and current default branch before pushing tags. [Go-to-Rust migration](go-to-rust-migration.md)
 
-Rust managed installations fetch the fixed `rust-native-preview` release. Mirror the same signed Rust assets and installer files there as a prerelease outside GitHub Latest. When refreshing the mirror, upload the new versioned archives before replacing signed metadata and publish the new `checksums.txt` last. A client that sees mismatched signatures or assets refuses staging. Upload the versioned Rust release's assets to a draft, verify the downloaded artifacts, and publish the complete release. Bind the public Rust Cask to the released Darwin archive's exact SHA-256. The checked-in Cask is the 1.0.0 installation fixture.
+Managed installations with delegated signing fetch the fixed `rust-native-preview-v2` release. Mirror the same signed Rust assets and installer files there as a prerelease outside GitHub Latest. When refreshing the mirror, upload the new versioned archives before replacing signed metadata and publish the new `checksums.txt` last. A client that sees mismatched signatures or assets refuses staging. Upload the versioned Rust release's assets to a draft, verify the downloaded artifacts, and publish the complete release. Bind the public Rust Cask to the released Darwin archive's exact SHA-256. The checked-in Cask is the 1.0.0 installation fixture.
 
 [Rust 1.0.0 release candidate checks and opt-in publication route](../verification/rust-v1-release.md)
 
@@ -22,7 +22,7 @@ the locked DAVE source revision and Cargo lock, and the installed Rust standard-
 Published npm assets retain their accompanying notices. The DAVE producer's exact compiler and
 enabled-feature attestation still needs separate upstream evidence.
 
-Run these gates locally:
+Run these gates locally. If your system OpenSSL lacks Ed25519 support, set `SWARM_OPENSSL` to the absolute path to OpenSSL 3 before running the Python tests.
 
 ```sh
 python3 scripts/verification/test_release_rust.py
@@ -54,6 +54,36 @@ python3 scripts/release-rust.py verify /path/to/artifacts swarm-rust_1.0.7_darwi
 ```
 
 On each target, repeat verification with `--prefix /path/to/new/preview --check-media` to install the matching archive and run its codec, cipher and DAVE checks through the packaged executable's helper resolver. The destination parent must exist and the prefix must be new. Use a private parent owned by your test user. Linux asset suffixes are `linux_amd64` and `linux_arm64`. Use the installed `/path/to/new/preview/swarm` explicitly and a fresh isolated home and daemon state directory for testing. The installed application can run terminal workflows without loading Node. A call with no configured helper path uses the installed architecture-specific bundle. A configured absolute external helper path continues to select the explicit helper.
+
+### Authorize release signers
+
+Keep the existing pinned release key as the root. Generate a separate Ed25519 key in a new private directory on each authorized computer. Only send the public PEM to the root operator.
+
+```sh
+umask 077
+openssl genpkey -algorithm ED25519 -out release-signer.pem
+openssl pkey -in release-signer.pem -pubout -out release-signer-public.pem
+```
+
+In the offline root signing environment, approve one to eight public keys in a single authorization. Use a future expiry date appropriate for the devices. The authorization expires at the start of that day in UTC.
+
+```sh
+python3 scripts/release-rust.py authorize-signers \
+  --private-key /offline/release-ed25519.pem \
+  --public-key /verified/first-signer-public.pem \
+  --public-key /verified/second-signer-public.pem \
+  --expires YYYY-MM-DD --output /path/to/new/release-signers.json
+```
+
+Any one authorized computer can now run the normal `sign` command with its own private key. Put the root-signed `release-signers.json` alongside `checksums.txt.sig` in both the versioned release and the delegated-signing feed. Include it when transferring a delegated release for offline verification, staging, or fresh installation. Use a delegation-aware verifier and keep passing the original trusted root public key to `verify` or `upgrade install`. The ordinary checksum signature still covers the whole release, and the authorization is separately authenticated by the pinned root.
+
+Renew the authorization before expiry and omit retired signers from the renewed list. A previously signed authorization remains usable until its own expiry. Expiry is enforced during verification, including a new check or stage. It does not invalidate already accepted stages or installed binaries.
+
+### Bridge clients that trust a single signer
+
+Publish the first release containing delegated-signing support with a checksum signature from the original root. Seed `rust-native-preview-v2` with those verified assets before pointing `rust-native-preview` at the same bridge. Confirm that a legacy managed install can stage the bridge from the original feed and that the bridge can check the new feed after activation.
+
+Keep the original feed on that root-signed bridge so clients that missed it can still upgrade. Publish subsequent releases to the new feed and the usual versioned tags. Keep the manifest filename and package compatibility channel `rust-native-preview` unchanged across both feeds. Existing Go-to-Rust handoffs using the legacy bridge should start with a root-signed artifact set.
 
 ## Managed Rust updates
 

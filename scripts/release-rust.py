@@ -2,6 +2,7 @@
 """Local-only Swarm preview release workflow. Build with Python 3.11+, verify with 3.10+."""
 import argparse
 import base64
+from datetime import datetime, timezone
 import gzip
 import hashlib
 import io
@@ -13,6 +14,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLCHAIN = "stable"
@@ -44,6 +46,11 @@ ASSET = re.compile(rf"swarm-rust_({VERSION})_({'|'.join(GROUPS)})\.tar\.gz")
 MAX_ARCHIVE = 512 * 1024 * 1024
 MAX_CONTENT = 700 * 1024 * 1024
 NATIVE_CHANNEL = "rust-native-preview.json"
+RELEASE_SIGNERS = "release-signers.json"
+SIGNERS_CONTEXT = b"swarm-release-signers-v1\n"
+MAX_AUTHORIZATION = 8192
+MAX_SIGNERS = 8
+ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
 
 
 def require(ok, msg):
@@ -335,8 +342,15 @@ def openssl(*cmd, **kwargs):
     return run(os.environ.get("SWARM_OPENSSL", "openssl"), *cmd, **kwargs)
 
 
+def read_bounded(path, limit):
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    require(len(data) <= limit, f"{path.name} exceeds the {limit}-byte limit")
+    return data
+
+
 def artifact_set(dist):
-    checksums = (dist / "checksums.txt").read_bytes()
+    checksums = read_bounded(dist / "checksums.txt", 32 * 1024)
     entries = {}
     for line in checksums.decode("ascii").splitlines():
         match = re.fullmatch(r"([0-9a-f]{64})  ([a-zA-Z0-9._-]+)", line)
@@ -353,18 +367,141 @@ def artifact_set(dist):
     return checksums, entries
 
 
+def sign_ed25519(private_key, message):
+    with tempfile.TemporaryDirectory(prefix="swarm-sign-") as tmp:
+        data = Path(tmp) / "message"
+        data.write_bytes(message)
+        signature = openssl("pkeyutl", "-sign", "-rawin", "-inkey", private_key,
+                            "-in", data, stdout=subprocess.PIPE).stdout
+    require(len(signature) == 64, "an Ed25519 signing key is required")
+    return signature
+
+
 def sign(args):
     checksums, entries = artifact_set(args.dist)
     for name, expected in entries.items():
         require(file_hash(args.dist / name) == expected, f"wrong digest for {name}")
-    with tempfile.TemporaryDirectory(prefix="swarm-sign-") as tmp:
-        data = Path(tmp) / "checksums"
-        data.write_bytes(checksums)
-        signature = run(os.environ.get("SWARM_OPENSSL", "openssl"), "pkeyutl", "-sign", "-rawin",
-                        "-inkey", args.private_key, "-in", data, stdout=subprocess.PIPE).stdout
-    require(len(signature) == 64, "an Ed25519 signing key is required")
+    signature = sign_ed25519(args.private_key, checksums)
     with (args.dist / "checksums.txt.sig").open("xb") as handle:
         handle.write(base64.b64encode(signature) + b"\n")
+
+
+def ed25519_public_der(pem):
+    begin, end = b"-----BEGIN PUBLIC KEY-----", b"-----END PUBLIC KEY-----"
+    message = "expected an Ed25519 public key in PEM SPKI format"
+    pem = pem.strip()
+    require(pem.startswith(begin) and pem.endswith(end), message)
+    body = b"".join(pem[len(begin):-len(end)].split())
+    try:
+        der = base64.b64decode(body, validate=True)
+    except ValueError as exc:
+        raise ValueError(message) from exc
+    require(base64.b64encode(der) == body and der.startswith(ED25519_SPKI)
+            and len(der) == len(ED25519_SPKI) + 32, message)
+    return der
+
+
+def authorize_signers(args):
+    require(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", args.expires), "expiry must use YYYY-MM-DD")
+    expiry = datetime.fromisoformat(args.expires).replace(tzinfo=timezone.utc)
+    expires = int(expiry.timestamp())
+    require(expires > time.time(), "authorization expiry must be in the future")
+    require(1 <= len(args.public_key) <= MAX_SIGNERS, "authorization must contain 1 to 8 Ed25519 keys")
+    keys = []
+    for key in args.public_key:
+        der = ed25519_public_der(read_bounded(key, 4096))
+        keys.append(base64.b64encode(der[len(ED25519_SPKI):]).decode("ascii"))
+    require(len(set(keys)) == len(keys), "duplicate authorized release signer")
+    authorization = json_bytes({"format": 1, "expires": expires, "keys": keys})
+    signature = sign_ed25519(args.private_key, SIGNERS_CONTEXT + authorization)
+    with args.output.open("xb") as handle:
+        handle.write(json_bytes({"authorization": base64.b64encode(authorization).decode("ascii"),
+                                 "signature": base64.b64encode(signature).decode("ascii")}))
+
+
+def strict_json(data):
+    def object_pairs(pairs):
+        result = {}
+        for name, value in pairs:
+            require(name not in result, "duplicate JSON member in release signer authorization")
+            result[name] = value
+        return result
+
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=object_pairs)
+    except RecursionError as exc:
+        raise ValueError("release signer authorization JSON is too deeply nested") from exc
+
+
+def authorization_base64(value):
+    require(isinstance(value, str) and value.isascii(), "invalid base64 in release signer authorization")
+    encoded = value.encode("ascii")
+    decoded = base64.b64decode(encoded, validate=True)
+    require(base64.b64encode(decoded) == encoded, "noncanonical base64 in release signer authorization")
+    return decoded
+
+
+def openssl_verifies(public_key, data, signature):
+    try:
+        openssl("pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER", "-inkey", public_key,
+                "-in", data, "-sigfile", signature, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:
+            raise
+        return False
+    return True
+
+
+def authorized_signers(dist, public_key, scratch):
+    try:
+        envelope = strict_json(read_bounded(dist / RELEASE_SIGNERS, MAX_AUTHORIZATION))
+    except FileNotFoundError as exc:
+        raise ValueError("unrecognized release signer: no release-signers.json authorization") from exc
+    require(isinstance(envelope, dict) and envelope.keys() == {"authorization", "signature"},
+            "invalid release signer authorization envelope")
+    authorization = authorization_base64(envelope["authorization"])
+    raw_signature = authorization_base64(envelope["signature"])
+    require(len(raw_signature) == 64, "invalid release signer authorization signature length")
+    data, signature = scratch / "authorization", scratch / "authorization.sig"
+    data.write_bytes(SIGNERS_CONTEXT + authorization)
+    signature.write_bytes(raw_signature)
+    require(openssl_verifies(public_key, data, signature), "release signer authorization signature mismatch")
+
+    fields = strict_json(authorization)
+    require(isinstance(fields, dict) and fields.keys() == {"format", "expires", "keys"}
+            and type(fields["format"]) is int and fields["format"] == 1,
+            "invalid release signer authorization format")
+    expires, keys = fields["expires"], fields["keys"]
+    require(type(expires) is int and 0 < expires <= (1 << 63) - 1, "invalid release signer authorization expiry")
+    require(time.time() < expires, "release signer authorization expired")
+    require(isinstance(keys, list) and 1 <= len(keys) <= MAX_SIGNERS,
+            "authorization must contain 1 to 8 Ed25519 keys")
+    decoded = [authorization_base64(key) for key in keys]
+    require(all(len(key) == 32 for key in decoded), "invalid authorized Ed25519 public key length")
+    require(len(set(decoded)) == len(decoded), "duplicate authorized release signer")
+    return decoded
+
+
+def verify_release_signature(dist, checksums, public_pem):
+    root_der = ed25519_public_der(public_pem)
+    sig = base64.b64decode(read_bounded(dist / "checksums.txt.sig", 4096).strip(), validate=True)
+    require(len(sig) == 64, "invalid Ed25519 signature length")
+    with tempfile.TemporaryDirectory(prefix="swarm-verify-") as tmp:
+        scratch = Path(tmp)
+        data, signature = scratch / "checksums", scratch / "sig"
+        public_key = scratch / "root.der"
+        public_key.write_bytes(root_der)
+        data.write_bytes(checksums)
+        signature.write_bytes(sig)
+        if openssl_verifies(public_key, data, signature):
+            return
+
+        delegate = scratch / "delegate.der"
+        for key in authorized_signers(dist, public_key, scratch):
+            delegate.write_bytes(ED25519_SPKI + key)
+            if openssl_verifies(delegate, data, signature):
+                return
+        raise ValueError("unrecognized release signer: checksums signature does not match an authorized key")
 
 
 def inspect_archive(data, match):
@@ -435,16 +572,9 @@ def install_members(prefix, files):
         path.chmod(member_mode(name))
 
 
-def verified_archive(dist, archive_name, public_key):
+def verified_archive(dist, archive_name, public_pem):
     checksums, entries = artifact_set(dist)
-    sig = base64.b64decode((dist / "checksums.txt.sig").read_bytes().strip(), validate=True)
-    require(len(sig) == 64, "invalid Ed25519 signature length")
-    with tempfile.TemporaryDirectory(prefix="swarm-verify-") as tmp:
-        data, signature = Path(tmp) / "checksums", Path(tmp) / "sig"
-        data.write_bytes(checksums)
-        signature.write_bytes(sig)
-        openssl("pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", public_key,
-                "-in", data, "-sigfile", signature, stdout=subprocess.DEVNULL)
+    verify_release_signature(dist, checksums, public_pem)
     match = ASSET.fullmatch(archive_name)
     require(match and archive_name in entries, "archive is not signed for this preview")
     with (dist / archive_name).open("rb") as handle:
@@ -467,11 +597,8 @@ def verified_archive(dist, archive_name, public_key):
 
 
 def verify(args):
-    public = args.public_key.read_bytes()
-    with tempfile.TemporaryDirectory(prefix="swarm-key-") as tmp:
-        key = Path(tmp) / "key.pem"
-        key.write_bytes(public)
-        files, compat, admin, expected = verified_archive(args.dist, args.archive, key)
+    public = read_bounded(args.public_key, 4096)
+    files, compat, admin, expected = verified_archive(args.dist, args.archive, public)
     if args.prefix:
         require(host_platform() in GROUPS[ASSET.fullmatch(args.archive)[2]], "archive architecture does not match this host")
         require(args.prefix.parent.is_dir(), "create the install destination's parent first")
@@ -579,6 +706,11 @@ def main():
     p = commands.add_parser("sign")
     p.add_argument("dist", type=Path)
     p.add_argument("--private-key", type=Path, required=True)
+    p = commands.add_parser("authorize-signers")
+    p.add_argument("--private-key", type=Path, required=True)
+    p.add_argument("--public-key", type=Path, action="append", required=True)
+    p.add_argument("--expires", required=True, help="exclusive expiry at midnight UTC, as YYYY-MM-DD")
+    p.add_argument("--output", type=Path, required=True)
     p = commands.add_parser("verify")
     p.add_argument("dist", type=Path)
     p.add_argument("archive")
@@ -594,7 +726,8 @@ def main():
     try:
         require(not getattr(args, "check_media", False) or args.prefix is not None, "--check-media requires --prefix")
         require(not getattr(args, "managed", False) or args.prefix is not None, "--managed requires --prefix")
-        return {"build": build, "sign": sign, "verify": verify}[args.command](args)
+        return {"build": build, "sign": sign, "authorize-signers": authorize_signers,
+                "verify": verify}[args.command](args)
     except (ValueError, OSError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"swarm release: {exc}\n")
 

@@ -1,6 +1,5 @@
 //! Read the signed GNU tar format emitted by the release builder.
-use super::invalid;
-use base64::{Engine, engine::general_purpose::STANDARD};
+use super::{invalid, signers};
 use flate2::bufread::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::{
@@ -30,25 +29,9 @@ pub(super) fn checksums(
     pem: &str,
     bytes: &[u8],
     signature: &str,
+    authorization: impl FnOnce() -> io::Result<Vec<u8>>,
 ) -> io::Result<BTreeMap<String, String>> {
-    let body = pem
-        .trim()
-        .strip_prefix("-----BEGIN PUBLIC KEY-----")
-        .and_then(|s| s.strip_suffix("-----END PUBLIC KEY-----"))
-        .ok_or_else(|| invalid("expected a pinned Ed25519 public key"))?;
-    let der = STANDARD
-        .decode(body.split_whitespace().collect::<String>())
-        .map_err(io::Error::other)?;
-    let key = der
-        .strip_prefix(b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00")
-        .filter(|key| key.len() == 32)
-        .ok_or_else(|| invalid("expected a pinned Ed25519 public key"))?;
-    let signature = STANDARD
-        .decode(signature.trim())
-        .map_err(io::Error::other)?;
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
-        .verify(bytes, &signature)
-        .map_err(|_| invalid("signed release checksums did not verify"))?;
+    signers::verify_checksums(pem, bytes, signature, authorization)?;
     let mut result = BTreeMap::new();
     for line in std::str::from_utf8(bytes)
         .map_err(io::Error::other)?
@@ -194,32 +177,6 @@ pub(super) fn unpack(bytes: &[u8], expected: &str) -> io::Result<Files> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::{
-        rand::SystemRandom,
-        signature::{Ed25519KeyPair, KeyPair},
-    };
-
-    #[test]
-    fn signature_rejects_wrong_key_and_changed_manifest() {
-        fn pair() -> Ed25519KeyPair {
-            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-            Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
-        }
-        fn pem(pair: &Ed25519KeyPair) -> String {
-            let mut der = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00".to_vec();
-            der.extend(pair.public_key().as_ref());
-            format!(
-                "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----",
-                STANDARD.encode(der)
-            )
-        }
-        let pair_a = pair();
-        let text = format!("{}  swarm.tar.gz\n", "a".repeat(64));
-        let sig = STANDARD.encode(pair_a.sign(text.as_bytes()).as_ref());
-        assert!(checksums(&pem(&pair_a), text.as_bytes(), &sig).is_ok());
-        assert!(checksums(&pem(&pair_a), text.trim().as_bytes(), &sig).is_err());
-        assert!(checksums(&pem(&pair()), text.as_bytes(), &sig).is_err());
-    }
 
     fn test_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
         use std::io::Write;
@@ -276,6 +233,12 @@ mod tests {
             &key,
             &std::fs::read(dist.join("checksums.txt")).unwrap(),
             &std::fs::read_to_string(dist.join("checksums.txt.sig")).unwrap(),
+            || {
+                read_bounded(
+                    std::fs::File::open(dist.join(signers::FILE))?,
+                    signers::LIMIT,
+                )
+            },
         )
         .unwrap();
         for (name, sum) in sums.iter().filter(|(name, _)| name.ends_with(".tar.gz")) {

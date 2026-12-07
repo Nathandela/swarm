@@ -1,6 +1,7 @@
 //! A managed installation holds a shared lease before any command can reach a writer.
 mod archive;
 mod go_cutover;
+mod signers;
 mod transaction;
 pub(crate) use go_cutover::bound_state as bound_go_state;
 use std::fs::{self, File, OpenOptions};

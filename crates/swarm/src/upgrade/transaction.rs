@@ -1,7 +1,7 @@
 //! Cold install transactions with one durable route switch.
 pub(super) mod first_install;
 
-use super::{archive, go_cutover, invalid, owner_file};
+use super::{archive, go_cutover, invalid, owner_file, signers};
 use crate::supervisor::runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,8 +17,9 @@ use std::{
     time::Duration,
 };
 
+// Keep the original feed available for clients that only accept the root signature.
 const CHANNEL_BASE: &str =
-    "https://github.com/Nathandela/swarm/releases/download/rust-native-preview";
+    "https://github.com/Nathandela/swarm/releases/download/rust-native-preview-v2";
 const CHANNEL_MANIFEST: &str = "rust-native-preview.json";
 const ADMIN: [&str; 2] = ["swarm-rust-install.py", "swarm-rust-install.md"];
 const GROUPS: [&str; 3] = ["darwin_all", "linux_arm64", "linux_amd64"];
@@ -325,7 +326,9 @@ impl SignedAsset {
         let sig = feed.get("checksums.txt.sig", 4096)?;
         let key = std::str::from_utf8(key).map_err(io::Error::other)?;
         let sig = std::str::from_utf8(&sig).map_err(io::Error::other)?;
-        let sums = archive::checksums(key, metadata, sig)?;
+        let sums = archive::checksums(key, metadata, sig, || {
+            feed.get(signers::FILE, signers::LIMIT)
+        })?;
         let (version, name, group) = assets(&sums)?;
         let source = channel_source(
             &feed.get(CHANNEL_MANIFEST, 4096)?,
