@@ -42,6 +42,17 @@ Use the pinned Go supervisor and then the Rust candidate supervisor. The witness
 
 Pass `--cycle` to drive two running sessions through Ctrl+N, Kitty Ctrl+P, legacy Ctrl+P, detach and reattach. The driver checks each unique echo through the public `peek` command, the complete worker input log and the restored terminal settings. Both Go/Go and Rust/Rust passed this exercise on macOS arm64 and Linux x86_64.
 
+Use `--board-regressions` with a Rust supervisor and board to exercise launches
+at 300×300, 308×95, and 120×308. It checks the attached providers' actual PTY
+sizes and input echo. After stopping the three fixtures, it deletes the middle
+and last rows through the board and verifies the visible selection and remaining
+session IDs after each deletion.
+
+```sh
+scripts/verification/parity/test_board.py \
+  --supervisor "$SWARM" --board "$SWARM" --board-regressions
+```
+
 Use `--terminal-restore` to verify quiet board restoration within 2 seconds
 of Ctrl+Q. Run one arm at a time with a fresh receipt path.
 

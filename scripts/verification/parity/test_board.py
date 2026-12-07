@@ -74,7 +74,7 @@ def owner_request(path, capability, body, *, discard=False):
         return receive()
 
 
-def witness(root, tmux=None, cycle=False, automations=False, form_grid=False, board_grid=False, handoff=False, touch=False, menu_grid=False, edit_rows=False, edit_grid=False, manager_options=False, manager_grid=False, context_options=False, context_grid=False, relocate_board=False, scheduled_enter=False, relocation_grid=False, static_grid=False, roster_motion=False, layout_options=False, managed=None, handoff_grid=False, terminal_restore=False):
+def witness(root, tmux=None, cycle=False, automations=False, form_grid=False, board_grid=False, handoff=False, touch=False, menu_grid=False, edit_rows=False, edit_grid=False, manager_options=False, manager_grid=False, context_options=False, context_grid=False, relocate_board=False, scheduled_enter=False, relocation_grid=False, static_grid=False, roster_motion=False, layout_options=False, managed=None, handoff_grid=False, terminal_restore=False, board_regressions=False):
     env = p.environment(root)
     cwd = root / "work"
     binary = managed / "swarm" if managed else root / "bin/swarm"
@@ -104,6 +104,13 @@ def witness(root, tmux=None, cycle=False, automations=False, form_grid=False, bo
         p.wait_for(hello, "public owner hello")
         p.wait_for(roster, "public owner roster")
         return result
+
+    if board_regressions:
+        daemon = start()
+        board_regressions_witness(root, cli, roster, env)
+        daemon.terminate()
+        daemon.wait(timeout=5)
+        return
 
     if terminal_restore:
         env["GOMAXPROCS"] = "1"
@@ -1280,6 +1287,93 @@ TMUX_MODES = ("cursor_x", "cursor_y", "cursor_flag", "alternate_on", "insert_fla
 PALETTE = ("000000", "800000", "008000", "808000", "000080", "800080", "008080", "c0c0c0",
            "808080", "ff0000", "00ff00", "ffff00", "0000ff", "ff00ff", "00ffff", "ffffff")
 SGR = re.compile(r"\x1b\[([0-9;]*)m")
+
+
+def board_regressions_witness(root, cli, roster, env):
+    geometries = (
+        ((308, 95), (300, 94), "fixture-wide"),
+        ((300, 300), (300, 299), "fixture-cap"),
+        ((120, 308), (120, 300), "fixture-tall"),
+    )
+    identities = {}
+    size = root / "effects/size"
+    board = p.Board([str(root / "bin/board")], root, env)
+
+    def resize(cols, rows):
+        offset = len(board.capture)
+        board.resize(cols, rows)
+        board.wait_bytes(f"\x1b[{rows};1H".encode(), offset)
+
+    def visible_rows():
+        board.drain()
+        frame = bytes(board.capture).decode(errors="replace").rsplit("\x1b[H\x1b[2J", 1)[-1]
+        if "More (m)" not in frame:
+            return []
+        return [(name, line.startswith("▌ ")) for line in re.split(r"\x1b\[\d+;1H", SGR.sub("", frame))
+                for name in identities if name in line]
+
+    def worker_size():
+        board.drain()
+        return size.read_text()
+
+    try:
+        board.wait_bytes(b"More (m)")
+        for (cols, rows), (worker_cols, worker_rows), name in geometries:
+            resize(cols, rows)
+            offset = len(board.capture)
+            board.send(b"n")
+            board.wait_bytes("● claude".encode(), offset)
+            board.send(b"\t\x1b[B" + name.encode())
+            board.wait_bytes(f"{name}█".encode(), offset)
+            offset = len(board.capture)
+            board.send(b"\r")
+            try:
+                board.wait_bytes(b"fixture ready", offset)
+            except RuntimeError as exc:
+                raise RuntimeError(f"fixture did not attach from a {cols}x{rows} board") from exc
+            expected = f"{worker_cols}x{worker_rows}\n"
+            p.wait_for(lambda: worker_size() == expected,
+                       f"{cols}x{rows} board attached to {worker_cols}x{worker_rows} worker")
+            board.send(b"geometry-check\r")
+            board.wait_bytes(b"fixture received geometry-check", offset)
+            row, = (row for row in roster()[0] if row["name"] == name)
+            assert row["status"]["Process"] == "running", row
+            identities[name] = row["id"]
+            offset = len(board.capture)
+            board.send(b"\x11")
+            board.wait_bytes(b"More (m)", offset)
+            killed = cli("kill", row["id"])
+            assert killed.returncode == 0, killed.stderr
+            p.wait_for(lambda: any(item["id"] == row["id"] and item["group"] == "completed"
+                                   for item in roster()[0]), f"{name} completed")
+
+        resize(*p.GEOMETRY)
+
+        def ordered_names():
+            visible = visible_rows()
+            if len(visible) == len(identities):
+                return [name for name, _ in visible]
+
+        first, middle, last = p.wait_for(ordered_names, "three visible completed rows")
+        board.send(b"\x1b[H\x1b[B")
+        p.wait_for(lambda: visible_rows() == [(first, False), (middle, True), (last, False)],
+                   f"{middle} visibly selected")
+        for removed, expected in ((middle, [(first, False), (last, True)]),
+                                  (last, [(first, True)])):
+            offset = len(board.capture)
+            board.send(b"\x18")
+            board.wait_bytes(b"delete? y/n", offset)
+            board.send(b"y")
+            remaining = {identities[name] for name, _ in expected}
+            p.wait_for(lambda: {row["id"] for row in roster()[0]} == remaining, f"{removed} deleted")
+            p.wait_for(lambda: visible_rows() == expected, f"visible selection after deleting {removed}")
+
+        board.send(b"\x1b[27u")
+        p.wait_for(lambda: (board.drain(), board.child.poll())[1] is not None, "board exit after deletion")
+        assert board.child.returncode == 0
+        assert termios.tcgetattr(board.master) == board.original_mode
+    finally:
+        board.close()
 
 
 @contextmanager
@@ -2525,7 +2619,7 @@ def compare_forms(reference, candidate):
 
 
 def run(supervisor, client, tmux=None, evidence=None, cycle=False, automations=False, form_grid=False,
-        form_root=None, board_grid=False, handoff=False, touch=False, terminal_reply=None, reference_board=None, edit_rows=False, edit_grid=False, manager_options=False, manager_grid=False, context_options=False, context_grid=False, relocate_board=False, scheduled_enter=False, relocation_grid=False, static_grid=False, roster_motion=False, layout_options=False, scratch_path=Path("/tmp"), handoff_grid=False, terminal_restore=False, restore_evidence=None):
+        form_root=None, board_grid=False, handoff=False, touch=False, terminal_reply=None, reference_board=None, edit_rows=False, edit_grid=False, manager_options=False, manager_grid=False, context_options=False, context_grid=False, relocate_board=False, scheduled_enter=False, relocation_grid=False, static_grid=False, roster_motion=False, layout_options=False, scratch_path=Path("/tmp"), handoff_grid=False, terminal_restore=False, restore_evidence=None, board_regressions=False):
     scratch = scratch_path.resolve(strict=True)
     if form_root is None:
         root = Path(tempfile.mkdtemp(prefix="pb-", dir=scratch))
@@ -2568,6 +2662,8 @@ def run(supervisor, client, tmux=None, evidence=None, cycle=False, automations=F
             command.append("--touch-back")
         elif terminal_restore:
             command += [tmux, "--terminal-restore"]
+        elif board_regressions:
+            command.append("--board-regressions")
         elif edit_rows:
             command.append("--edit-rows")
         elif manager_options:
@@ -2650,6 +2746,7 @@ def run(supervisor, client, tmux=None, evidence=None, cycle=False, automations=F
                 "capability-gated Codex Context Guard Options and revision fencing" if context_options else
                 "owner manager prompt persistence and validation through Options" if manager_options else
                 "rename, tag, cancel, kill and delete through public board" if edit_rows else
+                "wide and tall launches and visible cursor after deletion" if board_regressions else
                 "attached CLI button, native mouse and terminal restoration" if touch else
                 "quiet board restoration within two seconds with unchanged roster and geometry" if terminal_restore else
                 "supervised and hands-off handoff" if handoff else
@@ -2681,7 +2778,8 @@ if __name__ == "__main__":
                 mode == "--cycle", mode == "--automations", sys.argv[-1] == "--form-grid",
                 sys.argv[-1] == "--board-grid", mode == "--handoff-board", mode == "--touch-back",
                 sys.argv[-1] == "--menu-grid", mode == "--edit-rows", sys.argv[-1] == "--edit-grid", mode == "--manager-options", sys.argv[-1] == "--manager-grid", mode == "--context-options", sys.argv[-1] == "--context-grid", mode == "--relocation-board", mode == "--scheduled-enter", sys.argv[-1] == "--relocation-grid", sys.argv[-1] == "--static-grid", sys.argv[-1] == "--roster-motion", mode == "--layout-options", handoff_grid=sys.argv[-1] == "--handoff-grid",
-                terminal_restore=sys.argv[-1] == "--terminal-restore")
+                terminal_restore=sys.argv[-1] == "--terminal-restore",
+                board_regressions=mode == "--board-regressions")
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--supervisor", required=True, type=p.binary_path)
@@ -2702,6 +2800,8 @@ if __name__ == "__main__":
                            help="edit the owner-shared manager prompt and verify save/refusal")
         modes.add_argument("--edit-rows", action="store_true",
                            help="exercise inline edits and lifecycle confirmation against actual owner state")
+        modes.add_argument("--board-regressions", action="store_true",
+                           help="check wide and tall launches and visible selection after deleting a row")
         modes.add_argument("--touch-back", action="store_true",
                            help="drive the Options toggle and attached native mouse and footer gestures")
         modes.add_argument("--cycle", action="store_true", help="drive two live sessions through next, previous and detach")
@@ -2750,4 +2850,5 @@ if __name__ == "__main__":
         run(args.supervisor, args.board, args.tmux, args.grid_evidence, args.cycle, args.automations,
             args.form_grid, args.form_root, args.board_grid, args.handoff_board, args.touch_back,
             args.terminal_mouse_reply, args.reference_board, args.edit_rows, args.edit_grid, args.manager_options, args.manager_grid, args.context_options, args.context_grid, args.relocation_board, args.scheduled_enter, args.relocation_grid, args.static_grid, args.roster_motion, args.layout_options, args.scratch, args.handoff_grid,
-            terminal_restore=args.terminal_restore, restore_evidence=args.restore_evidence)
+            terminal_restore=args.terminal_restore, restore_evidence=args.restore_evidence,
+            board_regressions=args.board_regressions)
