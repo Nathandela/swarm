@@ -2961,12 +2961,17 @@ done
             }
             if let Some(scenario) = std::env::var_os("SWARM_MANAGER_RESILIENCE_FIXTURE") {
                 let scenario = scenario.to_string_lossy().into_owned();
+                // "+restart" restarts the connector right after its first recovery step.
+                let (scenario, mut restart) = match scenario.strip_suffix("+restart") {
+                    Some(base) => (base.to_owned(), true),
+                    None => (scenario, false),
+                };
                 assert!(
                     rust.is_some(),
                     "resilience fixture requires the Rust supervisor"
                 );
                 drop(_listener);
-                let dispatcher = super::super::dispatcher::Dispatcher::open(&cfg, &enrollment)
+                let mut dispatcher = super::super::dispatcher::Dispatcher::open(&cfg, &enrollment)
                     .unwrap()
                     .unwrap();
                 let fake = FixtureAudience {
@@ -2976,11 +2981,15 @@ done
                     forwarded_revocation: None,
                     source_deletion: None,
                 };
-                // The dispatcher answers and goes idle; its thread stays resumable.
-                fs::write(root.join(".fixture-steered"), "").unwrap();
+                // The dispatcher answers and goes idle; its thread stays resumable. A busy
+                // dispatcher is instead stopped while its turn is still open.
+                let busy = scenario == "killed-busy";
+                if !busy {
+                    fs::write(root.join(".fixture-steered"), "").unwrap();
+                }
                 manager.send(&operation, &composer).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(20);
-                while !inbox.manager()["input"].is_null() {
+                while !busy && !inbox.manager()["input"].is_null() {
                     let tick = dispatcher.tick(&cfg, &mut inbox, &fake);
                     assert!(
                         Instant::now() < deadline,
@@ -3010,15 +3019,16 @@ done
                         );
                         std::thread::sleep(Duration::from_millis(75));
                     }
-                } else {
+                } else if scenario != "deleted-running" {
                     owner.request("kill", Some(id), "ok").unwrap();
                     let deadline = Instant::now() + Duration::from_secs(10);
                     while !exited(&manager) {
                         assert!(Instant::now() < deadline, "dispatcher did not exit");
                         std::thread::sleep(Duration::from_millis(50));
                     }
+                    fs::write(root.join(".fixture-steered"), "").unwrap();
                 }
-                if scenario != "killed-bound" {
+                if scenario.starts_with("deleted") {
                     owner.request("delete", Some(id), "ok").unwrap();
                 }
                 // A new owner DM arrives while the previous dispatcher is gone.
@@ -3039,12 +3049,33 @@ done
                     if let Err(error) = dispatcher.tick(&cfg, &mut inbox, &fake) {
                         *errors.entry(error.to_string()).or_default() += 1;
                     }
+                    if std::mem::take(&mut restart) {
+                        drop(dispatcher);
+                        dispatcher = super::super::dispatcher::Dispatcher::open(&cfg, &enrollment)
+                            .unwrap()
+                            .unwrap();
+                        inbox = super::super::receipt::Inbox::open(&enrollment, &cfg).unwrap();
+                    }
                     let current = inbox.manager();
                     if current["generation"] == 2
                         && current["binding"].is_object()
                         && inbox.message("402")["native_binding"] == current["binding"]
                     {
                         assert_ne!(current["session"], id);
+                        if busy {
+                            // The interrupted DM is not replayed; its owner is told instead.
+                            let posts = fake.posts.borrow();
+                            assert_eq!(
+                                posts
+                                    .iter()
+                                    .filter(|(_, body)| body
+                                        == super::super::receipt::MANAGER_INTERRUPTED)
+                                    .count(),
+                                1,
+                                "{posts:?}"
+                            );
+                            assert_eq!(inbox.message("401")["state"], "sending");
+                        }
                         if scenario == "deleted-parked" {
                             assert_eq!(
                                 current["binding"]["native_session_id"],
