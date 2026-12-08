@@ -13,6 +13,28 @@ pub(crate) const QUOTA_RETIRE_CAP: &str = "manager-quota-retire-v1";
 pub(crate) const QUOTA_REPLACEMENT: &str = "provider_exhausted";
 pub(crate) const STEERED_RETIRE_CAP: &str = "manager-steered-retire-v1";
 pub(crate) const STEERED_REPLACEMENT: &str = "externally_steered";
+pub(crate) const EXITED_RETIRE_CAP: &str = "manager-exited-retire-v1";
+pub(crate) const EXITED_REPLACEMENT: &str = "exited";
+const DELETIONS: &str = "manager-deletions";
+
+/// What survives a deleted dispatcher: its identity and, once retired, its park proof.
+pub(super) fn deletion(root: &Path, id: &str) -> io::Result<Option<Value>> {
+    if !super::removal::completed(root, id)? {
+        return Ok(None);
+    }
+    match runtime::read_json(&root.join(DELETIONS).join(id)) {
+        Ok(witness) if witness["schema"] == 1 && witness["id"] == id => Ok(Some(witness)),
+        Ok(_) => Err(io::Error::other("invalid manager deletion witness")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn save_deletion(root: &Path, witness: &Value) -> io::Result<()> {
+    let dir = root.join(DELETIONS);
+    runtime::private_dir(&dir)?;
+    runtime::write_json(&dir.join(field(witness, "id")), witness)
+}
 
 pub(crate) fn retirement_id(request: &Value) -> io::Result<String> {
     let mut binding = serde_json::Map::new();

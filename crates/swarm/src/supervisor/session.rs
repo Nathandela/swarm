@@ -4,6 +4,7 @@ mod hermes;
 pub(super) use hermes::unknown_native_status as hermes_viewer_unavailable_status;
 pub(super) mod maintenance;
 mod manager_retire;
+pub(super) use manager_retire::retire_deleted;
 mod manager_runtime;
 mod opencode_handoff;
 

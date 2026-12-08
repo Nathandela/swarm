@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 #[path = "receipt_quiet.rs"]
 mod quiet_reply;
 pub(crate) use quiet_reply::reply_worker_anchor;
+#[path = "receipt_manager_notice.rs"]
+mod manager_notice;
 #[path = "receipt_reply_notice.rs"]
 mod reply_notice;
 pub(super) use reply_notice::{UNVERIFIED_REPLY, valid_missing_worker};
@@ -19,6 +21,8 @@ const ACTIVATION_HOLD_NOTICE: &str = "manager_activation_hold";
 const MAX_RECORDS: usize = 2048;
 const MAX_STORE_BYTES: usize = 1 << 20;
 const MAX_GAP_NOTICES: usize = 32;
+pub(super) const MANAGER_UNAVAILABLE: &str = "The dispatcher is unavailable right now. Your message is saved and will be answered once it is back.";
+pub(super) const MANAGER_INTERRUPTED: &str = "The dispatcher stopped while handling this message and was restarted. It may not have finished. Ask it for a status update before resending.";
 pub(super) const TEAM_GAP_NOTICE: &str = "I may have missed requests while disconnected. Please restate anything you still want me to do.";
 
 pub(super) fn activation_hold_notice_body(
@@ -1331,6 +1335,9 @@ pub(super) fn verify_publication(nonce: &str, entry: &Value) -> io::Result<()> {
     if proof["kind"] == ACTIVATION_HOLD_NOTICE {
         return verify_activation_hold_notice(nonce, entry);
     }
+    if proof["kind"] == manager_notice::KIND {
+        return manager_notice::verify(nonce, entry);
+    }
     let args = &proof["arguments"];
     let native = &proof["call_receipt"];
     let host = super::provenance::coordinates(&proof["binding"], &proof["host_meta"])?;
@@ -1832,7 +1839,7 @@ impl Inbox {
                 entry["state"] == "prepared"
                     && !matches!(
                         field(&entry["proof"], "kind"),
-                        "unverified_reply" | ACTIVATION_HOLD_NOTICE
+                        "unverified_reply" | ACTIVATION_HOLD_NOTICE | manager_notice::KIND
                     )
             })
             .map(|(nonce, _)| nonce.clone())
@@ -2109,6 +2116,11 @@ impl Inbox {
         next["outbox"][nonce]["state"] = json!(state);
         next["outbox"][nonce]["retry_at"] = json!(retry_at);
         self.save(next)
+    }
+
+    #[cfg(test)]
+    pub(super) fn message(&self, id: &str) -> &Value {
+        &self.data["messages"][id]
     }
 
     pub(super) fn cutover(
