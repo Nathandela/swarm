@@ -38,7 +38,7 @@ The pre-effect probe held the real ledger writer while the live Codex shim reser
 
 ## Open release gates
 
-The private installed-archive trial with real Discord, personal Codex and Antigravity accounts remains open. The macOS result covers the actual Unix peer route under fixture providers. The Linux SSH or VM runtime witness remains open. The local `cargo check --locked --workspace --target aarch64-unknown-linux-musl` stopped in `ring` because `aarch64-linux-musl-gcc` was unavailable.
+The private installed-archive trial with real Discord, personal Codex and Antigravity accounts remains open. The macOS result covers the actual Unix peer route under fixture providers. The native Linux fixture witness for the later candidate is recorded below. [Linux verification](#native-linux-verification) The local `cargo check --locked --workspace --target aarch64-unknown-linux-musl` stopped in `ring` because `aarch64-linux-musl-gcc` was unavailable.
 
 Archive freeze and target builds, installed media and terminal smoke tests, signing, Gatekeeper and public distribution verification remain with the release owner. [Release runbook](../operations/rust-preview-release.md)
 
@@ -56,7 +56,7 @@ Local macOS verification on 2026-12-08 used the feature branch based on Rust 1.0
 
 The required gates passed: `cargo fmt --all -- --check`, `cargo build --locked --workspace`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace` (348 passed, 0 failed, 28 opt-in tests ignored by default).
 
-The test setup used offline builds, a canonical private temporary path, `umask 077`, and cleared inherited Swarm session/mailbox selectors. Early runs with the noncanonical macOS temporary path failed path-custody assertions; an early ordinary fixture also reported a private-file refusal. The canonical private reruns passed. The Discord audience and providers were synthetic. Real Discord client rendering, installed-provider qualification and the Linux peer path remain external gates. [Reproduction commands](../../crates/swarm/tests/fixtures/discord/README.md#anchored-owner-approval)
+The test setup used offline builds, a canonical private temporary path, `umask 077`, and cleared inherited Swarm session/mailbox selectors. Early runs with the noncanonical macOS temporary path failed path-custody assertions; an early ordinary fixture also reported a private-file refusal. The canonical private reruns passed. The Discord audience and providers were synthetic. Real Discord client rendering and installed-provider qualification remain external gates. The Linux peer path is covered below. [Reproduction commands](../../crates/swarm/tests/fixtures/discord/README.md#anchored-owner-approval)
 
 ### Proposal network delays
 
@@ -65,3 +65,21 @@ The review follow-up to `1792a863` (Beads `mbux-7iw`) moves the Discord read and
 The locked build, formatting check and strict workspace Clippy passed. The initial workspace run saw one scheduler quota-fallback assertion fail. It passed in isolation, and the complete workspace rerun in fresh private state with `RUST_TEST_THREADS=2` passed 348 tests with 28 opt-in tests ignored.
 
 All nine proposal cases, the four original late-mail cases (`ordinary`, `invalidation-wins`, `marker-wins`, `lost-custody`) and the native spawn/wake fixture passed on the correction.
+
+## Native Linux verification
+
+On 2026-12-08, `tf_nathan` ran the pushed source `3900a51a7cfc7e48c4fdaa0501cc4defa4f30967`, tree `d5bb2774fc06d69831173546ba3208099f1ebc25`, in a clean private checkout at `/dev/shm/mbq.bvOG5c/src`. Ubuntu 22.04.5 LTS x86_64 ran kernel `5.15.0-203-generic` with glibc 2.35, rustc and Cargo 1.99.1, GCC 11.4.0 and Go 1.26.0. Both builds were offline. The fake Codex binary used Go reference `f26648d69086e329132ac7849954d2f29a895387` with `codex-worker-mail.patch` followed by `codex-late-mail.patch`. [Fixture commands](../../crates/swarm/tests/fixtures/discord/README.md#late-mailbox-runtime-fixture)
+
+Each final gate used a fresh PID and network namespace, loopback only, a private home and fresh socket and temporary directories. The launcher preserved host file ownership and dropped to UID/GID 1000 with zero effective capabilities before running commands. The runner cleared the environment, explicitly applied and checked `umask 077`, and used `RUST_TEST_THREADS=2`. Production Swarm, credentials and services were outside the run.
+
+| Final gate | Result |
+|---|---|
+| `cargo build --locked --workspace` and pinned fixture build | Both passed |
+| `cargo test --locked --workspace` | 347 passed, 0 failed, 28 ignored by default |
+| Proposal cases | 9/9 passed: `proposal`, `proposal-async`, `proposal-stale-read`, `proposal-edit`, `proposal-target`, `proposal-expiry`, `proposal-recover`, `proposal-before-marker`, `proposal-handoff` |
+| Original late-mail cases | 4/4 passed: `ordinary`, `invalidation-wins`, `marker-wins`, `lost-custody` |
+| Ordinary spawn/wake | `pinned_go_owner_protocol_and_scoped_launch` passed with the native mail and wake flags |
+
+**Earlier exception.** The initial user namespace mapped host-owned root paths to UID 65534 and failed the ownership checks. After preserving host ownership, the workspace and 13 of 14 native cases passed. In that run the launcher used its default `0022` umask. `marker-wins` exited 101 after 4.04 seconds at `crates/swarm/src/discord/manager.rs:1952`: `manager_input_status: state file is not a private regular owner file`. Five fresh untraced repeats with that launcher passed on the identical binaries. The complete final run above also passed. The failing check covers type, permissions, owner and link count; the log does not identify which predicate failed. The cause remains unconfirmed. A separate metadata-traced probe printed a passing test result but its tracer required termination afterward (wrapper exit 137); it is excluded from the gate counts.
+
+**Retained evidence.** On `tf_nathan`, `/home/ubuntu/data/mailbox-linux-3900a51a.29X5Uv/qualified/` holds the runner, commands, individual logs, environment, source and binary hashes, `status.tsv`, `counts.tsv` and `SHA256SUMS`. The manifest SHA-256 is `3952a2c29a04931828fcc29313328a2f4b5cf510fee34e3d2b45e130689ac01c`. The sibling `host-uid/marker-wins.log` and `host-uid/marker-repeats/` retain the intermittent failure and repeats. The Linux candidate SHA-256 is `fcc73a239b7624f08168f0ea71826c236d18d1394bcee68d3571fb5d2e244957`; the synthetic provider SHA-256 is `5b37c4d57e933cf33bebd9a8a85ed97615e3951bcaf28fab9426dcc027022a73`. Live trial and packaging remain separate gates.
