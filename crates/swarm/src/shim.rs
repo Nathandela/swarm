@@ -849,13 +849,19 @@ fn serve(dir: &Path) -> io::Result<()> {
         .then(|| field(provider, "version").to_owned());
         let backend_state = state.clone();
         thread::spawn(move || {
+            let dispatcher = !manager.is_null();
             codex_backend::observe(
                 channel,
-                backend_state,
+                backend_state.clone(),
                 action_receiver,
                 manager,
                 guard_version,
-            )
+            );
+            // A dispatcher that lost its backend can never prove custody again: stop it so
+            // its connector replaces it instead of failing on it forever.
+            if dispatcher {
+                let _ = terminate(&backend_state);
+            }
         });
     }
     if let Some(opencode) = opencode {

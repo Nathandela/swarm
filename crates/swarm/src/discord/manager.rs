@@ -3573,7 +3573,17 @@ done
                         std::thread::sleep(Duration::from_millis(75));
                     }
                 } else if scenario != "deleted-running" {
-                    owner.request("kill", Some(id), "ok").unwrap();
+                    if scenario == "backend-lost" {
+                        // The native app-server goes away while the dispatcher terminal lives on.
+                        let pattern = format!("app-server --listen unix://{}", root.display());
+                        let killed = std::process::Command::new("pkill")
+                            .args(["-f", &pattern])
+                            .status()
+                            .unwrap();
+                        assert!(killed.success(), "no fixture app-server to sever");
+                    } else {
+                        owner.request("kill", Some(id), "ok").unwrap();
+                    }
                     let deadline = Instant::now() + Duration::from_secs(10);
                     while !exited(&manager) {
                         assert!(Instant::now() < deadline, "dispatcher did not exit");

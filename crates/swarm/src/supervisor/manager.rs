@@ -242,6 +242,9 @@ pub(crate) fn mcp_args(scope: &Value, session: &str) -> io::Result<Vec<String>> 
         format!(
             "mcp_servers.swarm_voice={{command={command},args={args},required=true{authority}}}"
         ),
+        // Native memories can delay a large dispatcher thread's resume past its proof window.
+        "-c".into(),
+        "features.memories=false".into(),
     ]);
     Ok(flags)
 }
@@ -253,6 +256,29 @@ fn refusal(reason: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_dispatchers_resume_without_native_memories() {
+        // Memories made resuming a large dispatcher thread outlast the 8 s resume proof.
+        let mut scope = json!({"launch":{"agent":"codex","manager":{
+            "conversation_id":"discord-teammate-fixture","native_cli":true
+        }}});
+        let option = "features.memories=false";
+        for (conversation, native) in [("discord-teammate-fixture", true), ("ordinary", false)] {
+            scope["launch"]["manager"]["conversation_id"] = json!(conversation);
+            scope["launch"]["manager"]["native_cli"] = json!(native);
+            let flags = mcp_args(&scope, "fixture").unwrap();
+            let at = flags.iter().position(|flag| flag == option).unwrap();
+            assert_eq!(flags[at - 1], "-c");
+        }
+        scope["launch"]["agent"] = json!("claude");
+        assert!(
+            !mcp_args(&scope, "fixture")
+                .unwrap()
+                .iter()
+                .any(|flag| flag.contains("memories"))
+        );
+    }
 
     #[test]
     fn hides_model_nudge_for_both_codex_discord_manager_scopes() {
