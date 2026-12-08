@@ -87,6 +87,8 @@ Use the steered fake binary above and the same Rust invocation with
 - `deleted-bound`: the bound dispatcher is killed, then deleted.
 - `deleted-running`: the running dispatcher is deleted, which stops it first.
 - `killed-busy`: the dispatcher is killed with its turn still open.
+- `killed-twice`: the successor is killed again at once. No new dispatcher may
+  start until five minutes after the previous replacement.
 
 Append `+restart` to any scenario to restart the connector right after its
 first recovery step. In every scenario a new owner DM arrives after the

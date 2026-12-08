@@ -3097,19 +3097,55 @@ done
                     );
                     std::thread::sleep(Duration::from_millis(75));
                 }
-                assert_eq!(
+                let running = |manager: &Manager| {
                     manager
                         .dial()
                         .unwrap()
                         .sessions()
                         .unwrap()
                         .iter()
-                        .filter(
-                            |row| row["role"] == "manager" && row["status"]["Process"] == "running"
-                        )
-                        .count(),
-                    1
-                );
+                        .filter(|row| {
+                            row["role"] == "manager" && row["status"]["Process"] == "running"
+                        })
+                        .count()
+                };
+                assert_eq!(running(&manager), 1);
+                if scenario == "killed-twice" {
+                    // A successor that stops again soon waits instead of churning sessions.
+                    owner
+                        .request("kill", Some(field(inbox.manager(), "session")), "ok")
+                        .unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while running(&manager) != 0 {
+                        assert!(Instant::now() < deadline, "successor did not exit");
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    let settle = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < settle {
+                        let _ = dispatcher.tick(&cfg, &mut inbox, &fake);
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    assert_eq!(inbox.manager()["generation"], 2, "{}", inbox.manager());
+                    assert_eq!(running(&manager), 0);
+                    // Five minutes pass: age the recorded replacement rather than the clock.
+                    let mut aged = inbox.manager().clone();
+                    let last = aged["history"].as_array_mut().unwrap().last_mut().unwrap();
+                    last["replaced_at"] = json!(last["replaced_at"].as_u64().unwrap() - 5 * 60_000);
+                    inbox.set_manager(aged).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while !(inbox.manager()["generation"] == 3
+                        && inbox.manager()["binding"].is_object())
+                    {
+                        let tick = dispatcher.tick(&cfg, &mut inbox, &fake);
+                        assert!(
+                            Instant::now() < deadline,
+                            "backed-off replacement never resumed: {tick:?} {}",
+                            inbox.manager()
+                        );
+                        std::thread::sleep(Duration::from_millis(75));
+                    }
+                    assert_eq!(running(&manager), 1);
+                }
                 return;
             }
             if std::env::var_os("SWARM_DISPATCHER_DRAFT_RACE_FIXTURE").is_some() {
