@@ -153,6 +153,9 @@ pub(super) fn delete(state: &State, request: &Value) -> io::Result<()> {
             &session.dir.join("checkout-removal.json"),
         )?;
     }
+    if let Some(witness) = session.manager_deletion_witness()? {
+        super::manager::save_deletion(&state.root, &witness)?;
+    }
     let mut sessions = state.sessions.write().unwrap();
     if !sessions.get(id).is_some_and(|s| Arc::ptr_eq(s, &session)) {
         return Err(io::Error::other("session changed during deletion"));

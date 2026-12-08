@@ -160,12 +160,8 @@ impl Manager {
             .is_ok_and(|client| self.cfg.check_supervisor(&client, &caps).is_ok())
     }
 
-    pub(super) fn can_replace_steered(&self) -> bool {
-        let caps = [
-            "manager-retire",
-            "manager-retire-resume-v1",
-            crate::supervisor::manager::STEERED_RETIRE_CAP,
-        ];
+    pub(super) fn can_replace(&self, cap: &str) -> bool {
+        let caps = ["manager-retire", "manager-retire-resume-v1", cap];
         Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)
             .is_ok_and(|client| self.cfg.check_supervisor(&client, &caps).is_ok())
     }
@@ -184,6 +180,9 @@ impl Manager {
         }
         if request["replacement"] == crate::supervisor::manager::STEERED_REPLACEMENT {
             caps.push(crate::supervisor::manager::STEERED_RETIRE_CAP);
+        }
+        if request["replacement"] == crate::supervisor::manager::EXITED_REPLACEMENT {
+            caps.push(crate::supervisor::manager::EXITED_RETIRE_CAP);
         }
         let mut client = Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)?;
         self.cfg.check_supervisor(&client, &caps)?;
@@ -3438,7 +3437,6 @@ done
                     assert!(Instant::now() < deadline, "shim did not record the Enter");
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                drop(stream);
                 drop(attachment);
                 let deadline = Instant::now() + Duration::from_secs(20);
                 loop {
@@ -3491,6 +3489,123 @@ done
                     assert!(
                         Instant::now() < deadline,
                         "steered recovery timed out: {tick:?} {current}"
+                    );
+                    std::thread::sleep(Duration::from_millis(75));
+                }
+                assert_eq!(
+                    manager
+                        .dial()
+                        .unwrap()
+                        .sessions()
+                        .unwrap()
+                        .iter()
+                        .filter(
+                            |row| row["role"] == "manager" && row["status"]["Process"] == "running"
+                        )
+                        .count(),
+                    1
+                );
+                return;
+            }
+            if let Some(scenario) = std::env::var_os("SWARM_MANAGER_RESILIENCE_FIXTURE") {
+                let scenario = scenario.to_string_lossy().into_owned();
+                assert!(
+                    rust.is_some(),
+                    "resilience fixture requires the Rust supervisor"
+                );
+                drop(_listener);
+                let dispatcher = super::super::dispatcher::Dispatcher::open(&cfg, &enrollment)
+                    .unwrap()
+                    .unwrap();
+                let fake = FixtureAudience {
+                    source,
+                    posts: Default::default(),
+                    file_ack: Default::default(),
+                    forwarded_revocation: None,
+                    source_deletion: None,
+                };
+                // The dispatcher answers and goes idle; its thread stays resumable.
+                fs::write(root.join(".fixture-steered"), "").unwrap();
+                manager.send(&operation, &composer).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !inbox.manager()["input"].is_null() {
+                    let tick = dispatcher.tick(&cfg, &mut inbox, &fake);
+                    assert!(
+                        Instant::now() < deadline,
+                        "dispatcher turn did not settle: {tick:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let mut owner = Client::dial(&socket, &[]).unwrap();
+                let exited = |manager: &Manager| {
+                    manager
+                        .dial()
+                        .unwrap()
+                        .sessions()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["id"] == id && row["status"]["Process"] == "exited")
+                };
+                if scenario == "deleted-parked" {
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while inbox.manager()["retirement"].is_null() || !exited(&manager) {
+                        dispatcher.fixture_idle_elapsed();
+                        let tick = dispatcher.tick(&cfg, &mut inbox, &fake);
+                        assert!(
+                            Instant::now() < deadline,
+                            "idle dispatcher did not park: {tick:?} {}",
+                            inbox.manager()
+                        );
+                        std::thread::sleep(Duration::from_millis(75));
+                    }
+                } else {
+                    owner.request("kill", Some(id), "ok").unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !exited(&manager) {
+                        assert!(Instant::now() < deadline, "dispatcher did not exit");
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                if scenario != "killed-bound" {
+                    owner.request("delete", Some(id), "ok").unwrap();
+                }
+                // A new owner DM arrives while the previous dispatcher is gone.
+                let next = json!({"id":"402","type":0,"content":"are you there?","attachments":[],
+                    "channel_id":"400","author":{"id":"300"}});
+                inbox.admit(&next).unwrap().unwrap();
+                // Discord now serves the new DM; the first one is already settled.
+                let fake = FixtureAudience {
+                    source: next,
+                    posts: Default::default(),
+                    file_ack: Default::default(),
+                    forwarded_revocation: None,
+                    source_deletion: None,
+                };
+                let mut errors = std::collections::BTreeMap::<String, usize>::new();
+                let deadline = Instant::now() + Duration::from_secs(45);
+                loop {
+                    if let Err(error) = dispatcher.tick(&cfg, &mut inbox, &fake) {
+                        *errors.entry(error.to_string()).or_default() += 1;
+                    }
+                    let current = inbox.manager();
+                    if current["generation"] == 2
+                        && current["binding"].is_object()
+                        && inbox.message("402")["native_binding"] == current["binding"]
+                    {
+                        assert_ne!(current["session"], id);
+                        if scenario == "deleted-parked" {
+                            assert_eq!(
+                                current["binding"]["native_session_id"],
+                                native["binding"]["native_session_id"],
+                                "a parked dispatcher keeps its native history"
+                            );
+                        }
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{scenario}: no successor took the queued DM. tick errors {errors:?}, message {}, state {current}",
+                        inbox.message("402")
                     );
                     std::thread::sleep(Duration::from_millis(75));
                 }
