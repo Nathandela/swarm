@@ -235,6 +235,11 @@ impl Manager {
         let endpoint = client.endpoint().to_owned();
         let rows = client.sessions()?;
         let Some(row) = rows.into_iter().find(|row| row["id"] == id) else {
+            // A bound dispatcher absent from a live roster was deleted; its supervisor
+            // still has to prove that before any successor starts.
+            if !binding.is_null() && binding["session"] == id {
+                return Ok(ManagerSession::BoundExited);
+            }
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "manager session is missing",
