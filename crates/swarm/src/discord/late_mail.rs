@@ -1,4 +1,5 @@
 //! Personal connector ownership of late grants and the native handoff boundary.
+pub(super) mod proposal;
 use super::{
     config::{Config, invalid, snowflake},
     dispatcher::{Audience, Dispatcher},
@@ -133,6 +134,14 @@ fn public_operation(operation: &Value) -> Value {
     result
 }
 
+fn anchor_text(anchor: &Value) -> &Value {
+    if anchor["approval"].is_object() {
+        &anchor["approval"]["parent_text"]
+    } else {
+        &anchor["command"]
+    }
+}
+
 fn exact_live_source(cfg: &Config, anchor: &Value, source: &Value) -> io::Result<bool> {
     if source["id"] != anchor["source"]
         || source["channel_id"] != cfg.text("dm_channel_id")
@@ -156,7 +165,7 @@ fn exact_live_source(cfg: &Config, anchor: &Value, source: &Value) -> io::Result
             .as_array()
             .is_none_or(Vec::is_empty)
         && source["attachments"].as_array().is_some_and(Vec::is_empty)
-        && source["content"] == anchor["command"]
+        && source["content"] == *anchor_text(anchor)
         && source["edited_timestamp"] == anchor["edited_at"]
         && hash(&json!([
             source["author"]["id"],
@@ -292,8 +301,9 @@ fn current(inbox: &Inbox, anchor: &Value) -> bool {
         && row["revision"] == anchor["revision"]
         && row["native_binding"] == anchor["binding"]
         && row["native_input_id"] == anchor["nonce"]
-        && row["text"] == anchor["command"]
+        && row["text"] == *anchor_text(anchor)
         && !inbox.late_invalidated(id, &anchor["revision"])
+        && !proposal::invalidated(inbox.late_data(), anchor)
 }
 
 enum Check {
@@ -353,7 +363,20 @@ impl Maintenance {
             let result = match task.result.try_recv() {
                 Ok(Ok(source)) if now <= task.deadline => source
                     .as_ref()
-                    .map(|source| exact_live_source(cfg, task.check.anchor(), source))
+                    .map(|source| {
+                        let anchor = task.check.anchor();
+                        if anchor["approval"].is_object() {
+                            Ok(exact_live_source(cfg, anchor, &source["parent"])?
+                                && proposal::evidence(
+                                    cfg,
+                                    &anchor["approval"],
+                                    &source["card"],
+                                    &source["reply"],
+                                ))
+                        } else {
+                            exact_live_source(cfg, anchor, source)
+                        }
+                    })
                     .transpose()
                     .ok()
                     .map(|present| present.unwrap_or(false)),
@@ -364,10 +387,21 @@ impl Maintenance {
                 _ => None,
             };
             if let Some(verified) = result {
-                let source_id = field(task.check.anchor(), "source");
+                if task.check.anchor()["approval"].is_object()
+                    && crate::discord::verify_manager_vm_scope(&scope, Some(&root)).is_err()
+                {
+                    self.retry.insert(task.check.id().to_owned(), now + BACKOFF);
+                    return Ok(());
+                }
+                let anchor = task.check.anchor();
+                let source_id = field(anchor, "source");
                 if !verified
                     && inbox.late_source(source_id)["revision"] == task.check.anchor()["revision"]
-                    && let Err(error) = inbox.invalidate_late(source_id)
+                    && let Err(error) = inbox.invalidate_late(if anchor["approval"].is_object() {
+                        field(&anchor["approval"], "reply")
+                    } else {
+                        source_id
+                    })
                 {
                     self.retry.insert(task.check.id().to_owned(), now + BACKOFF);
                     return Err(error);
@@ -417,6 +451,7 @@ impl Maintenance {
         let grants = late::grants(&root)?;
         if self.next_sweep.is_none_or(|at| now >= at) {
             self.next_sweep = Some(now + BACKOFF);
+            proposal::maintain(cfg, inbox, api, &grants, &scope, &root)?;
             if let Some((grant, next)) = grants
                 .iter()
                 .filter(|grant| grant["installation"] == cfg.text("installation_id"))
@@ -449,7 +484,10 @@ impl Maintenance {
             .into_iter()
             .flat_map(|ops| ops.values())
             .find(|row| {
-                row["state"] == "pending verification" && !self.retry.contains_key(field(row, "id"))
+                matches!(
+                    field(row, "state"),
+                    "pending verification" | "checking approval"
+                ) && !self.retry.contains_key(field(row, "id"))
             })
             .map(|row| Check::Owner(row.clone()));
         let check = pending.or_else(|| {
@@ -475,6 +513,31 @@ impl Maintenance {
                 self.last_grant = field(grant, "attempt").to_owned();
             }
             let result = api.late_read(cfg, field(check.anchor(), "source"));
+            let approval = &check.anchor()["approval"];
+            let result = if approval.is_object() {
+                let card = api.late_read(cfg, field(approval, "card"));
+                let reply = api.late_read(cfg, field(approval, "reply"));
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                std::thread::spawn(move || {
+                    let deadline = Instant::now() + CHECK_TIME;
+                    let read = |rx: SourceRead| {
+                        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+                    };
+                    let evidence = (|| {
+                        Ok(match (read(result)?, read(card)?, read(reply)?) {
+                            (Some(parent), Some(card), Some(reply)) => {
+                                Some(json!({"parent":parent,"card":card,"reply":reply}))
+                            }
+                            _ => None,
+                        })
+                    })();
+                    let _ = tx.send(evidence);
+                });
+                rx
+            } else {
+                result
+            };
             self.in_flight = Some(InFlight {
                 check,
                 result,
@@ -539,10 +602,13 @@ impl Maintenance {
                 result["state"] = json!("offered");
             }
             "verified"
+        } else if row["request"].is_object() && row["deadline"].as_u64().unwrap_or(0) <= now_ms() {
+            "expired"
         } else if !valid {
             "withdrawn"
         } else if args["action"] == "offer" {
-            if worker["incarnation"] != args["incarnation"]
+            if row["request"].is_object() && row["request"]["worker"] != *worker
+                || worker["incarnation"] != args["incarnation"]
                 || late_mail_peer::verify(worker, None).is_err()
             {
                 "ineligible"
@@ -586,7 +652,9 @@ impl Maintenance {
         };
         updated["state"] = json!(state);
         updated["result"] = result;
-        updated["terminal_at"] = json!(now_ms());
+        if !row["request"].is_object() || state != "verified" {
+            updated["terminal_at"] = json!(now_ms());
+        }
         inbox.write_late_operation(updated)
     }
 }
@@ -604,11 +672,12 @@ pub(super) fn exact_note(data: &Value, scope: &Value, root: &Path, note: &Value)
         || scope["late_mail"] != CAP
         || grant["state"] != "accepted"
         || grant["installation"] != scope["installation_id"]
+        || proposal::invalidated(data, anchor)
         || data["late_invalidations"][id] == anchor["revision"]
         || data["messages"][id]["revision"] != anchor["revision"]
         || data["messages"][id]["native_input_id"] != anchor["nonce"]
         || data["messages"][id]["native_binding"] != anchor["binding"]
-        || data["messages"][id]["text"] != anchor["command"]
+        || data["messages"][id]["text"] != *anchor_text(anchor)
         || super::mail_wake::anchor(data, &manager["binding"], note)
             .as_ref()
             .map(|(id, _)| id.as_str())
@@ -770,7 +839,8 @@ pub(crate) fn invalidation_pending(scope: &Value, root: &Path, wake: &Value) -> 
     let data = super::connector_intent(scope)?;
     let grant = late::grant(root, field(&wake["binding"], "Attempt"))?;
     let id = field(&grant["anchor"], "source");
-    Ok(grant["state"] != "accepted"
+    Ok(proposal::invalidated(&data, &grant["anchor"])
+        || grant["state"] != "accepted"
         || data["late_invalidations"][id] == grant["anchor"]["revision"])
 }
 

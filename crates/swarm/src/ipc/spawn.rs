@@ -43,7 +43,7 @@ fn nonce() -> io::Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-pub(super) fn new_id() -> io::Result<String> {
+pub(crate) fn new_id() -> io::Result<String> {
     Ok(format!("launch:{}:{}", now_ms(), nonce()?))
 }
 

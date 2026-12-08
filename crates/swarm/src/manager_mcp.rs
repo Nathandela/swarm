@@ -217,7 +217,71 @@ pub(crate) fn read_credential(auth: &Path) -> io::Result<String> {
     Ok(contents)
 }
 
+pub(crate) fn proposal_key(credential: &str, instance: &str) -> String {
+    crate::supervisor::mail::proof(credential, &format!("mailbox-proposal-v1/{instance}"))
+}
+
+pub(crate) fn mailbox_cli(args: &[String]) -> u8 {
+    fn run(args: &[String]) -> io::Result<()> {
+        let (action, session, operation) = match args
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["request", "--session", session] => {
+                ("request", *session, crate::ipc::spawn::new_id()?)
+            }
+            ["request", "--session", session, "--operation-id", id] => {
+                ("request", *session, id.to_string())
+            }
+            ["status", "--operation-id", id] => ("status", "", id.to_string()),
+            _ => {
+                return Err(refusal(
+                    "usage: swarm mailbox request --session FULL_SESSION [--operation-id ID] | status --operation-id ID",
+                ));
+            }
+        };
+        if operation.len() > 100
+            || !operation
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b':')
+        {
+            return Err(refusal("invalid mailbox operation ID"));
+        }
+        let socket = std::env::var_os("SWARM_MAILBOX_REQUEST_SOCKET").ok_or_else(|| {
+            refusal("mailbox requests require a link-capable personal VM dispatcher shell")
+        })?;
+        let key = std::env::var("SWARM_MAILBOX_REQUEST_PROOF")
+            .map_err(|_| refusal("mailbox proposal credential unavailable"))?;
+        eprintln!("operation_id={operation}");
+        let call = json!({"action":action,"session":session,"operation":operation});
+        let result = bridge_rpc(Path::new(&socket), &key, &call, "/manager/mailbox")?;
+        if result["operation"] != operation {
+            return Err(refusal(
+                "uncorrelated mailbox receipt; check status with the same operation ID",
+            ));
+        }
+        if matches!(result["state"].as_str(), Some("refused" | "unconfirmed")) {
+            return Err(refusal(crate::ipc::field(&result, "reason")));
+        }
+        println!("{result}");
+        Ok(())
+    }
+    match run(args) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("mailbox: {err}");
+            1
+        }
+    }
+}
+
 fn bridge_call(socket: &Path, credential: &str, call: &Value) -> io::Result<Value> {
+    bridge_rpc(socket, credential, call, "/manager/call")
+}
+
+fn bridge_rpc(socket: &Path, credential: &str, call: &Value, path: &str) -> io::Result<Value> {
     let meta = fs::symlink_metadata(socket)?;
     // SAFETY: geteuid takes no arguments.
     if !meta.file_type().is_socket()
@@ -234,13 +298,21 @@ fn bridge_call(socket: &Path, credential: &str, call: &Value) -> io::Result<Valu
         return Err(refusal("manager tool body too large"));
     }
     let mut headers = String::new();
-    write!(&mut headers,"POST /manager/call HTTP/1.0\r\nHost: voice\r\nAuthorization: Bearer {credential}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",body.len()).unwrap();
+    write!(&mut headers,"POST {path} HTTP/1.0\r\nHost: voice\r\nAuthorization: Bearer {credential}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",body.len()).unwrap();
     stream.write_all(headers.as_bytes())?;
     stream.write_all(&body)?;
     let mut output = Vec::new();
-    DeadlineReader(&stream, Instant::now() + response_budget(call))
-        .take((BRIDGE_RESPONSE_LIMIT + 1) as u64)
-        .read_to_end(&mut output)?;
+    DeadlineReader(
+        &stream,
+        Instant::now()
+            + if path == "/manager/mailbox" {
+                Duration::from_secs(15)
+            } else {
+                response_budget(call)
+            },
+    )
+    .take((BRIDGE_RESPONSE_LIMIT + 1) as u64)
+    .read_to_end(&mut output)?;
     let separator = output
         .windows(4)
         .position(|bytes| bytes == b"\r\n\r\n")

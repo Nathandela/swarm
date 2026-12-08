@@ -269,7 +269,16 @@ impl Manager {
         instance: &str,
         launch: &Value,
     ) -> io::Result<Value> {
-        let mut client = self.dial()?;
+        self.runtime_on(&mut self.dial()?, session, instance, launch)
+    }
+
+    pub(super) fn runtime_on(
+        &self,
+        client: &mut Client,
+        session: &str,
+        instance: &str,
+        launch: &Value,
+    ) -> io::Result<Value> {
         if !valid(instance) || !session.starts_with(&format!("{}/", client.endpoint())) {
             return Err(invalid(
                 "manager runtime requires the exact historical supervisor session",
@@ -282,7 +291,7 @@ impl Manager {
             }),
             "manager_runtime",
         )?;
-        self.verify_endpoint(&client, &reply)?;
+        self.verify_endpoint(client, &reply)?;
         let status = &reply["manager_runtime"];
         let binding = &status["binding"];
         if reply["session_id"] != session
@@ -1633,6 +1642,8 @@ mod tests {
         #[derive(Default)]
         struct Owner {
             sources: std::cell::RefCell<std::collections::BTreeMap<String, Value>>,
+            proposals: bool,
+            lose_card_ack: bool,
             delayed: std::cell::RefCell<Option<LateRead>>,
         }
         impl Audience for Owner {
@@ -1653,12 +1664,21 @@ mod tests {
             fn post(
                 &self,
                 _: &Config,
-                _: &str,
-                _: &str,
+                nonce: &str,
+                body: &str,
                 _: Option<&str>,
                 _: &[crate::supervisor::mail_files::Captured],
             ) -> Post {
-                panic!("fixture did not authorize an external publication")
+                assert!(self.proposals);
+                let id =
+                    (((crate::ipc::spawn::now_ms() - 1_420_070_400_000) << 22) + 10).to_string();
+                let card = json!({"id":id,"type":0,"channel_id":"400","author":{"id":"200","bot":true},"content":body,"nonce":nonce,"attachments":[]});
+                self.sources.borrow_mut().insert(id, card.clone());
+                if self.lose_card_ack {
+                    Post::Unconfirmed
+                } else {
+                    Post::Acknowledged(card)
+                }
             }
         }
         #[track_caller]
@@ -1713,6 +1733,9 @@ mod tests {
             &json!({"auth_mode":"chatgpt","tokens":{"account_id":"synthetic-mail-account"}}),
         )
         .unwrap();
+        if case.starts_with("proposal") {
+            fs::write(root.join("proposal-fixture"), "").unwrap();
+        }
         let codex = bin.join("codex");
         fs::write(
             &codex,
@@ -1720,7 +1743,19 @@ mod tests {
                 r#"#!/bin/sh
 case "$1" in
 --version) echo 'codex-cli 0.167.0'; exit 0 ;;
-app-server) /bin/sleep 3 ;;
+app-server)
+if [ -f "$HOME/proposal-fixture" ]; then
+    parent=$$
+    (while /bin/kill -0 "$parent" 2>/dev/null && [ -d "$HOME" ]; do
+        if /bin/mv "$HOME/cli-ready" "$HOME/cli-running" 2>/dev/null; then
+            /bin/sh "$HOME/cli-running" > "$HOME/cli-out" 2> "$HOME/cli-err"
+            echo "$?" > "$HOME/cli-status-next"
+            /bin/mv "$HOME/cli-status-next" "$HOME/cli-status"
+        fi
+        /bin/sleep .025
+    done) </dev/null >/dev/null 2>&1 &
+fi
+/bin/sleep 3 ;;
 esac
 exec '{}' "$@"
 "#,
@@ -1853,7 +1888,11 @@ done
             .unwrap();
         let incarnation = field(&target, "incarnation");
         assert_eq!(target["worker"]["incarnation"], incarnation, "{target}");
-        let audience = Owner::default();
+        let audience = Owner {
+            proposals: case.starts_with("proposal"),
+            lose_card_ack: case == "proposal-recover",
+            ..Default::default()
+        };
         let mut inbox = Inbox::open(&place, &cfg).unwrap();
         inbox.checkpoint("400").unwrap();
         cfg.validate().unwrap();
@@ -1927,7 +1966,15 @@ done
                 ("fixture-offer", "swarm_mailbox", offer.clone()),
             ],
         );
-        let offer_id = next_source(&mut inbox, &format!("mailbox offer {id} {incarnation}"));
+        let command = format!("mailbox offer {id} {incarnation}");
+        let offer_id = next_source(
+            &mut inbox,
+            if audience.proposals {
+                "Please link the running worker"
+            } else {
+                &command
+            },
+        );
         until(|| {
             tick(&mut inbox, &dispatcher);
             sends(&root).len() == 1
@@ -1939,6 +1986,314 @@ done
             inbox.late_source(&offer_id)["state"] == "accepted"
         });
         assert_eq!(inbox.manager()["binding"]["late_mail"], late_mail_peer::CAP);
+        if audience.proposals {
+            let op = crate::ipc::spawn::new_id().unwrap();
+            let cli = |owner: &Dispatcher, inbox: &mut Inbox, args: &[&str], authorized: bool| {
+                let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
+                let proof = if authorized {
+                    ""
+                } else {
+                    "SWARM_MAILBOX_REQUEST_PROOF=wrong "
+                };
+                let command = format!(
+                    "{proof}{} mailbox {}",
+                    quote(binary.to_str().unwrap()),
+                    args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")
+                );
+                let result = root.join("cli-status");
+                let _ = fs::remove_file(&result);
+                fs::write(root.join("cli-next"), command).unwrap();
+                fs::rename(root.join("cli-next"), root.join("cli-ready")).unwrap();
+                until(|| {
+                    tick(inbox, owner);
+                    result.exists()
+                });
+                if fs::read_to_string(result).unwrap().trim() == "0" {
+                    serde_json::from_slice(&fs::read(root.join("cli-out")).unwrap()).unwrap()
+                } else {
+                    Value::Null
+                }
+            };
+            let request = ["request", "--session", id, "--operation-id", &op];
+            let status = ["status", "--operation-id", &op];
+            assert!(cli(&dispatcher, &mut inbox, &request, false).is_null());
+            let staged = cli(&dispatcher, &mut inbox, &request, true);
+            assert_eq!(staged["request"]["incarnation"], incarnation, "{staged}");
+            let initial = staged["request"].clone();
+            let wrong = [
+                "request",
+                "--session",
+                "ep-00000000/worker",
+                "--operation-id",
+                &op,
+            ];
+            assert!(cli(&dispatcher, &mut inbox, &wrong, true).is_null());
+            until(|| {
+                tick(&mut inbox, &dispatcher);
+                !audience
+                    .sources
+                    .borrow()
+                    .values()
+                    .all(|r| r["author"]["bot"] != true)
+            });
+            let card = audience
+                .sources
+                .borrow()
+                .values()
+                .find(|r| r["author"]["bot"] == true)
+                .unwrap()
+                .clone();
+            if audience.lose_card_ack {
+                drop(dispatcher);
+                inbox = Inbox::open(&place, &cfg).unwrap();
+                dispatcher = Dispatcher::open(&cfg, &place).unwrap().unwrap();
+                assert_eq!(
+                    cli(&dispatcher, &mut inbox, &request, true)["state"],
+                    "sending"
+                );
+                assert_eq!(
+                    audience
+                        .sources
+                        .borrow()
+                        .values()
+                        .filter(|r| r["author"]["bot"] == true)
+                        .count(),
+                    1
+                );
+                assert!(
+                    inbox
+                        .observe(&card, super::super::receipt::Observation::Gateway)
+                        .unwrap()
+                );
+            }
+            let receipt = cli(&dispatcher, &mut inbox, &request, true);
+            assert_eq!(receipt["request"], initial);
+            assert_eq!(receipt["state"], "awaiting owner");
+            let reply_id = (field(&card, "id").parse::<u64>().unwrap() + 1).to_string();
+            let reply = json!({"type":19,"id":reply_id,"author":{"id":"300"},"channel_id":"400","content":"Approve",
+                "message_reference":{"type":0,"message_id":card["id"],"channel_id":"400"},"attachments":[]});
+            for (pointer, value) in [
+                ("/author/id", json!("301")),
+                ("/message_reference/message_id", json!("123")),
+                ("/edited_timestamp", json!("edited")),
+                ("/channel_id", json!("401")),
+                ("/content", json!("yes")),
+            ] {
+                let mut bad = reply.clone();
+                if pointer == "/edited_timestamp" {
+                    bad["edited_timestamp"] = value;
+                } else {
+                    *bad.pointer_mut(pointer).unwrap() = value;
+                }
+                inbox.admit(&bad).unwrap();
+                tick(&mut inbox, &dispatcher);
+                assert!(late::grants(&state).unwrap().is_empty());
+                assert_eq!(
+                    cli(&dispatcher, &mut inbox, &status, true)["state"],
+                    "awaiting owner"
+                );
+            }
+            drop(dispatcher);
+            inbox = Inbox::open(&place, &cfg).unwrap();
+            dispatcher = Dispatcher::open(&cfg, &place).unwrap().unwrap();
+            if case == "proposal-expiry" {
+                let mut row = inbox
+                    .late_operations()
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .next()
+                    .unwrap()
+                    .clone();
+                row["deadline"] = json!(crate::ipc::spawn::now_ms() - 1);
+                {
+                    let _writer = inbox.late_writer().unwrap();
+                    inbox.write_late_operation(row).unwrap();
+                }
+                inbox.admit(&reply).unwrap();
+                until(|| {
+                    tick(&mut inbox, &dispatcher);
+                    cli(&dispatcher, &mut inbox, &status, true)["state"] == "expired"
+                });
+                assert!(
+                    worker_call(&["pending"]).1["offers"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty()
+                );
+                return;
+            }
+            audience
+                .sources
+                .borrow_mut()
+                .insert(reply_id.clone(), reply.clone());
+            for _ in 0..2 {
+                super::super::service::ingest(
+                    &cfg,
+                    &mut inbox,
+                    &json!({"t":"MESSAGE_CREATE","d":reply}),
+                    |id| audience.current(&cfg, id),
+                )
+                .unwrap();
+            }
+            if case == "proposal-target" {
+                let process = &target["worker"]["process"];
+                let pid = process["pid"].as_u64().unwrap() as u32;
+                assert_eq!(
+                    runtime::birth(pid).unwrap(),
+                    process["birth"].as_u64().unwrap()
+                );
+                assert!(pid > 1);
+                assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+                until(|| {
+                    tick(&mut inbox, &dispatcher);
+                    inbox
+                        .late_operations()
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .any(|r| r["state"] == "ineligible")
+                });
+                assert!(late::grants(&state).unwrap().is_empty());
+                return;
+            }
+            if case == "proposal-edit" {
+                audience
+                    .sources
+                    .borrow_mut()
+                    .get_mut(field(&card, "id"))
+                    .unwrap()["content"] = json!("altered");
+                until(|| {
+                    tick(&mut inbox, &dispatcher);
+                    inbox
+                        .late_operations()
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .any(|r| r["state"] == "withdrawn")
+                });
+                assert!(late::grants(&state).unwrap().is_empty());
+                return;
+            }
+            until(|| {
+                tick(&mut inbox, &dispatcher);
+                !late::grants(&state).unwrap().is_empty()
+            });
+            let granted = cli(&dispatcher, &mut inbox, &status, true);
+            assert_eq!(granted["state"], "verified");
+            let attempt = field(&granted["current_attempt"], "attempt");
+            let discussion = field(&granted["current_attempt"], "discussion");
+            assert_eq!(worker_call(&["pending"]).1["offers"][0]["attempt"], attempt);
+            assert_eq!(
+                worker_call(&[
+                    "accept",
+                    "--attempt",
+                    attempt,
+                    "--discussion",
+                    discussion,
+                    "--wait",
+                    "0s"
+                ])
+                .1["state"],
+                "pending confirmation"
+            );
+            until(|| {
+                tick(&mut inbox, &dispatcher);
+                late::grant(&state, attempt).unwrap()["state"] == "accepted"
+            });
+            drop(dispatcher);
+            inbox = Inbox::open(&place, &cfg).unwrap();
+            dispatcher = Dispatcher::open(&cfg, &place).unwrap().unwrap();
+            let settled = cli(&dispatcher, &mut inbox, &request, true);
+            assert_eq!(settled["request"], initial);
+            assert_eq!(settled["issuance"], granted["issuance"]);
+            assert_eq!(settled["current_attempt"]["state"], "accepted");
+            if case == "proposal-before-marker" {
+                let note = worker_call(&[
+                    "message",
+                    "--attempt",
+                    attempt,
+                    "--kind",
+                    "complete",
+                    "--text",
+                    "Fixture finished",
+                ])
+                .1;
+                assert_eq!(note["state"], "queued");
+                dispatcher.invalidate_late_before_effect.set(true);
+                observable(&parent, "finish");
+                until(|| {
+                    tick(&mut inbox, &dispatcher);
+                    inbox.late_data()["late_invalidations"][&reply_id] == true
+                });
+                until(|| {
+                    tick(&mut inbox, &dispatcher);
+                    late::grant(&state, attempt).unwrap()["state"] == "withdrawn"
+                        && inbox.manager()["input"].is_null()
+                });
+                assert_eq!(sends(&root).len(), 1);
+                return;
+            }
+            if case == "proposal-handoff" {
+                let note = worker_call(&[
+                    "message",
+                    "--attempt",
+                    attempt,
+                    "--kind",
+                    "complete",
+                    "--text",
+                    "Fixture finished",
+                ])
+                .1;
+                assert_eq!(note["state"], "queued");
+                tools(&root, &[]);
+                observable(&parent, "finish");
+                until(|| {
+                    tick(&mut inbox, &dispatcher);
+                    sends(&root).len() == 2
+                });
+                let wake = sends(&root).remove(1);
+                super::super::service::ingest(
+                    &cfg,
+                    &mut inbox,
+                    &json!({"t":"MESSAGE_DELETE_BULK","d":{"channel_id":"400","ids":[card["id"]]}}),
+                    |_| unreachable!(),
+                )
+                .unwrap();
+                drop(dispatcher);
+                inbox = Inbox::open(&place, &cfg).unwrap();
+                dispatcher = Dispatcher::open(&cfg, &place).unwrap().unwrap();
+                observable(&wake, "observe");
+                until(|| {
+                    tick(&mut inbox, &dispatcher);
+                    inbox.manager()["input"]["turn_id"] == wake["turn"]
+                        && late::grant(&state, attempt).unwrap()["state"] == "withdrawn"
+                });
+                assert_eq!(sends(&root).len(), 2);
+                assert_eq!(
+                    worker_call(&["receipt", "--attempt", attempt, "--id", field(&note, "id")]).0,
+                    0
+                );
+                return;
+            }
+            crate::discord::service::ingest(
+                &cfg,
+                &mut inbox,
+                &json!({"t":"MESSAGE_DELETE","d":{"channel_id":"400","id":reply_id}}),
+                |_| unreachable!(),
+            )
+            .unwrap();
+            until(|| {
+                tick(&mut inbox, &dispatcher);
+                late::grant(&state, attempt).unwrap()["state"] == "withdrawn"
+            });
+            assert_eq!(
+                cli(&dispatcher, &mut inbox, &status, true)["current_attempt"]["state"],
+                "withdrawn"
+            );
+            assert_eq!(late::grants(&state).unwrap().len(), 1);
+            return;
+        }
         let inspected = invoke(
             &mut inbox,
             &dispatcher,

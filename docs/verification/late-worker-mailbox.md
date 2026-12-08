@@ -41,3 +41,19 @@ The pre-effect probe held the real ledger writer while the live Codex shim reser
 The private installed-archive trial with real Discord, personal Codex and Antigravity accounts remains open. The macOS result covers the actual Unix peer route under fixture providers. The Linux SSH or VM runtime witness remains open. The local `cargo check --locked --workspace --target aarch64-unknown-linux-musl` stopped in `ring` because `aarch64-linux-musl-gcc` was unavailable.
 
 Archive freeze and target builds, installed media and terminal smoke tests, signing, Gatekeeper and public distribution verification remain with the release owner. [Release runbook](../operations/rust-preview-release.md)
+
+## Dispatcher CLI and anchored owner reply
+
+Local macOS verification on 2026-12-08 used the feature branch based on Rust 1.0.9 at `2dab7bc01498dcf2603d666ec499aeea0b23975d` (Beads `mbux-uo3`). The dispatcher shell received a per-incarnation credential scoped to the proposal endpoint. The worker was already running before the CLI requested its mailbox. The connector processed the approval as a control reply and retained the admitted request turn as the wake parent. It freshly checked the request source, connector confirmation and owner reply. The original exact-command path remained separately available.
+
+| Native fixture cases | Observed outcome |
+|---|---|
+| `proposal`, `proposal-expiry`, `proposal-target`, `proposal-edit` | Wrong dispatcher credential, author, channel, reference, changed target arguments and edited approval produced no grant. A changed card, expired proposal or exited target could not issue. A fresh anchored approval yielded one text-only attempt. The worker discovered and accepted it through its own proved PTY shell. |
+| `proposal-recover` | The synthetic audience received the confirmation and withheld the POST acknowledgement. After restart the original nonce and card observation recovered it. Request replay preserved the original receipt, acceptance deadline and current attempt. |
+| `proposal-before-marker`, `proposal-handoff` | A staged approval invalidation beat the native send marker and produced zero worker-note sends. A card deletion after the marker retained the original admission across restart with exactly one worker-note send. |
+| `ordinary`, `invalidation-wins`, `marker-wins`, `lost-custody` | All four previous late-mail cases passed, including the legacy exact offer/revoke, supervisor restart and manager replacement. |
+| Spawn and compatibility | `pinned_go_owner_protocol_and_scoped_launch` passed with the native spawn/mail-wake flags. `old_go_reader_sees_an_empty_legacy_queue_after_a_late_first_write` passed with the pinned Go reader. |
+
+The required gates passed: `cargo fmt --all -- --check`, `cargo build --locked --workspace`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace` (348 passed, 0 failed, 28 opt-in tests ignored by default).
+
+The test setup used offline builds, a canonical private temporary path, `umask 077`, and cleared inherited Swarm session/mailbox selectors. Early runs with the noncanonical macOS temporary path failed path-custody assertions; an early ordinary fixture also reported a private-file refusal. The canonical private reruns passed. The Discord audience and providers were synthetic. Real Discord client rendering, installed-provider qualification and the Linux peer path remain external gates. [Reproduction commands](../../crates/swarm/tests/fixtures/discord/README.md#anchored-owner-approval)

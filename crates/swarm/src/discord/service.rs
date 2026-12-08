@@ -724,7 +724,7 @@ fn repair(
                 inbox.observe(row, Observation::History)?;
                 let key = id.to_string();
                 if inbox.late_source_known(&key) {
-                    if row["edited_timestamp"] != inbox.late_source(&key)["edited_at"] {
+                    if super::late_mail::proposal::source_changed(inbox, &key, row) {
                         inbox.invalidate_late(&key)?;
                     }
                     continue;
@@ -749,7 +749,7 @@ fn repair(
     ))
 }
 
-fn ingest(
+pub(super) fn ingest(
     cfg: &Config,
     inbox: &mut Inbox,
     event: &Value,
@@ -799,11 +799,7 @@ fn ingest(
             inbox.checkpoint(id)?;
         }
         Some("MESSAGE_UPDATE") if inbox.late_source_known(id) => {
-            let source = inbox.late_source(id);
-            if message["edited_timestamp"].is_string()
-                && message["edited_timestamp"] != source["edited_at"]
-                || message["content"].is_string() && message["content"] != source["text"]
-            {
+            if super::late_mail::proposal::source_changed(inbox, id, message) {
                 inbox.invalidate_late(id)?;
             }
         }
@@ -1570,6 +1566,44 @@ mod tests {
             .unwrap();
         writer.join().unwrap();
         assert_eq!(Inbox::open(&dir, &config()).unwrap().cursor(), Some("1000"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_partial_approval_edit_tombstones_the_grant_without_another_rest_read() {
+        let cfg = config();
+        let dir = fixture_dir();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("1000").unwrap();
+        let row = json!({"id":"proposal","state":"verified","request":{},"card":"1001","body":"fixture card",
+            "anchor":{"source":"999","approval":{"card":"1001","reply":"1002"}}});
+        inbox.late_operation(&row, 1).unwrap();
+        let observe = |inbox: &mut Inbox, update: Value| {
+            ingest(
+                &cfg,
+                inbox,
+                &json!({"t":"MESSAGE_UPDATE","d":update}),
+                |_| panic!("unexpected REST"),
+            )
+            .unwrap()
+        };
+        observe(
+            &mut inbox,
+            json!({"id":"1001","channel_id":"400","content":"fixture card"}),
+        );
+        observe(
+            &mut inbox,
+            json!({"id":"1002","channel_id":"400","content":"Approve","embeds":[]}),
+        );
+        assert!(inbox.late_data()["late_invalidations"]["1002"].is_null());
+        observe(
+            &mut inbox,
+            json!({"id":"1002","channel_id":"400","attachments":[{"id":"other"}]}),
+        );
+        drop(inbox);
+        let reopened = Inbox::open(&dir, &cfg).unwrap();
+        assert_eq!(reopened.late_data()["late_invalidations"]["1002"], true);
+        assert!(reopened.late_data()["late_invalidations"]["1001"].is_null());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

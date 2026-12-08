@@ -1123,7 +1123,9 @@ impl Dispatcher {
             }
             #[cfg(test)]
             if late && self.invalidate_late_before_effect.replace(false) {
-                inbox.invalidate_late(&id)?;
+                let grant = mail_store::late::grant(&root, field(&note, "Attempt"))?;
+                let source = grant["anchor"]["approval"]["reply"].as_str().unwrap_or(&id);
+                inbox.invalidate_late(source)?;
             }
             #[cfg(test)]
             let _writer_probe = if late && self.reject_late_before_effect.replace(false) {
@@ -1451,15 +1453,27 @@ impl Dispatcher {
             Err(err) => return Err(err),
         };
         let mut late = false;
-        let result = read_tool(&stream, &self.credential).and_then(|request| {
-            late = request["call"]["name"] == "swarm_mailbox"
-                || super::late_mail::late_note(&inbox.manager()["input"]["worker_wake"])
-                    && matches!(
-                        field(&request["call"], "name"),
-                        "swarm_read_note" | "swarm_reply"
-                    );
-            self.tool(cfg, inbox, api, &request)
-        });
+        let instance = field(&inbox.manager()["binding"], "session_instance");
+        let key = crate::manager_mcp::proposal_key(&self.credential, instance);
+        let result =
+            read_rpc(&stream, &self.credential, Some(&key)).and_then(|(proposal, bytes)| {
+                let request: Value = serde_json::from_slice(&bytes)?;
+                if proposal {
+                    late = true;
+                    return Ok(match self.mailbox_request(cfg,inbox,&request) {
+                    Ok(receipt)=>receipt,
+                    Err(err) if err.kind()==io::ErrorKind::InvalidInput=>json!({"operation":request["operation"],"state":"refused","reason":err.to_string()}),
+                    Err(_)=>json!({"operation":request["operation"],"state":"unconfirmed","reason":"check status with the same operation ID"}),
+                });
+                }
+                late = request["call"]["name"] == "swarm_mailbox"
+                    || super::late_mail::late_note(&inbox.manager()["input"]["worker_wake"])
+                        && matches!(
+                            field(&request["call"], "name"),
+                            "swarm_read_note" | "swarm_reply"
+                        );
+                self.tool(cfg, inbox, api, &request)
+            });
         let mut reply = match result {
             Ok(data) => json!({"data":data}),
             Err(err)
@@ -2106,24 +2120,29 @@ impl Drop for Dispatcher {
     }
 }
 
-fn read_tool(stream: &std::os::unix::net::UnixStream, credential: &str) -> io::Result<Value> {
-    Ok(serde_json::from_slice(&read_tool_bytes(
-        stream, credential,
-    )?)?)
-}
-
 pub(super) fn read_tool_bytes(
     stream: &std::os::unix::net::UnixStream,
     credential: &str,
 ) -> io::Result<Vec<u8>> {
+    read_rpc(stream, credential, None).map(|(_, bytes)| bytes)
+}
+
+fn read_rpc(
+    stream: &std::os::unix::net::UnixStream,
+    credential: &str,
+    mailbox: Option<&str>,
+) -> io::Result<(bool, Vec<u8>)> {
     let mut reader =
         BufReader::new(DeadlineReader(stream, Instant::now() + Duration::from_secs(2)).take(8193));
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    if !matches!(
-        line.as_str(),
-        "POST /manager/call HTTP/1.1\r\n" | "POST /manager/call HTTP/1.0\r\n"
-    ) {
+    let proposal = line == "POST /manager/mailbox HTTP/1.0\r\n" && mailbox.is_some();
+    if !proposal
+        && !matches!(
+            line.as_str(),
+            "POST /manager/call HTTP/1.1\r\n" | "POST /manager/call HTTP/1.0\r\n"
+        )
+    {
         return Err(invalid("invalid manager request path"));
     }
     let mut headers = std::collections::BTreeMap::new();
@@ -2145,7 +2164,14 @@ pub(super) fn read_tool_bytes(
             return Err(invalid("duplicate manager request header"));
         }
     }
-    let expected = format!("Bearer {credential}");
+    let expected = format!(
+        "Bearer {}",
+        if proposal {
+            mailbox.unwrap_or("")
+        } else {
+            credential
+        }
+    );
     if !headers
         .get("authorization")
         .is_some_and(|value| bool::from(value.as_bytes().ct_eq(expected.as_bytes())))
@@ -2169,7 +2195,7 @@ pub(super) fn read_tool_bytes(
         .set_limit(remaining.saturating_add(size as u64));
     let mut body = vec![0; size];
     reader.read_exact(&mut body)?;
-    Ok(body)
+    Ok((proposal, body))
 }
 
 fn auth_file(path: &Path) -> io::Result<String> {

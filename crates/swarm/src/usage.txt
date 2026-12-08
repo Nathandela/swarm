@@ -1,4 +1,4 @@
-usage: swarm [--pilot|pilot|daemon|shim|hook|discord|setup-trust|dispatcher-guide|teammate|schedule|handoff|spawn|reattach|ls|watch|kill|send|message|requests|decide|peek|doctor|checkout|clean|refresh|relogin|upgrade|version]
+usage: swarm [--pilot|pilot|daemon|shim|hook|discord|setup-trust|dispatcher-guide|teammate|mailbox|schedule|handoff|spawn|reattach|ls|watch|kill|send|message|requests|decide|peek|doctor|checkout|clean|refresh|relogin|upgrade|version]
 
   swarm            open the TUI
   swarm --pilot    enter a private pilot context and show the discussion roster
@@ -27,6 +27,8 @@ usage: swarm [--pilot|pilot|daemon|shim|hook|discord|setup-trust|dispatcher-guid
   swarm setup-trust on|off|status /absolute/workspace   configure automatic native setup
   swarm dispatcher-guide    read how to delegate and handle worker replies
   swarm teammate message --text s   send a note to your own Swarm manager
+  swarm mailbox request --session FULL_SESSION [--operation-id ID]
+  swarm mailbox status --operation-id ID   inspect the request and current attempt
   swarm teammate pending            inspect an offer in your existing worker
   swarm teammate accept --attempt ID --discussion ID [--wait 15s]
   swarm message    submit a semantic message <session> --text s [--operation-id id]

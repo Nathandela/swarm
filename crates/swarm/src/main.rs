@@ -126,6 +126,7 @@ fn main() -> ExitCode {
         Some("schedule") => schedule::run(&args[1..]),
         Some("schedule-receipt-bridge") => schedule::worker::bridge(),
         Some("schedule-agy-worker") => schedule::agy::worker(&args[1..]),
+        Some("mailbox") => manager_mcp::mailbox_cli(&args[1..]),
         Some("manager-mcp") => manager_mcp::run(&args[1..]),
         Some("dispatcher-guide") => guide(&args[1..]),
         Some("teammate") => teammate::run(&args[1..]),

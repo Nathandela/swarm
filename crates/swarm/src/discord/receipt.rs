@@ -264,6 +264,11 @@ impl Inbox {
 
     pub(super) fn admit(&mut self, source: &Value) -> io::Result<Option<Value>> {
         let channel = self.identity()[3].to_owned();
+        if source["type"] == 19 {
+            let owner = self.identity()[2].to_owned();
+            super::late_mail::proposal::approve(self, source, &owner, &channel)?;
+            return Ok(None);
+        }
         self.admit_scoped(source, "", &channel, "", None, None)
     }
 
@@ -760,6 +765,13 @@ impl Inbox {
     }
 
     pub(super) fn observe(&mut self, message: &Value, via: Observation) -> io::Result<bool> {
+        if message["nonce"].is_string() && self.late_operations().is_object() {
+            let [_, app, _, dm, _] = self.identity();
+            let (app, dm) = (app.to_owned(), dm.to_owned());
+            if super::late_mail::proposal::observe(self, message, &app, &dm)? {
+                return Ok(true);
+            }
+        }
         let [_, app, _, channel, _] = self.identity();
         let Some(nonce) = message["nonce"].as_str() else {
             return Ok(false);
@@ -1522,16 +1534,22 @@ impl Inbox {
 
     pub(super) fn late_source_known(&self, id: &str) -> bool {
         let source = self.late_source(id);
-        source["native_binding"]["late_mail"] == crate::supervisor::late_mail_peer::CAP
-            && ["mailbox offer ", "mailbox revoke "]
-                .into_iter()
-                .any(|verb| field(source, "text").starts_with(verb))
-            && matches!(field(source, "state"), "accepted" | "sending")
+        super::late_mail::proposal::dependent(self, id)
+            || super::late_mail::proposal::parent(self, id)
+            || source["native_binding"]["late_mail"] == crate::supervisor::late_mail_peer::CAP
+                && ["mailbox offer ", "mailbox revoke "]
+                    .into_iter()
+                    .any(|verb| field(source, "text").starts_with(verb))
+                && matches!(field(source, "state"), "accepted" | "sending")
     }
 
     pub(super) fn invalidate_late(&mut self, id: &str) -> io::Result<()> {
-        let revision = &self.late_source(id)["revision"];
-        if !revision.is_string() || self.late_invalidated(id, revision) {
+        let revision = if super::late_mail::proposal::dependent(self, id) {
+            &Value::Bool(true)
+        } else {
+            &self.late_source(id)["revision"]
+        };
+        if revision.is_null() || self.data["late_invalidations"][id] == *revision {
             return Ok(());
         }
         let _writer = self.late_writer()?;

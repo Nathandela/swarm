@@ -53,6 +53,20 @@ done
 
 The test creates private homes, starts an Antigravity fixture as a PTY worker before the offer, and runs the connector's dispatcher and MCP bridge against the synthetic owner and native Codex provider. The provider records each native send and delays the exact observation of a late wake. The fixture does not need an enrolled Discord bot or provider credentials.
 
+### Anchored owner approval
+
+Use the same pinned provider, candidate and private state described above. On macOS use the canonical path to the temporary directory and `umask 077`. Clear inherited `SWARM_DAEMON_SOCK`, `SWARM_SESSION_ID`, `SWARM_WORKER_MAILBOX_SOCKET` and `SWARM_WORKER_MAILBOX_PROOF` before running the tests.
+
+```sh
+for mail_case in proposal proposal-edit proposal-target proposal-expiry proposal-recover proposal-before-marker proposal-handoff; do
+  SWARM_LATE_MAIL_FIXTURE_CASE="$mail_case" \
+    cargo test --locked -p swarm --bin swarm late_worker_mailbox_through_running_shims_and_connector \
+    -- --ignored --nocapture || exit 1
+done
+```
+
+The synthetic dispatcher shell executes the real request and status CLI. The connector renders the confirmation and handles the owner's Gateway reply with a synthetic Discord audience. The existing Antigravity fixture runs pending, accept and note commands from its own PTY process tree. Cases cover a changed card, target exit, proposal expiry, unacknowledged publication across restart, approval withdrawal before the send marker, and card withdrawal after the marker. The last case requires the original native admission receipt and zero resends.
+
 ## Codex quota recovery
 
 Apply `codex-manager-quota.patch` after `codex-manager.patch` to the same fake

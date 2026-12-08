@@ -270,6 +270,24 @@ fn serve(dir: &Path) -> io::Result<()> {
                     crate::supervisor::mail::proof(token, "spawn"),
                 ));
                 environment.push(("SWARM_MANAGER_VM_CLI".into(), "1".into()));
+                if scope["late_mail"] == crate::supervisor::late_mail_peer::CAP {
+                    let manager = &scope["launch"]["manager"];
+                    let credential = crate::manager_mcp::read_credential(Path::new(field(
+                        manager,
+                        "auth_file",
+                    )))?;
+                    environment.push((
+                        "SWARM_MAILBOX_REQUEST_SOCKET".into(),
+                        field(manager, "bridge_socket").into(),
+                    ));
+                    environment.push((
+                        "SWARM_MAILBOX_REQUEST_PROOF".into(),
+                        crate::manager_mcp::proposal_key(
+                            &credential,
+                            &codex_receipt::instance(token),
+                        ),
+                    ));
+                }
                 for (key, field) in [
                     ("SWARM_DAEMON_STATE", "owner_root"),
                     ("SWARM_DAEMON_LOCK", "owner_lock"),

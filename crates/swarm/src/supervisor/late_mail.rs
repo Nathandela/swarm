@@ -13,7 +13,7 @@ pub(super) fn request(state: &State, request: &Value, stream: &UnixStream) -> io
     if op == "late_mail_target" {
         return Ok(
             json!({"op":op,"session_id":session_id,"incarnation":session.late_incarnation(),
-            "worker":session.late_worker(session_id, None).ok()}),
+            "name":session.view(&state.endpoint)["name"],"worker":session.late_worker(session_id, None).ok()}),
         );
     }
     let input = &request["late_worker_mail"];
