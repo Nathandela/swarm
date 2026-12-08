@@ -92,6 +92,24 @@ terminal. The test checks that the steered manager is reported but never offered
 input, retires once quiet, and that a single successor resumes the same native
 thread.
 
+## Stopped, deleted and interrupted dispatchers
+
+Use the steered fake binary above and the same Rust invocation with
+`SWARM_MANAGER_RESILIENCE_FIXTURE` set to one scenario and the
+`pinned_go_owner_protocol_and_scoped_launch` test filter:
+
+- `deleted-parked`: the idle dispatcher parks, then its session is deleted.
+- `killed-bound`: the bound dispatcher is killed.
+- `deleted-bound`: the bound dispatcher is killed, then deleted.
+- `deleted-running`: the running dispatcher is deleted, which stops it first.
+- `killed-busy`: the dispatcher is killed with its turn still open.
+
+Append `+restart` to any scenario to restart the connector right after its
+first recovery step. In every scenario a new owner DM arrives after the
+failure. The test checks that exactly one successor takes it. A parked
+dispatcher's successor must keep the same native thread. In `killed-busy` the
+interrupted DM must stay unreplayed with one notice telling its owner.
+
 ## Ordinary worker mailbox
 
 The text fixture launches a real Rust worker through the owner protocol. The

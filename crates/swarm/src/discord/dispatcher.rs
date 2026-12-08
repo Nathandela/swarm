@@ -418,9 +418,6 @@ impl Dispatcher {
                 row
             }
             Ok(ManagerSession::BoundExited) => return self.replace_exited(inbox, state),
-            Err(err) if !state["binding"].is_null() && err.kind() == io::ErrorKind::NotFound => {
-                return self.replace_exited(inbox, state);
-            }
             Ok(ManagerSession::StartupExited(instance)) => {
                 let operation = field(&state, "launch_operation");
                 let exact_pending = inbox.pending_startup_matches(&instance);
@@ -2840,6 +2837,11 @@ mod tests {
     }
 
     #[test]
+    fn an_unreachable_supervisor_never_retires_a_bound_dispatcher() {
+        owner_dm_after_draft(ReplyFixture::SupervisorGone);
+    }
+
+    #[test]
     fn held_dispatcher_tells_the_owner_once_that_a_waiting_dm_is_saved() {
         owner_dm_after_draft(ReplyFixture::StalledExit);
     }
@@ -3014,6 +3016,7 @@ mod tests {
         Final,
         BoundExit,
         StalledExit,
+        SupervisorGone,
         StartupExit,
         Edited,
         Ordered(bool),
@@ -4107,6 +4110,9 @@ mod tests {
             ReplyFixture::StalledExit => {
                 stalled_dm_is_noticed_once(&dispatcher, &cfg, inbox, &api, &state)
             }
+            ReplyFixture::SupervisorGone => {
+                unreachable_supervisor_never_retires(&dispatcher, &cfg, inbox, &api, &socket)
+            }
             ReplyFixture::Ordered(final_reply) => {
                 ordered_publications(&dispatcher, &cfg, inbox, &api, &state, &dir, final_reply);
             }
@@ -4161,6 +4167,30 @@ mod tests {
         assert_eq!(fs::read(&ledger).unwrap(), prepared);
         assert_eq!(state.lock().unwrap().sends, 2);
         assert!(api.posted.borrow().is_empty());
+    }
+
+    /// A missing daemon socket proves nothing about the dispatcher, which may still be running.
+    fn unreachable_supervisor_never_retires(
+        dispatcher: &Dispatcher,
+        cfg: &Config,
+        mut inbox: Inbox,
+        api: &MockDiscord,
+        socket: &Path,
+    ) {
+        dispatcher.tick(cfg, &mut inbox, api).unwrap();
+        assert!(inbox.manager()["binding"].is_object());
+        let away = socket.with_extension("away");
+        fs::rename(socket, &away).unwrap();
+        for _ in 0..2 {
+            assert!(dispatcher.tick(cfg, &mut inbox, api).is_err());
+        }
+        fs::rename(&away, socket).unwrap();
+        assert!(
+            inbox.manager()["retirement"].is_null(),
+            "{}",
+            inbox.manager()
+        );
+        assert!(!inbox.manager_exit_held());
     }
 
     /// A supervisor that cannot replace the stopped dispatcher still holds; the owner hears why.
