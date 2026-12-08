@@ -950,6 +950,23 @@ impl Dispatcher {
     /// the supervisor verifies its exit, resume its conversation under a successor.
     fn replace_exited(&self, inbox: &mut Inbox, state: Value) -> io::Result<()> {
         self.idle_since.set(None);
+        // A dispatcher that keeps stopping right after its replacement waits, as in Go.
+        let previous = state["history"]
+            .as_array()
+            .and_then(|history| history.last());
+        if let Some(at) = previous
+            .filter(|entry| entry["replacement"] == crate::supervisor::manager::EXITED_REPLACEMENT)
+            .and_then(|entry| entry["replaced_at"].as_u64())
+        {
+            let next = at.saturating_add(REPLACEMENT_BACKOFF_MS);
+            if millis()? < next {
+                self.report_hold(&format!(
+                    "discord: dispatcher {} stopped soon after it replaced another; the next replacement waits until {next}",
+                    field(&state, "session")
+                ));
+                return Ok(());
+            }
+        }
         if !self
             .owner
             .can_replace(crate::supervisor::manager::EXITED_RETIRE_CAP)
@@ -1131,6 +1148,9 @@ impl Dispatcher {
         let mut retained = previous.clone();
         if quota {
             retained["exhausted_input"] = checkpoint["exhausted_input"].clone();
+        }
+        if previous["replacement"] == crate::supervisor::manager::EXITED_REPLACEMENT {
+            retained["replaced_at"] = json!(millis()?);
         }
         let history = &mut state["history"];
         if history.is_null() {
@@ -2472,6 +2492,9 @@ fn activation_direct_input(manager: &Value, runtime: &Value) -> Option<bool> {
     };
     Some(turn["external_input"].as_u64()? != expected)
 }
+
+/// The quiet period before replacing a dispatcher that stopped soon after its own replacement.
+const REPLACEMENT_BACKOFF_MS: u64 = 5 * 60_000;
 
 /// How long an owner DM waits behind a held dispatcher before Discord hears why.
 const STALL_NOTICE_AFTER: Duration = Duration::from_secs(120);
