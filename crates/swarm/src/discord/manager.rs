@@ -1643,16 +1643,36 @@ mod tests {
         struct Owner {
             sources: std::cell::RefCell<std::collections::BTreeMap<String, Value>>,
             proposals: bool,
+            network: Option<super::super::rest::Discord>,
             lose_card_ack: bool,
             delayed: std::cell::RefCell<Option<LateRead>>,
         }
         impl Audience for Owner {
-            fn late_read(&self, cfg: &Config, id: &str) -> LateRead {
+            fn late_read(&self, cfg: &Config, id: &str, verify_dm: bool) -> LateRead {
+                if verify_dm && let Some(network) = &self.network {
+                    return network.late_read(cfg, id, true);
+                }
                 if let Some(delayed) = self.delayed.take() {
                     return delayed;
                 }
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 tx.send(self.current(cfg, id)).unwrap();
+                rx
+            }
+            fn proposal_post(
+                &self,
+                cfg: &Config,
+                nonce: &str,
+                body: &str,
+                expires: u64,
+            ) -> std::sync::mpsc::Receiver<Post> {
+                if let Some(network) = &self.network {
+                    return network.proposal_post(cfg, nonce, body, expires);
+                }
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                tx.send(self.post(cfg, nonce, body, None, &[]))
+                    .ok()
+                    .unwrap();
                 rx
             }
             fn current(&self, _: &Config, id: &str) -> io::Result<Option<Value>> {
@@ -1888,8 +1908,25 @@ done
             .unwrap();
         let incarnation = field(&target, "incarnation");
         assert_eq!(target["worker"]["incarnation"], incarnation, "{target}");
+        let listener =
+            matches!(case.as_str(), "proposal-async" | "proposal-stale-read").then(|| {
+                let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                listener
+            });
         let audience = Owner {
             proposals: case.starts_with("proposal"),
+            network: listener.as_ref().map(|listener| {
+                runtime::write_atomic(std::path::Path::new(cfg.text("token_file")), |file| {
+                    file.write_all(b"fixture")
+                })
+                .unwrap();
+                super::super::rest::Discord::loopback_fixture(
+                    &cfg,
+                    listener.local_addr().unwrap().port(),
+                )
+                .unwrap()
+            }),
             lose_card_ack: case == "proposal-recover",
             ..Default::default()
         };
@@ -2020,6 +2057,153 @@ done
             let staged = cli(&dispatcher, &mut inbox, &request, true);
             assert_eq!(staged["request"]["incarnation"], incarnation, "{staged}");
             let initial = staged["request"].clone();
+            if let Some(listener) = listener {
+                use std::io::{BufRead, BufReader, Read};
+                let take_request = |inbox: &mut Inbox, expected: &str| {
+                    let mut connection = None;
+                    until(|| {
+                        tick(inbox, &dispatcher);
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                connection = Some(stream);
+                                true
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+                            Err(e) => panic!("loopback accept: {e}"),
+                        }
+                    });
+                    let mut stream = connection.unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert_eq!(line.trim_end(), format!("{expected} HTTP/1.1"));
+                    let mut length = 0;
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some(size) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = size.trim().parse().unwrap();
+                        }
+                    }
+                    let payload = if length == 0 {
+                        Value::Null
+                    } else {
+                        serde_json::from_reader(reader.take(length)).unwrap()
+                    };
+                    (stream, payload)
+                };
+                let respond = |mut stream: std::net::TcpStream, status: &str, body: &Value| {
+                    let bytes = serde_json::to_vec(body).unwrap();
+                    write!(stream,"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",bytes.len()).unwrap();
+                    stream.write_all(&bytes).unwrap();
+                };
+                let mut first = Value::Null;
+                for attempt in 0..2 {
+                    let (dm, _) = take_request(&mut inbox, "GET /api/v10/channels/400");
+                    respond(
+                        dm,
+                        "200 OK",
+                        &json!({"id":"400","type":1,"recipients":[{"id":"300"}]}),
+                    );
+                    let (parent_read, _) = take_request(
+                        &mut inbox,
+                        &format!("GET /api/v10/channels/400/messages/{offer_id}"),
+                    );
+                    if attempt == 0 {
+                        let inspected = invoke(
+                            &mut inbox,
+                            &dispatcher,
+                            &parent,
+                            "swarm_mailbox",
+                            "fixture-inspect",
+                            &inspect,
+                        );
+                        assert_eq!(inspected["incarnation"], incarnation);
+                    }
+                    if case == "proposal-stale-read" {
+                        inbox.invalidate_late(&offer_id).unwrap();
+                    }
+                    respond(
+                        parent_read,
+                        "200 OK",
+                        &audience.current(&cfg, &offer_id).unwrap().unwrap(),
+                    );
+                    if case == "proposal-stale-read" {
+                        until(|| {
+                            tick(&mut inbox, &dispatcher);
+                            inbox
+                                .late_operations()
+                                .as_object()
+                                .unwrap()
+                                .values()
+                                .any(|r| r["state"] == "withdrawn")
+                        });
+                        assert_eq!(
+                            listener.accept().unwrap_err().kind(),
+                            io::ErrorKind::WouldBlock
+                        );
+                        return;
+                    }
+                    let (post, payload) =
+                        take_request(&mut inbox, "POST /api/v10/channels/400/messages");
+                    let receipt = cli(&dispatcher, &mut inbox, &status, true);
+                    assert_eq!(receipt["state"], "sending");
+                    let row = inbox
+                        .late_operations()
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .next()
+                        .unwrap();
+                    assert_eq!(row["nonce"], payload["nonce"]);
+                    assert_eq!(row["body"], payload["content"]);
+                    if attempt == 0 {
+                        first = payload;
+                        let sent = crate::ipc::spawn::now_ms();
+                        respond(post, "429 Too Many Requests", &json!({"retry_after":0.25}));
+                        until(|| {
+                            tick(&mut inbox, &dispatcher);
+                            inbox
+                                .late_operations()
+                                .as_object()
+                                .unwrap()
+                                .values()
+                                .any(|r| {
+                                    r["state"] == "prepared"
+                                        && r["retry_at"].as_u64().unwrap_or(0) >= sent + 250
+                                })
+                        });
+                    } else {
+                        assert_eq!(payload, first);
+                        let id = (offer_id.parse::<u64>().unwrap() + 1).to_string();
+                        let card = json!({"id":id,"type":0,"channel_id":"400","content":payload["content"],"nonce":payload["nonce"],"attachments":[],"author":{"id":"200","bot":true}});
+                        assert!(
+                            inbox
+                                .observe(&card, super::super::receipt::Observation::Gateway)
+                                .unwrap()
+                        );
+                        respond(post, "429 Too Many Requests", &json!({"retry_after":0.01}));
+                        assert_eq!(
+                            cli(&dispatcher, &mut inbox, &status, true)["confirmation_message"],
+                            id
+                        );
+                        assert_eq!(
+                            cli(&dispatcher, &mut inbox, &request, true)["state"],
+                            "awaiting owner"
+                        );
+                    }
+                }
+                assert!(late::grants(&state).unwrap().is_empty());
+                return;
+            }
             let wrong = [
                 "request",
                 "--session",
@@ -2030,11 +2214,20 @@ done
             assert!(cli(&dispatcher, &mut inbox, &wrong, true).is_null());
             until(|| {
                 tick(&mut inbox, &dispatcher);
-                !audience
-                    .sources
-                    .borrow()
-                    .values()
-                    .all(|r| r["author"]["bot"] != true)
+                if audience.lose_card_ack {
+                    audience
+                        .sources
+                        .borrow()
+                        .values()
+                        .any(|r| r["author"]["bot"] == true)
+                } else {
+                    inbox
+                        .late_operations()
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .any(|r| r["state"] == "awaiting owner")
+                }
             });
             let card = audience
                 .sources

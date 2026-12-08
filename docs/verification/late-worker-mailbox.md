@@ -57,3 +57,11 @@ Local macOS verification on 2026-12-08 used the feature branch based on Rust 1.0
 The required gates passed: `cargo fmt --all -- --check`, `cargo build --locked --workspace`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace` (348 passed, 0 failed, 28 opt-in tests ignored by default).
 
 The test setup used offline builds, a canonical private temporary path, `umask 077`, and cleared inherited Swarm session/mailbox selectors. Early runs with the noncanonical macOS temporary path failed path-custody assertions; an early ordinary fixture also reported a private-file refusal. The canonical private reruns passed. The Discord audience and providers were synthetic. Real Discord client rendering, installed-provider qualification and the Linux peer path remain external gates. [Reproduction commands](../../crates/swarm/tests/fixtures/discord/README.md#anchored-owner-approval)
+
+### Proposal network delays
+
+The review follow-up to `1792a863` (Beads `mbux-7iw`) moves the Discord read and confirmation POST off the connector tick. In the macOS native `proposal-async` fixture, the loopback HTTP server withheld the parent response until an authenticated inspection returned the worker incarnation. It then withheld the POST response until the status CLI returned the durable `sending` claim. A 429 repeated the verified read and the exact nonce and body. A later 429 arriving after the Gateway confirmed the card left the confirmation intact. In `proposal-stale-read`, invalidating the parent before releasing the HTTP response produced a withdrawn proposal and zero POSTs. [Fixture commands](../../crates/swarm/tests/fixtures/discord/README.md#anchored-owner-approval)
+
+The locked build, formatting check and strict workspace Clippy passed. The initial workspace run saw one scheduler quota-fallback assertion fail. It passed in isolation, and the complete workspace rerun in fresh private state with `RUST_TEST_THREADS=2` passed 348 tests with 28 opt-in tests ignored.
+
+All nine proposal cases, the four original late-mail cases (`ordinary`, `invalidation-wins`, `marker-wins`, `lost-custody`) and the native spawn/wake fixture passed on the correction.

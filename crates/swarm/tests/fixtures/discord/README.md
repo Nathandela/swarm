@@ -58,12 +58,14 @@ The test creates private homes, starts an Antigravity fixture as a PTY worker be
 Use the same pinned provider, candidate and private state described above. On macOS use the canonical path to the temporary directory and `umask 077`. Clear inherited `SWARM_DAEMON_SOCK`, `SWARM_SESSION_ID`, `SWARM_WORKER_MAILBOX_SOCKET` and `SWARM_WORKER_MAILBOX_PROOF` before running the tests.
 
 ```sh
-for mail_case in proposal proposal-edit proposal-target proposal-expiry proposal-recover proposal-before-marker proposal-handoff; do
+for mail_case in proposal proposal-async proposal-stale-read proposal-edit proposal-target proposal-expiry proposal-recover proposal-before-marker proposal-handoff; do
   SWARM_LATE_MAIL_FIXTURE_CASE="$mail_case" \
     cargo test --locked -p swarm --bin swarm late_worker_mailbox_through_running_shims_and_connector \
     -- --ignored --nocapture || exit 1
 done
 ```
+
+The `proposal-async` case uses a loopback HTTP server to hold the parent read and the confirmation POST while a native inspect RPC and a status CLI call complete. A definitive 429 requires another verified read and the same nonce and body. `proposal-stale-read` invalidates the accepted parent before releasing the HTTP response and checks that no confirmation was posted.
 
 The synthetic dispatcher shell executes the real request and status CLI. The connector renders the confirmation and handles the owner's Gateway reply with a synthetic Discord audience. The existing Antigravity fixture runs pending, accept and note commands from its own PTY process tree. Cases cover a changed card, target exit, proposal expiry, unacknowledged publication across restart, approval withdrawal before the send marker, and card withdrawal after the marker. The last case requires the original native admission receipt and zero resends.
 

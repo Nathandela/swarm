@@ -156,6 +156,123 @@ fn save(inbox: &mut Inbox, row: Value) -> io::Result<()> {
     inbox.write_late_operation(row)
 }
 
+enum Transfer {
+    Read(SourceRead),
+    Post(Receiver<Post>),
+    Received(Post),
+}
+
+pub(super) struct Publication {
+    row: Value,
+    transfer: Transfer,
+    deadline: Instant,
+}
+
+impl Publication {
+    // Only the connector polls and commits. A dropped POST receiver leaves its original sending claim.
+    pub(super) fn poll(
+        &mut self,
+        cfg: &Config,
+        inbox: &mut Inbox,
+        api: &impl Audience,
+        dispatcher: &Dispatcher,
+        scope: &Value,
+        root: &Path,
+    ) -> io::Result<bool> {
+        let row = &self.row;
+        if inbox.late_operations()[field(row, "id")] != *row {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        let expires = row["deadline"].as_u64().unwrap_or(0);
+        match &self.transfer {
+            Transfer::Read(rx) => {
+                let valid = match rx.try_recv() {
+                    Ok(Ok(source)) if now < self.deadline => match source
+                        .as_ref()
+                        .map(|s| exact_live_source(cfg, &row["anchor"], s))
+                        .transpose()
+                    {
+                        Ok(valid) => valid.unwrap_or(false),
+                        Err(_) => return Ok(true),
+                    },
+                    Err(TryRecvError::Empty) if now < self.deadline => return Ok(false),
+                    _ => return Ok(true),
+                };
+                if now_ms() >= expires
+                    || crate::discord::verify_manager_vm_scope(scope, Some(root)).is_err()
+                {
+                    return Ok(true);
+                }
+                let mut next = row.clone();
+                if !valid || !current(inbox, &row["anchor"]) {
+                    next["state"] = json!("withdrawn");
+                } else {
+                    let Ok(live) = dispatcher.owner.late_route().and_then(|route| {
+                        target(
+                            cfg,
+                            route,
+                            field(&row["arguments"], "session"),
+                            Instant::now() + Duration::from_millis(400),
+                        )
+                    }) else {
+                        return Ok(true);
+                    };
+                    next["state"] = json!(if live["worker"].is_object()
+                        && live["worker"] == row["request"]["worker"]
+                    {
+                        "sending"
+                    } else {
+                        "withdrawn"
+                    });
+                }
+                if Instant::now() >= self.deadline {
+                    return Ok(true);
+                }
+                if now_ms() >= expires {
+                    next["state"] = json!("expired");
+                }
+                if next["state"] != "sending" {
+                    next["terminal_at"] = json!(now_ms());
+                    save(inbox, next)?;
+                    return Ok(true);
+                }
+                save(inbox, next.clone())?;
+                self.transfer = Transfer::Post(api.proposal_post(
+                    cfg,
+                    field(&next, "nonce"),
+                    field(&next, "body"),
+                    expires,
+                ));
+                self.row = next;
+                self.deadline = Instant::now() + CHECK_TIME;
+                return Ok(false);
+            }
+            Transfer::Post(rx) => match rx.try_recv() {
+                Ok(post) => self.transfer = Transfer::Received(post),
+                Err(TryRecvError::Empty) if now < self.deadline => return Ok(false),
+                _ => return Ok(true),
+            },
+            Transfer::Received(_) => {}
+        }
+        if let Transfer::Received(post) = &self.transfer {
+            match post {
+                Post::Acknowledged(receipt) if receipt["nonce"] == row["nonce"] => {
+                    inbox.observe(receipt, super::super::receipt::Observation::Rest)?;
+                }
+                Post::RateLimited(after) if now_ms() < expires => {
+                    let mut next = row.clone();
+                    next["state"] = json!("prepared");
+                    next["retry_at"] = json!(now_ms().saturating_add(*after));
+                    save(inbox, next)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+}
+
 pub(super) fn maintain(
     cfg: &Config,
     inbox: &mut Inbox,
@@ -163,6 +280,7 @@ pub(super) fn maintain(
     grants: &[Value],
     scope: &Value,
     root: &Path,
+    publication: &mut Option<Publication>,
 ) -> io::Result<()> {
     let now = now_ms();
     let candidate = rows(inbox)
@@ -172,7 +290,9 @@ pub(super) fn maintain(
             let pending = matches!(state, "prepared" | "sending" | "awaiting owner")
                 || state == "checking approval" && grant.is_none();
             pending && (now >= r["deadline"].as_u64().unwrap_or(0) || !current(inbox, &r["anchor"]))
-                || state == "prepared" && now >= r["retry_at"].as_u64().unwrap_or(0)
+                || publication.is_none()
+                    && state == "prepared"
+                    && now >= r["retry_at"].as_u64().unwrap_or(0)
                 || state == "verified"
                     && r["terminal_at"].is_null()
                     && grant.is_none_or(|g| {
@@ -203,35 +323,13 @@ pub(super) fn maintain(
     if crate::discord::verify_manager_vm_scope(scope, Some(root)).is_err() {
         return Ok(());
     }
-    let valid = match api.current(cfg, id) {
-        Ok(Some(source)) => match exact_live_source(cfg, &row["anchor"], &source) {
-            Ok(valid) => valid,
-            Err(_) => return Ok(()),
-        },
-        Ok(None) => false,
-        Err(_) => return Ok(()),
-    };
-    if !valid || late_mail_peer::verify(&row["request"]["worker"], None).is_err() {
-        row["state"] = json!("withdrawn");
-        row["terminal_at"] = json!(now);
-        return save(inbox, row);
-    }
-    if now_ms() >= row["deadline"].as_u64().unwrap_or(0) {
-        return Ok(());
-    }
-    row["state"] = json!("sending");
-    save(inbox, row.clone())?;
-    match api.post(cfg, field(&row, "nonce"), field(&row, "body"), None, &[]) {
-        Post::Acknowledged(receipt) => {
-            inbox.observe(&receipt, super::super::receipt::Observation::Rest)?;
-        }
-        Post::RateLimited(after) => {
-            row["state"] = json!("prepared");
-            row["retry_at"] = json!(now.saturating_add(after));
-            save(inbox, row)?;
-        }
-        Post::Unconfirmed => {}
-    }
+    let result = api.late_read(cfg, id, true);
+    *publication = Some(Publication {
+        row,
+        transfer: Transfer::Read(result),
+        deadline: Instant::now() + CHECK_TIME,
+    });
+
     Ok(())
 }
 

@@ -336,6 +336,7 @@ struct InFlight {
 #[derive(Default)]
 pub(super) struct Maintenance {
     in_flight: Option<InFlight>,
+    publication: Option<proposal::Publication>,
     retry: BTreeMap<String, Instant>,
     next_sweep: Option<Instant>,
     verified: BTreeMap<String, Instant>,
@@ -356,6 +357,11 @@ impl Maintenance {
         let now = Instant::now();
         let root = dispatcher.owner.mailbox_root()?;
         let scope = dispatcher.scope(cfg);
+        if let Some(task) = self.publication.as_mut()
+            && task.poll(cfg, inbox, api, dispatcher, &scope, &root)?
+        {
+            self.publication = None;
+        }
         self.retry.retain(|_, due| *due > now);
         self.verified
             .retain(|_, passed| now.duration_since(*passed) <= CHECK_TIME);
@@ -451,7 +457,15 @@ impl Maintenance {
         let grants = late::grants(&root)?;
         if self.next_sweep.is_none_or(|at| now >= at) {
             self.next_sweep = Some(now + BACKOFF);
-            proposal::maintain(cfg, inbox, api, &grants, &scope, &root)?;
+            proposal::maintain(
+                cfg,
+                inbox,
+                api,
+                &grants,
+                &scope,
+                &root,
+                &mut self.publication,
+            )?;
             if let Some((grant, next)) = grants
                 .iter()
                 .filter(|grant| grant["installation"] == cfg.text("installation_id"))
@@ -512,11 +526,11 @@ impl Maintenance {
             if let Check::Grant(ref grant) = check {
                 self.last_grant = field(grant, "attempt").to_owned();
             }
-            let result = api.late_read(cfg, field(check.anchor(), "source"));
+            let result = api.late_read(cfg, field(check.anchor(), "source"), false);
             let approval = &check.anchor()["approval"];
             let result = if approval.is_object() {
-                let card = api.late_read(cfg, field(approval, "card"));
-                let reply = api.late_read(cfg, field(approval, "reply"));
+                let card = api.late_read(cfg, field(approval, "card"), false);
+                let reply = api.late_read(cfg, field(approval, "reply"), false);
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 std::thread::spawn(move || {
                     let deadline = Instant::now() + CHECK_TIME;

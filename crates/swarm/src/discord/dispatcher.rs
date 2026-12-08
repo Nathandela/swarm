@@ -28,12 +28,22 @@ pub(super) trait Audience {
         &self,
         _cfg: &Config,
         _id: &str,
+        _verify_dm: bool,
     ) -> std::sync::mpsc::Receiver<io::Result<Option<Value>>> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         #[cfg(test)]
         let _ = tx.send(self.current(_cfg, _id));
         drop(tx);
         rx
+    }
+    fn proposal_post(
+        &self,
+        _cfg: &Config,
+        _nonce: &str,
+        _body: &str,
+        _expires: u64,
+    ) -> std::sync::mpsc::Receiver<Post> {
+        std::sync::mpsc::sync_channel(1).1
     }
     fn current(&self, cfg: &Config, id: &str) -> io::Result<Option<Value>>;
     fn verify(&self, cfg: &Config) -> io::Result<()>;
@@ -55,11 +65,34 @@ impl Audience for Discord {
         &self,
         cfg: &Config,
         id: &str,
+        verify_dm: bool,
     ) -> std::sync::mpsc::Receiver<io::Result<Option<Value>>> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let (self_owned, cfg, id) = (self.clone(), cfg.clone(), id.to_owned());
         std::thread::spawn(move || {
-            let _ = tx.send(self_owned.late_owner_message(&cfg, &id));
+            let _ = tx.send(if verify_dm {
+                self_owned.owner_message(&cfg, &id)
+            } else {
+                self_owned.late_owner_message(&cfg, &id)
+            });
+        });
+        rx
+    }
+
+    fn proposal_post(
+        &self,
+        cfg: &Config,
+        nonce: &str,
+        body: &str,
+        expires: u64,
+    ) -> std::sync::mpsc::Receiver<Post> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (api, cfg, nonce, body) =
+            (self.clone(), cfg.clone(), nonce.to_owned(), body.to_owned());
+        std::thread::spawn(move || {
+            if crate::ipc::spawn::now_ms() < expires {
+                let _ = tx.send(api.post_publication(&cfg, &nonce, &body, &[]));
+            }
         });
         rx
     }
