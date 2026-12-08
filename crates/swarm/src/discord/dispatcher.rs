@@ -173,6 +173,7 @@ pub(super) struct Dispatcher {
     #[cfg(test)]
     pub(super) invalidate_late_before_effect: std::cell::Cell<bool>,
     idle_since: std::cell::Cell<Option<Instant>>,
+    held_reason: std::cell::RefCell<String>,
     released_pins: std::cell::RefCell<std::collections::HashSet<String>>,
     next_quiet_probe: std::cell::Cell<Option<Instant>>,
     quiet_cursor: std::cell::Cell<Option<(u64, u64)>>,
@@ -212,6 +213,7 @@ impl Dispatcher {
             #[cfg(test)]
             invalidate_late_before_effect: std::cell::Cell::new(false),
             idle_since: std::cell::Cell::new(None),
+            held_reason: Default::default(),
             released_pins: Default::default(),
             next_quiet_probe: std::cell::Cell::new(None),
             quiet_cursor: Default::default(),
@@ -403,6 +405,11 @@ impl Dispatcher {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
             {
+                if crate::ipc::refused_with(&error, crate::shim::manager_terminal::UNRESOLVED) {
+                    self.report_hold(&format!(
+                        "discord: dispatcher {session} holds Discord input behind unsent text typed into its terminal; open it in Swarm and press Enter (an empty Enter is enough)"
+                    ));
+                }
                 return Ok(());
             }
             Err(err) => return Err(err),
@@ -424,9 +431,13 @@ impl Dispatcher {
             }
             inbox.set_manager(state.clone())?;
         }
-        if state["binding"] != status["binding"] || status["turn"]["externally_steered"] == true {
+        if state["binding"] != status["binding"] {
             return Err(invalid("native manager requires owner reconciliation"));
         }
+        if status["turn"]["externally_steered"] == true {
+            return self.replace_steered(inbox, state, &status);
+        }
+        self.held_reason.borrow_mut().clear();
         inbox.clear_exited_manager_hold();
         let late_wake = super::late_mail::late_note(&state["input"]["worker_wake"]);
         if late_wake
@@ -832,6 +843,41 @@ impl Dispatcher {
         self.checkpoint_retirement(inbox, inbox.manager().clone(), status, None)
     }
 
+    /// Owner terminal input fences the manager's ledger for good. Once its own turn and
+    /// tools are quiet and no Discord effect is in flight, resume the same native thread
+    /// under a successor instead of holding Discord forever.
+    fn replace_steered(&self, inbox: &mut Inbox, state: Value, status: &Value) -> io::Result<()> {
+        self.idle_since.set(None);
+        if status["binding"]["provider"] == "codex"
+            && steered_replacement_ready(&state, status, inbox.pending_publications().is_empty())
+            && self.owner.can_replace_steered()
+        {
+            eprintln!(
+                "discord: dispatcher {} was typed into directly; resuming its conversation under a successor",
+                field(&state, "session")
+            );
+            return self.checkpoint_retirement(
+                inbox,
+                state,
+                status,
+                Some(crate::supervisor::manager::STEERED_REPLACEMENT),
+            );
+        }
+        self.report_hold(&format!(
+            "discord: dispatcher {} was typed into directly; Discord input waits until its turn and tools are quiet",
+            field(&state, "session")
+        ));
+        Ok(())
+    }
+
+    fn report_hold(&self, reason: &str) {
+        let mut held = self.held_reason.borrow_mut();
+        if *held != reason {
+            eprintln!("{reason}");
+            *held = reason.to_owned();
+        }
+    }
+
     fn checkpoint_quota(
         &self,
         inbox: &mut Inbox,
@@ -922,7 +968,9 @@ impl Dispatcher {
         let phase = self.owner.retirement(checkpoint, true)?;
         let quota =
             checkpoint["request"]["replacement"] == crate::supervisor::manager::QUOTA_REPLACEMENT;
-        if quota && phase != "retired" {
+        // A replacement never yields to queued input: its predecessor cannot take it.
+        let replacement = !checkpoint["request"]["replacement"].is_null();
+        if replacement && phase != "retired" {
             self.owner.retirement(checkpoint, false)?;
             return Ok(());
         }
@@ -930,7 +978,7 @@ impl Dispatcher {
             let _ = self.owner.retirement(checkpoint, false);
             return Ok(());
         }
-        let queued = if quota {
+        let queued = if replacement {
             true
         } else {
             let binding = &state["binding"];
@@ -2286,12 +2334,27 @@ thread_local! {
     static TEST_MILLIS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+fn steered_replacement_ready(state: &Value, status: &Value, published: bool) -> bool {
+    state["input"].is_null()
+        && published
+        && status["retirement_ready"] == true
+        && matches!(field(&status["turn"], "state"), "idle" | "completed")
+        && !state["worker_actions"].as_object().is_some_and(|actions| {
+            actions
+                .values()
+                .any(|action| matches!(field(action, "state"), "queued" | "executing"))
+        })
+}
+
 fn activation_direct_input(manager: &Value, runtime: &Value) -> Option<bool> {
     let turn = &runtime["turn"];
     if turn["externally_steered"] == true {
         return Some(true);
     }
-    let expected = if manager["resume_request"].is_object() {
+    let expected = if manager["resume_request"].is_object()
+        && manager["resume_request"]["replacement"]
+            != crate::supervisor::manager::STEERED_REPLACEMENT
+    {
         manager["resume_request"]["expected_turn"]["external_input"].as_u64()?
     } else {
         0
@@ -2339,6 +2402,37 @@ mod tests {
             activation_direct_input(&fresh, &json!({"turn":{"externally_steered":true}})),
             Some(true)
         );
+    }
+
+    #[test]
+    fn successor_of_a_steered_manager_starts_from_a_clean_ledger() {
+        let steered = json!({"resume_request":{
+            "replacement":crate::supervisor::manager::STEERED_REPLACEMENT,
+            "expected_turn":{"external_input":1,"externally_steered":true}}});
+        let status = |counter| json!({"turn":{"external_input":counter}});
+        assert_eq!(activation_direct_input(&steered, &status(0)), Some(false));
+        assert_eq!(activation_direct_input(&steered, &status(1)), Some(true));
+    }
+
+    #[test]
+    fn only_a_quiet_steered_manager_without_dispatcher_effects_is_replaced() {
+        let quiet = json!({"retirement_ready":true,
+            "turn":{"state":"idle","externally_steered":true,"external_input":1}});
+        let idle = json!({"input":null});
+        assert!(steered_replacement_ready(&idle, &quiet, true));
+        // An unsettled Discord turn or publication keeps its original custody.
+        assert!(!steered_replacement_ready(
+            &json!({"input":{"operation":"x"}}),
+            &quiet,
+            true
+        ));
+        assert!(!steered_replacement_ready(&idle, &quiet, false));
+        let queued = json!({"input":null,"worker_actions":{"a":{"kind":"send","state":"queued"}}});
+        assert!(!steered_replacement_ready(&queued, &quiet, true));
+        // The owner's own turn or tool calls are still running.
+        let mut busy = quiet.clone();
+        busy["retirement_ready"] = json!(false);
+        assert!(!steered_replacement_ready(&idle, &busy, true));
     }
 
     #[test]

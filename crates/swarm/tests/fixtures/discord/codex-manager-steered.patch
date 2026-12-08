@@ -1,0 +1,40 @@
+diff --git a/cmd/swarm-fake-codex/main.go b/cmd/swarm-fake-codex/main.go
+index f8d3f41..bd5e2d1 100644
+--- a/cmd/swarm-fake-codex/main.go
++++ b/cmd/swarm-fake-codex/main.go
+@@ -162 +162,3 @@ func (s *fakeAppServer) serveRPC(w http.ResponseWriter, r *http.Request) {
+-				if _, err := os.Stat(".fixture-quota"); err == nil {
++				if _, err := os.Stat(".fixture-steered"); err == nil {
++					go s.fixtureSteered(turn)
++				} else if _, err := os.Stat(".fixture-quota"); err == nil {
+@@ -194 +196,2 @@ func (s *fakeAppServer) answer(id json.RawMessage, method string) map[string]any
+-		if _, err := os.Stat(".fixture-quota-starts"); err == nil {
++		_, steered := os.Stat(".fixture-steered")
++		if _, err := os.Stat(".fixture-quota-starts"); err == nil || steered == nil {
+@@ -244,0 +248,23 @@ func (s *fakeAppServer) fixtureQuota(turn string) {
++// fixtureSteered completes the dispatcher's turn, then reports a turn the owner typed into the
++// manager's own terminal: a user message carrying no dispatcher nonce.
++func (s *fakeAppServer) fixtureSteered(turn string) {
++	idle := map[string]any{"threadId": fakeThreadID, "status": map[string]any{"type": "idle"}}
++	s.broadcast("turn/completed", map[string]any{"threadId": fakeThreadID,
++		"turn": map[string]any{"id": turn, "rootTurnId": turn, "status": "completed"}})
++	s.broadcast("thread/status/changed", idle)
++	for deadline := time.Now().Add(60 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
++		if _, err := os.Stat(".fixture-steered-type"); err != nil {
++			continue
++		}
++		owner := "01a0033b-d0be-77e1-88e7-584ddeea5630"
++		s.broadcast("turn/started", map[string]any{"threadId": fakeThreadID, "turn": map[string]any{"id": owner, "status": "inProgress"}})
++		s.broadcast("item/started", map[string]any{"threadId": fakeThreadID, "turnId": owner,
++			"item": map[string]any{"id": "fixture-owner-note", "type": "userMessage",
++				"content": []any{map[string]any{"type": "text", "text": "l"}}}})
++		s.broadcast("turn/completed", map[string]any{"threadId": fakeThreadID,
++			"turn": map[string]any{"id": owner, "rootTurnId": owner, "status": "completed"}})
++		s.broadcast("thread/status/changed", idle)
++		return
++	}
++}
++
+diff --git a/codex-manager-fixture b/codex-manager-fixture
+index 6922201..eac71f6 100755
+Binary files a/codex-manager-fixture and b/codex-manager-fixture differ

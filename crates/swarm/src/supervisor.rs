@@ -1104,6 +1104,7 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                             | "manager-retire"
                             | "manager-retire-resume-v1"
                             | manager::QUOTA_RETIRE_CAP
+                            | manager::STEERED_RETIRE_CAP
                             | manager::NATIVE_CLI_CAP
                             | crate::discord::enrolled_worker::CAP
                     )
@@ -1492,6 +1493,11 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                         && !caps.contains(&manager::QUOTA_RETIRE_CAP)
                     {
                         return Err(io::Error::other("quota retirement capability was not negotiated"));
+                    }
+                    if request["manager_retire_request"]["replacement"] == manager::STEERED_REPLACEMENT
+                        && !caps.contains(&manager::STEERED_RETIRE_CAP)
+                    {
+                        return Err(io::Error::other("steered retirement capability was not negotiated"));
                     }
                     let body = match session.manager_retire(&request) {
                         Err(error) if error.to_string() == manager_terminal::UNRESOLVED =>

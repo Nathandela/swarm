@@ -1120,7 +1120,7 @@ fn observation_is_quiescent(
         && observed["conversation_id"] == binding["native_session_id"]
         && observed["manager_ingress_ready"] == true
         && native["thread_state"] == "idle"
-        && native["blocked"] == false
+        && (native["blocked"] == false || providers::codex_proof::steered_quiescent(native))
 }
 
 fn manager_park_authority(state: &State, attached: bool, request: &Value) -> io::Result<()> {
@@ -1409,6 +1409,26 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                 let owner = state.control.lock().unwrap();
                 manager_park_authority(state, *owner != 0, request)?;
                 let binding = &request["binding"];
+                let steered =
+                    request["replacement"] == crate::supervisor::manager::STEERED_REPLACEMENT;
+                if steered {
+                    if state.provider != "codex" {
+                        return Err(io::Error::other("steered retirement requires Codex"));
+                    }
+                    let observed = runtime::read_json(&state.dir.join("observation.json"))?;
+                    let native =
+                        providers::codex_proof::Ledger::runtime_snapshot(&state.dir, binding)?;
+                    // No new owner input since the connector checkpointed this replacement.
+                    return if observation_is_quiescent(&observed, &state.token, binding, &native)
+                        && native["external_input"] == request["expected_turn"]["external_input"]
+                    {
+                        claim_manager_park(state, request)
+                    } else {
+                        Err(io::Error::other(
+                            "manager native turn is no longer quiescent",
+                        ))
+                    };
+                }
                 let (native, quiescent) = if state.provider == "claude" {
                     let broker = state
                         .claude_broker
