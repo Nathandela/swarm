@@ -314,9 +314,9 @@ impl Dispatcher {
                 inbox.recheck_exited_manager_startup(None);
                 row
             }
-            Ok(ManagerSession::BoundExited) => {
-                inbox.hold_exited_manager();
-                return Ok(());
+            Ok(ManagerSession::BoundExited) => return self.replace_exited(inbox, state),
+            Err(err) if !state["binding"].is_null() && err.kind() == io::ErrorKind::NotFound => {
+                return self.replace_exited(inbox, state);
             }
             Ok(ManagerSession::StartupExited(instance)) => {
                 let operation = field(&state, "launch_operation");
@@ -817,7 +817,9 @@ impl Dispatcher {
         self.idle_since.set(None);
         if status["binding"]["provider"] == "codex"
             && steered_replacement_ready(&state, status, inbox.pending_publications().is_empty())
-            && self.owner.can_replace_steered()
+            && self
+                .owner
+                .can_replace(crate::supervisor::manager::STEERED_RETIRE_CAP)
         {
             eprintln!(
                 "discord: dispatcher {} was typed into directly; resuming its conversation under a successor",
@@ -835,6 +837,29 @@ impl Dispatcher {
             field(&state, "session")
         ));
         Ok(())
+    }
+
+    /// A bound dispatcher that stopped or was deleted cannot take Discord input again. Once
+    /// the supervisor verifies its exit, resume its conversation under a successor.
+    fn replace_exited(&self, inbox: &mut Inbox, state: Value) -> io::Result<()> {
+        self.idle_since.set(None);
+        if !self
+            .owner
+            .can_replace(crate::supervisor::manager::EXITED_RETIRE_CAP)
+        {
+            inbox.hold_exited_manager();
+            return Ok(());
+        }
+        eprintln!(
+            "discord: dispatcher {} stopped; resuming its conversation under a successor",
+            field(&state, "session")
+        );
+        self.checkpoint_retirement(
+            inbox,
+            state,
+            &json!({"turn":{"state":"unknown"}}),
+            Some(crate::supervisor::manager::EXITED_REPLACEMENT),
+        )
     }
 
     fn report_hold(&self, reason: &str) {
@@ -2292,9 +2317,15 @@ fn activation_direct_input(manager: &Value, runtime: &Value) -> Option<bool> {
     if turn["externally_steered"] == true {
         return Some(true);
     }
+    // A steered or exited predecessor's ledger is abandoned; its successor's starts clean.
+    let fresh = [
+        crate::supervisor::manager::STEERED_REPLACEMENT,
+        crate::supervisor::manager::EXITED_REPLACEMENT,
+    ];
     let expected = if manager["resume_request"].is_object()
-        && manager["resume_request"]["replacement"]
-            != crate::supervisor::manager::STEERED_REPLACEMENT
+        && !fresh
+            .iter()
+            .any(|cause| manager["resume_request"]["replacement"] == *cause)
     {
         manager["resume_request"]["expected_turn"]["external_input"].as_u64()?
     } else {

@@ -2111,6 +2111,11 @@ impl Inbox {
         self.save(next)
     }
 
+    #[cfg(test)]
+    pub(super) fn message(&self, id: &str) -> &Value {
+        &self.data["messages"][id]
+    }
+
     pub(super) fn cutover(
         &mut self,
         source_id: &str,
