@@ -22,6 +22,16 @@ OPENING = "CLAUDE_NATIVE_WORKER_PERMISSION_WITNESS"
 MESSAGE = "CLAUDE_NATIVE_WORKER_INPUT_WITNESS: exact owner-direct message"
 
 
+def process_env(pid):
+    """The hook environment Swarm gave a live provider process, if readable."""
+    try:
+        pairs = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return {}
+    env = dict(pair.decode(errors="ignore").split("=", 1) for pair in pairs if b"=" in pair)
+    return {key: env[key] for key in ("SWARM_RUST_HOOK_SOCKET", "SWARM_HOOK_TOKEN") if key in env}
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
 
@@ -229,7 +239,25 @@ def verify(swarm, installed, root, model, producer_test, guild):
             until(lambda: not target(), "native readiness revoked on /clear")
             assert json.loads(run("message", sid, "--status", "--operation-id", operation)) == receipt
             assert sum(MESSAGE in request for request in model.observed) == (0 if guild == "revoked" else 1)
+            # Claude keeps reporting status after a conversation change and from a subdirectory.
+            observation = descriptor.with_name("observation.json")
+            before = observation.stat().st_mtime_ns
+            marker = "AFTER_CLEAR_STATUS_WITNESS"
+            run("send", sid, "--text", marker)
+            until(lambda: marker in run("peek", sid), "prompt submitted after /clear")
+            until(lambda: observation.stat().st_mtime_ns > before, "status observed after /clear")
+            hook_env = next(env for env in map(process_env, filter(str.isdigit, os.listdir("/proc")))
+                            if "SWARM_HOOK_TOKEN" in env)
+            subdirectory = work / "subdirectory"
+            subdirectory.mkdir(exist_ok=True)
+            hooked = subprocess.run(
+                [swarm, "hook", "PreToolUse"], env={"PATH": env["PATH"]} | hook_env,
+                input=json.dumps(dict(hook_event_name="PreToolUse", tool_name="Bash", cwd=str(subdirectory),
+                                      session_id=json.loads(observation.read_text())["conversation_id"])),
+                capture_output=True, text=True, timeout=12)
+            assert hooked.returncode == 0, hooked.stderr
             print(json.dumps(dict(version=version, isolated_synthetic_inference=True,
+                                  hooks_after_clear=True, subdirectory_hook=True,
                                   permission_dialog_preserved=True, native_delivery=guild != "revoked",
                                   guild_audience=guild,
                                   exact_replay=True, missing_cutover_refused=True,

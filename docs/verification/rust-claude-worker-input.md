@@ -65,3 +65,9 @@ Go v0.29.30 (`02fc87ee`) supplies the Claude guard and its lifecycle interleavin
 An ordinary worker pauses native input after an observation is lost. The same guard and sender establish fresh proof, then the guard confirms readiness in a normal heartbeat before pending prompts can continue. Old observations remain fenced, and a canceled, expired or unverifiable prompt stays dropped. Manager observation loss still retires the guard, and an explicitly retired ordinary guard requires a session refresh.
 
 Run the no-provider spike with `node crates/swarm/assets/claude/plugin_lifecycle_test.mjs crates/swarm/assets/claude/plugin.js` and the broker checks with `cargo test --locked --bin swarm providers::claude_input::tests`. These scenarios use synthetic hooks and private broker state.
+
+## Hook scope after `cd` and conversation changes
+
+Claude Code keeps a `cd` across tool calls and switches its session ID on `/clear`, `/resume` and when a compacted conversation continues. The shim refused hooks from a subdirectory and every hook after a conversation change, closing the connection without a reply. Claude then showed `hook: failed to fill whole buffer` on each later hook, and Swarm's status for the session stopped updating. Over 14 days on the office VM, 2,915 failed hook calls in 42 transcripts came almost entirely from these two cases.
+
+The shim now accepts a hook reported from the checkout or below it. After a conversation change it still records `claude-thread-changed.json`, so resume refuses an ambiguous source and native input readiness stays revoked. An ordinary session keeps reporting status; a manager still refuses. A refused hook now gets the reason in reply. On 2026-12-09 the worker witness with Claude Code 2.1.332 failed first ("status observed after /clear", screen showing `SessionStart:clear hook failed`), then passed twice with the fix, including a direct `swarm hook PreToolUse` from a subdirectory.
