@@ -694,6 +694,9 @@ impl Dispatcher {
             }
             return Ok(());
         }
+        if state["handoff"].is_object() {
+            return self.replay(cfg, inbox, api, state, &status);
+        }
         let Some(input) = inbox
             .next_prepared()
             .or_else(|| calls.and_then(|_| inbox.prepared_voice()))
@@ -731,10 +734,65 @@ impl Dispatcher {
             };
             (id, current)
         };
+        self.dispatch(cfg, inbox, state, &status, &id, &current)
+    }
+
+    /// Replay the input an exhausted predecessor accepted, once, while its source is current.
+    fn replay(
+        &self,
+        cfg: &Config,
+        inbox: &mut Inbox,
+        api: &impl Audience,
+        mut state: Value,
+        status: &Value,
+    ) -> io::Result<()> {
+        if status["ready_for_input"] != true
+            || !matches!(field(&status["turn"], "state"), "idle" | "completed")
+        {
+            return Ok(());
+        }
+        let id = field(&state["handoff"], "source_id").to_owned();
+        let current = inbox.message(&id).clone();
+        match Self::owner_source_current(cfg, inbox, api, &id, &current["revision"], "accepted")? {
+            None => Ok(()),
+            Some(true) => {
+                self.idle_since.set(None);
+                self.dispatch(cfg, inbox, state, status, &id, &current)
+            }
+            Some(false) => {
+                if let Some(fields) = state.as_object_mut() {
+                    fields.shift_remove("handoff");
+                }
+                inbox.set_manager(state)
+            }
+        }
+    }
+
+    fn dispatch(
+        &self,
+        cfg: &Config,
+        inbox: &mut Inbox,
+        mut state: Value,
+        status: &Value,
+        id: &str,
+        current: &Value,
+    ) -> io::Result<()> {
+        let voice = current["voice_origin"].is_object();
+        let replay = state["handoff"].is_object();
+        // An exhausted input that no longer fits its successor is not replayed.
+        let refuse = |inbox: &mut Inbox, mut state: Value, reason: &str| {
+            if !replay {
+                return inbox.reject_manager_input(id, &current["revision"], reason);
+            }
+            if let Some(fields) = state.as_object_mut() {
+                fields.shift_remove("handoff");
+            }
+            inbox.set_manager(state)
+        };
         let starting_prompt = crate::manager_prompt::load(&self.owner.supervisor_root()?)?;
         let provider = field(&status["binding"], "provider");
         let rendering_version = crate::manager_prompt::rendering_version(&status["binding"]);
-        let body = field(&current, "text");
+        let body = field(current, "text");
         let budget = crate::manager_prompt::input_budget_version(
             provider,
             &starting_prompt,
@@ -742,20 +800,16 @@ impl Dispatcher {
             rendering_version,
         );
         if body.len() > budget {
-            return inbox.reject_manager_input(
-                &id,
-                &current["revision"],
-                "manager input exceeds native dispatch limit",
-            );
+            return refuse(inbox, state, "manager input exceeds native dispatch limit");
         }
         if provider == "claude"
             && [body, starting_prompt.as_str()].iter().any(|text| {
                 text.contains(crate::providers::codex_proof::claude::PREFIX) || text.contains('\0')
             })
         {
-            return inbox.reject_manager_input(
-                &id,
-                &current["revision"],
+            return refuse(
+                inbox,
+                state,
                 "manager input contains a reserved Claude envelope delimiter",
             );
         }
@@ -768,7 +822,7 @@ impl Dispatcher {
         };
         let composer = self
             .owner
-            .composer_noted(&current, &status, &starting_prompt, &note)?;
+            .composer_noted(current, status, &starting_prompt, &note)?;
         let semantic = operation("semantic")?;
         state["input"] = json!({"operation":semantic,"composer":composer,"source_id":id,"starting_prompt":starting_prompt,"rendering_version":rendering_version});
         if !note.is_empty() {
@@ -782,11 +836,18 @@ impl Dispatcher {
             // This enrolled-only input starts with complete coverage of the scoped worker tool boundary.
             state["input"]["worker_actions"] = json!({});
         }
-        inbox.cutover(&id, field(&current, "revision"), state)?;
+        if replay {
+            if let Some(fields) = state.as_object_mut() {
+                fields.shift_remove("handoff");
+            }
+            inbox.replay_cutover(id, field(current, "revision"), state)?;
+        } else {
+            inbox.cutover(id, field(current, "revision"), state)?;
+        }
         // Ambiguous sends are never retried. Only the native pre-effect authority refusal is safe.
         match self.owner.send(&semantic, &composer) {
             Err(err) if voice && crate::ipc::refused_with(&err, super::call_runtime::WITHDRAWN) => {
-                inbox.abort_voice(&id)
+                inbox.abort_voice(id)
             }
             Err(_) if voice => {
                 eprintln!(
@@ -1180,6 +1241,7 @@ impl Dispatcher {
             .and_then(|n| n.checked_add(1))
             .ok_or_else(|| invalid("manager generation exceeded"))?;
         let previous = checkpoint["request"].clone();
+        let exhausted = checkpoint["exhausted_input"].clone();
         let mut retained = previous.clone();
         if quota {
             retained["exhausted_input"] = checkpoint["exhausted_input"].clone();
@@ -1231,6 +1293,17 @@ impl Dispatcher {
                 "discord: dispatcher successor stays on {active}; configured {} {reason}",
                 cfg.text("manager_cli")
             ),
+        }
+        let source = field(&exhausted, "source_id");
+        if quota_replay(
+            &state["resume_request"],
+            &exhausted,
+            inbox.message(source),
+            &active,
+            field(&state["launch"], "agent"),
+        ) {
+            state["handoff"] = json!({"source_id":source,
+                "native_input_id":exhausted["composer"]["manager_admission"]["nonce"]});
         }
         self.idle_since.set(None);
         inbox.set_manager(state)?;
@@ -2582,6 +2655,19 @@ fn successor_agent<'a>(
     Ok(Some(target))
 }
 
+/// A plain owner input that an exhausted provider accepted but never settled is replayed
+/// to a successor under another provider; the same provider resumes its own thread.
+fn quota_replay(request: &Value, exhausted: &Value, row: &Value, from: &str, to: &str) -> bool {
+    request["replacement"] == crate::supervisor::manager::QUOTA_REPLACEMENT
+        && from != to
+        && exhausted["worker_wake"].is_null()
+        && exhausted["composer"]["origin"]["voice"].is_null()
+        && row["state"] == "accepted"
+        && row["native_input_id"] == exhausted["composer"]["manager_admission"]["nonce"]
+        && row["replayed_from"].is_null()
+        && row["native_completion"].is_null()
+}
+
 fn activation_direct_input(manager: &Value, runtime: &Value) -> Option<bool> {
     let turn = &runtime["turn"];
     if turn["externally_steered"] == true {
@@ -2729,6 +2815,120 @@ mod tests {
                 Ok(Some("claude"))
             );
         }
+    }
+
+    #[test]
+    fn only_an_unsettled_exhausted_owner_input_is_replayed_across_providers() {
+        let nonce = "a".repeat(64);
+        let request = json!({"replacement":crate::supervisor::manager::QUOTA_REPLACEMENT});
+        let exhausted = json!({"source_id":"101","composer":{"manager_admission":{"nonce":nonce},
+            "origin":{"message_id":"101"}}});
+        let row = json!({"state":"accepted","native_input_id":nonce});
+        assert!(quota_replay(&request, &exhausted, &row, "codex", "claude"));
+        // The same provider resumes its own thread, as before.
+        assert!(!quota_replay(&request, &exhausted, &row, "codex", "codex"));
+        assert!(!quota_replay(
+            &json!({"replacement":crate::supervisor::manager::EXITED_REPLACEMENT}),
+            &exhausted,
+            &row,
+            "codex",
+            "claude"
+        ));
+        let mut wake = exhausted.clone();
+        wake["worker_wake"] = json!({"key":"k"});
+        let mut voice = exhausted.clone();
+        voice["composer"]["origin"]["voice"] = json!({});
+        for changed in [wake, voice] {
+            assert!(!quota_replay(&request, &changed, &row, "codex", "claude"));
+        }
+        for (key, value) in [
+            ("state", json!("sending")),
+            ("native_input_id", json!("b".repeat(64))),
+            ("replayed_from", json!({"native_input_id":"c".repeat(64)})),
+            ("native_completion", json!({})),
+        ] {
+            let mut changed = row.clone();
+            changed[key] = value;
+            assert!(
+                !quota_replay(&request, &exhausted, &changed, "codex", "claude"),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_replay_cutover_moves_an_accepted_source_to_sending_once() {
+        let dir =
+            crate::test_temp::root().join(format!("y-{}", &runtime::random_id().unwrap()[..12]));
+        runtime::private_dir(&dir).unwrap();
+        let cfg = Config(
+            json!({"installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400"}),
+        );
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("100").unwrap();
+        let row = inbox.admit(&source(&cfg, "101")).unwrap().unwrap();
+        let revision = field(&row, "revision").to_owned();
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        let old_binding = json!({"provider":"codex","session":"ep/old"});
+        let manager = |binding: &Value, nonce: &str, turn: Value| {
+            json!({"binding":binding,"input":{"turn_id":turn,"source_id":"101",
+                "composer":{"manager_admission":{"nonce":nonce}}}})
+        };
+        inbox
+            .cutover("101", &revision, manager(&old_binding, &old, Value::Null))
+            .unwrap();
+        inbox
+            .settled_input("101", manager(&old_binding, &old, json!("old-turn")))
+            .unwrap();
+        let mut parked =
+            json!({"generation":2,"handoff":{"source_id":"101","native_input_id":old}});
+        inbox.set_manager(parked.clone()).unwrap();
+        let binding = json!({"provider":"claude","session":"ep/new"});
+        let replay = manager(&binding, &new, Value::Null);
+        // A stale revision, a missing handoff removal or a reused nonce never replays.
+        assert!(
+            inbox
+                .replay_cutover("101", "stale", replay.clone())
+                .is_err()
+        );
+        let mut kept = replay.clone();
+        kept["handoff"] = parked["handoff"].clone();
+        assert!(inbox.replay_cutover("101", &revision, kept).is_err());
+        assert!(
+            inbox
+                .replay_cutover("101", &revision, manager(&binding, &old, Value::Null))
+                .is_err()
+        );
+        assert_eq!(inbox.message("101")["state"], "accepted");
+
+        inbox
+            .replay_cutover("101", &revision, replay.clone())
+            .unwrap();
+        let replayed = inbox.message("101").clone();
+        assert_eq!(replayed["state"], "sending");
+        assert_eq!(replayed["native_input_id"], new);
+        assert_eq!(replayed["native_binding"], binding);
+        assert!(replayed["native_turn_id"].is_null());
+        assert_eq!(
+            replayed["replayed_from"],
+            json!({"native_input_id":old,"native_binding":old_binding,"native_turn_id":"old-turn"})
+        );
+        assert!(inbox.manager()["handoff"].is_null());
+
+        // A source replays at most once, even under another handoff.
+        inbox
+            .settled_input("101", manager(&binding, &new, json!("new-turn")))
+            .unwrap();
+        parked["handoff"]["native_input_id"] = json!(new);
+        inbox.set_manager(parked).unwrap();
+        let again = manager(
+            &json!({"provider":"codex","session":"ep/third"}),
+            &"c".repeat(64),
+            Value::Null,
+        );
+        assert!(inbox.replay_cutover("101", &revision, again).is_err());
+        drop(inbox);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3429,6 +3629,146 @@ mod tests {
             inbox.manager()["input"]["successor_note"].as_str(),
             note.as_deref()
         );
+        drop(observed);
+
+        done.store(true, Ordering::Relaxed);
+        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        server.join().unwrap();
+        drop(dispatcher);
+        drop(inbox);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failover_successor_replays_the_exhausted_input_exactly_once() {
+        replayed_handoff(LiveSource::Exact);
+    }
+
+    #[test]
+    fn a_failover_successor_drops_a_replay_whose_source_is_gone() {
+        replayed_handoff(LiveSource::Deleted);
+    }
+
+    fn replayed_handoff(live: LiveSource) {
+        let dir =
+            crate::test_temp::root().join(format!("h-{}", &runtime::random_id().unwrap()[..12]));
+        runtime::private_dir(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let socket = dir.join("daemon.sock");
+        let digest = format!("{:x}", Sha256::digest(dir.as_os_str().as_encoded_bytes()));
+        let endpoint = format!("ep-{}", &digest[..8]);
+        let cfg = Config(
+            json!({"version":1,"enabled":true,"name":"fixture","mode":"personal",
+            "installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400",
+            "daemon_socket":socket,"work_dir":dir,"manager_cli":"codex","manager_fallback":"claude",
+            "supervisor":{"state_dir":dir}}),
+        );
+        let listener = runtime::bind(&socket).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(Record {
+            row: Value::Null,
+            binding: Value::Null,
+            launch: Value::Null,
+            composer: Value::Null,
+            sends: 0,
+            refusal: Value::Null,
+            input_observed: false,
+            direct_input: false,
+            wrong_turn: false,
+            wrong_binding: false,
+            snapshot_busy: false,
+            completed: false,
+            startup_receipt: None,
+            provider: "claude",
+            note: String::new(),
+        }));
+        let server = {
+            let done = done.clone();
+            let state = state.clone();
+            let endpoint = endpoint.clone();
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let send = |socket: &mut _, frame: Value| {
+                        wire::write_frame(
+                            socket,
+                            wire::CONTROL,
+                            &serde_json::to_vec(&frame).unwrap(),
+                        )
+                        .unwrap();
+                    };
+                    let Ok((_, hello)) = wire::read_frame(&mut socket) else {
+                        continue;
+                    };
+                    let hello: Value = serde_json::from_slice(&hello).unwrap();
+                    assert_eq!(hello["op"], "hello");
+                    send(
+                        &mut socket,
+                        json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":super::super::manager::CAPS}),
+                    );
+                    let Ok((_, raw)) = wire::read_frame(&mut socket) else {
+                        continue;
+                    };
+                    let request = serde_json::from_slice(&raw).unwrap();
+                    let response = state.lock().unwrap().respond(&endpoint, request);
+                    send(&mut socket, response);
+                }
+            })
+        };
+        crate::manager_prompt::save(&dir, &"P".repeat(800)).unwrap();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("99").unwrap();
+        let dispatcher = Dispatcher::open(&cfg, &dir).unwrap().unwrap();
+        // The exhausted Codex dispatcher had accepted 101 before its quota ran out.
+        let row = inbox.admit(&source(&cfg, "101")).unwrap().unwrap();
+        let revision = field(&row, "revision").to_owned();
+        let old = "a".repeat(64);
+        let old_binding = json!({"provider":"codex","session":"ep/old","conversation_id":"c"});
+        let input = |turn: Value| {
+            json!({"binding":old_binding,"input":{"turn_id":turn,"source_id":"101",
+                "composer":{"manager_admission":{"nonce":old}}}})
+        };
+        inbox.cutover("101", &revision, input(Value::Null)).unwrap();
+        inbox
+            .settled_input("101", input(json!("old-turn")))
+            .unwrap();
+        let mut launch = dispatcher.scope(&cfg)["launch"].clone();
+        launch["agent"] = json!("claude");
+        inbox
+            .set_manager(json!({"generation":2,"launch_operation":"launch:2:fixture",
+                "launch":launch,"manager_cli":"codex",
+                "resume_request":{"generation":1,"binding":old_binding,
+                    "replacement":crate::supervisor::manager::QUOTA_REPLACEMENT,
+                    "expected_turn":{"state":"completed","external_input":0}},
+                "handoff":{"source_id":"101","native_input_id":old}}))
+            .unwrap();
+        let api = MockDiscord {
+            source: std::cell::Cell::new(live).into(),
+            outcome: RefCell::new(Post::Acknowledged(Value::Null)),
+            posted: RefCell::new(Vec::new()),
+        };
+
+        let _ = dispatcher.tick(&cfg, &mut inbox, &api);
+        let observed = state.lock().unwrap();
+        let replayed = inbox.message("101").clone();
+        assert!(inbox.manager()["handoff"].is_null());
+        assert!(inbox.manager()["binding"].is_object());
+        if matches!(live, LiveSource::Exact) {
+            assert_eq!(observed.sends, 1);
+            assert_eq!(observed.composer["origin"]["message_id"], "101");
+            assert_eq!(replayed["state"], "sending");
+            assert_eq!(replayed["replayed_from"]["native_input_id"], old);
+            assert_eq!(
+                replayed["native_input_id"],
+                observed.composer["manager_admission"]["nonce"]
+            );
+            assert_eq!(inbox.manager()["input"]["source_id"], "101");
+        } else {
+            assert_eq!(observed.sends, 0);
+            assert_eq!(replayed["state"], "accepted");
+            assert_eq!(replayed["native_input_id"], old);
+            assert!(inbox.manager()["input"].is_null());
+        }
         drop(observed);
 
         done.store(true, Ordering::Relaxed);

@@ -2136,7 +2136,6 @@ impl Inbox {
         self.save(next)
     }
 
-    #[cfg(test)]
     pub(super) fn message(&self, id: &str) -> &Value {
         &self.data["messages"][id]
     }
@@ -2154,6 +2153,17 @@ impl Inbox {
                 "manager source is no longer prepared at the verified revision",
             ));
         }
+        self.fresh_admission(&manager)?;
+        let mut next = self.data.clone();
+        next["messages"][source_id]["state"] = json!("sending");
+        next["messages"][source_id]["native_input_id"] =
+            manager["input"]["composer"]["manager_admission"]["nonce"].clone();
+        next["messages"][source_id]["native_binding"] = manager["binding"].clone();
+        next["manager"] = manager;
+        self.save(next)
+    }
+
+    fn fresh_admission(&self, manager: &Value) -> io::Result<()> {
         let nonce = manager["input"]["composer"]["manager_admission"]["nonce"]
             .as_str()
             .filter(|id| {
@@ -2167,17 +2177,50 @@ impl Inbox {
             .as_object()
             .unwrap()
             .values()
-            .any(|prior| prior["native_input_id"] == nonce)
+            .any(|prior| {
+                prior["native_input_id"] == nonce
+                    || prior["replayed_from"]["native_input_id"] == nonce
+            })
         {
             return Err(invalid(
                 "native manager admission nonce already belongs to a source",
             ));
         }
+        Ok(())
+    }
+
+    /// Hand an input accepted by an exhausted predecessor to a fresh successor, once.
+    pub(super) fn replay_cutover(
+        &mut self,
+        source_id: &str,
+        revision: &str,
+        manager: Value,
+    ) -> io::Result<()> {
+        let row = &self.data["messages"][source_id];
+        let handoff = &self.data["manager"]["handoff"];
+        if row["state"] != "accepted"
+            || row["revision"] != revision
+            || handoff["source_id"] != source_id
+            || row["native_input_id"] != handoff["native_input_id"]
+            || !row["replayed_from"].is_null()
+            || !manager["handoff"].is_null()
+        {
+            return Err(invalid(
+                "manager replay source is no longer the exhausted input",
+            ));
+        }
+        self.fresh_admission(&manager)?;
         let mut next = self.data.clone();
-        next["messages"][source_id]["state"] = json!("sending");
-        next["messages"][source_id]["native_input_id"] =
+        let entry = &mut next["messages"][source_id];
+        entry["replayed_from"] = json!({"native_input_id":row["native_input_id"],
+            "native_binding":row["native_binding"],"native_turn_id":row["native_turn_id"]});
+        entry["state"] = json!("sending");
+        entry["native_input_id"] =
             manager["input"]["composer"]["manager_admission"]["nonce"].clone();
-        next["messages"][source_id]["native_binding"] = manager["binding"].clone();
+        entry["native_binding"] = manager["binding"].clone();
+        if let Some(fields) = entry.as_object_mut() {
+            fields.shift_remove("native_turn_id");
+        }
         next["manager"] = manager;
         self.save(next)
     }

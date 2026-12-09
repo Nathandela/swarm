@@ -71,20 +71,23 @@ pub(super) fn anchor(data: &Value, binding: &Value, note: &Value) -> Option<(Str
             true => super::config::snowflake(id) && row["route"]["message_id"] == *id,
             false => super::call_origin::key(id) && row["voice_origin"]["request_id"] == *id,
         } && row["state"] == "accepted"
-            && (row["native_binding"] == *binding
-                || data["manager"]["history"]
-                    .as_array()
-                    .is_some_and(|history| {
-                        history
-                            .iter()
-                            .any(|prior| prior["binding"] == row["native_binding"])
-                    }))
             && matches!(field(row, "authority"), "owner_direct" | "team_participant")
-            && row["native_binding"]["conversation_id"] == note["Discussion"]
-            && field(&row["native_binding"], "session").rsplit('/').next()
-                == note["Parent"].as_str()
-            && row["native_input_id"].as_str().is_some_and(|nonce| {
-                note["ParentInputHash"] == crate::supervisor::mail::parent_hash(nonce)
+            // A replayed input also anchors mail its exhausted predecessor's workers send.
+            && [row, &row["replayed_from"]].into_iter().any(|admitted| {
+                (admitted["native_binding"] == *binding
+                    || data["manager"]["history"]
+                        .as_array()
+                        .is_some_and(|history| {
+                            history
+                                .iter()
+                                .any(|prior| prior["binding"] == admitted["native_binding"])
+                        }))
+                    && admitted["native_binding"]["conversation_id"] == note["Discussion"]
+                    && field(&admitted["native_binding"], "session").rsplit('/').next()
+                        == note["Parent"].as_str()
+                    && admitted["native_input_id"].as_str().is_some_and(|nonce| {
+                        note["ParentInputHash"] == crate::supervisor::mail::parent_hash(nonce)
+                    })
             }))
         .then(|| (id.clone(), row.clone()))
     })
@@ -182,6 +185,30 @@ pub(super) fn verify(data: &Value, scope: &Value, root: &Path, composer: &Value)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_mail_for_an_exhausted_input_anchors_to_its_replay() {
+        let old = json!({"session":"ep/old","conversation_id":"discussion","provider":"codex"});
+        let new = json!({"session":"ep/new","conversation_id":"discussion","provider":"claude"});
+        let data = json!({"manager":{"binding":new,"history":[{"binding":old}]},
+            "messages":{"101":{"state":"accepted","authority":"owner_direct",
+                "route":{"message_id":"101"},"native_binding":new,"native_input_id":"b".repeat(64),
+                "replayed_from":{"native_binding":old,"native_input_id":"a".repeat(64)}}}});
+        let note = |parent: &str, nonce: &str| {
+            json!({"Discussion":"discussion","Parent":parent,
+                "ParentInputHash":crate::supervisor::mail::parent_hash(nonce)})
+        };
+        for (parent, nonce) in [("old", "a"), ("new", "b")] {
+            let anchored = anchor(&data, &new, &note(parent, &nonce.repeat(64)));
+            assert_eq!(
+                anchored.map(|(id, _)| id).as_deref(),
+                Some("101"),
+                "{parent}"
+            );
+        }
+        assert!(anchor(&data, &new, &note("old", &"b".repeat(64))).is_none());
+        assert!(anchor(&data, &new, &note("new", &"a".repeat(64))).is_none());
+    }
 
     #[test]
     fn escaped_worker_preview_fits_beside_the_saved_owner_prompt() {
