@@ -186,6 +186,22 @@ pub(crate) fn prepare_with_executable(
     })
 }
 
+/// A provider release is admitted from its qualified floor onward: later releases keep the
+/// native contracts the floor was qualified against.
+pub(crate) fn at_least(version: &str, floor: (u32, u32, u32)) -> bool {
+    let mut parts = version.split('.').map(|part| {
+        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<u32>().ok())
+            .flatten()
+    });
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(Some(major)), Some(Some(minor)), Some(Some(patch)), None) => {
+            (major, minor, patch) >= floor
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn manager_version(agent: &str, version: &str) -> bool {
     match agent {
         "claude" => claude_input::qualified(version),
@@ -586,4 +602,42 @@ fn command_output(
         let _ = child.wait();
     }
     result
+}
+
+#[cfg(test)]
+mod version_floor_tests {
+    use super::*;
+
+    #[test]
+    fn provider_versions_admit_the_qualified_floor_and_later_releases() {
+        let floor = (2, 1, 329);
+        for admitted in ["2.1.329", "2.1.340", "2.2.0", "3.0.0"] {
+            assert!(at_least(admitted, floor), "{admitted}");
+        }
+        for refused in ["2.1.328", "2.0.999", "1.9.400"] {
+            assert!(!at_least(refused, floor), "{refused}");
+        }
+        for malformed in [
+            "",
+            "2.1",
+            "2.1.340.1",
+            "2.1.x",
+            "v2.1.340",
+            "2.1.340-beta",
+            "2..340",
+        ] {
+            assert!(!at_least(malformed, floor), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn claude_and_agy_admit_releases_after_their_qualified_floor() {
+        assert!(claude_input::qualified("2.1.340"));
+        assert!(claude::scheduled("2.1.340"));
+        assert!(manager_version("claude", "2.1.340"));
+        assert!(agy_input::qualified("1.5.26"));
+        assert!(!claude_input::qualified("2.1.328"));
+        assert!(!claude::scheduled("2.1.328"));
+        assert!(!agy_input::qualified("1.3.9"));
+    }
 }

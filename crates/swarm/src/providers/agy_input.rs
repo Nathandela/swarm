@@ -21,7 +21,7 @@ const NATIVE_ENV: &[&str] = &[
 ];
 
 pub(crate) fn qualified(version: &str) -> bool {
-    matches!(version, "1.4.0" | "1.4.5" | "1.4.7")
+    super::at_least(version, (1, 4, 0))
 }
 
 pub(crate) fn origin(input: &Value) -> io::Result<Value> {

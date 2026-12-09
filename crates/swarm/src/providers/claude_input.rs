@@ -25,8 +25,7 @@ const TIMED_SUBMIT: &str = r#"if (!Number.isSafeInteger(message.expires_ms) || D
         const pending = $.prompt.submit({ text: message.text });"#;
 
 pub(crate) fn qualified(version: &str) -> bool {
-    version == "2.1.329"
-        || (cfg!(all(target_os = "linux", target_arch = "x86_64")) && version == "2.1.332")
+    super::at_least(version, (2, 1, 329))
 }
 
 #[derive(Clone, PartialEq, serde::Deserialize)]
@@ -832,13 +831,10 @@ mod tests {
     }
 
     #[test]
-    fn worker_handshake_requires_the_bound_release() {
+    fn worker_handshake_requires_the_qualified_floor() {
         assert!(qualified("2.1.329"));
-        assert_eq!(
-            qualified("2.1.332"),
-            cfg!(all(target_os = "linux", target_arch = "x86_64"))
-        );
-        assert!(!qualified("2.1.333"));
+        assert!(qualified("2.1.340"));
+        assert!(!qualified("2.1.328"));
 
         let broker = Arc::new(Broker {
             dir: PathBuf::new(),
