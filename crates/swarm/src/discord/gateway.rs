@@ -101,7 +101,8 @@ pub(super) fn admit_identify(ledger: &Path, now: u64) -> io::Result<()> {
             ledger.display()
         ))
     })?;
-    recent.retain(|at| now < at.saturating_add(3_600));
+    // An entry from a clock that has since been corrected backwards no longer counts.
+    recent.retain(|at| *at <= now && now < at.saturating_add(3_600));
     if recent.len() >= IDENTIFY_PER_HOUR {
         let retry_at = recent
             .iter()
@@ -393,6 +394,18 @@ mod tests {
         }
         assert!(admit_identify(&ledger, start + 3_599).is_err());
         admit_identify(&ledger, start + 3_600).unwrap();
+    }
+
+    #[test]
+    fn identify_entries_from_a_clock_that_ran_ahead_are_dropped() {
+        let ledger = identify_ledger("future");
+        let start = 1_800_000_000;
+        let ahead = start + 86_400;
+        for restart in 0..IDENTIFY_PER_HOUR as u64 {
+            admit_identify(&ledger, ahead + restart).unwrap();
+        }
+        // The clock is corrected backwards: the future entries no longer hold the budget.
+        admit_identify(&ledger, start).unwrap();
     }
 
     #[test]
