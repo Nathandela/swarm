@@ -352,6 +352,16 @@ impl Manager {
         runtime: &Value,
         starting_prompt: &str,
     ) -> io::Result<Value> {
+        self.composer_noted(input, runtime, starting_prompt, "")
+    }
+
+    pub(super) fn composer_noted(
+        &self,
+        input: &Value,
+        runtime: &Value,
+        starting_prompt: &str,
+        note: &str,
+    ) -> io::Result<Value> {
         let binding = &runtime["binding"];
         let actor = field(&input["author"], "id");
         let channel = field(&input["route"], "channel_id");
@@ -380,11 +390,12 @@ impl Manager {
             binding,
             &runtime["turn"]["external_input"],
         )?;
-        let text = crate::manager_prompt::render_version(
+        let text = crate::manager_prompt::render_noted(
             starting_prompt,
             field(input, "text"),
             self.cfg.text("project_access") == "vm",
             crate::manager_prompt::rendering_version(binding),
+            note,
         )?;
         let mut composer = json!({
             "session": binding["session"], "session_instance": binding["session_instance"],

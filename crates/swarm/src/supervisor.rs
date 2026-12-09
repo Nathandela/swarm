@@ -1,6 +1,6 @@
 mod claude_takeover;
 pub(crate) mod context_guard;
-mod handoff;
+pub(crate) mod handoff;
 pub(crate) use handoff::verify_handoff_artifact;
 mod late_mail;
 pub(crate) mod late_mail_peer;

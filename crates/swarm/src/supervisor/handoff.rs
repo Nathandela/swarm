@@ -220,7 +220,7 @@ fn render(values: [&str; 5]) -> io::Result<String> {
     Ok(result)
 }
 
-fn unsafe_pointer(ch: char) -> bool {
+pub(crate) fn unsafe_pointer(ch: char) -> bool {
     ch.is_control()
         || matches!(ch, '<'|'>'|'\u{00ad}'|'\u{0600}'..='\u{0605}'|'\u{061c}'|'\u{06dd}'
     |'\u{070f}'|'\u{0890}'..='\u{0891}'|'\u{08e2}'|'\u{180e}'|'\u{200b}'..='\u{200f}'

@@ -735,14 +735,13 @@ impl Dispatcher {
         let provider = field(&status["binding"], "provider");
         let rendering_version = crate::manager_prompt::rendering_version(&status["binding"]);
         let body = field(&current, "text");
-        if body.len()
-            > crate::manager_prompt::input_budget_version(
-                provider,
-                &starting_prompt,
-                cfg.text("project_access") == "vm",
-                rendering_version,
-            )
-        {
+        let budget = crate::manager_prompt::input_budget_version(
+            provider,
+            &starting_prompt,
+            cfg.text("project_access") == "vm",
+            rendering_version,
+        );
+        if body.len() > budget {
             return inbox.reject_manager_input(
                 &id,
                 &current["revision"],
@@ -760,9 +759,24 @@ impl Dispatcher {
                 "manager input contains a reserved Claude envelope delimiter",
             );
         }
-        let composer = self.owner.composer(&current, &status, &starting_prompt)?;
+        // A fresh cross-provider successor hears of its predecessor with the first input it fits.
+        let note = field(&state, "successor_note").to_owned();
+        let note = if body.len() + crate::manager_prompt::note_len(&note) <= budget {
+            note
+        } else {
+            String::new()
+        };
+        let composer = self
+            .owner
+            .composer_noted(&current, &status, &starting_prompt, &note)?;
         let semantic = operation("semantic")?;
         state["input"] = json!({"operation":semantic,"composer":composer,"source_id":id,"starting_prompt":starting_prompt,"rendering_version":rendering_version});
+        if !note.is_empty() {
+            state["input"]["successor_note"] = json!(note);
+            if let Some(fields) = state.as_object_mut() {
+                fields.shift_remove("successor_note");
+            }
+        }
         if !voice && cfg.text("project_access") == "enrolled" && status["native_cli"] == false {
             state["input"]["reply_admitted_at"] = json!(millis()?);
             // This enrolled-only input starts with complete coverage of the scoped worker tool boundary.
@@ -1194,6 +1208,17 @@ impl Dispatcher {
         }) {
             Ok(Some(agent)) => {
                 eprintln!("discord: dispatcher successor switches from {active} to {agent}");
+                let previous = &state["resume_request"];
+                let cause = previous["replacement"].as_str().unwrap_or("parked");
+                let binding = &previous["binding"];
+                if let Ok(note) = crate::manager_prompt::successor_note(
+                    cause,
+                    &active,
+                    field(binding, "native_session_id"),
+                    field(binding, "session"),
+                ) {
+                    state["successor_note"] = json!(note);
+                }
                 state["launch"] = self.template.clone();
                 state["launch"]["agent"] = json!(agent);
                 state["manager_cli"] = json!(agent);
@@ -2882,6 +2907,7 @@ mod tests {
         completed: bool,
         startup_receipt: Option<Value>,
         provider: &'static str,
+        note: String,
     }
 
     impl Record {
@@ -2945,7 +2971,14 @@ mod tests {
                     assert_eq!(self.composer["origin"]["channel_id"], "400");
                     assert_eq!(
                         self.composer["text"],
-                        crate::manager_prompt::render(&"P".repeat(800), "hello").unwrap()
+                        crate::manager_prompt::render_noted(
+                            &"P".repeat(800),
+                            "hello",
+                            false,
+                            1,
+                            &self.note
+                        )
+                        .unwrap()
                     );
                     if self.sends == 1 {
                         self.refusal = json!({"operation_id":request["operation_id"],"session":self.row["id"],
@@ -3078,6 +3111,7 @@ mod tests {
             completed: false,
             startup_receipt: None,
             provider: "codex",
+            note: String::new(),
         }));
         let server = {
             let done = done.clone();
@@ -3185,6 +3219,17 @@ mod tests {
 
     #[test]
     fn a_persisted_dispatcher_keeps_its_provider_after_the_configured_one_changes() {
+        persisted_claude_dispatcher(None);
+    }
+
+    #[test]
+    fn a_fresh_cross_provider_successor_gets_its_predecessor_note_once() {
+        persisted_claude_dispatcher(Some(
+            crate::manager_prompt::successor_note("exited", "codex", "thread", "ep/old").unwrap(),
+        ));
+    }
+
+    fn persisted_claude_dispatcher(note: Option<String>) {
         let dir =
             crate::test_temp::root().join(format!("p-{}", &runtime::random_id().unwrap()[..12]));
         runtime::private_dir(&dir).unwrap();
@@ -3214,6 +3259,7 @@ mod tests {
             completed: false,
             startup_receipt: None,
             provider: "claude",
+            note: note.clone().unwrap_or_default(),
         }));
         let server = {
             let done = done.clone();
@@ -3255,11 +3301,18 @@ mod tests {
         // The owner moved the configured provider to Codex after a Claude dispatcher started.
         let mut launch = dispatcher.scope(&cfg)["launch"].clone();
         launch["agent"] = json!("claude");
-        inbox
-            .set_manager(
-                json!({"generation":1,"launch_operation":"launch:1:fixture","launch":launch}),
-            )
-            .unwrap();
+        let mut persisted =
+            json!({"generation":1,"launch_operation":"launch:1:fixture","launch":launch});
+        if let Some(note) = &note {
+            // A Claude successor of a retired Codex dispatcher starts a fresh conversation.
+            persisted["generation"] = json!(2);
+            persisted["successor_note"] = json!(note);
+            persisted["resume_request"] = json!({"generation":1,
+                "replacement":crate::supervisor::manager::EXITED_REPLACEMENT,
+                "binding":{"provider":"codex","session":"ep/old","native_session_id":"thread"},
+                "expected_turn":{"state":"unknown","external_input":2}});
+        }
+        inbox.set_manager(persisted).unwrap();
         inbox.admit(&source(&cfg, "101")).unwrap();
         let api = MockDiscord {
             source: std::cell::Cell::new(LiveSource::Exact).into(),
@@ -3284,6 +3337,11 @@ mod tests {
         );
         assert_eq!(dispatcher.scope(&cfg)["launch"], launch);
         assert_eq!(inbox.manager()["launch"], launch);
+        assert!(inbox.manager()["successor_note"].is_null());
+        assert_eq!(
+            inbox.manager()["input"]["successor_note"].as_str(),
+            note.as_deref()
+        );
         drop(observed);
 
         done.store(true, Ordering::Relaxed);
@@ -4221,6 +4279,7 @@ mod tests {
             completed: false,
             startup_receipt: None,
             provider: "codex",
+            note: String::new(),
         }));
         let server = {
             let done = done.clone();
