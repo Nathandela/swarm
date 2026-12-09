@@ -1380,6 +1380,7 @@ mod tests {
                 "synthetic-unused-credential",
                 gateway::OBSERVER_INTENTS,
                 false,
+                &dir.join("identify.json"),
             )?;
             let mut checked = false;
             let status_dir = dir.clone();
