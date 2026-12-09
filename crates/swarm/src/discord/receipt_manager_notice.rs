@@ -4,11 +4,27 @@ use crate::ipc::field;
 
 pub(super) const KIND: &str = "manager_notice";
 
+/// A dispatcher that never opened names its reason; it may have no generation yet.
+const DISABLED: (&str, &str) = (
+    "The dispatcher is unavailable: ",
+    ". Your message is saved and will be answered once it is back.",
+);
+
 fn body(cause: &str) -> Option<&'static str> {
     match cause {
         "unavailable" => Some(MANAGER_UNAVAILABLE),
         "interrupted" => Some(MANAGER_INTERRUPTED),
         _ => None,
+    }
+}
+
+fn known_body(cause: &str, text: &str) -> bool {
+    match cause {
+        "disabled" => text
+            .strip_prefix(DISABLED.0)
+            .and_then(|rest| rest.strip_suffix(DISABLED.1))
+            .is_some_and(|reason| !reason.is_empty()),
+        _ => body(cause) == Some(text),
     }
 }
 
@@ -42,16 +58,21 @@ pub(super) fn verify(key: &str, entry: &Value) -> io::Result<()> {
         "sent" => snowflake(field(entry, "message_id")) && observed && entry["retry_at"].is_null(),
         _ => false,
     };
+    let unbound = proof["cause"] == "disabled";
     if proof.as_object().is_none_or(|fields| fields.len() != 9)
         || proof["kind"] != KIND
         || !valid_state
         || proof["installation_id"].as_str().is_none_or(str::is_empty)
-        || proof["conversation_id"].as_str().is_none_or(str::is_empty)
+        || proof["conversation_id"]
+            .as_str()
+            .is_none_or(|id| id.is_empty() && !unbound)
         || !snowflake(field(proof, "source_id"))
         || proof["revision"].as_str().is_none_or(str::is_empty)
-        || proof["generation"].as_u64().is_none_or(|n| n == 0)
+        || proof["generation"]
+            .as_u64()
+            .is_none_or(|n| n == 0 && !unbound)
         || !snowflake(field(proof, "channel_id"))
-        || body(field(proof, "cause")).is_none_or(|text| proof["body"] != text)
+        || !known_body(field(proof, "cause"), field(proof, "body"))
         || entry["body"] != proof["body"]
         || entry["proof_digest"] != hash(proof)?
         || nonce(proof)? != key
@@ -69,6 +90,25 @@ impl Inbox {
         cause: &str,
     ) -> io::Result<()> {
         let body = body(cause).ok_or_else(|| invalid("unknown dispatcher notice"))?;
+        self.stage_notice(source_id, cause, body)
+    }
+
+    /// Stage the notice that no dispatcher could be opened, and why.
+    pub(in crate::discord) fn stage_disabled_notice(
+        &mut self,
+        source_id: &str,
+        reason: &str,
+    ) -> io::Result<()> {
+        // Discord caps a message at 2000 characters.
+        let reason: String = reason.chars().take(1000).collect();
+        self.stage_notice(
+            source_id,
+            "disabled",
+            &format!("{}{reason}{}", DISABLED.0, DISABLED.1),
+        )
+    }
+
+    fn stage_notice(&mut self, source_id: &str, cause: &str, body: &str) -> io::Result<()> {
         let source = &self.data["messages"][source_id];
         if !snowflake(source_id)
             || source["authority"] != "owner_direct"
@@ -79,8 +119,8 @@ impl Inbox {
         }
         let manager = &self.data["manager"];
         let proof = json!({"kind":KIND,"installation_id":self.identity()[0],
-            "conversation_id":manager["launch"]["manager"]["conversation_id"],"source_id":source_id,
-            "revision":source["revision"],"cause":cause,"generation":manager["generation"],
+            "conversation_id":field(&manager["launch"]["manager"], "conversation_id"),"source_id":source_id,
+            "revision":source["revision"],"cause":cause,"generation":manager["generation"].as_u64().unwrap_or(0),
             "channel_id":source["route"]["channel_id"],"body":body});
         let key = nonce(&proof)?;
         if !self.data["outbox"][&key].is_null() {

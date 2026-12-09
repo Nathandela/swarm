@@ -63,15 +63,8 @@ fn run_personal(
             .unwrap_or("");
         inbox.checkpoint(baseline)?;
     }
-    let dispatcher = bridge.dispatcher(super::dispatcher::Dispatcher::open(cfg, &place.dir)?);
-    if let Some(dispatcher) = &dispatcher {
-        dispatcher.adopt(inbox.manager());
-    }
-    let _enrolled = dispatcher
-        .as_ref()
-        .filter(|_| cfg.text("project_access") == "enrolled")
-        .map(|dispatcher| dispatcher.start_send_authority(cfg))
-        .transpose()?;
+    let mut dispatcher = bridge.dispatcher(super::dispatcher::Dispatcher::open(cfg, &place.dir)?);
+    let mut _enrolled = attach(cfg, &inbox, dispatcher.as_ref())?;
     let Some((gateway_socket, cursor)) = open_after_budget(
         || gateway::open(cfg),
         |pause| serve_for(&bridge, cfg, &mut inbox, pause),
@@ -98,6 +91,10 @@ fn run_personal(
             "discord: personal Gateway connected. Verified requests are queued locally pending native dispatcher support."
         );
     }
+    let mut reprobe = Reprobe {
+        next: Some(Instant::now() + REPROBE_EVERY),
+        ..Default::default()
+    };
     let mut pending_event = None;
     let mut dispatch_wait = None;
     let mut worker_read_after = None;
@@ -172,6 +169,12 @@ fn run_personal(
                     !inbox.manager()["binding"].is_null(),
                     std::sync::atomic::Ordering::Release,
                 );
+            } else if let Some(found) = reprobe.tick(&mut bridge, cfg, &mut inbox, &api, || {
+                super::dispatcher::Dispatcher::open(cfg, &place.dir)
+            })? {
+                eprintln!("discord: native dispatcher is available; adopting it on this Gateway");
+                _enrolled = attach(cfg, &inbox, Some(&found))?;
+                dispatcher = Some(found);
             }
             next = Instant::now()
                 + if waiting {
@@ -182,6 +185,57 @@ fn run_personal(
                     Duration::from_secs(1)
                 };
         }
+    }
+}
+
+/// Adopts the persisted launch and, for an enrolled project, starts send authority.
+fn attach(
+    cfg: &Config,
+    inbox: &Inbox,
+    dispatcher: Option<&super::dispatcher::Dispatcher>,
+) -> io::Result<Option<super::enrolled_worker::authority::Service>> {
+    let Some(dispatcher) = dispatcher else {
+        return Ok(None);
+    };
+    dispatcher.adopt(inbox.manager());
+    (cfg.text("project_access") == "enrolled")
+        .then(|| dispatcher.start_send_authority(cfg))
+        .transpose()
+}
+
+const REPROBE_EVERY: Duration = Duration::from_secs(60);
+
+/// Without a usable dispatcher the Gateway stays connected: re-probe it every
+/// minute and tell a waiting owner why, once per held DM
+/// (v0.29.32:internal/discord/teammate_outbox.go:168-187).
+#[derive(Default)]
+struct Reprobe {
+    next: Option<Instant>,
+    stalled: Option<(String, Instant)>,
+}
+
+impl Reprobe {
+    fn tick<T>(
+        &mut self,
+        bridge: &mut Bridge,
+        cfg: &Config,
+        inbox: &mut Inbox,
+        api: &impl super::dispatcher::Audience,
+        open: impl FnOnce() -> io::Result<Result<T, String>>,
+    ) -> io::Result<Option<T>> {
+        if self.next.is_none_or(|at| Instant::now() >= at) {
+            self.next = Some(Instant::now() + REPROBE_EVERY);
+            let opened = open()
+                .unwrap_or_else(|error| Err(format!("native dispatcher unavailable: {error}")));
+            if let Some(found) = bridge.dispatcher(opened) {
+                return Ok(Some(found));
+            }
+        }
+        let reason = bridge.disabled_reason.clone();
+        super::dispatcher::notice_stall(cfg, inbox, api, &mut self.stalled, true, |inbox, id| {
+            inbox.stage_disabled_notice(id, &reason)
+        })?;
+        Ok(None)
     }
 }
 
@@ -229,7 +283,9 @@ impl<'a> LinkedDiscussion<'a> {
             inbox.checkpoint("")?;
         }
         let thread = super::team_thread::ThreadAudience { route, api };
-        let dispatcher = super::dispatcher::Dispatcher::open(&cfg, &directory)?.ok();
+        let dispatcher = super::dispatcher::Dispatcher::open(&cfg, &directory)?
+            .map_err(|reason| eprintln!("discord: {reason}"))
+            .ok();
         if let Some(dispatcher) = &dispatcher {
             dispatcher.adopt(inbox.manager());
         }
@@ -985,12 +1041,21 @@ impl Bridge {
         Ok(this)
     }
 
-    /// Keeps the reason a dispatcher is disabled for /status.
-    fn dispatcher(
-        &mut self,
-        opened: Result<super::dispatcher::Dispatcher, String>,
-    ) -> Option<super::dispatcher::Dispatcher> {
-        opened.map_err(|reason| self.disabled_reason = reason).ok()
+    /// Keeps the reason a dispatcher is disabled for /status, logging each new one once.
+    fn dispatcher<T>(&mut self, opened: Result<T, String>) -> Option<T> {
+        match opened {
+            Ok(dispatcher) => {
+                self.disabled_reason.clear();
+                Some(dispatcher)
+            }
+            Err(reason) => {
+                if reason != self.disabled_reason {
+                    eprintln!("discord: {reason}");
+                    self.disabled_reason = reason;
+                }
+                None
+            }
+        }
     }
 
     fn serve(
@@ -2145,6 +2210,81 @@ mod tests {
         );
         super::super::local::call(&dir, "shutdown", "", Some(("issued", &json!({})))).unwrap();
         server.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unusable_dispatcher_keeps_the_dm_queued_tells_the_owner_once_then_is_adopted() {
+        use super::super::{dispatcher::Audience, rest::Post};
+        use crate::supervisor::mail_files::Captured;
+        use std::cell::RefCell;
+        struct Owner(RefCell<Vec<String>>);
+        impl Audience for Owner {
+            fn current(&self, _: &Config, _: &str) -> io::Result<Option<Value>> {
+                Ok(None)
+            }
+            fn verify(&self, _: &Config) -> io::Result<()> {
+                Ok(())
+            }
+            fn post(
+                &self,
+                _: &Config,
+                _: &str,
+                body: &str,
+                _: Option<&str>,
+                _: &[Captured],
+            ) -> Post {
+                self.0.borrow_mut().push(body.into());
+                Post::Unconfirmed
+            }
+        }
+        fn disabled(opens: &mut u32) -> io::Result<Result<(), String>> {
+            *opens += 1;
+            Ok(Err("native dispatcher disabled: fixture".into()))
+        }
+        let dir = fixture_dir();
+        let cfg = config();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("400").unwrap();
+        inbox.admit(&owner_source("401", "hello")).unwrap().unwrap();
+        let socket = dir.join("bridge.sock");
+        let mut bridge = Bridge::new(socket.clone(), runtime::bind(&socket).unwrap()).unwrap();
+        let owner = Owner(RefCell::new(Vec::new()));
+        let mut reprobe = Reprobe::default();
+        let mut opens = 0;
+        for _ in 0..2 {
+            let found = reprobe.tick(&mut bridge, &cfg, &mut inbox, &owner, || {
+                disabled(&mut opens)
+            });
+            assert!(found.unwrap().is_none());
+        }
+        assert_eq!(opens, 1, "the re-probe waits a minute");
+        assert!(owner.0.borrow().is_empty(), "a short wait stays quiet");
+        assert_eq!(
+            bridge.disabled_reason,
+            "native dispatcher disabled: fixture"
+        );
+
+        reprobe.stalled.as_mut().unwrap().1 -= super::super::dispatcher::STALL_NOTICE_AFTER;
+        for _ in 0..3 {
+            let found = reprobe.tick(&mut bridge, &cfg, &mut inbox, &owner, || {
+                disabled(&mut opens)
+            });
+            assert!(found.unwrap().is_none());
+        }
+        assert_eq!(
+            *owner.0.borrow(),
+            [
+                "The dispatcher is unavailable: native dispatcher disabled: fixture. Your message is saved and will be answered once it is back."
+            ]
+        );
+        assert_eq!(inbox.next_prepared().unwrap()["route"]["message_id"], "401");
+
+        reprobe.next = Some(Instant::now());
+        let found = reprobe.tick(&mut bridge, &cfg, &mut inbox, &owner, || Ok(Ok(())));
+        assert_eq!(found.unwrap(), Some(()));
+        assert!(bridge.disabled_reason.is_empty());
+        assert_eq!(owner.0.borrow().len(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 

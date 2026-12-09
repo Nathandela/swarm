@@ -189,9 +189,7 @@ impl Dispatcher {
     pub(super) fn open(cfg: &Config, place: &Path) -> io::Result<Result<Self, String>> {
         let owner = Manager::new(cfg)?;
         if let Err(error) = owner.verify_supervisor() {
-            let reason = format!("native dispatcher disabled: {error}");
-            eprintln!("discord: {reason}");
-            return Ok(Err(reason));
+            return Ok(Err(format!("native dispatcher disabled: {error}")));
         }
         let dir = fs::canonicalize(place)?.join("manager-v1");
         runtime::private_dir(&dir)?;
@@ -295,59 +293,15 @@ impl Dispatcher {
             || inbox.manager_exit_held()
             || !self.held_reason.borrow().is_empty()
             || inbox.manager()["input"].is_null();
-        let noticed = self.notice_stall(cfg, inbox, api, held);
+        let noticed = notice_stall(
+            cfg,
+            inbox,
+            api,
+            &mut self.stalled.borrow_mut(),
+            held,
+            |inbox, id| inbox.stage_manager_notice(id, "unavailable"),
+        );
         result.and(noticed)
-    }
-
-    /// An owner DM left waiting behind a held dispatcher is answered with why, once.
-    fn notice_stall(
-        &self,
-        cfg: &Config,
-        inbox: &mut Inbox,
-        api: &impl Audience,
-        held: bool,
-    ) -> io::Result<()> {
-        let waiting = held
-            .then(|| inbox.next_prepared())
-            .flatten()
-            .map(|row| field(&row["route"], "message_id").to_owned());
-        let due = {
-            let mut stalled = self.stalled.borrow_mut();
-            match (&waiting, stalled.as_ref()) {
-                (None, _) => *stalled = None,
-                (Some(id), Some((seen, _))) if seen == id => {}
-                (Some(id), _) => *stalled = Some((id.clone(), Instant::now())),
-            }
-            stalled
-                .as_ref()
-                .filter(|(_, since)| since.elapsed() >= STALL_NOTICE_AFTER)
-                .map(|(id, _)| id.clone())
-        };
-        if let Some(id) = due {
-            inbox.stage_manager_notice(&id, "unavailable")?;
-        }
-        let now = millis()?;
-        for (key, waiting) in inbox.manager_notices() {
-            if !waiting {
-                inbox.drop_manager_notice(&key)?;
-                continue;
-            }
-            let entry = inbox.publication(&key);
-            if entry["retry_at"].as_u64().is_some_and(|retry| retry > now) {
-                continue;
-            }
-            let manager = inbox.manager().clone();
-            match inbox.claim_publication(&key, &manager, &entry, |inbox| {
-                inbox.manager_notice_source(&key)
-            }) {
-                Ok(()) => {
-                    Self::post_claimed(cfg, inbox, api, &key, field(&entry, "body"), None, &[])?
-                }
-                Err(PublicationClaimError::BeforeWrite(_)) => {}
-                Err(PublicationClaimError::Commit(error)) => return Err(error),
-            }
-        }
-        Ok(())
     }
 
     fn advance(
@@ -2645,6 +2599,54 @@ fn steered_replacement_ready(state: &Value, status: &Value, published: bool) -> 
         })
 }
 
+/// An owner DM left waiting behind a held dispatcher is answered with why, once.
+pub(super) fn notice_stall(
+    cfg: &Config,
+    inbox: &mut Inbox,
+    api: &impl Audience,
+    stalled: &mut Option<(String, Instant)>,
+    held: bool,
+    stage: impl FnOnce(&mut Inbox, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    let waiting = held
+        .then(|| inbox.next_prepared())
+        .flatten()
+        .map(|row| field(&row["route"], "message_id").to_owned());
+    match (&waiting, stalled.as_ref()) {
+        (None, _) => *stalled = None,
+        (Some(id), Some((seen, _))) if seen == id => {}
+        (Some(id), _) => *stalled = Some((id.clone(), Instant::now())),
+    }
+    if let Some((id, _)) = stalled
+        .as_ref()
+        .filter(|(_, since)| since.elapsed() >= STALL_NOTICE_AFTER)
+    {
+        stage(inbox, id)?;
+    }
+    let now = millis()?;
+    for (key, waiting) in inbox.manager_notices() {
+        if !waiting {
+            inbox.drop_manager_notice(&key)?;
+            continue;
+        }
+        let entry = inbox.publication(&key);
+        if entry["retry_at"].as_u64().is_some_and(|retry| retry > now) {
+            continue;
+        }
+        let manager = inbox.manager().clone();
+        match inbox.claim_publication(&key, &manager, &entry, |inbox| {
+            inbox.manager_notice_source(&key)
+        }) {
+            Ok(()) => {
+                Dispatcher::post_claimed(cfg, inbox, api, &key, field(&entry, "body"), None, &[])?
+            }
+            Err(PublicationClaimError::BeforeWrite(_)) => {}
+            Err(PublicationClaimError::Commit(error)) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn adoptable(template: &Value, launch: &Value) -> bool {
     let mut expected = template.clone();
     expected["agent"] = launch["agent"].clone();
@@ -2751,7 +2753,7 @@ fn activation_direct_input(manager: &Value, runtime: &Value) -> Option<bool> {
 const REPLACEMENT_BACKOFF_MS: u64 = 5 * 60_000;
 
 /// How long an owner DM waits behind a held dispatcher before Discord hears why.
-const STALL_NOTICE_AFTER: Duration = Duration::from_secs(120);
+pub(super) const STALL_NOTICE_AFTER: Duration = Duration::from_secs(120);
 
 fn millis() -> io::Result<u64> {
     #[cfg(test)]
@@ -3269,6 +3271,7 @@ mod tests {
         wrong_turn: bool,
         wrong_binding: bool,
         snapshot_busy: bool,
+        custody_changed: bool,
         completed: bool,
         startup_receipt: Option<Value>,
         provider: &'static str,
@@ -3307,6 +3310,8 @@ mod tests {
                 "manager_runtime" if self.direct_input => json!({"op":"error",
                     "error_code":crate::shim::manager_terminal::CODE,
                     "error":crate::shim::manager_terminal::UNRESOLVED}),
+                "manager_runtime" if self.custody_changed => json!({"op":"error",
+                    "error_code":"invalid_field","error":"manager account custody was replaced"}),
                 "manager_runtime" if self.snapshot_busy => json!({"op":"error",
                     "error_code":"temporarily_unavailable","error":"manager runtime snapshot is busy"}),
                 "manager_runtime" => {
@@ -3436,6 +3441,11 @@ mod tests {
     }
 
     #[test]
+    fn replaced_account_custody_holds_the_bound_dispatcher_and_tells_the_owner_once() {
+        owner_dm_after_draft(ReplyFixture::CustodyChanged);
+    }
+
+    #[test]
     fn held_dispatcher_tells_the_owner_once_that_a_waiting_dm_is_saved() {
         owner_dm_after_draft(ReplyFixture::StalledExit);
     }
@@ -3495,6 +3505,7 @@ mod tests {
             wrong_turn: false,
             wrong_binding: false,
             snapshot_busy: false,
+            custody_changed: false,
             completed: false,
             startup_receipt: None,
             provider: "codex",
@@ -3643,6 +3654,7 @@ mod tests {
             wrong_turn: false,
             wrong_binding: false,
             snapshot_busy: false,
+            custody_changed: false,
             completed: false,
             startup_receipt: None,
             provider: "claude",
@@ -3903,6 +3915,7 @@ mod tests {
             wrong_turn: false,
             wrong_binding: false,
             snapshot_busy: false,
+            custody_changed: false,
             completed: false,
             startup_receipt: None,
             provider: "claude",
@@ -4035,6 +4048,7 @@ mod tests {
         Final,
         BoundExit,
         StalledExit,
+        CustodyChanged,
         SupervisorGone,
         StartupExit,
         Edited,
@@ -4929,6 +4943,7 @@ mod tests {
             wrong_turn: false,
             wrong_binding: false,
             snapshot_busy: false,
+            custody_changed: false,
             completed: false,
             startup_receipt: None,
             provider: "codex",
@@ -5131,6 +5146,9 @@ mod tests {
             ReplyFixture::StalledExit => {
                 stalled_dm_is_noticed_once(&dispatcher, &cfg, inbox, &api, &state)
             }
+            ReplyFixture::CustodyChanged => {
+                custody_change_holds_and_notices_once(&dispatcher, &cfg, inbox, &api, &state)
+            }
             ReplyFixture::SupervisorGone => {
                 unreachable_supervisor_never_retires(&dispatcher, &cfg, inbox, &api, &socket)
             }
@@ -5212,6 +5230,40 @@ mod tests {
             inbox.manager()
         );
         assert!(!inbox.manager_exit_held());
+    }
+
+    /// A replaced account holds the bound dispatcher, as Go's holdManagerRestart does
+    /// (v0.29.32:internal/skeleton/manager_lifecycle.go:31-43): no relaunch or
+    /// retirement, the connector keeps waiting on the error, and the owner hears once.
+    fn custody_change_holds_and_notices_once(
+        dispatcher: &Dispatcher,
+        cfg: &Config,
+        mut inbox: Inbox,
+        api: &MockDiscord,
+        state: &Mutex<Record>,
+    ) {
+        dispatcher.tick(cfg, &mut inbox, api).unwrap();
+        let bound = inbox.manager().clone();
+        state.lock().unwrap().custody_changed = true;
+        api.admit(cfg, &mut inbox, &source(cfg, "102")).unwrap();
+        let error = dispatcher.tick(cfg, &mut inbox, api).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("manager account custody was replaced"),
+            "{error}"
+        );
+        assert!(api.posted.borrow().is_empty(), "a short wait stays quiet");
+        dispatcher.fixture_stall_elapsed();
+        for _ in 0..3 {
+            assert!(dispatcher.tick(cfg, &mut inbox, api).is_err());
+        }
+        let posted = api.posted.borrow();
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert_eq!(posted[0].1, super::super::receipt::MANAGER_UNAVAILABLE);
+        assert_eq!(inbox.manager()["binding"], bound["binding"]);
+        assert!(inbox.manager()["retirement"].is_null());
+        assert_eq!(inbox.next_prepared().unwrap()["route"]["message_id"], "102");
     }
 
     /// A supervisor that cannot replace the stopped dispatcher still holds; the owner hears why.
