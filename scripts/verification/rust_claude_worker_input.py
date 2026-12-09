@@ -246,8 +246,9 @@ def verify(swarm, installed, root, model, producer_test, guild):
             run("send", sid, "--text", marker)
             until(lambda: marker in run("peek", sid), "prompt submitted after /clear")
             until(lambda: observation.stat().st_mtime_ns > before, "status observed after /clear")
+            # Only this fixture's provider: the sandbox's own launcher may carry an outer session's hooks.
             hook_env = next(env for env in map(process_env, filter(str.isdigit, os.listdir("/proc")))
-                            if "SWARM_HOOK_TOKEN" in env)
+                            if env.get("SWARM_RUST_HOOK_SOCKET", "").startswith(f"{state}/"))
             subdirectory = work / "subdirectory"
             subdirectory.mkdir(exist_ok=True)
             hooked = subprocess.run(
