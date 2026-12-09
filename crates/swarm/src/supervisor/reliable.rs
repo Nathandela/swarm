@@ -204,6 +204,9 @@ fn handle_bound(
                 ));
             }
             scope["resume_request"] = request.clone();
+            if manager["reconstruct"] == true {
+                scope["reconstruct"] = json!(true);
+            }
         }
         scope["launch_operation"] = json!(id);
         scope["request_hash"] = json!(hash);

@@ -79,10 +79,13 @@ pub(crate) fn retirement_id(request: &Value) -> io::Result<String> {
 }
 
 /// A successor resumes its predecessor's native conversation only under the same provider.
-/// Across providers it starts fresh; `resume_request` still names the retired predecessor.
+/// Across providers, or once reconstructed, it starts fresh; `resume_request` still names
+/// the retired predecessor.
 pub(crate) fn native_resume(scope: &Value) -> Option<&Value> {
     let request = &scope["resume_request"];
-    (request.is_object() && request["binding"]["provider"] == scope["launch"]["agent"])
+    (request.is_object()
+        && scope["reconstruct"] != true
+        && request["binding"]["provider"] == scope["launch"]["agent"])
         .then_some(request)
 }
 
@@ -276,6 +279,13 @@ mod tests {
             None
         );
         assert_eq!(native_resume(&json!({"launch":{"agent":"codex"}})), None);
+    }
+
+    #[test]
+    fn a_reconstructed_successor_never_resumes() {
+        let scope = json!({"launch":{"agent":"claude"},"reconstruct":true,
+            "resume_request":{"binding":{"provider":"claude","native_session_id":"conv"}}});
+        assert_eq!(native_resume(&scope), None);
     }
 
     #[test]

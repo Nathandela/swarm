@@ -414,11 +414,29 @@ impl Dispatcher {
             return self.resume_parked(cfg, inbox, state, calls.is_some());
         }
         if state["session"].is_null() {
-            let op = field(&state, "launch_operation");
-            let status = self.owner.launch_status(op)?;
+            let op = field(&state, "launch_operation").to_owned();
+            let status = self.owner.launch_status(&op)?;
             let session = match field(&status, "state") {
                 "applied" => status["session_id"].clone(),
-                "unknown_operation" => self.owner.launch(op, &self.launch())?["id"].clone(),
+                "unknown_operation" => {
+                    let after = state["launch_after"].as_u64().unwrap_or(0);
+                    if millis()? < after {
+                        self.report_hold(&format!(
+                            "discord: dispatcher successor launch was refused; the next launch waits until {after}"
+                        ));
+                        return Ok(());
+                    }
+                    match self.owner.launch(&op, &self.launch()) {
+                        Ok(session) => session["id"].clone(),
+                        Err(err)
+                            if crate::ipc::launch_refused(&err)
+                                && !state["resume_request"].is_null() =>
+                        {
+                            return Self::refused_successor(inbox, state, err);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
                 _ => {
                     return Err(io::Error::other(
                         "earlier manager launch remains unconfirmed",
@@ -1042,6 +1060,27 @@ impl Dispatcher {
         Ok(())
     }
 
+    /// A successor whose launch the supervisor refused starts a fresh conversation once, as Go
+    /// reconstructs a failed resume; a refused fresh launch then waits out the backoff.
+    fn refused_successor(inbox: &mut Inbox, mut state: Value, err: io::Error) -> io::Result<()> {
+        if crate::supervisor::manager::native_resume(&state).is_none() {
+            state["launch_after"] = json!(millis()?.saturating_add(REPLACEMENT_BACKOFF_MS));
+            inbox.set_manager(state)?;
+            return Err(err);
+        }
+        eprintln!(
+            "discord: dispatcher successor could not resume its predecessor ({err}); starting a fresh conversation"
+        );
+        if let Some(note) =
+            predecessor_note(&state["resume_request"], field(&state["launch"], "agent"))
+        {
+            state["successor_note"] = json!(note);
+        }
+        state["reconstruct"] = json!(true);
+        state["launch_operation"] = json!(operation("launch")?);
+        inbox.set_manager(state)
+    }
+
     /// A bound dispatcher that stopped or was deleted cannot take Discord input again. Once
     /// the supervisor verifies its exit, resume its conversation under a successor.
     fn replace_exited(&self, inbox: &mut Inbox, state: Value) -> io::Result<()> {
@@ -1263,6 +1302,10 @@ impl Dispatcher {
         state["binding"] = Value::Null;
         state["retirement"] = Value::Null;
         state["launch_operation"] = json!(operation("launch")?);
+        if let Some(fields) = state.as_object_mut() {
+            fields.shift_remove("reconstruct");
+            fields.shift_remove("launch_after");
+        }
         let root = self.owner.mailbox_root()?;
         let active = field(&state["launch"], "agent").to_owned();
         match successor_agent(cfg, &state, |agent| {
@@ -1270,15 +1313,7 @@ impl Dispatcher {
         }) {
             Ok(Some(agent)) => {
                 eprintln!("discord: dispatcher successor switches from {active} to {agent}");
-                let previous = &state["resume_request"];
-                let cause = previous["replacement"].as_str().unwrap_or("parked");
-                let binding = &previous["binding"];
-                if let Ok(note) = crate::manager_prompt::successor_note(
-                    cause,
-                    &active,
-                    field(binding, "native_session_id"),
-                    field(binding, "session"),
-                ) {
+                if let Some(note) = predecessor_note(&state["resume_request"], &active) {
                     state["successor_note"] = json!(note);
                 }
                 land_successor(&mut state, &self.template, agent, cfg.text("manager_cli"));
@@ -2650,6 +2685,18 @@ fn successor_agent<'a>(
     Ok(Some(target))
 }
 
+/// The note a fresh successor gets about the retired predecessor it does not resume.
+fn predecessor_note(request: &Value, provider: &str) -> Option<String> {
+    let binding = &request["binding"];
+    crate::manager_prompt::successor_note(
+        request["replacement"].as_str().unwrap_or("parked"),
+        provider,
+        field(binding, "native_session_id"),
+        field(binding, "session"),
+    )
+    .ok()
+}
+
 /// A plain owner input that an exhausted provider accepted but never settled is replayed
 /// to a successor under another provider; the same provider resumes its own thread.
 fn land_successor(state: &mut Value, template: &Value, agent: &str, primary: &str) {
@@ -3658,6 +3705,132 @@ mod tests {
             note.as_deref()
         );
         drop(observed);
+
+        done.store(true, Ordering::Relaxed);
+        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        server.join().unwrap();
+        drop(dispatcher);
+        drop(inbox);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_resume_reconstructs_once_then_waits_out_the_backoff() {
+        let dir =
+            crate::test_temp::root().join(format!("r-{}", &runtime::random_id().unwrap()[..12]));
+        runtime::private_dir(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let socket = dir.join("daemon.sock");
+        let digest = format!("{:x}", Sha256::digest(dir.as_os_str().as_encoded_bytes()));
+        let endpoint = format!("ep-{}", &digest[..8]);
+        let cfg = Config(
+            json!({"version":1,"enabled":true,"name":"fixture","mode":"personal",
+            "installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400",
+            "daemon_socket":socket,"work_dir":dir,"manager_cli":"claude","supervisor":{"state_dir":dir}}),
+        );
+        let listener = runtime::bind(&socket).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let launches = Arc::new(Mutex::new(Vec::new()));
+        let server = {
+            let done = done.clone();
+            let launches = launches.clone();
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let send = |socket: &mut _, frame: Value| {
+                        wire::write_frame(
+                            socket,
+                            wire::CONTROL,
+                            &serde_json::to_vec(&frame).unwrap(),
+                        )
+                        .unwrap();
+                    };
+                    let Ok((_, hello)) = wire::read_frame(&mut socket) else {
+                        continue;
+                    };
+                    let hello: Value = serde_json::from_slice(&hello).unwrap();
+                    assert_eq!(hello["op"], "hello");
+                    send(
+                        &mut socket,
+                        json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":super::super::manager::CAPS}),
+                    );
+                    let Ok((_, raw)) = wire::read_frame(&mut socket) else {
+                        continue;
+                    };
+                    let request: Value = serde_json::from_slice(&raw).unwrap();
+                    let mut response = match field(&request, "op") {
+                        "owner_launch_status" => json!({"op":"owner_launch_status",
+                            "subject_operation_id":request["subject_operation_id"],
+                            "operation_outcome":{"state":"unknown_operation"}}),
+                        "owner_launch" => {
+                            launches
+                                .lock()
+                                .unwrap()
+                                .push(field(&request, "operation_id").to_owned());
+                            // A Claude predecessor that never wrote its transcript.
+                            json!({"op":"error","operation_id":request["operation_id"],
+                                "error_code":"invalid_field","error":"launch: No such file or directory"})
+                        }
+                        op => panic!("unexpected supervisor request {op}"),
+                    };
+                    response["endpoint_id"] = json!(endpoint);
+                    send(&mut socket, response);
+                }
+            })
+        };
+        crate::manager_prompt::save(&dir, &"P".repeat(800)).unwrap();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("99").unwrap();
+        let dispatcher = Dispatcher::open(&cfg, &dir).unwrap().unwrap();
+        let launch = dispatcher.scope(&cfg)["launch"].clone();
+        let request = json!({"generation":1,
+            "replacement":crate::supervisor::manager::EXITED_REPLACEMENT,
+            "binding":{"provider":"claude","session":"ep/old","native_session_id":"conv"},
+            "expected_turn":{"state":"unknown","external_input":2}});
+        inbox
+            .set_manager(json!({"generation":2,"launch_operation":"launch:2:fixture",
+                "launch":launch,"manager_cli":"claude","resume_request":request}))
+            .unwrap();
+        inbox.admit(&source(&cfg, "101")).unwrap();
+        let api = MockDiscord {
+            source: std::cell::Cell::new(LiveSource::Exact).into(),
+            outcome: RefCell::new(Post::Acknowledged(Value::Null)),
+            posted: RefCell::new(Vec::new()),
+        };
+        let now = 1_000_000;
+        dispatcher.fixture_reply_clock(Some(now));
+
+        // The refused resume becomes a fresh conversation under a new launch operation.
+        dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+        let state = inbox.manager().clone();
+        assert_eq!(*launches.lock().unwrap(), ["launch:2:fixture"]);
+        assert_eq!(state["resume_request"], request);
+        assert!(crate::supervisor::manager::native_resume(&state).is_none());
+        assert_ne!(state["launch_operation"], "launch:2:fixture");
+        assert_eq!(
+            state["successor_note"].as_str(),
+            Some(
+                crate::manager_prompt::successor_note("exited", "claude", "conv", "ep/old")
+                    .unwrap()
+                    .as_str()
+            )
+        );
+
+        // The fresh launch is refused too: it is not reconstructed again but waits.
+        assert!(dispatcher.tick(&cfg, &mut inbox, &api).is_err());
+        assert_eq!(launches.lock().unwrap().len(), 2);
+        assert_eq!(launches.lock().unwrap()[1], state["launch_operation"]);
+        assert_eq!(
+            inbox.manager()["launch_operation"],
+            state["launch_operation"]
+        );
+        dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+        assert_eq!(launches.lock().unwrap().len(), 2);
+
+        dispatcher.fixture_reply_clock(Some(now + REPLACEMENT_BACKOFF_MS));
+        assert!(dispatcher.tick(&cfg, &mut inbox, &api).is_err());
+        assert_eq!(launches.lock().unwrap().len(), 3);
+        dispatcher.fixture_reply_clock(None);
 
         done.store(true, Ordering::Relaxed);
         let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
