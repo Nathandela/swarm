@@ -401,6 +401,7 @@ impl<'a> Request<'a> {
                     "allow-user",
                     "mode",
                     "manager",
+                    "manager-fallback",
                     "project-access",
                     "project",
                     "receptionist-cli",
@@ -533,6 +534,13 @@ impl<'a> Request<'a> {
             "propose" => {
                 self.candidates()?;
                 Ok(())
+            }
+            "connect"
+                if self
+                    .get("manager-fallback")
+                    .is_some_and(|value| !matches!(value, "codex" | "claude" | "none")) =>
+            {
+                Err(invalid("--manager-fallback must be codex, claude or none"))
             }
             "resume-manual"
                 if !["session", "instance"]
@@ -892,6 +900,20 @@ pub(crate) fn checkout_status(
     end: std::time::Instant,
 ) -> std::io::Result<serde_json::Value> {
     local::call_until(dir, "checkout-status", "", None, end)
+}
+
+#[cfg(test)]
+#[test]
+fn connect_accepts_only_a_qualified_manager_fallback() {
+    let parse = |value: &str| {
+        let args = ["connect", "--manager-fallback", value].map(String::from);
+        Request::parse(&args).map(|req| req.get("manager-fallback").map(str::to_owned))
+    };
+    for value in ["codex", "claude", "none"] {
+        assert_eq!(parse(value).unwrap().as_deref(), Some(value));
+    }
+    assert!(parse("opencode").is_err());
+    assert!(parse("").is_err());
 }
 
 #[cfg(test)]

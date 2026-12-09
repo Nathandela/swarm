@@ -1221,7 +1221,10 @@ impl Dispatcher {
                 }
                 state["launch"] = self.template.clone();
                 state["launch"]["agent"] = json!(agent);
-                state["manager_cli"] = json!(agent);
+                // A failover to the fallback leaves the configured lineage unchanged.
+                if agent == cfg.text("manager_cli") {
+                    state["manager_cli"] = json!(agent);
+                }
             }
             Ok(None) => {}
             Err(reason) => eprintln!(
@@ -2549,10 +2552,24 @@ fn successor_agent<'a>(
     state: &Value,
     healthy: impl FnOnce(&str) -> bool,
 ) -> Result<Option<&'a str>, &'static str> {
-    let target = cfg.text("manager_cli");
-    if state["launch"]["agent"] == target {
+    let primary = cfg.text("manager_cli");
+    let active = field(&state["launch"], "agent");
+    let lineage = state["manager_cli"].as_str().unwrap_or(active);
+    let fallback = cfg.text("manager_fallback");
+    // An exhausted provider fails over to the first other configured provider. Otherwise a
+    // changed primary is a planned switch; a dispatcher on its fallback stays there.
+    let target = if state["resume_request"]["replacement"]
+        == crate::supervisor::manager::QUOTA_REPLACEMENT
+    {
+        [primary, fallback]
+            .into_iter()
+            .find(|agent| !agent.is_empty() && *agent != active)
+    } else {
+        (lineage != primary || fallback.is_empty()).then_some(primary)
+    };
+    let Some(target) = target.filter(|target| *target != active) else {
         return Ok(None);
-    }
+    };
     if cfg.text("project_access") != "vm" {
         return Err("needs VM project access");
     }
@@ -2642,6 +2659,76 @@ mod tests {
         let status = |counter| json!({"turn":{"external_input":counter}});
         assert_eq!(activation_direct_input(&steered, &status(0)), Some(false));
         assert_eq!(activation_direct_input(&steered, &status(1)), Some(true));
+    }
+
+    #[test]
+    fn quota_fails_over_without_changing_the_configured_lineage() {
+        let cfg = |primary: &str, fallback: &str| {
+            Config(json!({"manager_cli":primary,"manager_fallback":fallback,"project_access":"vm"}))
+        };
+        let state = |lineage: &str, active: &str, quota: bool| {
+            let mut state = json!({"manager_cli":lineage,"launch":{"agent":active},
+                "resume_request":{"replacement":null}});
+            if quota {
+                state["resume_request"]["replacement"] =
+                    json!(crate::supervisor::manager::QUOTA_REPLACEMENT);
+            }
+            state
+        };
+        let healthy = |_: &str| true;
+        // An exhausted primary fails over to the fallback, and back again.
+        assert_eq!(
+            successor_agent(
+                &cfg("codex", "claude"),
+                &state("codex", "codex", true),
+                healthy
+            ),
+            Ok(Some("claude"))
+        );
+        assert_eq!(
+            successor_agent(
+                &cfg("codex", "claude"),
+                &state("codex", "claude", true),
+                healthy
+            ),
+            Ok(Some("codex"))
+        );
+        // Without exhaustion a dispatcher on its fallback stays there.
+        assert_eq!(
+            successor_agent(
+                &cfg("codex", "claude"),
+                &state("codex", "claude", false),
+                |_| { panic!("health checked without a pending switch") }
+            ),
+            Ok(None)
+        );
+        // Without a fallback an exhausted provider resumes itself, as before.
+        assert_eq!(
+            successor_agent(&cfg("codex", ""), &state("codex", "codex", true), |_| {
+                panic!("health checked without a candidate")
+            }),
+            Ok(None)
+        );
+        // An unhealthy failover target keeps the exhausted provider.
+        assert!(
+            successor_agent(
+                &cfg("codex", "claude"),
+                &state("codex", "codex", true),
+                |_| false
+            )
+            .is_err()
+        );
+        // A planned switch still lands, exhausted or not.
+        for quota in [false, true] {
+            assert_eq!(
+                successor_agent(
+                    &cfg("claude", "codex"),
+                    &state("codex", "codex", quota),
+                    healthy
+                ),
+                Ok(Some("claude"))
+            );
+        }
     }
 
     #[test]
