@@ -351,13 +351,36 @@ pub(crate) fn steered_quiescent(evidence: &Value) -> bool {
 
 pub(crate) fn provider_exhausted(evidence: &Value) -> bool {
     let turn = &evidence["turns"][field(evidence, "current")];
-    evidence["blocked"] == false
-        && evidence["binding"]["provider"] == "codex"
+    let settled = evidence["blocked"] == false
         && evidence["externally_steered"] != true
-        && matches!(field(evidence, "thread_state"), "idle" | "systemError")
-        && turn["closed"] == true
-        && turn["reason"] == "failed"
-        && turn["provider_exhausted"] == true
+        && turn["closed"] == true;
+    match field(&evidence["binding"], "provider") {
+        "codex" => {
+            settled
+                && matches!(field(evidence, "thread_state"), "idle" | "systemError")
+                && turn["reason"] == "failed"
+                && turn["provider_exhausted"] == true
+        }
+        // Claude ends a rate-limited turn with a StopFailure hook its shim observed.
+        "claude" => {
+            settled
+                && evidence["thread_state"] == "idle"
+                && evidence["observed_failure"] == "rate_limit"
+        }
+        _ => false,
+    }
+}
+
+/// The exhausted turn both the runtime view and the park compare against.
+pub(crate) fn exhausted_turn(evidence: &Value) -> Value {
+    let mut turn = input_status(
+        evidence,
+        field(&evidence["turns"][field(evidence, "current")], "nonce"),
+    );
+    turn["state"] = json!("completed");
+    turn["reason"] = json!("error");
+    turn["native_turn_id"] = evidence["current"].clone();
+    turn
 }
 
 pub(crate) fn resolve(evidence: &Value, input: &Value) -> io::Result<Value> {
@@ -473,6 +496,36 @@ fn refusal(reason: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_is_exhausted_only_by_an_observed_rate_limit_on_its_closed_turn() {
+        let nonce = "a".repeat(64);
+        let exhausted = json!({"binding":{"provider":"claude"},"blocked":false,
+            "thread_state":"idle","current":"t1","external_input":2,
+            "turns":{"t1":{"nonce":nonce,"closed":true}},"observed_failure":"rate_limit"});
+        assert!(provider_exhausted(&exhausted));
+        for (key, value) in [
+            ("observed_failure", json!("overloaded")),
+            ("observed_failure", Value::Null),
+            ("blocked", json!(true)),
+            ("externally_steered", json!(true)),
+            ("thread_state", json!("active")),
+            ("current", json!("t2")),
+        ] {
+            let mut changed = exhausted.clone();
+            changed[key] = value;
+            assert!(!provider_exhausted(&changed), "{key}");
+        }
+        let mut running = exhausted.clone();
+        running["turns"]["t1"]["closed"] = json!(false);
+        assert!(!provider_exhausted(&running));
+        // The connector checkpoints and the shim parks the same exhausted turn.
+        assert_eq!(
+            exhausted_turn(&exhausted),
+            json!({"native_input_id":nonce,"native_turn_id":"t1","state":"completed",
+                "external_input":2,"reason":"error"})
+        );
+    }
 
     #[test]
     fn quota_diagnosis_requires_exact_terminal_root_and_keeps_effects_fenced() {

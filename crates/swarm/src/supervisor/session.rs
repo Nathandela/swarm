@@ -141,9 +141,10 @@ impl Prepared {
             super::manager::account(&home)?
         });
         let resume = super::manager::native_resume(&scope).cloned();
-        if resume
-            .as_ref()
-            .is_some_and(|resume| resume["replacement"] == super::manager::QUOTA_REPLACEMENT)
+        if !claude
+            && resume
+                .as_ref()
+                .is_some_and(|resume| resume["replacement"] == super::manager::QUOTA_REPLACEMENT)
             && self.provider.env.iter().any(|(key, value)| {
                 matches!(key.as_str(), "OPENAI_API_KEY" | "CODEX_HOME") && !value.is_empty()
             })
