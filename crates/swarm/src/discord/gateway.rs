@@ -50,8 +50,36 @@ fn with_team_intents<T>(
     }
 }
 
+/// Discord resets a bot token after 1000 IDENTIFY calls in 24 hours, so a
+/// crash-looping connector must not identify on every restart.
+const IDENTIFY_PER_HOUR: usize = 20;
+const _: () = assert!(IDENTIFY_PER_HOUR * 24 < 1000);
+
+/// Records one IDENTIFY in the token's ledger, or refuses when the rolling hour is spent.
+fn admit_identify(ledger: &Path, now: u64) -> io::Result<()> {
+    let mut recent: Vec<u64> = std::fs::read(ledger)
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default();
+    recent.retain(|at| now < at + 3_600);
+    if recent.len() >= IDENTIFY_PER_HOUR {
+        let retry = recent.iter().min().map_or(0, |at| at + 3_600 - now);
+        return Err(io::Error::other(format!(
+            "Discord IDENTIFY budget of {IDENTIFY_PER_HOUR}/hour is spent; retry in {retry}s"
+        )));
+    }
+    recent.push(now);
+    crate::supervisor::runtime::write_json(ledger, &json!(recent))
+}
+
 fn open_once(config: &Config, intents: u64, team: bool) -> io::Result<(Connection, Cursor)> {
-    let token = load_token(Path::new(config.text("token_file")))?;
+    let token_file = Path::new(config.text("token_file"));
+    let token = load_token(token_file)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+    admit_identify(&token_file.with_extension("identify.json"), now)?;
     let timeout = Instant::now() + TIMEOUT;
     let mut stream = None;
     for address in (HOST, 443).to_socket_addrs()? {
@@ -282,6 +310,39 @@ pub(super) fn send(socket: &mut WebSocket<impl Read + Write>, event: Value) -> i
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    fn identify_ledger(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "swarm-identify-{name}-{}",
+            crate::supervisor::runtime::random_id().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("bot.identify.json")
+    }
+
+    #[test]
+    fn identify_budget_refuses_a_restart_loop_before_discord_resets_the_token() {
+        let ledger = identify_ledger("loop");
+        let start = 1_800_000_000;
+        for restart in 0..IDENTIFY_PER_HOUR as u64 {
+            admit_identify(&ledger, start + restart * 10).unwrap();
+        }
+        let refused = admit_identify(&ledger, start + 300).unwrap_err();
+        assert!(refused.to_string().contains("IDENTIFY budget"), "{refused}");
+        // A refusal is not an IDENTIFY and must not consume budget.
+        assert!(admit_identify(&ledger, start + 310).is_err());
+    }
+
+    #[test]
+    fn identify_budget_recovers_once_the_hour_has_passed() {
+        let ledger = identify_ledger("recover");
+        let start = 1_800_000_000;
+        for restart in 0..IDENTIFY_PER_HOUR as u64 {
+            admit_identify(&ledger, start + restart).unwrap();
+        }
+        assert!(admit_identify(&ledger, start + 3_599).is_err());
+        admit_identify(&ledger, start + 3_600).unwrap();
+    }
 
     #[test]
     fn denied_team_membership_intent_retries_once_with_team_voice_off() {
