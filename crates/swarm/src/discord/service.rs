@@ -388,14 +388,24 @@ fn run_guild(
     } else {
         dispatcher.as_ref().map(|dispatcher| dispatcher.scope(cfg))
     };
-    let (mut driver, mut history_ready) = guild_gateway(
-        place,
-        cfg,
+    let Some((mut driver, mut history_ready)) = open_gateway(
         &mut inbox,
-        thread.as_ref(),
-        &mut additional,
-        scope.clone(),
-    )?;
+        |inbox| {
+            guild_gateway(
+                place,
+                cfg,
+                inbox,
+                thread.as_ref(),
+                &mut additional,
+                scope.clone(),
+            )
+        },
+        |inbox, pause| serve_for(&bridge, cfg, inbox, pause),
+        false,
+    )?
+    else {
+        return Ok(());
+    };
     if bridge.notices.is_none() {
         bridge.notices =
             super::schedule_notice::Watch::start(&place.dir, cfg, &api, bridge.lock_id)?;
@@ -512,30 +522,28 @@ fn run_guild(
                     slot.inbox.mark_team_gap()?;
                 }
                 guild_events.clear();
-                let mut backoff = Backoff::default();
-                (driver, history_ready) = loop {
-                    if bridge.serve(cfg, &mut inbox, 0, false, "unavailable")? {
-                        return Ok(());
-                    }
-                    match guild_gateway(
-                        place,
-                        cfg,
-                        &mut inbox,
-                        thread.as_ref(),
-                        &mut additional,
-                        scope.clone(),
-                    ) {
-                        Ok(connected) => break connected,
-                        Err(error) => {
-                            eprintln!(
-                                "discord: guild repair is waiting for a scoped Gateway and thread readback: {error}"
-                            );
-                            if serve_for(&bridge, cfg, &mut inbox, backoff.after(&error))? {
-                                return Ok(());
-                            }
-                        }
-                    }
+                if bridge.serve(cfg, &mut inbox, 0, false, "unavailable")? {
+                    return Ok(());
+                }
+                let Some(connected) = open_gateway(
+                    &mut inbox,
+                    |inbox| {
+                        guild_gateway(
+                            place,
+                            cfg,
+                            inbox,
+                            thread.as_ref(),
+                            &mut additional,
+                            scope.clone(),
+                        )
+                    },
+                    |inbox, pause| serve_for(&bridge, cfg, inbox, pause),
+                    true,
+                )?
+                else {
+                    return Ok(());
                 };
+                (driver, history_ready) = connected;
                 next_history_check = Instant::now();
                 continue;
             }
@@ -652,16 +660,33 @@ fn open_after_budget<T>(
     mut open: impl FnMut() -> io::Result<T>,
     mut wait: impl FnMut(Duration) -> io::Result<bool>,
 ) -> io::Result<Option<T>> {
+    open_gateway(&mut (), |_| open(), |_, pause| wait(pause), false)
+}
+
+/// As `open_after_budget`, lending `context` to each attempt and wait. A
+/// reconnect also waits out every other failure under a backoff that starts
+/// afresh with each call.
+fn open_gateway<P, T>(
+    context: &mut P,
+    mut open: impl FnMut(&mut P) -> io::Result<T>,
+    mut wait: impl FnMut(&mut P, Duration) -> io::Result<bool>,
+    reconnect: bool,
+) -> io::Result<Option<T>> {
+    let mut backoff = reconnect.then(Backoff::default);
     loop {
-        let error = match open() {
+        let error = match open(context) {
             Ok(opened) => return Ok(Some(opened)),
             Err(error) => error,
         };
-        let Some(pause) = budget_pause(&error) else {
+        let Some(pause) = backoff
+            .as_mut()
+            .map(|backoff| backoff.after(&error))
+            .or_else(|| budget_pause(&error))
+        else {
             return Err(error);
         };
-        eprintln!("discord: {error}");
-        if wait(pause)? {
+        eprintln!("discord: Gateway open is waiting: {error}");
+        if wait(context, pause)? {
             return Ok(None);
         }
     }
@@ -1290,15 +1315,38 @@ mod tests {
     }
 
     #[test]
-    fn guild_reconnect_delays_double_to_32s_and_reset_after_success() {
+    fn guild_reconnect_delays_double_to_32s() {
         let failure = io::Error::other("Discord Gateway TCP connect failed");
         let mut backoff = Backoff::default();
         let delays: Vec<_> = (0..7).map(|_| backoff.after(&failure).as_secs()).collect();
         assert_eq!(delays, [1, 2, 4, 8, 16, 32, 32]);
         let spent = backoff.after(&spent_budget());
         assert!(spent > Duration::from_secs(3_000), "{spent:?}");
-        backoff = Backoff::default();
-        assert_eq!(backoff.after(&failure), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn guild_reconnect_retries_every_failure_and_restarts_at_1s_after_success() {
+        let mut waits = Vec::new();
+        for failures in [7, 1] {
+            let mut left = failures;
+            let opened = open_gateway(
+                &mut (),
+                |_| {
+                    if left == 0 {
+                        return Ok("ready");
+                    }
+                    left -= 1;
+                    Err(io::Error::other("Discord Gateway TCP connect failed"))
+                },
+                |_, pause| {
+                    waits.push(pause.as_secs());
+                    Ok(false)
+                },
+                true,
+            );
+            assert_eq!(opened.unwrap(), Some("ready"));
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 32, 1]);
     }
 
     fn fixture_dir() -> PathBuf {
