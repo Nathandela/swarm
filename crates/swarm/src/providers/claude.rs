@@ -11,6 +11,7 @@ pub(crate) const EVENTS: &[&str] = &[
     "PostToolUse",
     "PreToolUse",
     "Stop",
+    "StopFailure",
     "SubagentStart",
     "SubagentStop",
     "UserPromptSubmit",
@@ -194,6 +195,7 @@ pub(crate) struct Observation {
     idle_known: bool,
     interaction: &'static str,
     children: std::collections::BTreeSet<String>,
+    failure: Option<String>,
 }
 
 impl Observation {
@@ -203,6 +205,7 @@ impl Observation {
             "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => {
                 self.parent_active = true;
                 self.interaction = "none";
+                self.failure = None;
             }
             "SubagentStart" if !child.is_empty() && self.children.len() < 256 => {
                 self.children.insert(child.to_owned());
@@ -210,10 +213,14 @@ impl Observation {
             "SubagentStop" if !child.is_empty() => {
                 self.children.remove(child);
             }
-            "Stop" => {
+            "Stop" | "StopFailure" => {
                 self.parent_active = false;
                 self.idle_known = true;
                 self.interaction = "none";
+                // A provider error such as rate_limit ends the turn without a Stop.
+                let error = crate::ipc::field(payload, "error");
+                self.failure = (event == "StopFailure" && !error.is_empty() && error.len() <= 64)
+                    .then(|| error.to_owned());
             }
             "PermissionRequest" => {
                 self.parent_active = false;
@@ -253,6 +260,9 @@ impl Observation {
         if matches!(interaction, "permission" | "prompt") && turn == "active" {
             status["Attention"] = json!(true);
         }
+        if let Some(failure) = &self.failure {
+            status["Failure"] = json!(failure);
+        }
         status
     }
 }
@@ -291,6 +301,20 @@ mod observation_tests {
         observation.apply("Stop", &json!({}));
         assert_eq!(observation.status()["Turn"], "idle");
         assert!(conversation_id(&json!({"session_id":"not-a-real-id"})).is_none());
+    }
+
+    #[test]
+    fn rate_limited_turn_ends_with_its_failure_until_the_next_prompt() {
+        // Claude Code 2.1.329 through 2.1.340 end a rate-limited turn with StopFailure, not Stop.
+        assert!(EVENTS.contains(&"StopFailure"));
+        let mut observation = Observation::default();
+        observation.apply("UserPromptSubmit", &json!({}));
+        observation.apply("StopFailure", &json!({"error":"rate_limit"}));
+        assert_eq!(observation.status()["Turn"], "idle");
+        assert_eq!(observation.status()["Failure"], "rate_limit");
+        observation.apply("UserPromptSubmit", &json!({}));
+        assert_eq!(observation.status()["Turn"], "active");
+        assert!(observation.status().get("Failure").is_none());
     }
 }
 
