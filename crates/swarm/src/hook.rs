@@ -82,7 +82,10 @@ fn post(args: &[String]) -> io::Result<()> {
     )?;
     let result = runtime::read_control(&mut stream)?;
     if result["type"] != "ok" {
-        return Err(io::Error::other("shim refused provider hook"));
+        return Err(io::Error::other(format!(
+            "shim refused provider hook: {}",
+            crate::ipc::field(&result, "error")
+        )));
     }
     Ok(())
 }

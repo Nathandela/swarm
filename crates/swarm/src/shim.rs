@@ -1068,6 +1068,28 @@ fn terminal_report_refuses_a_replacement_session_directory() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(test)]
+#[test]
+fn claude_hooks_report_from_the_checkout_or_below_it() {
+    let root = crate::test_temp::root().join(format!("shim-cwd-{}", runtime::random_id().unwrap()));
+    let checkout = root.join("checkout");
+    let below = checkout.join("crates").join("swarm");
+    let sibling = root.join("sibling");
+    fs::create_dir_all(&below).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+    let checkout = fs::canonicalize(checkout).unwrap();
+    let path = |dir: &Path| dir.to_str().unwrap().to_owned();
+    // Claude Code keeps a `cd` across tool calls, so later hooks report a subdirectory.
+    assert!(hook_cwd_inside(&checkout, "").unwrap());
+    assert!(hook_cwd_inside(&checkout, &path(&checkout)).unwrap());
+    assert!(hook_cwd_inside(&checkout, &path(&below)).unwrap());
+    assert!(hook_cwd_inside(&checkout, &path(&below.join(".."))).unwrap());
+    assert!(!hook_cwd_inside(&checkout, &path(&sibling)).unwrap());
+    assert!(!hook_cwd_inside(&checkout, &path(&checkout.join("..").join("sibling"))).unwrap());
+    assert!(hook_cwd_inside(&checkout, &path(&root.join("missing"))).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(target_os = "linux")]
 fn stopped_rollback_containment(_: u32) -> io::Result<&'static str> {
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1340,7 +1362,13 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
         return register_agy(&mut stream, state, &hello);
     }
     if hello["type"] == "hook" {
-        return hook_observation(&mut stream, state, &hello);
+        let result = hook_observation(&mut stream, state, &hello);
+        if let Err(error) = &result {
+            // The hook reports the refusal instead of a closed connection.
+            let reply = json!({"type":"error","error":error.to_string()});
+            let _ = runtime::write_control(&mut stream, &reply);
+        }
+        return result;
     }
     if field(&hello, "type") != "hello"
         || hello["wire_version"] != SHIM_VERSION
@@ -2255,6 +2283,11 @@ fn observe_claude_schedule(
     Ok(())
 }
 
+/// Claude Code keeps a `cd` across tool calls, so a hook may report from below the checkout.
+fn hook_cwd_inside(checkout: &Path, cwd: &str) -> io::Result<bool> {
+    Ok(cwd.is_empty() || fs::canonicalize(cwd)?.starts_with(checkout))
+}
+
 fn hook_observation(stream: &mut UnixStream, state: &State, request: &Value) -> io::Result<()> {
     let event = field(request, "event");
     let payload = &request["payload"];
@@ -2266,19 +2299,25 @@ fn hook_observation(stream: &mut UnixStream, state: &State, request: &Value) -> 
         return Err(io::Error::other("invalid provider hook custody"));
     }
     let cwd = field(payload, "cwd");
-    if !cwd.is_empty() && fs::canonicalize(cwd)? != state.working_dir {
-        return Err(io::Error::other("provider hook cwd changed"));
+    if !hook_cwd_inside(&state.working_dir, cwd)? {
+        return Err(io::Error::other(
+            "provider hook cwd left the session checkout",
+        ));
     }
     let conversation = providers::claude::conversation_id(payload);
     let mut observed = state.observations.lock().unwrap();
     if let Some(id) = conversation {
         if let Some(first) = &observed.conversation {
             if first != id {
-                runtime::write_json(
-                    &state.dir.join("claude-thread-changed.json"),
-                    &json!({"token":state.token}),
-                )?;
-                return Err(io::Error::other("provider hook conversation changed"));
+                // A later resume cannot tell which conversation to continue, so the change is
+                // recorded once. An ordinary session keeps reporting its terminal's status.
+                let changed = state.dir.join("claude-thread-changed.json");
+                if !changed.try_exists()? {
+                    runtime::write_json(&changed, &json!({"token":state.token}))?;
+                }
+                if state.manager {
+                    return Err(io::Error::other("provider hook conversation changed"));
+                }
             }
         } else if !cwd.is_empty() {
             observed.conversation = Some(id.to_owned());
