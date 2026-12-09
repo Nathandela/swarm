@@ -1281,12 +1281,7 @@ impl Dispatcher {
                 ) {
                     state["successor_note"] = json!(note);
                 }
-                state["launch"] = self.template.clone();
-                state["launch"]["agent"] = json!(agent);
-                // A failover to the fallback leaves the configured lineage unchanged.
-                if agent == cfg.text("manager_cli") {
-                    state["manager_cli"] = json!(agent);
-                }
+                land_successor(&mut state, &self.template, agent, cfg.text("manager_cli"));
             }
             Ok(None) => {}
             Err(reason) => eprintln!(
@@ -2657,6 +2652,19 @@ fn successor_agent<'a>(
 
 /// A plain owner input that an exhausted provider accepted but never settled is replayed
 /// to a successor under another provider; the same provider resumes its own thread.
+fn land_successor(state: &mut Value, template: &Value, agent: &str, primary: &str) {
+    // A state persisted before the lineage field keeps its predecessor's provider as lineage.
+    if state["manager_cli"].is_null() {
+        state["manager_cli"] = state["launch"]["agent"].clone();
+    }
+    state["launch"] = template.clone();
+    state["launch"]["agent"] = json!(agent);
+    // A failover to the fallback leaves the configured lineage unchanged.
+    if agent == primary {
+        state["manager_cli"] = json!(agent);
+    }
+}
+
 fn quota_replay(request: &Value, exhausted: &Value, row: &Value, from: &str, to: &str) -> bool {
     request["replacement"] == crate::supervisor::manager::QUOTA_REPLACEMENT
         && from != to
@@ -2929,6 +2937,26 @@ mod tests {
         assert!(inbox.replay_cutover("101", &revision, again).is_err());
         drop(inbox);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failover_from_a_state_without_lineage_keeps_its_fallback() {
+        let cfg = Config(
+            json!({"manager_cli":"claude","manager_fallback":"codex","project_access":"vm"}),
+        );
+        let template = json!({"agent":"claude","name":"fixture"});
+        // A dispatcher persisted before the lineage field fails over to Codex.
+        let mut state = json!({"launch":template,"resume_request":{"replacement":null}});
+        land_successor(&mut state, &template, "codex", "claude");
+        assert_eq!(state["launch"]["agent"], "codex");
+        assert_eq!(state["manager_cli"], "claude");
+        assert_eq!(
+            successor_agent(&cfg, &state, |_| panic!("no planned switch is pending")),
+            Ok(None)
+        );
+        land_successor(&mut state, &template, "claude", "claude");
+        assert_eq!(state["launch"], template);
+        assert_eq!(state["manager_cli"], "claude");
     }
 
     #[test]
