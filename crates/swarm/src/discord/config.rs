@@ -475,6 +475,7 @@ impl Place {
             ("owner-id", "owner_id"),
             ("mode", "mode"),
             ("manager", "manager_cli"),
+            ("manager-fallback", "manager_fallback"),
             ("project-access", "project_access"),
             ("receptionist-cli", "receptionist_cli"),
             ("receptionist-model", "receptionist_model"),
@@ -482,6 +483,9 @@ impl Place {
             if let Some(value) = req.get(flag) {
                 cfg.0[key] = json!(value);
             }
+        }
+        if cfg.text("manager_fallback") == "none" {
+            cfg.0["manager_fallback"] = json!("");
         }
         for (flag, key) in [("workdir", "work_dir"), ("token-file", "token_file")] {
             if let Some(value) = req.get(flag) {
@@ -568,16 +572,18 @@ impl Place {
             }
         } else {
             if req.get("manager").is_some()
+                || req.get("manager-fallback").is_some()
                 || req.get("project").is_some()
                 || req.get("project-access").is_some()
             {
                 return Err(invalid(
-                    "--manager, --project and --project-access require teammate or personal mode",
+                    "--manager, --manager-fallback, --project and --project-access require teammate or personal mode",
                 ));
             }
             for key in [
                 "mode",
                 "manager_cli",
+                "manager_fallback",
                 "projects",
                 "supervisor",
                 "project_access",
@@ -768,6 +774,7 @@ impl Config {
             "project_access",
             "mode",
             "manager_cli",
+            "manager_fallback",
             "installation_id",
             "name",
             "application_id",
@@ -847,6 +854,16 @@ impl Config {
         }
         if self.managed() && !matches!(text("manager_cli"), "codex" | "claude") {
             return Err(invalid("teammate requires a Codex or Claude manager"));
+        }
+        let fallback = text("manager_fallback");
+        if !fallback.is_empty()
+            && (!self.managed()
+                || !matches!(fallback, "codex" | "claude")
+                || fallback == text("manager_cli"))
+        {
+            return Err(invalid(
+                "a manager fallback must be the other Codex or Claude manager",
+            ));
         }
         if let Some(projects) = self.0["projects"].as_object()
             && (projects.len() > 32
@@ -1018,6 +1035,28 @@ mod registry_tests {
         drop(place.lock().unwrap());
         drop((supervisor_inherited, connector_inherited));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_manager_fallback_is_another_qualified_provider_of_a_managed_place() {
+        let mut cfg = Config(json!({"version":1,"enabled":true,"mode":"personal",
+            "name":"Fixture","installation_id":"fixture","manager_cli":"codex",
+            "owner_id":"10","application_id":"20","dm_channel_id":"30",
+            "token_file":"/tmp/token","daemon_socket":"/tmp/swarm.sock","work_dir":"/tmp",
+            "manager_fallback":"claude"}));
+        cfg.validate().unwrap();
+        cfg.0["manager_fallback"] = json!("");
+        cfg.validate().unwrap();
+        for fallback in [json!("codex"), json!("opencode"), json!(true)] {
+            cfg.0["manager_fallback"] = fallback.clone();
+            assert!(cfg.validate().is_err(), "{fallback}");
+        }
+        let mut legacy = Config(json!({"version":1,"enabled":true,"name":"Fixture",
+            "installation_id":"fixture","owner_id":"10","application_id":"20",
+            "token_file":"/tmp/token","daemon_socket":"/tmp/swarm.sock","work_dir":"/tmp"}));
+        legacy.validate().unwrap();
+        legacy.0["manager_fallback"] = json!("claude");
+        assert!(legacy.validate().is_err());
     }
 
     #[test]

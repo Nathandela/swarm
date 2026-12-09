@@ -251,9 +251,11 @@ fn serve(dir: &Path) -> io::Result<()> {
     } else {
         Command::new(executable)
     };
-    if crate::supervisor::manager::native_resume(scope).is_some_and(|resume| {
-        resume["replacement"] == crate::supervisor::manager::QUOTA_REPLACEMENT
-    }) {
+    if scope["launch"]["agent"] == "codex"
+        && crate::supervisor::manager::native_resume(scope).is_some_and(|resume| {
+            resume["replacement"] == crate::supervisor::manager::QUOTA_REPLACEMENT
+        })
+    {
         crate::supervisor::manager::ambient_codex_account(scope)?;
     }
     let mut environment = runtime::launch_env(&Value::Null);
@@ -1356,6 +1358,22 @@ fn accept(listener: UnixListener, state: Arc<State>) {
     }
 }
 
+/// The Claude manager ledger plus the provider failure its hooks observed on the same thread.
+fn claude_manager_evidence(state: &State) -> io::Result<Value> {
+    let broker = state
+        .claude_broker
+        .as_ref()
+        .ok_or_else(|| io::Error::other("Claude manager broker is unavailable"))?;
+    let mut evidence = broker.manager_snapshot()?;
+    let observed = state.observations.lock().unwrap();
+    if observed.conversation.is_some()
+        && observed.conversation.as_deref() == evidence["binding"]["native_session_id"].as_str()
+    {
+        evidence["observed_failure"] = observed.state.status()["Failure"].clone();
+    }
+    Ok(evidence)
+}
+
 fn claude_manager_has_empty_composer(state: &State) -> bool {
     let terminal = state.control.lock().unwrap();
     *terminal == 0
@@ -1423,10 +1441,8 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
         "manager_park" if state.manager => {
             let result = (|| {
                 let request = &request["retire"];
-                if request["replacement"] == crate::supervisor::manager::QUOTA_REPLACEMENT {
-                    if state.provider != "codex" {
-                        return Err(io::Error::other("quota retirement requires Codex"));
-                    }
+                let quota = request["replacement"] == crate::supervisor::manager::QUOTA_REPLACEMENT;
+                if quota && state.provider == "codex" {
                     let sender = state
                         .semantic
                         .as_ref()
@@ -1467,11 +1483,7 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                     };
                 }
                 let (native, quiescent) = if state.provider == "claude" {
-                    let broker = state
-                        .claude_broker
-                        .as_ref()
-                        .ok_or_else(|| io::Error::other("Claude manager broker is unavailable"))?;
-                    let native = broker.manager_snapshot()?;
+                    let native = claude_manager_evidence(state)?;
                     let quiescent = native["binding"] == *binding
                         && native["thread_state"] == "idle"
                         && native["externally_steered"] != true
@@ -1486,10 +1498,18 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                         observation_is_quiescent(&observed, &state.token, binding, &native);
                     (native, quiescent)
                 };
-                let turn = providers::codex_proof::input_status(
-                    &native,
-                    field(&request["expected_turn"], "native_input_id"),
-                );
+                // A Claude quota park proves the same exhausted turn its runtime view reported.
+                let turn = if quota {
+                    if !providers::codex_proof::provider_exhausted(&native) {
+                        return Err(io::Error::other("manager provider is not exhausted"));
+                    }
+                    providers::codex_proof::exhausted_turn(&native)
+                } else {
+                    providers::codex_proof::input_status(
+                        &native,
+                        field(&request["expected_turn"], "native_input_id"),
+                    )
+                };
                 if quiescent
                     && native["current"] == turn["native_turn_id"]
                     && turn == request["expected_turn"]
@@ -1565,11 +1585,7 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
             runtime::write_control(&mut stream, &reply)
         }
         "claude_manager_proof" if state.manager && state.provider == "claude" => {
-            let result = state
-                .claude_broker
-                .as_ref()
-                .ok_or_else(|| io::Error::other("Claude manager broker is unavailable"))
-                .and_then(|broker| broker.manager_snapshot());
+            let result = claude_manager_evidence(state);
             let reply = result.map_or_else(
                 |error| json!({"type":"error","error":error.to_string()}),
                 |mut evidence| {

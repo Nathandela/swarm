@@ -83,8 +83,7 @@ impl Session {
             || steered
                 && (self.agent != "codex" || request["expected_turn"]["externally_steered"] != true)
             || quota
-                && (self.agent != "codex"
-                    || request["expected_turn"]["reason"] != "error"
+                && (request["expected_turn"]["reason"] != "error"
                     || request["expected_turn"]["state"] != "completed")
             || exited != (field(&request["expected_turn"], "state") == "unknown")
             || !exited
@@ -102,7 +101,7 @@ impl Session {
             json!({"op":op,"operation_id":id,"session_id":session,
             "manager_retire":{"operation_id":id,"state":state}})
         };
-        let _effect = (op != "manager_retire_status" && !quota)
+        let _effect = (op != "manager_retire_status" && (!quota || self.agent == "claude"))
             .then(|| crate::discord::lock_manager_mail_effect(&self.manager))
             .transpose()?;
         let prior = self.manager_retirement_record()?;

@@ -132,12 +132,12 @@ impl Session {
                     && evidence["thread_state"] == "idle"
                     && matches!(field(&status, "state"), "idle" | "completed");
                 if exhausted {
-                    status["state"] = json!("completed");
-                    status["reason"] = json!("error");
-                    status["native_turn_id"] = evidence["current"].clone();
+                    status = codex_proof::exhausted_turn(&evidence);
                 }
-                let retirement_ready = if exhausted {
+                let retirement_ready = if exhausted && self.agent == "codex" {
                     evidence["observed_quota_turn"] == status
+                } else if exhausted {
+                    self.claude_park_resume_record(binding).is_ok()
                 } else if steered {
                     self.agent == "codex"
                         && evidence["owned_ingress_ready"] == true

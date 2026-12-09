@@ -102,6 +102,52 @@ class Model(http.server.BaseHTTPRequestHandler):
         for kind, event in events:
             self.wfile.write(f"event: {kind}\ndata: {json.dumps(dict(event, type=kind))}\n\n".encode())
 
+    def failover_reply(self):
+        """Answer the Codex successor of an exhausted Claude dispatcher through its publish tool."""
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.codex_requests.append(request)
+        if self.server.failover_to == "claude":
+            # The exhausted ChatGPT account refuses every Codex dispatcher turn.
+            self.server.rate_limited += 1
+            body = json.dumps(dict(error=dict(type="usage_limit_reached", message="Fixture usage limit reached.",
+                                              plan_type="pro", resets_at=int(time.time()) + 3600))).encode()
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        tools = request.get("tools", [])
+        (self.server.release.parent / ".fixture-codex-tools.json").write_text(json.dumps(tools))
+        called = "call_fixture_failover_publish" in json.dumps(request.get("input", []))
+        publish = next((tool for tool in tools if "publish" in json.dumps(tool)), None)
+        response = dict(id="resp_failover", object="response", model=request.get("model"),
+                        created_at=int(time.time()), status="in_progress", output=[])
+        if publish and not called:
+            arguments = json.dumps(dict(output_id="native-failover", sequence=1, final=True,
+                                        text="Bounded native Codex reply."))
+            item = dict(type="function_call", id="fc_fixture_failover", status="completed",
+                        call_id="call_fixture_failover_publish", name=publish.get("name"), arguments=arguments)
+            if publish.get("type") == "namespace":
+                item.update(namespace=publish["name"], name=next(
+                    tool["name"] for tool in publish.get("tools", []) if "publish" in json.dumps(tool)))
+        else:
+            item = dict(type="message", id="msg_failover", role="assistant", status="completed",
+                        content=[dict(type="output_text", text="Fixture", annotations=[])])
+        usage = dict(input_tokens=10, output_tokens=7, total_tokens=17,
+                     input_tokens_details=dict(cached_tokens=0), output_tokens_details=dict(reasoning_tokens=0))
+        events = [
+            ("response.created", dict(response=response)),
+            ("response.output_item.added", dict(output_index=0, item=item)),
+            ("response.output_item.done", dict(output_index=0, item=item)),
+            ("response.completed", dict(response=dict(response, status="completed", output=[item], usage=usage))),
+        ]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for kind, event in events:
+            self.wfile.write(f"event: {kind}\ndata: {json.dumps(dict(event, type=kind))}\n\n".encode())
+
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -110,7 +156,10 @@ class Model(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.server.codex and self.path == "/v1/responses":
-            self.codex_reply()
+            if self.server.failover:
+                self.failover_reply()
+            else:
+                self.codex_reply()
             return
         if "/messages" not in self.path:
             self.send_error(404)
@@ -124,13 +173,26 @@ class Model(http.server.BaseHTTPRequestHandler):
             and "ToolSearch" in tools and "toolu_fixture_vm_discover" not in content
         if envelope:
             self.server.seen_tools.append(tools)
+        if main and self.server.failover_to == "codex":
+            # The exhausted Claude account refuses every dispatcher turn.
+            self.server.rate_limited += 1
+            body = json.dumps(dict(type="error", error=dict(type="rate_limit_error",
+                                                            message="Fixture usage limit reached."))).encode()
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("retry-after", "3600")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         wake = main and "Fixture worker retained across parking." in content
         forwarded = main and self.server.forwarded and "Visible forwarded fixture quote" in content
         data = b"a,b\n1,2\n"
         read_attachment = forwarded and "toolu_fixture_forwarded_read" not in content
         read_note = wake and "toolu_fixture_swarm_read_note" not in content
-        spawn = main and self.server.vm and not discover and "toolu_fixture_vm_spawn" not in content
-        if main and self.server.vm and not spawn and not discover:
+        spawn = main and self.server.vm and not self.server.failover and not discover \
+            and "toolu_fixture_vm_spawn" not in content
+        if main and self.server.vm and not self.server.failover and not spawn and not discover:
             result = tool_result(request,"toolu_fixture_vm_spawn")
             report = json.dumps(result.get("content", ""))
             exact = not result.get("is_error") and re.search(r"ep-[0-9a-f]{8}/[0-9a-f]{24}", report)
@@ -341,7 +403,7 @@ class Model(http.server.BaseHTTPRequestHandler):
                 name, call, args = "swarm_read_note", "toolu_fixture_swarm_read_note", {}
             else:
                 name, call = "publish", call_id
-                text = "Restored worker note reached Claude." if wake else (
+                text = "Restored worker note reached Claude." if wake else "Bounded native Claude reply." if self.server.failover else (
                     "Read the pinned forwarded file." if forwarded else "Bounded native Claude reply.")
                 args = dict(output_id="native-parked" if wake else "native-claude",
                             sequence=1, final=not self.server.missing_reply, text=text)
@@ -545,6 +607,39 @@ def verify(swarm, provider, test, root, server):
             env["SWARM_CLAUDE_MANAGER_FIXTURE_REPLACED_ISSUER"] = str(root)
         if server.deleted:
             env["SWARM_CLAUDE_MANAGER_FIXTURE_DELETED"] = "1"
+    if server.failover:
+        # The fallback Codex dispatcher holds a synthetic ChatGPT account on the same loopback.
+        env["SWARM_CLAUDE_MANAGER_FIXTURE_FAILOVER"] = "1"
+        local_codex = tools / "native-codex"
+        shutil.copyfile(server.codex, local_codex)
+        local_codex.chmod(0o700)
+        codex_wrapper = tools / "codex"
+        codex_wrapper.write_text("#!/bin/sh\nexec " + shlex.quote(str(local_codex))
+                                 + ' "$@" 2>>' + shlex.quote(str(root / "codex.log")) + "\n")
+        codex_wrapper.chmod(0o700)
+        native_home = home / ".codex"
+        native_home.mkdir(mode=0o700)
+        (native_home / "config.toml").write_text(
+            'model="fixture"\nmodel_provider="fixture"\napproval_policy="never"\nsandbox_mode="read-only"\n'
+            'cli_auth_credentials_store="file"\n[model_providers.fixture]\nname="fixture"\nwire_api="responses"\n'
+            f'base_url="http://127.0.0.1:{server.server_port}/v1"\nrequires_openai_auth=false\nsupports_websockets=false\n'
+            f'[projects."{project}"]\ntrust_level="trusted"\n'
+            '[tui]\nscreen_reader_detection_done=true\n[tui.model_availability_nux]\n"gpt-6.1-sol"=100\n')
+        (native_home / "config.toml").chmod(0o600)
+        def jwt(claims):
+            encode = lambda value: base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+            return f"{encode(dict(alg='none', typ='JWT'))}.{encode(claims)}.c2ln"
+        claims = {"email": "synthetic@example.invalid", "exp": int(time.time()) + 86400,
+                  "https://api.openai.com/auth": dict(chatgpt_plan_type="pro", chatgpt_user_id="synthetic-user",
+                                                      chatgpt_account_id="synthetic-account")}
+        save(native_home / "auth.json", dict(auth_mode="chatgpt", OPENAI_API_KEY=None,
+             tokens=dict(id_token=jwt(claims), access_token=jwt(claims), refresh_token="synthetic-refresh",
+                         account_id="synthetic-account"),
+             last_refresh=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+        codex_version = subprocess.check_output(
+            guarded([str(codex_wrapper), "--version"], root, [server.server_port]),
+            env=env, text=True, timeout=8).strip()
+        access["manager_fallback"] = server.failover_to
     marker = root / "token"
     marker.write_text("unused synthetic Discord token")
     marker.chmod(0o600)
@@ -552,7 +647,7 @@ def verify(swarm, provider, test, root, server):
     save(place / "config.json", dict(version=1, enabled=True, mode="personal", installation_id="claude-fixture",
          name="Claude Fixture", application_id="200", owner_id="300", dm_channel_id="400",
          token_file=str(marker), daemon_socket=str(endpoint), work_dir=str(project),
-         manager_cli="claude", **access, supervisor=dict(state_dir=str(state), lock=str(root/"lock"), log=str(root/"daemon.log"))))
+         manager_cli="codex" if server.failover_to == "claude" else "claude", **access, supervisor=dict(state_dir=str(state), lock=str(root/"lock"), log=str(root/"daemon.log"))))
     def run(argv):
         args = [str(x) for x in argv]
         if mac_guard:
@@ -583,10 +678,38 @@ def verify(swarm, provider, test, root, server):
                 assert ordinary.returncode == 0, ordinary.stderr
             subprocess.run(run([test, "discord::manager::tests::installed_claude_manager_producer",
                                 "--ignored", "--nocapture"]), cwd=project, env=env, check=True,
-                           timeout=145 if server.codex else 75 if server.park else 48)
+                           timeout=230 if server.failover else 145 if server.codex else 75 if server.park else 48)
             if server.project_fault or server.vm_revoked:
                 assert not server.seen_tools
                 assert provider_exec.is_file() == (server.project_fault == "after" or server.vm_revoked)
+            if server.failover:
+                witness = json.loads((root / ".fixture-failover.json").read_text())
+                authored = []
+                for path in (home / ".codex" / "sessions").rglob("*.jsonl"):
+                    for raw in path.read_text().splitlines():
+                        row = json.loads(raw)
+                        item = row.get("payload", {}).get("item", {})
+                        if row["type"] == "event_msg" and item.get("type") == "UserMessage":
+                            authored.append("".join(part.get("text", "") for part in item["content"]))
+                original = "Use the approved publish tool with the bounded answer."
+                if server.failover_to == "claude":
+                    authored = [content for publish, content, _ in server.main_requests if publish]
+                    predecessor = "codex"
+                else:
+                    predecessor = "claude"
+                noted = [text for text in authored
+                         if original in text and f"replacing a retired {predecessor} dispatcher" in text]
+                assert len(noted) == 1, f"Codex successor turns: {authored}; rollout types: " + str(sorted({
+                    (json.loads(raw)["type"], str(json.loads(raw).get("payload", {}).get("type")))
+                    for path in (home / ".codex" / "sessions").rglob("*.jsonl") for raw in path.read_text().splitlines()}))
+                assert server.rate_limited >= 1
+                print(json.dumps(dict(version=version, codex_version=codex_version, private_loopback=True,
+                                      failover=f"{predecessor}->{server.failover_to}", rate_limited_requests=server.rate_limited,
+                                      ordering=witness["events"], replayed_from=witness["row"].get("replayed_from") is not None,
+                                      generation=witness["manager"]["generation"],
+                                      successor_agent=witness["manager"]["launch"]["agent"],
+                                      successor_noted_turns=len(noted), publications=len(witness["posts"]))))
+                return
             expected_posts = 0 if server.forwarded == "revoked" or server.deleted or server.codex_send_revoked or server.project_fault or server.vm_revoked else (2 if server.park else 1)
             assert sum(1 for publish, _, _ in server.main_requests if publish) == expected_posts
             if server.codex:
@@ -684,22 +807,27 @@ if __name__ == "__main__":
     modes.add_argument("--project-fault", choices=("before","after"))
     modes.add_argument("--forwarded", choices=("allowed", "revoked"))
     modes.add_argument("--enrolled-codex-replaced-issuer", type=Path)
+    modes.add_argument("--failover-to-codex", type=Path)
+    modes.add_argument("--failover-to-claude", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="cm-", dir="/tmp") as name, \
             http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         server.main_requests = []
         server.seen_tools = []
         server.park = args.park
-        server.vm = args.vm or args.vm_worktree or args.vm_revoked
+        server.failover = args.failover_to_codex or args.failover_to_claude
+        server.failover_to = "codex" if args.failover_to_codex else "claude" if args.failover_to_claude else None
+        server.rate_limited = 0
+        server.vm = args.vm or args.vm_worktree or args.vm_revoked or bool(server.failover)
         server.vm_revoked = args.vm_revoked
         server.worktree = args.vm_worktree
         server.replaced_issuer = args.enrolled_codex_replaced_issuer is not None
         server.missing_reply = args.enrolled_codex_missing_reply is not None
         server.worker_release = threading.Event()
-        server.codex = args.enrolled_codex or args.enrolled_codex_missing_reply or args.enrolled_codex_send or args.enrolled_codex_send_revoked or args.enrolled_codex_replaced_issuer
+        server.codex = server.failover or args.enrolled_codex or args.enrolled_codex_missing_reply or args.enrolled_codex_send or args.enrolled_codex_send_revoked or args.enrolled_codex_replaced_issuer
         server.codex_send_revoked = args.enrolled_codex_send_revoked is not None or server.replaced_issuer
         server.codex_send = bool(args.enrolled_codex_send or server.codex_send_revoked)
-        server.enrolled = bool(args.enrolled or args.enrolled_deleted or server.codex)
+        server.enrolled = bool(args.enrolled or args.enrolled_deleted or server.codex and not server.failover)
         server.codex_requests = []
         server.deleted = args.enrolled_deleted
         server.project_fault = args.project_fault
