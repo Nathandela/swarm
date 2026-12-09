@@ -167,7 +167,7 @@ fn manager_launch<'a>(
         }
         let children = team_thread::Route::additional(cfg).unwrap_or_default();
         for cfg in std::iter::once(cfg).chain(children.iter().map(|(_, child)| child)) {
-            match manager_scope(dir, cfg, cfg.text("manager_cli")) {
+            match launch_agent(dir, cfg) {
                 Ok(_) => return Ok(true),
                 Err(error) => {
                     refusal.get_or_insert(error);
@@ -176,6 +176,20 @@ fn manager_launch<'a>(
         }
     }
     refusal.map_or(Ok(false), Err)
+}
+
+/// The provider a place launches: manager_cli, or manager_fallback with the primary's
+/// refusal when only the fallback qualifies.
+fn launch_agent<'a>(dir: &Path, cfg: &'a Config) -> io::Result<(&'a str, Option<io::Error>)> {
+    let primary = cfg.text("manager_cli");
+    let Err(refusal) = manager_scope(dir, cfg, primary) else {
+        return Ok((primary, None));
+    };
+    let fallback = cfg.text("manager_fallback");
+    if !fallback.is_empty() && fallback != primary && manager_scope(dir, cfg, fallback).is_ok() {
+        return Ok((fallback, Some(refusal)));
+    }
+    Err(refusal)
 }
 
 /// Doctor findings for each configured manager provider, with the exact launch refusal.
@@ -994,11 +1008,28 @@ fn group_writable_claude_place() -> (std::path::PathBuf, Config) {
 #[cfg(test)]
 #[test]
 fn daemon_manager_probe_returns_the_exact_launch_refusal() {
-    let (dir, cfg) = group_writable_claude_place();
+    let (dir, mut cfg) = group_writable_claude_place();
+    // Without a fallback that qualifies, the primary's refusal disables the manager.
+    cfg.0["manager_fallback"] = json!("");
     let socket = cfg.text("daemon_socket").to_owned();
     let error = manager_launch([(dir.as_path(), &cfg)], &socket).unwrap_err();
     assert!(error.to_string().contains("group-writable"), "{error}");
     assert!(!manager_launch([(dir.as_path(), &cfg)], "/other.sock").unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_primary_launches_the_qualified_fallback() {
+    let (dir, cfg) = group_writable_claude_place();
+    let (agent, refusal) = launch_agent(&dir, &cfg).unwrap();
+    assert_eq!(agent, "codex");
+    assert!(
+        refusal.unwrap().to_string().contains("group-writable"),
+        "the primary's refusal is kept for the log"
+    );
+    let socket = cfg.text("daemon_socket").to_owned();
+    assert!(manager_launch([(dir.as_path(), &cfg)], &socket).unwrap());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -199,7 +199,17 @@ impl Dispatcher {
         runtime::reclaim_socket(&socket)?;
         let listener = runtime::bind(&socket)?;
         let meta = fs::symlink_metadata(&socket)?;
-        let template = owner.launch_request(&socket, &auth, cfg.text("manager_cli"));
+        let agent = match super::launch_agent(place, cfg) {
+            Ok((agent, Some(refusal))) => {
+                eprintln!(
+                    "discord: manager {} cannot launch ({refusal}); launching fallback {agent}",
+                    cfg.text("manager_cli")
+                );
+                agent
+            }
+            _ => cfg.text("manager_cli"),
+        };
+        let template = owner.launch_request(&socket, &auth, agent);
         let this = Self {
             owner,
             late: Default::default(),
@@ -389,7 +399,7 @@ impl Dispatcher {
                             if crate::ipc::launch_refused(&err)
                                 && !state["resume_request"].is_null() =>
                         {
-                            return Self::refused_successor(inbox, state, err);
+                            return self.refused_successor(cfg, inbox, state, err);
                         }
                         Err(err) => return Err(err),
                     }
@@ -427,6 +437,9 @@ impl Dispatcher {
                     })
                 {
                     inbox.hold_exited_manager_startup(instance);
+                    if mark_primary_failed(cfg, &mut state) {
+                        inbox.set_manager(state)?;
+                    }
                 }
                 return Ok(());
             }
@@ -666,6 +679,13 @@ impl Dispatcher {
                     cfg.text("project_access") == "enrolled" && status["native_cli"] == false,
                 )?;
                 self.released_pins.borrow_mut().clear();
+                let mut manager = inbox.manager().clone();
+                if field(&manager["launch"], "agent") == cfg.text("manager_cli")
+                    && let Some(fields) = manager.as_object_mut()
+                    && fields.shift_remove("primary_failed").is_some()
+                {
+                    inbox.set_manager(manager)?;
+                }
             }
             return Ok(());
         }
@@ -1017,10 +1037,44 @@ impl Dispatcher {
         Ok(())
     }
 
+    /// The healthy provider a successor switches to, logging why it stays otherwise.
+    fn failover<'a>(&self, cfg: &'a Config, state: &Value) -> io::Result<Option<&'a str>> {
+        let root = self.owner.mailbox_root()?;
+        Ok(successor_agent(cfg, state, |agent| {
+            crate::providers::saved_manager_health(agent, &root).is_ok_and(|(_, login)| login)
+        })
+        .unwrap_or_else(|reason| {
+            eprintln!(
+                "discord: dispatcher successor stays on {}; configured {} {reason}",
+                field(&state["launch"], "agent"),
+                cfg.text("manager_cli")
+            );
+            None
+        }))
+    }
+
     /// A successor whose launch the supervisor refused starts a fresh conversation once, as Go
-    /// reconstructs a failed resume; a refused fresh launch then waits out the backoff.
-    fn refused_successor(inbox: &mut Inbox, mut state: Value, err: io::Error) -> io::Result<()> {
+    /// reconstructs a failed resume. A refused fresh launch marks the primary failed and moves
+    /// to a usable fallback, or waits out the backoff.
+    fn refused_successor(
+        &self,
+        cfg: &Config,
+        inbox: &mut Inbox,
+        mut state: Value,
+        err: io::Error,
+    ) -> io::Result<()> {
         if crate::supervisor::manager::native_resume(&state).is_none() {
+            mark_primary_failed(cfg, &mut state);
+            if let Some(agent) = self.failover(cfg, &state)? {
+                eprintln!(
+                    "discord: dispatcher successor launch was refused ({err}); launching {agent}"
+                );
+                land_successor(&mut state, &self.template, agent, cfg.text("manager_cli"));
+                state["launch_operation"] = json!(operation("launch")?);
+                inbox.set_manager(state)?;
+                self.adopt(inbox.manager());
+                return Ok(());
+            }
             state["launch_after"] = json!(millis()?.saturating_add(REPLACEMENT_BACKOFF_MS));
             inbox.set_manager(state)?;
             return Err(err);
@@ -1263,23 +1317,13 @@ impl Dispatcher {
             fields.shift_remove("reconstruct");
             fields.shift_remove("launch_after");
         }
-        let root = self.owner.mailbox_root()?;
         let active = field(&state["launch"], "agent").to_owned();
-        match successor_agent(cfg, &state, |agent| {
-            crate::providers::saved_manager_health(agent, &root).is_ok_and(|(_, login)| login)
-        }) {
-            Ok(Some(agent)) => {
-                eprintln!("discord: dispatcher successor switches from {active} to {agent}");
-                if let Some(note) = predecessor_note(&state["resume_request"], &active) {
-                    state["successor_note"] = json!(note);
-                }
-                land_successor(&mut state, &self.template, agent, cfg.text("manager_cli"));
+        if let Some(agent) = self.failover(cfg, &state)? {
+            eprintln!("discord: dispatcher successor switches from {active} to {agent}");
+            if let Some(note) = predecessor_note(&state["resume_request"], &active) {
+                state["successor_note"] = json!(note);
             }
-            Ok(None) => {}
-            Err(reason) => eprintln!(
-                "discord: dispatcher successor stays on {active}; configured {} {reason}",
-                cfg.text("manager_cli")
-            ),
+            land_successor(&mut state, &self.template, agent, cfg.text("manager_cli"));
         }
         let source = field(&exhausted, "source_id");
         if quota_replay(
@@ -2664,14 +2708,17 @@ fn successor_agent<'a>(
     let active = field(&state["launch"], "agent");
     let lineage = state["manager_cli"].as_str().unwrap_or(active);
     let fallback = cfg.text("manager_fallback");
-    // An exhausted provider fails over to the first other configured provider. Otherwise a
-    // changed primary is a planned switch; a dispatcher on its fallback stays there.
+    // An exhausted provider fails over to the first other configured provider, and a failed
+    // primary to its fallback only, so a failing fallback holds. Otherwise a changed primary
+    // is a planned switch; a dispatcher on its fallback stays there.
     let target = if state["resume_request"]["replacement"]
         == crate::supervisor::manager::QUOTA_REPLACEMENT
     {
         [primary, fallback]
             .into_iter()
             .find(|agent| !agent.is_empty() && *agent != active)
+    } else if lineage == primary && state["primary_failed"] == true {
+        (!fallback.is_empty()).then_some(fallback)
     } else {
         (lineage != primary || fallback.is_empty()).then_some(primary)
     };
@@ -2704,6 +2751,18 @@ fn predecessor_note(request: &Value, provider: &str) -> Option<String> {
 
 /// A plain owner input that an exhausted provider accepted but never settled is replayed
 /// to a successor under another provider; the same provider resumes its own thread.
+/// A dispatcher on its primary that cannot start sends the next successor to the fallback.
+/// Without a fallback the flag would change nothing, so the state stays untouched.
+fn mark_primary_failed(cfg: &Config, state: &mut Value) -> bool {
+    let changed = !cfg.text("manager_fallback").is_empty()
+        && field(&state["launch"], "agent") == cfg.text("manager_cli")
+        && state["primary_failed"] != true;
+    if changed {
+        state["primary_failed"] = json!(true);
+    }
+    changed
+}
+
 fn land_successor(state: &mut Value, template: &Value, agent: &str, primary: &str) {
     // A state persisted before the lineage field keeps its predecessor's provider as lineage.
     if state["manager_cli"].is_null() {
@@ -2875,6 +2934,99 @@ mod tests {
                 Ok(Some("claude"))
             );
         }
+    }
+
+    #[test]
+    fn a_failed_primary_fails_over_like_quota_without_ping_pong() {
+        use crate::supervisor::manager::{EXITED_REPLACEMENT, QUOTA_REPLACEMENT};
+        let cfg = Config(
+            json!({"manager_cli":"claude","manager_fallback":"codex","project_access":"vm"}),
+        );
+        // (case, lineage, active, replacement, primary_failed, successor)
+        let table = [
+            (
+                "quota",
+                "claude",
+                "claude",
+                QUOTA_REPLACEMENT,
+                false,
+                Some("codex"),
+            ),
+            (
+                "quota on fallback",
+                "claude",
+                "codex",
+                QUOTA_REPLACEMENT,
+                false,
+                Some("claude"),
+            ),
+            (
+                "exited",
+                "claude",
+                "claude",
+                EXITED_REPLACEMENT,
+                false,
+                None,
+            ),
+            (
+                "exited, primary failed",
+                "claude",
+                "claude",
+                EXITED_REPLACEMENT,
+                true,
+                Some("codex"),
+            ),
+            (
+                "primary failed",
+                "claude",
+                "claude",
+                "",
+                true,
+                Some("codex"),
+            ),
+            (
+                "fallback failed too",
+                "claude",
+                "codex",
+                EXITED_REPLACEMENT,
+                true,
+                None,
+            ),
+            (
+                "planned switch",
+                "codex",
+                "codex",
+                "",
+                false,
+                Some("claude"),
+            ),
+            (
+                "planned switch, primary failed",
+                "codex",
+                "codex",
+                "",
+                true,
+                Some("claude"),
+            ),
+        ];
+        for (case, lineage, active, replacement, failed, successor) in table {
+            let mut state = json!({"manager_cli":lineage,"launch":{"agent":active},
+                "resume_request":{"replacement":replacement}});
+            if failed {
+                state["primary_failed"] = json!(true);
+            }
+            assert_eq!(
+                successor_agent(&cfg, &state, |_| true),
+                Ok(successor),
+                "{case}"
+            );
+        }
+        // The failover target still passes the VM, calls and health gates.
+        let state = json!({"manager_cli":"claude","launch":{"agent":"claude"},
+            "primary_failed":true});
+        assert!(successor_agent(&cfg, &state, |_| false).is_err());
+        let shared = Config(json!({"manager_cli":"claude","manager_fallback":"codex"}));
+        assert!(successor_agent(&shared, &state, |_| true).is_err());
     }
 
     #[test]
@@ -3431,6 +3583,11 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_completed_on_the_primary_clears_its_failure() {
+        owner_dm_after_draft(ReplyFixture::PrimaryRecovered);
+    }
+
+    #[test]
     fn exited_bound_manager_holds_exact_input_and_newly_queued_dm() {
         owner_dm_after_draft(ReplyFixture::BoundExit);
     }
@@ -3751,21 +3908,17 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn a_refused_resume_reconstructs_once_then_waits_out_the_backoff() {
-        let dir =
-            crate::test_temp::root().join(format!("r-{}", &runtime::random_id().unwrap()[..12]));
-        runtime::private_dir(&dir).unwrap();
-        let dir = fs::canonicalize(dir).unwrap();
-        let socket = dir.join("daemon.sock");
+    type RefusingSupervisor = (
+        Arc<AtomicBool>,
+        Arc<Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    );
+
+    /// A supervisor that refuses every owner launch deterministically, recording each one.
+    fn refusing_supervisor(dir: &Path, socket: &Path) -> RefusingSupervisor {
         let digest = format!("{:x}", Sha256::digest(dir.as_os_str().as_encoded_bytes()));
         let endpoint = format!("ep-{}", &digest[..8]);
-        let cfg = Config(
-            json!({"version":1,"enabled":true,"name":"fixture","mode":"personal",
-            "installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400",
-            "daemon_socket":socket,"work_dir":dir,"manager_cli":"claude","supervisor":{"state_dir":dir}}),
-        );
-        let listener = runtime::bind(&socket).unwrap();
+        let listener = runtime::bind(socket).unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let launches = Arc::new(Mutex::new(Vec::new()));
         let server = {
@@ -3815,6 +3968,94 @@ mod tests {
                 }
             })
         };
+        (done, launches, server)
+    }
+
+    #[test]
+    fn a_refusal_that_outlives_reconstruct_marks_the_primary_failed_and_holds() {
+        let dir =
+            crate::test_temp::root().join(format!("p-{}", &runtime::random_id().unwrap()[..12]));
+        runtime::private_dir(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let socket = dir.join("daemon.sock");
+        // The fallback cannot take over: it fails the VM project access gate.
+        let cfg = Config(
+            json!({"version":1,"enabled":true,"name":"fixture","mode":"personal",
+            "installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400",
+            "daemon_socket":socket,"work_dir":dir,"manager_cli":"claude","manager_fallback":"codex",
+            "supervisor":{"state_dir":dir}}),
+        );
+        let (done, launches, server) = refusing_supervisor(&dir, &socket);
+        crate::manager_prompt::save(&dir, &"P".repeat(800)).unwrap();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("99").unwrap();
+        let dispatcher = Dispatcher::open(&cfg, &dir).unwrap().unwrap();
+        let mut launch = dispatcher.scope(&cfg)["launch"].clone();
+        launch["agent"] = json!("claude");
+        let request = json!({"generation":1,
+            "replacement":crate::supervisor::manager::EXITED_REPLACEMENT,
+            "binding":{"provider":"claude","session":"ep/old","native_session_id":"conv"},
+            "expected_turn":{"state":"unknown","external_input":2}});
+        inbox
+            .set_manager(json!({"generation":2,"launch_operation":"launch:2:fixture",
+                "launch":launch,"manager_cli":"claude","resume_request":request}))
+            .unwrap();
+        inbox.admit(&source(&cfg, "101")).unwrap();
+        let api = MockDiscord {
+            source: std::cell::Cell::new(LiveSource::Exact).into(),
+            outcome: RefCell::new(Post::Acknowledged(Value::Null)),
+            posted: RefCell::new(Vec::new()),
+        };
+
+        // The first refusal only reconstructs.
+        dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+        assert!(inbox.manager()["primary_failed"].is_null());
+
+        // The fresh launch is refused too: the primary failed, and with no usable fallback
+        // the dispatcher holds on the primary behind the backoff.
+        assert!(dispatcher.tick(&cfg, &mut inbox, &api).is_err());
+        let state = inbox.manager().clone();
+        assert_eq!(state["primary_failed"], true);
+        assert_eq!(state["launch"]["agent"], "claude");
+        assert!(state["launch_after"].is_u64());
+
+        // A refused fallback holds too; it never switches back to the failed primary.
+        let mut fallback = state.clone();
+        fallback["launch"]["agent"] = json!("codex");
+        fallback["launch_operation"] = json!("launch:3:fixture");
+        fallback
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("launch_after");
+        inbox.set_manager(fallback).unwrap();
+        assert!(dispatcher.tick(&cfg, &mut inbox, &api).is_err());
+        let state = inbox.manager().clone();
+        assert_eq!(state["launch"]["agent"], "codex");
+        assert_eq!(state["primary_failed"], true);
+        assert!(state["launch_after"].is_u64());
+        assert_eq!(launches.lock().unwrap().len(), 3);
+
+        done.store(true, Ordering::Relaxed);
+        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        server.join().unwrap();
+        drop(dispatcher);
+        drop(inbox);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_resume_reconstructs_once_then_waits_out_the_backoff() {
+        let dir =
+            crate::test_temp::root().join(format!("r-{}", &runtime::random_id().unwrap()[..12]));
+        runtime::private_dir(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let socket = dir.join("daemon.sock");
+        let cfg = Config(
+            json!({"version":1,"enabled":true,"name":"fixture","mode":"personal",
+            "installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400",
+            "daemon_socket":socket,"work_dir":dir,"manager_cli":"claude","supervisor":{"state_dir":dir}}),
+        );
+        let (done, launches, server) = refusing_supervisor(&dir, &socket);
         crate::manager_prompt::save(&dir, &"P".repeat(800)).unwrap();
         let mut inbox = Inbox::open(&dir, &cfg).unwrap();
         inbox.checkpoint("99").unwrap();
@@ -4055,6 +4296,7 @@ mod tests {
         Ordered(bool),
         Files,
         Directed,
+        PrimaryRecovered,
     }
 
     fn publish_bridge(
@@ -5159,6 +5401,15 @@ mod tests {
                 check_file_publications(dispatcher, &cfg, inbox, &api, &state, &dir)
             }
             ReplyFixture::Directed => directed_publication(&dispatcher, &cfg, inbox, &api, &dir),
+            ReplyFixture::PrimaryRecovered => {
+                let mut manager = inbox.manager().clone();
+                manager["primary_failed"] = json!(true);
+                inbox.set_manager(manager).unwrap();
+                legacy_publication(&dispatcher, &cfg, inbox, &api, &state, &dir);
+                let inbox = Inbox::open(&dir, &cfg).unwrap();
+                assert!(inbox.manager()["input"].is_null());
+                assert!(inbox.manager()["primary_failed"].is_null());
+            }
             _ => {
                 legacy_publication(&dispatcher, &cfg, inbox, &api, &state, &dir);
             }
