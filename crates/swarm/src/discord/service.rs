@@ -65,27 +65,11 @@ fn run_personal(
     }
     let mut dispatcher = bridge.dispatcher(super::dispatcher::Dispatcher::open(cfg, &place.dir)?);
     let mut _enrolled = attach(cfg, &inbox, dispatcher.as_ref())?;
-    let Some((gateway_socket, cursor)) = open_after_budget(
-        || gateway::open(cfg),
-        |pause| serve_for(&bridge, cfg, &mut inbox, pause),
-    )?
+    let Some((mut driver, mut scope)) =
+        personal_gateway(place, cfg, &bridge, &mut inbox, &api, dispatcher.as_ref())?
     else {
         return Ok(());
     };
-    repair(&mut inbox, |before| api.owner_history(cfg, before, 100))?;
-    // Serialize binding the call control socket with normal disconnect.
-    let call_start = cfg.0["calls"].is_object().then(|| place.lock()).transpose();
-    let scope = match &call_start {
-        Ok(_) => dispatcher.as_ref().map(|dispatcher| dispatcher.scope(cfg)),
-        Err(_) => None,
-    };
-    let driver =
-        super::call_runtime::Driver::start(gateway_socket, cursor, cfg, &place.dir, scope.clone());
-    drop(call_start);
-    driver.discussion_ready.store(
-        !inbox.manager()["binding"].is_null(),
-        std::sync::atomic::Ordering::Release,
-    );
     if dispatcher.is_none() {
         eprintln!(
             "discord: personal Gateway connected. Verified requests are queued locally pending native dispatcher support."
@@ -169,12 +153,37 @@ fn run_personal(
                     !inbox.manager()["binding"].is_null(),
                     std::sync::atomic::Ordering::Release,
                 );
-            } else if let Some(found) = reprobe.tick(&mut bridge, cfg, &mut inbox, &api, || {
-                super::dispatcher::Dispatcher::open(cfg, &place.dir)
-            })? {
-                eprintln!("discord: native dispatcher is available; adopting it on this Gateway");
-                _enrolled = attach(cfg, &inbox, Some(&found))?;
-                dispatcher = Some(found);
+            } else {
+                match reprobe.tick(&mut bridge, cfg, &mut inbox, &api, || {
+                    super::dispatcher::Dispatcher::open(cfg, &place.dir)
+                }) {
+                    Ok(Some(found)) => {
+                        eprintln!(
+                            "discord: native dispatcher is available; adopting it on this Gateway"
+                        );
+                        _enrolled = attach(cfg, &inbox, Some(&found))?;
+                        dispatcher = Some(found);
+                        if cfg.0["calls"].is_object() {
+                            // Calls start with the Gateway reader, so only a new one
+                            // takes them under the adopted dispatcher's scope.
+                            drop(driver);
+                            let Some(reopened) = personal_gateway(
+                                place,
+                                cfg,
+                                &bridge,
+                                &mut inbox,
+                                &api,
+                                dispatcher.as_ref(),
+                            )?
+                            else {
+                                return Ok(());
+                            };
+                            (driver, scope) = reopened;
+                        }
+                    }
+                    // A notice that cannot be staged or posted keeps the Gateway too.
+                    held => waiting = note_dispatch_wait(&mut dispatch_wait, held.map(drop)),
+                }
             }
             next = Instant::now()
                 + if waiting {
@@ -186,6 +195,39 @@ fn run_personal(
                 };
         }
     }
+}
+
+/// Opens the personal Gateway, repairs the DMs it missed and starts its reader.
+/// Calls run only under a dispatcher's scope. `None` means a stop arrived while waiting.
+fn personal_gateway(
+    place: &Place,
+    cfg: &Config,
+    bridge: &Bridge,
+    inbox: &mut Inbox,
+    api: &Discord,
+    dispatcher: Option<&super::dispatcher::Dispatcher>,
+) -> io::Result<Option<(super::call_runtime::Driver, Option<Value>)>> {
+    let Some((socket, cursor)) = open_after_budget(
+        || gateway::open(cfg),
+        |pause| serve_for(bridge, cfg, inbox, pause),
+    )?
+    else {
+        return Ok(None);
+    };
+    repair(inbox, |before| api.owner_history(cfg, before, 100))?;
+    // Serialize binding the call control socket with normal disconnect.
+    let call_start = cfg.0["calls"].is_object().then(|| place.lock()).transpose();
+    let scope = match &call_start {
+        Ok(_) => dispatcher.map(|dispatcher| dispatcher.scope(cfg)),
+        Err(_) => None,
+    };
+    let driver = super::call_runtime::Driver::start(socket, cursor, cfg, &place.dir, scope.clone());
+    drop(call_start);
+    driver.discussion_ready.store(
+        !inbox.manager()["binding"].is_null(),
+        std::sync::atomic::Ordering::Release,
+    );
+    Ok(Some((driver, scope)))
 }
 
 /// Adopts the persisted launch and, for an enrolled project, starts send authority.
