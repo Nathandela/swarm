@@ -1026,7 +1026,12 @@ mod tests {
             .set_manager(json!({"generation":1,"launch_operation":operation,"launch":launch}))
             .unwrap();
         let manager = Manager::new(&cfg).unwrap();
-        let limit = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let ready_within = if cfg.text("manager_cli") == "codex" {
+            60
+        } else {
+            15
+        };
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(ready_within);
         let runtime = loop {
             dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
             let session = field(inbox.manager(), "session");
@@ -1044,6 +1049,10 @@ mod tests {
         };
         let session = field(&runtime["binding"], "session");
         let instance = field(&runtime["binding"], "session_instance");
+        if std::env::var_os("SWARM_CLAUDE_MANAGER_FIXTURE_FAILOVER").is_some() {
+            installed_claude_failover(&root, &cfg, &dispatcher, inbox, &api, &source, session);
+            return;
+        }
         if std::env::var_os("SWARM_CLAUDE_MANAGER_FIXTURE_VM_REVOKED").is_some() {
             let local = session.rsplit('/').next().unwrap();
             let data = runtime::read_json(&root.join("s/rust-v1").join(local).join("session.json"))
@@ -1381,6 +1390,123 @@ mod tests {
             );
             assert_eq!(inbox.manager()["generation"], 2);
         }
+    }
+
+    /// An exhausted Claude dispatcher fails over to Codex and replays its accepted input once.
+    fn installed_claude_failover(
+        root: &Path,
+        cfg: &Config,
+        dispatcher: &super::super::dispatcher::Dispatcher,
+        mut inbox: super::super::receipt::Inbox,
+        api: &FixtureAudience,
+        source: &Value,
+        session: &str,
+    ) {
+        inbox.admit(source).unwrap().unwrap();
+        let observation = root
+            .join("s/rust-v1")
+            .join(session.rsplit('/').next().unwrap())
+            .join("observation.json");
+        // Record the order in which the connector and the shim saw each fact.
+        let mut events: Vec<Value> = Vec::new();
+        let mut note = |kind: &str, detail: Value| {
+            if !events.iter().any(|event| event["kind"] == kind) {
+                events.push(json!({"kind":kind,"at":crate::ipc::spawn::now_ms(),"detail":detail}));
+            }
+        };
+        let limit = Instant::now() + Duration::from_secs(200);
+        let mut errors = Vec::new();
+        loop {
+            if let Err(error) = dispatcher.tick(cfg, &mut inbox, api) {
+                let error = error.to_string();
+                if !errors.contains(&error) {
+                    note(&format!("error:{error}"), Value::Null);
+                    errors.push(error);
+                }
+            }
+            let manager = inbox.manager().clone();
+            let row = inbox.message("401").clone();
+            // The predecessor's own view: a closed turn reported before its exhaustion is
+            // the window in which a connector could settle the input as answered.
+            if manager["generation"] == 1
+                && let Ok(status) = Manager::new(cfg).unwrap().runtime(
+                    session,
+                    field(&manager["binding"], "session_instance"),
+                    &manager["launch"],
+                )
+            {
+                if status["provider_exhausted"] == true {
+                    note("runtime_exhausted", status["turn"].clone());
+                } else if status["turn"]["state"] == "completed" && !manager["input"].is_null() {
+                    note("runtime_completed_unexhausted", status["turn"].clone());
+                }
+            }
+            if let Ok(observed) = runtime::read_json(&observation)
+                && observed["status"]["Failure"].is_string()
+            {
+                note("stop_failure_observed", observed["status"].clone());
+            }
+            if manager["input"]["turn_id"].is_string() {
+                note("input_turn_settled", manager["input"]["turn_id"].clone());
+            }
+            if !row["native_completion"].is_null() {
+                note("input_retired_completed", row["native_completion"].clone());
+            }
+            if !manager["retirement"].is_null() {
+                note(
+                    "retirement_checkpointed",
+                    manager["retirement"]["request"]["replacement"].clone(),
+                );
+            }
+            if manager["generation"] == 2 {
+                note("successor_generation", manager["launch"]["agent"].clone());
+            }
+            if manager["handoff"].is_object() {
+                note("handoff_recorded", manager["handoff"].clone());
+            }
+            if !row["replayed_from"].is_null() {
+                note("replayed", row["replayed_from"].clone());
+            }
+            if !api.posts.borrow().is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < limit,
+                "failover unavailable: {events:?}, manager {manager}, row {row}"
+            );
+            std::thread::sleep(Duration::from_millis(65));
+        }
+        let (primary, fallback) = (cfg.text("manager_cli"), cfg.text("manager_fallback"));
+        let posts = api.posts.borrow().clone();
+        let manager = inbox.manager().clone();
+        let row = inbox.message("401").clone();
+        eprintln!("failover ordering: {}", json!(events));
+        runtime::write_json(
+            &root.join(".fixture-failover.json"),
+            &json!({"events":events,"manager":manager,"row":row,"posts":posts}),
+        )
+        .unwrap();
+        assert_eq!(posts.len(), 1);
+        let reply = if fallback == "codex" {
+            "Codex"
+        } else {
+            "Claude"
+        };
+        assert_eq!(posts[0].1, format!("Bounded native {reply} reply."));
+        assert_eq!(
+            inbox.publication(&posts[0].0)["proof"]["binding"]["provider"],
+            fallback
+        );
+        assert_eq!(manager["generation"], 2);
+        assert_eq!(manager["launch"]["agent"], fallback);
+        assert_eq!(manager["manager_cli"], primary);
+        assert_eq!(
+            manager["history"][0]["replacement"],
+            crate::supervisor::manager::QUOTA_REPLACEMENT
+        );
+        assert_eq!(manager["history"][0]["binding"]["provider"], primary);
+        assert!(row["replayed_from"].is_object(), "{row}");
+        assert!(row["native_completion"].is_null() || row["state"] != "accepted");
     }
 
     fn installed_codex_worker_missing_reply(
