@@ -96,22 +96,28 @@ fn native_manager_enrollment_at(supervisor: &Path, launch: &Value) -> io::Result
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| invalid("missing enrolled manager directory"))?;
-    manager_scope_for_directory(Place::enrolled(supervisor)?, directory)
+    manager_scope_for_directory(
+        Place::enrolled(supervisor)?,
+        directory,
+        Some(ipc::field(launch, "agent")),
+    )
 }
 
 fn manager_scope_for_directory(
     places: Vec<(Place, Config)>,
     directory: &Path,
+    agent: Option<&str>,
 ) -> io::Result<Value> {
     for (place, cfg) in places {
         let root = std::fs::canonicalize(&place.dir)?;
         if root == directory {
-            return manager_scope(&root, &cfg);
+            return manager_scope(&root, &cfg, agent.unwrap_or(cfg.text("manager_cli")));
         }
         if directory.parent() == Some(root.as_path()) {
             for (route, selected) in team_thread::Route::additional(&cfg)? {
                 if route.directory(&root)? == directory {
-                    let mut scope = manager_scope(directory, &selected)?;
+                    let agent = agent.unwrap_or(selected.text("manager_cli"));
+                    let mut scope = manager_scope(directory, &selected, agent)?;
                     scope["call_place"] = json!(root);
                     return Ok(scope);
                 }
@@ -131,26 +137,27 @@ pub(crate) fn native_manager_available(socket: &str) -> bool {
                 if cfg.text("daemon_socket") != socket {
                     return false;
                 }
-                manager_scope(&place.dir, &cfg).is_ok()
+                manager_scope(&place.dir, &cfg, cfg.text("manager_cli")).is_ok()
                     || team_thread::Route::additional(&cfg).is_ok_and(|routes| {
-                        routes
-                            .into_iter()
-                            .any(|(_, child)| manager_scope(&place.dir, &child).is_ok())
+                        routes.into_iter().any(|(_, child)| {
+                            manager_scope(&place.dir, &child, child.text("manager_cli")).is_ok()
+                        })
                     })
             })
         })
 }
 
-fn manager_scope(directory: &Path, cfg: &Config) -> io::Result<Value> {
+/// Enrollment authorizes the discussion; which qualified provider holds it is connector custody.
+fn manager_scope(directory: &Path, cfg: &Config, agent: &str) -> io::Result<Value> {
     if !cfg.enabled()
         || cfg.text("mode") != "personal" && team_thread::Route::configured(cfg)?.is_none()
-        || !matches!(cfg.text("manager_cli"), "codex" | "claude")
+        || !matches!(agent, "codex" | "claude")
     {
         return Err(invalid(
             "qualified Rust manager requires an active enrolled discussion",
         ));
     }
-    let claude_origin = if cfg.text("manager_cli") == "claude" {
+    let claude_origin = if agent == "claude" {
         let cwd = Path::new(cfg.text("work_dir"));
         let home = ipc::env_path("HOME")
             .ok_or_else(|| invalid("Claude manager HOME is missing"))?
@@ -164,10 +171,10 @@ fn manager_scope(directory: &Path, cfg: &Config) -> io::Result<Value> {
     };
     let owner = manager::Manager::new(cfg)?;
     let bridge = std::fs::canonicalize(directory)?.join("manager-v1");
-    let mut scope = json!({"launch":owner.launch_request(&bridge.join("bridge.sock"), &bridge.join("bridge.auth")),
+    let mut scope = json!({"launch":owner.launch_request(&bridge.join("bridge.sock"), &bridge.join("bridge.auth"), agent),
         "installation_id":cfg.text("installation_id"),"application_id":cfg.text("application_id"),
         "owner_id":cfg.text("owner_id"),"channel_id":owner.channel(),"supervisor_socket":cfg.text("daemon_socket")});
-    if late_mail::configured(cfg) {
+    if late_mail::configured(cfg, agent) {
         scope["late_mail"] = json!(crate::supervisor::late_mail_peer::CAP);
     }
     if !owner.guild().is_empty() {

@@ -64,6 +64,9 @@ fn run_personal(
         inbox.checkpoint(baseline)?;
     }
     let dispatcher = super::dispatcher::Dispatcher::open(cfg, &place.dir)?;
+    if let Some(dispatcher) = &dispatcher {
+        dispatcher.adopt(inbox.manager());
+    }
     let _enrolled = dispatcher
         .as_ref()
         .filter(|_| cfg.text("project_access") == "enrolled")
@@ -221,6 +224,9 @@ impl<'a> LinkedDiscussion<'a> {
         }
         let thread = super::team_thread::ThreadAudience { route, api };
         let dispatcher = super::dispatcher::Dispatcher::open(&cfg, &directory)?;
+        if let Some(dispatcher) = &dispatcher {
+            dispatcher.adopt(inbox.manager());
+        }
         let enrolled = dispatcher
             .as_ref()
             .filter(|_| cfg.text("project_access") == "enrolled")
@@ -348,6 +354,9 @@ fn run_guild(
     } else {
         None
     };
+    if let Some(dispatcher) = &dispatcher {
+        dispatcher.adopt(inbox.manager());
+    }
     let _enrolled = dispatcher
         .as_ref()
         .filter(|_| cfg.text("project_access") == "enrolled")

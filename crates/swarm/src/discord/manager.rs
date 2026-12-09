@@ -51,7 +51,7 @@ impl Manager {
             route,
             late_route: Value::Null,
         };
-        if super::late_mail::configured(cfg) {
+        if super::late_mail::configured(cfg, "codex") {
             manager.late_route = manager
                 .mailbox_root()
                 .and_then(|root| {
@@ -104,9 +104,14 @@ impl Manager {
         self.dial().map(drop)
     }
 
-    pub(super) fn launch_request(&self, bridge_socket: &Path, auth_file: &Path) -> Value {
+    pub(super) fn launch_request(
+        &self,
+        bridge_socket: &Path,
+        auth_file: &Path,
+        agent: &str,
+    ) -> Value {
         let mut launch = json!({
-            "agent": self.cfg.text("manager_cli"),
+            "agent": agent,
             "name": self.cfg.text("name"),
             "cwd": self.cfg.text("work_dir"),
             "options": {},
@@ -133,14 +138,14 @@ impl Manager {
                 "op":"owner_launch", "operation_id": operation, "launch": launch
             }),
             "launch",
-            crate::ipc::launch_timeout(self.cfg.text("manager_cli")),
+            crate::ipc::launch_timeout(field(launch, "agent")),
         )?;
         self.verify_endpoint(&client, &reply)?;
         let session = &reply["session"];
         if reply["operation_id"] != operation
             || session["role"] != "manager"
             || session["manager_conversation_id"] != self.conversation
-            || session["agent"] != self.cfg.text("manager_cli")
+            || session["agent"] != launch["agent"]
             || !field(session, "id").starts_with(&format!("{}/", client.endpoint()))
             || session["endpoint_id"] != client.endpoint()
             || session["cwd"] != self.cfg.text("work_dir")
@@ -230,7 +235,12 @@ impl Manager {
         Ok(reply["operation_outcome"].clone())
     }
 
-    pub(super) fn session(&self, id: &str, binding: &Value) -> io::Result<ManagerSession> {
+    pub(super) fn session(
+        &self,
+        id: &str,
+        binding: &Value,
+        agent: &str,
+    ) -> io::Result<ManagerSession> {
         let mut client = self.dial()?;
         let endpoint = client.endpoint().to_owned();
         let rows = client.sessions()?;
@@ -248,7 +258,7 @@ impl Manager {
         if row["endpoint_id"] != endpoint
             || row["role"] != "manager"
             || row["manager_conversation_id"] != self.conversation
-            || row["agent"] != self.cfg.text("manager_cli")
+            || row["agent"] != agent
             || row["cwd"] != self.cfg.text("work_dir")
             || !valid(field(&row["capabilities"], "session_instance"))
         {
@@ -315,7 +325,7 @@ impl Manager {
             || binding["session"] != session
             || binding["session_instance"] != instance
             || binding["conversation_id"] != self.conversation
-            || binding["provider"] != self.cfg.text("manager_cli")
+            || binding["provider"] != launch["agent"]
             || (status["native_cli"] == true) != (launch["manager"]["native_cli"] == true)
             || status["bridge_socket"] != launch["manager"]["bridge_socket"]
             || status["auth_file"] != launch["manager"]["auth_file"]
@@ -341,6 +351,16 @@ impl Manager {
         input: &Value,
         runtime: &Value,
         starting_prompt: &str,
+    ) -> io::Result<Value> {
+        self.composer_noted(input, runtime, starting_prompt, "")
+    }
+
+    pub(super) fn composer_noted(
+        &self,
+        input: &Value,
+        runtime: &Value,
+        starting_prompt: &str,
+        note: &str,
     ) -> io::Result<Value> {
         let binding = &runtime["binding"];
         let actor = field(&input["author"], "id");
@@ -370,11 +390,12 @@ impl Manager {
             binding,
             &runtime["turn"]["external_input"],
         )?;
-        let text = crate::manager_prompt::render_version(
+        let text = crate::manager_prompt::render_noted(
             starting_prompt,
             field(input, "text"),
             self.cfg.text("project_access") == "vm",
             crate::manager_prompt::rendering_version(binding),
+            note,
         )?;
         let mut composer = json!({
             "session": binding["session"], "session_instance": binding["session_instance"],
@@ -3131,7 +3152,7 @@ done
             .open(&auth)
             .unwrap();
         write!(credential, "{}", "a".repeat(64)).unwrap();
-        let request = manager.launch_request(&bridge_socket, &auth);
+        let request = manager.launch_request(&bridge_socket, &auth, cfg.text("manager_cli"));
         let operation = format!(
             "launch:{}:{:032x}",
             SystemTime::now()
@@ -3170,7 +3191,9 @@ done
         let id = field(&session, "id");
         let deadline = Instant::now() + Duration::from_secs(7);
         let row = loop {
-            if let Ok(ManagerSession::Running(row)) = manager.session(id, &Value::Null) {
+            if let Ok(ManagerSession::Running(row)) =
+                manager.session(id, &Value::Null, cfg.text("manager_cli"))
+            {
                 assert!(valid(field(&row["capabilities"], "session_instance")));
                 break row;
             }
@@ -4276,7 +4299,7 @@ done
                         );
                         let deadline = Instant::now() + Duration::from_secs(3);
                         while matches!(
-                            manager.session(&old_id, &Value::Null),
+                            manager.session(&old_id, &Value::Null, cfg.text("manager_cli")),
                             Ok(ManagerSession::Running(_))
                         ) {
                             assert!(

@@ -29,7 +29,7 @@ impl Dispatcher {
         let op = field(args, "operation");
         let session = field(args, "session");
         let scope = self.scope(cfg);
-        if !configured(cfg)
+        if !configured(cfg, field(&scope["launch"], "agent"))
             || !capable(binding)
             || args.as_object().is_none_or(|a| a.len() != 3)
             || !matches!(action, "request" | "status")

@@ -1,6 +1,6 @@
 mod claude_takeover;
 pub(crate) mod context_guard;
-mod handoff;
+pub(crate) mod handoff;
 pub(crate) use handoff::verify_handoff_artifact;
 mod late_mail;
 pub(crate) mod late_mail_peer;
@@ -535,8 +535,9 @@ impl State {
                 ));
             }
             let mut binding = scope.clone();
-            let previous = &scope["resume_request"];
-            if scope["launch"]["agent"] == "claude" && !previous.is_null() {
+            if scope["launch"]["agent"] == "claude"
+                && let Some(previous) = manager::native_resume(scope)
+            {
                 let predecessor =
                     self.session(&json!({"session_id":previous["binding"]["session"]}))?;
                 if !predecessor.manager_parked(previous)? {

@@ -62,23 +62,74 @@ fn vm_guidance(version: u64) -> &'static str {
     if version == 2 { VM_LATE_MAIL } else { VM }
 }
 
+const NOTE_LIMIT: usize = 500;
+const NOTE_GAP: &str = "\n\n";
+
+/// A short pointer for a fresh successor that replaced another provider's dispatcher.
+pub(crate) fn successor_note(
+    cause: &str,
+    provider: &str,
+    conversation: &str,
+    session: &str,
+) -> io::Result<String> {
+    if [cause, provider, conversation, session]
+        .iter()
+        .any(|field| field.is_empty())
+    {
+        return Err(io::Error::other("successor note lacks its predecessor"));
+    }
+    let note = format!(
+        "Swarm: you are a fresh dispatcher replacing a retired {provider} dispatcher ({cause}). \
+         Its conversation {conversation} in Swarm session {session} may already have acted; \
+         check before repeating its work."
+    );
+    validate_note(&note)?;
+    Ok(note)
+}
+
+fn validate_note(note: &str) -> io::Result<()> {
+    if note.len() > NOTE_LIMIT || note.chars().any(crate::supervisor::handoff::unsafe_pointer) {
+        return Err(io::Error::other("invalid manager successor note"));
+    }
+    Ok(())
+}
+
+/// The input budget a successor note takes.
+pub(crate) fn note_len(note: &str) -> usize {
+    if note.is_empty() {
+        0
+    } else {
+        note.len() + NOTE_GAP.len()
+    }
+}
+
+pub(crate) fn render_noted(
+    prompt: &str,
+    input: &str,
+    native_cli: bool,
+    version: u64,
+    note: &str,
+) -> io::Result<String> {
+    validate_note(note)?;
+    let rendered = render(prompt, input)?;
+    let vm = if native_cli { vm_guidance(version) } else { "" };
+    if vm.len() + note_len(note) + rendered.len() > 4096 {
+        return Err(io::Error::other(
+            "manager VM input exceeds native dispatch limit",
+        ));
+    }
+    let gap = if note.is_empty() { "" } else { NOTE_GAP };
+    Ok(format!("{vm}{note}{gap}{rendered}"))
+}
+
+#[cfg(test)]
 pub(crate) fn render_version(
     prompt: &str,
     input: &str,
     native_cli: bool,
     version: u64,
 ) -> io::Result<String> {
-    let rendered = render(prompt, input)?;
-    if !native_cli {
-        return Ok(rendered);
-    }
-    let vm = vm_guidance(version);
-    if vm.len() + rendered.len() > 4096 {
-        return Err(io::Error::other(
-            "manager VM input exceeds native dispatch limit",
-        ));
-    }
-    Ok(format!("{vm}{rendered}"))
+    render_noted(prompt, input, native_cli, version, "")
 }
 
 fn validate(text: &str) -> io::Result<()> {
@@ -210,7 +261,13 @@ pub(crate) fn saved_input(
             ));
         }
     };
-    render_version(saved(input)?, text, native_cli, version)
+    let note = match input.get("successor_note") {
+        None => "",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| io::Error::other("invalid manager successor note"))?,
+    };
+    render_noted(saved(input)?, text, native_cli, version, note)
 }
 
 #[cfg(test)]
@@ -239,6 +296,56 @@ mod tests {
             rendered
         );
         assert_ne!(render_dispatch(prompt, &input, false).unwrap(), rendered);
+    }
+
+    #[test]
+    fn a_successor_note_is_short_literal_and_rederived_from_the_saved_input() {
+        let note = successor_note(
+            "provider_exhausted",
+            "codex",
+            "019dc0a0-6bd5-71e1-9bd7-629de956bfe4",
+            "ep-1/dispatcher",
+        )
+        .unwrap();
+        assert!(note.len() <= NOTE_LIMIT, "{}", note.len());
+        for text in [
+            "codex",
+            "019dc0a0-6bd5-71e1-9bd7-629de956bfe4",
+            "ep-1/dispatcher",
+        ] {
+            assert!(note.contains(text), "{note}");
+        }
+        assert!(note.contains("may already have acted"), "{note}");
+        for unsafe_text in ["a\nb", "<tag>", "a\u{202e}b", ""] {
+            assert!(successor_note("exited", "codex", unsafe_text, "ep/s").is_err());
+        }
+        assert!(successor_note("exited", "codex", &"x".repeat(NOTE_LIMIT), "ep/s").is_err());
+
+        let prompt = "Owner settings";
+        let plain = render_version(prompt, "hello", true, 1).unwrap();
+        let noted = render_noted(prompt, "hello", true, 1, &note).unwrap();
+        assert!(noted.ends_with(&render(prompt, "hello").unwrap()));
+        assert!(noted.contains(&note));
+        assert_ne!(noted, plain);
+        let saved = serde_json::json!({"starting_prompt":prompt,"successor_note":note});
+        assert_eq!(saved_input(&saved, "hello", true).unwrap(), noted);
+        assert_eq!(
+            saved_input(
+                &serde_json::json!({"starting_prompt":prompt}),
+                "hello",
+                true
+            )
+            .unwrap(),
+            plain
+        );
+        assert!(
+            saved_input(
+                &serde_json::json!({"starting_prompt":prompt,"successor_note":"a\nb"}),
+                "hello",
+                true
+            )
+            .is_err()
+        );
     }
 
     #[test]

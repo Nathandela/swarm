@@ -158,7 +158,9 @@ pub(super) struct Dispatcher {
     pub(super) owner: Manager,
     late: std::cell::RefCell<super::late_mail::Maintenance>,
     listener: UnixListener,
-    launch: Value,
+    /// The launch this place's configuration derives; only its provider may differ in custody.
+    template: Value,
+    launch: std::cell::RefCell<Value>,
     socket: PathBuf,
     socket_identity: (u64, u64),
     credential: String,
@@ -196,12 +198,13 @@ impl Dispatcher {
         runtime::reclaim_socket(&socket)?;
         let listener = runtime::bind(&socket)?;
         let meta = fs::symlink_metadata(&socket)?;
-        let launch = owner.launch_request(&socket, &auth);
+        let template = owner.launch_request(&socket, &auth, cfg.text("manager_cli"));
         let this = Self {
             owner,
             late: Default::default(),
             listener,
-            launch,
+            launch: std::cell::RefCell::new(template.clone()),
+            template,
             socket,
             credential,
             mail_cursor: std::cell::Cell::new(0),
@@ -236,11 +239,26 @@ impl Dispatcher {
         Ok(service)
     }
 
+    pub(super) fn launch(&self) -> Value {
+        self.launch.borrow().clone()
+    }
+
+    /// Adopt a persisted dispatcher launch that differs from this place only by provider.
+    pub(super) fn adopt(&self, persisted: &Value) -> bool {
+        let adopted = adoptable(&self.template, &persisted["launch"]);
+        if adopted {
+            self.launch.replace(persisted["launch"].clone());
+        }
+        adopted
+    }
+
     pub(super) fn scope(&self, cfg: &Config) -> Value {
-        let mut scope = json!({"launch":self.launch,"installation_id":cfg.text("installation_id"),
+        let launch = self.launch();
+        let agent = field(&launch, "agent").to_owned();
+        let mut scope = json!({"launch":launch,"installation_id":cfg.text("installation_id"),
             "application_id":cfg.text("application_id"),"owner_id":cfg.text("owner_id"),
             "channel_id":self.owner.channel(),"supervisor_socket":cfg.text("daemon_socket")});
-        if super::late_mail::configured(cfg) {
+        if super::late_mail::configured(cfg, &agent) {
             scope["late_mail"] = json!(crate::supervisor::late_mail_peer::CAP);
         }
         if !self.owner.guild().is_empty() {
@@ -351,7 +369,8 @@ impl Dispatcher {
                 .get()
                 .is_none_or(|at| Instant::now() >= at)
         {
-            let conversation = field(&self.launch["manager"], "conversation_id");
+            let launch = self.launch();
+            let conversation = field(&launch["manager"], "conversation_id");
             let now = millis()?;
             if inbox.quiet_reply_due(conversation, now)
                 || inbox.pending_unverified_reply(now, &mut None).is_some()
@@ -382,10 +401,11 @@ impl Dispatcher {
             if inbox.next_prepared().is_none() {
                 return Ok(());
             }
-            state = json!({"generation":1, "launch_operation":operation("launch")?, "launch":self.launch});
+            state = json!({"generation":1, "launch_operation":operation("launch")?,
+                "launch":self.launch(), "manager_cli":cfg.text("manager_cli")});
             inbox.set_manager(state.clone())?;
         }
-        if state["launch"] != self.launch || !state["generation"].as_u64().is_some_and(|n| n > 0) {
+        if !self.adopt(&state) || !state["generation"].as_u64().is_some_and(|n| n > 0) {
             return Err(invalid(
                 "persisted native manager launch differs from this place",
             ));
@@ -398,7 +418,7 @@ impl Dispatcher {
             let status = self.owner.launch_status(op)?;
             let session = match field(&status, "state") {
                 "applied" => status["session_id"].clone(),
-                "unknown_operation" => self.owner.launch(op, &self.launch)?["id"].clone(),
+                "unknown_operation" => self.owner.launch(op, &self.launch())?["id"].clone(),
                 _ => {
                     return Err(io::Error::other(
                         "earlier manager launch remains unconfirmed",
@@ -412,7 +432,8 @@ impl Dispatcher {
             inbox.set_manager(state.clone())?;
         }
         let session = field(&state, "session").to_owned();
-        let row = match self.owner.session(&session, &state["binding"]) {
+        let agent = field(&state["launch"], "agent");
+        let row = match self.owner.session(&session, &state["binding"], agent) {
             Ok(ManagerSession::Running(row)) => {
                 inbox.recheck_exited_manager_startup(None);
                 row
@@ -453,7 +474,7 @@ impl Dispatcher {
                 inbox.set_manager(state.clone())?;
             }
         }
-        let status = match self.owner.runtime(&session, &instance, &self.launch) {
+        let status = match self.owner.runtime(&session, &instance, &self.launch()) {
             Ok(status) => status,
             Err(error)
                 if state["binding"].is_null()
@@ -714,14 +735,13 @@ impl Dispatcher {
         let provider = field(&status["binding"], "provider");
         let rendering_version = crate::manager_prompt::rendering_version(&status["binding"]);
         let body = field(&current, "text");
-        if body.len()
-            > crate::manager_prompt::input_budget_version(
-                provider,
-                &starting_prompt,
-                cfg.text("project_access") == "vm",
-                rendering_version,
-            )
-        {
+        let budget = crate::manager_prompt::input_budget_version(
+            provider,
+            &starting_prompt,
+            cfg.text("project_access") == "vm",
+            rendering_version,
+        );
+        if body.len() > budget {
             return inbox.reject_manager_input(
                 &id,
                 &current["revision"],
@@ -739,9 +759,24 @@ impl Dispatcher {
                 "manager input contains a reserved Claude envelope delimiter",
             );
         }
-        let composer = self.owner.composer(&current, &status, &starting_prompt)?;
+        // A fresh cross-provider successor hears of its predecessor with the first input it fits.
+        let note = field(&state, "successor_note").to_owned();
+        let note = if body.len() + crate::manager_prompt::note_len(&note) <= budget {
+            note
+        } else {
+            String::new()
+        };
+        let composer = self
+            .owner
+            .composer_noted(&current, &status, &starting_prompt, &note)?;
         let semantic = operation("semantic")?;
         state["input"] = json!({"operation":semantic,"composer":composer,"source_id":id,"starting_prompt":starting_prompt,"rendering_version":rendering_version});
+        if !note.is_empty() {
+            state["input"]["successor_note"] = json!(note);
+            if let Some(fields) = state.as_object_mut() {
+                fields.shift_remove("successor_note");
+            }
+        }
         if !voice && cfg.text("project_access") == "enrolled" && status["native_cli"] == false {
             state["input"]["reply_admitted_at"] = json!(millis()?);
             // This enrolled-only input starts with complete coverage of the scoped worker tool boundary.
@@ -876,7 +911,7 @@ impl Dispatcher {
         let live = self.owner.runtime(
             field(proof, "session"),
             field(proof, "session_instance"),
-            &self.launch,
+            &self.launch(),
         );
         match live {
             Err(error)
@@ -1166,8 +1201,38 @@ impl Dispatcher {
         state["binding"] = Value::Null;
         state["retirement"] = Value::Null;
         state["launch_operation"] = json!(operation("launch")?);
+        let root = self.owner.mailbox_root()?;
+        let active = field(&state["launch"], "agent").to_owned();
+        match successor_agent(cfg, &state, |agent| {
+            crate::providers::saved_manager_health(agent, &root).is_ok_and(|(_, login)| login)
+        }) {
+            Ok(Some(agent)) => {
+                eprintln!("discord: dispatcher successor switches from {active} to {agent}");
+                let previous = &state["resume_request"];
+                let cause = previous["replacement"].as_str().unwrap_or("parked");
+                let binding = &previous["binding"];
+                if let Ok(note) = crate::manager_prompt::successor_note(
+                    cause,
+                    &active,
+                    field(binding, "native_session_id"),
+                    field(binding, "session"),
+                ) {
+                    state["successor_note"] = json!(note);
+                }
+                state["launch"] = self.template.clone();
+                state["launch"]["agent"] = json!(agent);
+                state["manager_cli"] = json!(agent);
+            }
+            Ok(None) => {}
+            Err(reason) => eprintln!(
+                "discord: dispatcher successor stays on {active}; configured {} {reason}",
+                cfg.text("manager_cli")
+            ),
+        }
         self.idle_since.set(None);
-        inbox.set_manager(state)
+        inbox.set_manager(state)?;
+        self.adopt(inbox.manager());
+        Ok(())
     }
 
     /// None is uncertain transport or a response without exact message coordinates.
@@ -2471,22 +2536,50 @@ fn steered_replacement_ready(state: &Value, status: &Value, published: bool) -> 
         })
 }
 
+fn adoptable(template: &Value, launch: &Value) -> bool {
+    let mut expected = template.clone();
+    expected["agent"] = launch["agent"].clone();
+    *launch == expected && matches!(field(launch, "agent"), "codex" | "claude")
+}
+
+/// A planned provider switch lands on a successor only for a plain VM dispatcher whose
+/// configured provider is healthy; otherwise the successor keeps its predecessor's provider.
+fn successor_agent<'a>(
+    cfg: &'a Config,
+    state: &Value,
+    healthy: impl FnOnce(&str) -> bool,
+) -> Result<Option<&'a str>, &'static str> {
+    let target = cfg.text("manager_cli");
+    if state["launch"]["agent"] == target {
+        return Ok(None);
+    }
+    if cfg.text("project_access") != "vm" {
+        return Err("needs VM project access");
+    }
+    if cfg.0["calls"].is_object() {
+        return Err("waits while calls are configured");
+    }
+    if !healthy(target) {
+        return Err("did not pass its health check");
+    }
+    Ok(Some(target))
+}
+
 fn activation_direct_input(manager: &Value, runtime: &Value) -> Option<bool> {
     let turn = &runtime["turn"];
     if turn["externally_steered"] == true {
         return Some(true);
     }
-    // A steered or exited predecessor's ledger is abandoned; its successor's starts clean.
+    // A steered or exited predecessor's ledger is abandoned, and another provider's
+    // conversation is never resumed; such a successor's ledger starts clean.
     let fresh = [
         crate::supervisor::manager::STEERED_REPLACEMENT,
         crate::supervisor::manager::EXITED_REPLACEMENT,
     ];
-    let expected = if manager["resume_request"].is_object()
-        && !fresh
-            .iter()
-            .any(|cause| manager["resume_request"]["replacement"] == *cause)
+    let expected = if let Some(resume) = crate::supervisor::manager::native_resume(manager)
+        && !fresh.iter().any(|cause| resume["replacement"] == *cause)
     {
-        manager["resume_request"]["expected_turn"]["external_input"].as_u64()?
+        resume["expected_turn"]["external_input"].as_u64()?
     } else {
         0
     };
@@ -2549,6 +2642,110 @@ mod tests {
         let status = |counter| json!({"turn":{"external_input":counter}});
         assert_eq!(activation_direct_input(&steered, &status(0)), Some(false));
         assert_eq!(activation_direct_input(&steered, &status(1)), Some(true));
+    }
+
+    #[test]
+    fn cross_provider_successor_starts_from_a_clean_ledger() {
+        let quota = |agent: &str| {
+            json!({"launch":{"agent":agent},"resume_request":{
+                "replacement":crate::supervisor::manager::QUOTA_REPLACEMENT,
+                "binding":{"provider":"codex"},"expected_turn":{"external_input":3}}})
+        };
+        let status = |counter| json!({"turn":{"external_input":counter}});
+        assert_eq!(
+            activation_direct_input(&quota("claude"), &status(0)),
+            Some(false)
+        );
+        assert_eq!(
+            activation_direct_input(&quota("claude"), &status(3)),
+            Some(true)
+        );
+        assert_eq!(
+            activation_direct_input(&quota("codex"), &status(0)),
+            Some(true)
+        );
+        assert_eq!(
+            activation_direct_input(&quota("codex"), &status(3)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_persisted_launch_is_adopted_only_for_another_qualified_provider() {
+        let template = json!({"agent":"codex","name":"fixture","cwd":"/work","options":{},
+            "env":null,"cols":120,"rows":32,"initial_prompt":"",
+            "manager":{"conversation_id":"c","bridge_socket":"/b.sock","auth_file":"/b.auth","native_cli":true}});
+        assert!(adoptable(&template, &template));
+        let mut claude = template.clone();
+        claude["agent"] = json!("claude");
+        assert!(adoptable(&template, &claude));
+        let mut other = template.clone();
+        other["agent"] = json!("opencode");
+        assert!(!adoptable(&template, &other));
+        for (key, value) in [("name", json!("renamed")), ("cwd", json!("/elsewhere"))] {
+            let mut changed = claude.clone();
+            changed[key] = value;
+            assert!(!adoptable(&template, &changed), "{key}");
+        }
+        let mut bridge = claude.clone();
+        bridge["manager"]["native_cli"] = json!(false);
+        assert!(!adoptable(&template, &bridge));
+        assert!(!adoptable(&template, &Value::Null));
+    }
+
+    #[test]
+    fn a_planned_switch_lands_only_on_a_healthy_plain_vm_successor() {
+        let cfg = |agent: &str, access: &str, calls: bool| {
+            let mut cfg = Config(json!({"manager_cli":agent,"project_access":access}));
+            if calls {
+                cfg.0["calls"] = json!({});
+            }
+            cfg
+        };
+        let state = |lineage: Option<&str>, active: &str| {
+            let mut state = json!({"launch":{"agent":active}});
+            if let Some(lineage) = lineage {
+                state["manager_cli"] = json!(lineage);
+            }
+            state
+        };
+        let unused = |_: &str| -> bool { panic!("health checked without a pending switch") };
+        // No pending switch: the lineage already runs under the configured provider.
+        assert_eq!(
+            successor_agent(&cfg("codex", "vm", false), &state(None, "codex"), unused),
+            Ok(None)
+        );
+        assert_eq!(
+            successor_agent(
+                &cfg("claude", "vm", false),
+                &state(Some("claude"), "claude"),
+                unused
+            ),
+            Ok(None)
+        );
+        // A pending switch lands when every precondition holds.
+        let healthy = |agent: &str| agent == "claude";
+        assert_eq!(
+            successor_agent(&cfg("claude", "vm", false), &state(None, "codex"), healthy),
+            Ok(Some("claude"))
+        );
+        assert_eq!(
+            successor_agent(
+                &cfg("codex", "vm", false),
+                &state(Some("claude"), "claude"),
+                |agent| agent == "codex"
+            ),
+            Ok(Some("codex"))
+        );
+        // Otherwise the successor keeps its predecessor's provider.
+        for (cfg, healthy) in [
+            (cfg("claude", "vm", false), false),
+            (cfg("claude", "enrolled", false), true),
+            (cfg("claude", "", false), true),
+            (cfg("claude", "vm", true), true),
+        ] {
+            assert!(successor_agent(&cfg, &state(Some("codex"), "codex"), |_| healthy).is_err());
+        }
     }
 
     #[test]
@@ -2709,6 +2906,8 @@ mod tests {
         snapshot_busy: bool,
         completed: bool,
         startup_receipt: Option<Value>,
+        provider: &'static str,
+        note: String,
     }
 
     impl Record {
@@ -2731,11 +2930,11 @@ mod tests {
                     assert!(self.launch["manager"].get("token").is_none());
                     let conversation = &self.launch["manager"]["conversation_id"];
                     self.row = json!({"id":format!("{endpoint}/local"),"endpoint_id":endpoint,
-                        "agent":"codex","role":"manager","manager_conversation_id":conversation,
+                        "agent":self.provider,"role":"manager","manager_conversation_id":conversation,
                         "cwd":self.launch["cwd"],"status":{"Process":if self.startup_receipt.is_some() {"exited"} else {"running"}},
                         "capabilities":{"session_instance":"incarnation"}});
                     self.binding = json!({"session":self.row["id"],"session_instance":"incarnation",
-                        "conversation_id":conversation,"provider":"codex","native_session_id":"provider-thread",
+                        "conversation_id":conversation,"provider":self.provider,"native_session_id":"provider-thread",
                         "native_generation":"native","observation_generation":"observed","login_epoch":"account"});
                     json!({"op":"launch","operation_id":request["operation_id"],"session":self.row})
                 }
@@ -2772,7 +2971,14 @@ mod tests {
                     assert_eq!(self.composer["origin"]["channel_id"], "400");
                     assert_eq!(
                         self.composer["text"],
-                        crate::manager_prompt::render(&"P".repeat(800), "hello").unwrap()
+                        crate::manager_prompt::render_noted(
+                            &"P".repeat(800),
+                            "hello",
+                            false,
+                            1,
+                            &self.note
+                        )
+                        .unwrap()
                     );
                     if self.sends == 1 {
                         self.refusal = json!({"operation_id":request["operation_id"],"session":self.row["id"],
@@ -2904,6 +3110,8 @@ mod tests {
             snapshot_busy: false,
             completed: false,
             startup_receipt: None,
+            provider: "codex",
+            note: String::new(),
         }));
         let server = {
             let done = done.clone();
@@ -3000,6 +3208,141 @@ mod tests {
             inbox.publication(nonce)["proof"]["kind"],
             "manager_activation_hold"
         );
+
+        done.store(true, Ordering::Relaxed);
+        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        server.join().unwrap();
+        drop(dispatcher);
+        drop(inbox);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_persisted_dispatcher_keeps_its_provider_after_the_configured_one_changes() {
+        persisted_claude_dispatcher(None);
+    }
+
+    #[test]
+    fn a_fresh_cross_provider_successor_gets_its_predecessor_note_once() {
+        persisted_claude_dispatcher(Some(
+            crate::manager_prompt::successor_note("exited", "codex", "thread", "ep/old").unwrap(),
+        ));
+    }
+
+    fn persisted_claude_dispatcher(note: Option<String>) {
+        let dir =
+            crate::test_temp::root().join(format!("p-{}", &runtime::random_id().unwrap()[..12]));
+        runtime::private_dir(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let socket = dir.join("daemon.sock");
+        let digest = format!("{:x}", Sha256::digest(dir.as_os_str().as_encoded_bytes()));
+        let endpoint = format!("ep-{}", &digest[..8]);
+        let cfg = Config(
+            json!({"version":1,"enabled":true,"name":"fixture","mode":"personal",
+            "installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400",
+            "daemon_socket":socket,"work_dir":dir,"manager_cli":"codex","supervisor":{"state_dir":dir}}),
+        );
+        let listener = runtime::bind(&socket).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(Record {
+            row: Value::Null,
+            binding: Value::Null,
+            launch: Value::Null,
+            composer: Value::Null,
+            sends: 0,
+            refusal: Value::Null,
+            input_observed: false,
+            direct_input: false,
+            wrong_turn: false,
+            wrong_binding: false,
+            snapshot_busy: false,
+            completed: false,
+            startup_receipt: None,
+            provider: "claude",
+            note: note.clone().unwrap_or_default(),
+        }));
+        let server = {
+            let done = done.clone();
+            let state = state.clone();
+            let endpoint = endpoint.clone();
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let send = |socket: &mut _, frame: Value| {
+                        wire::write_frame(
+                            socket,
+                            wire::CONTROL,
+                            &serde_json::to_vec(&frame).unwrap(),
+                        )
+                        .unwrap();
+                    };
+                    let Ok((_, hello)) = wire::read_frame(&mut socket) else {
+                        continue;
+                    };
+                    let hello: Value = serde_json::from_slice(&hello).unwrap();
+                    assert_eq!(hello["op"], "hello");
+                    send(
+                        &mut socket,
+                        json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":super::super::manager::CAPS}),
+                    );
+                    let Ok((_, raw)) = wire::read_frame(&mut socket) else {
+                        continue;
+                    };
+                    let request = serde_json::from_slice(&raw).unwrap();
+                    let response = state.lock().unwrap().respond(&endpoint, request);
+                    send(&mut socket, response);
+                }
+            })
+        };
+        crate::manager_prompt::save(&dir, &"P".repeat(800)).unwrap();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("99").unwrap();
+        let dispatcher = Dispatcher::open(&cfg, &dir).unwrap().unwrap();
+        // The owner moved the configured provider to Codex after a Claude dispatcher started.
+        let mut launch = dispatcher.scope(&cfg)["launch"].clone();
+        launch["agent"] = json!("claude");
+        let mut persisted =
+            json!({"generation":1,"launch_operation":"launch:1:fixture","launch":launch});
+        if let Some(note) = &note {
+            // A Claude successor of a retired Codex dispatcher starts a fresh conversation.
+            persisted["generation"] = json!(2);
+            persisted["successor_note"] = json!(note);
+            persisted["resume_request"] = json!({"generation":1,
+                "replacement":crate::supervisor::manager::EXITED_REPLACEMENT,
+                "binding":{"provider":"codex","session":"ep/old","native_session_id":"thread"},
+                "expected_turn":{"state":"unknown","external_input":2}});
+        }
+        inbox.set_manager(persisted).unwrap();
+        inbox.admit(&source(&cfg, "101")).unwrap();
+        let api = MockDiscord {
+            source: std::cell::Cell::new(LiveSource::Exact).into(),
+            outcome: RefCell::new(Post::Acknowledged(Value::Null)),
+            posted: RefCell::new(Vec::new()),
+        };
+
+        let result = dispatcher.tick(&cfg, &mut inbox, &api);
+        assert!(
+            result
+                .as_ref()
+                .err()
+                .is_none_or(|error| !error.to_string().contains("launch differs")),
+            "{result:?}"
+        );
+        let observed = state.lock().unwrap();
+        assert_eq!(observed.launch, launch);
+        assert_eq!(observed.sends, 1);
+        assert_eq!(
+            observed.composer["manager_admission"]["binding"]["provider"],
+            "claude"
+        );
+        assert_eq!(dispatcher.scope(&cfg)["launch"], launch);
+        assert_eq!(inbox.manager()["launch"], launch);
+        assert!(inbox.manager()["successor_note"].is_null());
+        assert_eq!(
+            inbox.manager()["input"]["successor_note"].as_str(),
+            note.as_deref()
+        );
+        drop(observed);
 
         done.store(true, Ordering::Relaxed);
         let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
@@ -3935,6 +4278,8 @@ mod tests {
             snapshot_busy: false,
             completed: false,
             startup_receipt: None,
+            provider: "codex",
+            note: String::new(),
         }));
         let server = {
             let done = done.clone();

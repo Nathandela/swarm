@@ -78,6 +78,14 @@ pub(crate) fn retirement_id(request: &Value) -> io::Result<String> {
     ))
 }
 
+/// A successor resumes its predecessor's native conversation only under the same provider.
+/// Across providers it starts fresh; `resume_request` still names the retired predecessor.
+pub(crate) fn native_resume(scope: &Value) -> Option<&Value> {
+    let request = &scope["resume_request"];
+    (request.is_object() && request["binding"]["provider"] == scope["launch"]["agent"])
+        .then_some(request)
+}
+
 pub(super) fn launch_scope(state: &State, launch: &Value) -> io::Result<Value> {
     let mut scope = crate::discord::native_manager_enrollment(launch)?;
     if scope["launch"] != *launch
@@ -256,6 +264,19 @@ fn refusal(reason: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_resume_only_continues_the_same_provider() {
+        let request = json!({"binding":{"provider":"codex","native_session_id":"thread"}});
+        let scope = |agent: &str| json!({"launch":{"agent":agent},"resume_request":request});
+        assert_eq!(native_resume(&scope("codex")), Some(&request));
+        assert_eq!(native_resume(&scope("claude")), None);
+        assert_eq!(
+            native_resume(&json!({"launch":{"agent":"codex"},"resume_request":null})),
+            None
+        );
+        assert_eq!(native_resume(&json!({"launch":{"agent":"codex"}})), None);
+    }
 
     #[test]
     fn codex_dispatchers_resume_without_native_memories() {

@@ -632,9 +632,8 @@ impl Broker {
         };
         if !self.manager.is_null() && joined.proof.is_none() {
             let guard = &joined.guard.as_ref().ok_or_else(refused)?.0;
-            let resume = &self.manager["resume_request"]["binding"];
-            if resume["native_session_id"]
-                .as_str()
+            if crate::supervisor::manager::native_resume(&self.manager)
+                .and_then(|resume| resume["binding"]["native_session_id"].as_str())
                 .is_some_and(|expected| id != expected)
             {
                 joined.revoked = true;

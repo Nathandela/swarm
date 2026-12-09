@@ -222,18 +222,27 @@ pub(crate) fn manager_version(agent: &str, version: &str) -> bool {
 }
 
 pub(crate) fn manager_health(agent: &str, root: &Path) -> io::Result<(String, bool)> {
+    health(agent, root, Some(std::env::var("PATH").unwrap_or_default()))
+}
+
+/// The same check for a caller without the owner's shell PATH, such as the systemd connector.
+pub(crate) fn saved_manager_health(agent: &str, root: &Path) -> io::Result<(String, bool)> {
+    health(agent, root, None)
+}
+
+fn health(agent: &str, root: &Path, caller_path: Option<String>) -> io::Result<(String, bool)> {
     // Login status is an account check. A caller's project settings must not run during diagnosis.
     let cwd = Path::new("/");
     let locate =
         |path: &str| crate::doctor::resolve(path, agent).and_then(|p| p.canonicalize().ok());
-    let caller_path = std::env::var("PATH").unwrap_or_default();
-    let binary = locate(&caller_path)
-        .ok_or_else(|| io::Error::other(format!("could not find {agent} on the launch PATH")))?;
     let saved = crate::environment::restore(root)?;
     let path = saved
         .iter()
         .find_map(|entry| entry.strip_prefix("PATH="))
         .unwrap_or("");
+    let caller_path = caller_path.unwrap_or_else(|| path.to_owned());
+    let binary = locate(&caller_path)
+        .ok_or_else(|| io::Error::other(format!("could not find {agent} on the launch PATH")))?;
     if locate(path).as_ref() != Some(&binary) {
         return Err(io::Error::other(
             "daemon and invoking shell resolve different provider executables; inspect swarm doctor",

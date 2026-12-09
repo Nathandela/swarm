@@ -25,10 +25,8 @@ const MAX_OPERATIONS: usize = 96;
 const CHECK_TIME: Duration = Duration::from_secs(8);
 const BACKOFF: Duration = Duration::from_secs(2);
 
-pub(super) fn configured(cfg: &Config) -> bool {
-    cfg.text("mode") == "personal"
-        && cfg.text("project_access") == "vm"
-        && cfg.text("manager_cli") == "codex"
+pub(super) fn configured(cfg: &Config, agent: &str) -> bool {
+    cfg.text("mode") == "personal" && cfg.text("project_access") == "vm" && agent == "codex"
 }
 
 fn capable(binding: &Value) -> bool {
@@ -195,7 +193,7 @@ impl Dispatcher {
         let source = inbox.late_source(id);
         let args = &call["arguments"];
         let exact = command(args)?;
-        if !configured(cfg)
+        if !configured(cfg, field(&scope["launch"], "agent"))
             || !capable(&state["binding"])
             || !input["worker_wake"].is_null()
             || !input["draft_retry"].is_null()
@@ -351,7 +349,7 @@ impl Maintenance {
         api: &impl Audience,
         dispatcher: &Dispatcher,
     ) -> io::Result<()> {
-        if !configured(cfg) {
+        if !configured(cfg, field(&dispatcher.launch(), "agent")) {
             return Ok(());
         }
         let now = Instant::now();
@@ -569,7 +567,7 @@ impl Maintenance {
         root: &Path,
         binding: &Value,
     ) -> io::Result<std::vec::IntoIter<Value>> {
-        let mut notes = if configured(cfg) && capable(binding) {
+        let mut notes = if configured(cfg, field(&scope["launch"], "agent")) && capable(binding) {
             late::pending(root, field(binding, "conversation_id"))?
         } else {
             Vec::new()
