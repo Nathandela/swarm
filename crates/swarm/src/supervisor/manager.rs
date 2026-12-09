@@ -11,6 +11,30 @@ use std::path::Path;
 pub(crate) const NATIVE_CLI_CAP: &str = "manager-native-cli";
 pub(crate) const QUOTA_RETIRE_CAP: &str = "manager-quota-retire-v1";
 pub(crate) const QUOTA_REPLACEMENT: &str = "provider_exhausted";
+pub(crate) const STEERED_RETIRE_CAP: &str = "manager-steered-retire-v1";
+pub(crate) const STEERED_REPLACEMENT: &str = "externally_steered";
+pub(crate) const EXITED_RETIRE_CAP: &str = "manager-exited-retire-v1";
+pub(crate) const EXITED_REPLACEMENT: &str = "exited";
+const DELETIONS: &str = "manager-deletions";
+
+/// What survives a deleted dispatcher: its identity and, once retired, its park proof.
+pub(super) fn deletion(root: &Path, id: &str) -> io::Result<Option<Value>> {
+    if !super::removal::completed(root, id)? {
+        return Ok(None);
+    }
+    match runtime::read_json(&root.join(DELETIONS).join(id)) {
+        Ok(witness) if witness["schema"] == 1 && witness["id"] == id => Ok(Some(witness)),
+        Ok(_) => Err(io::Error::other("invalid manager deletion witness")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn save_deletion(root: &Path, witness: &Value) -> io::Result<()> {
+    let dir = root.join(DELETIONS);
+    runtime::private_dir(&dir)?;
+    runtime::write_json(&dir.join(field(witness, "id")), witness)
+}
 
 pub(crate) fn retirement_id(request: &Value) -> io::Result<String> {
     let mut binding = serde_json::Map::new();
@@ -218,6 +242,9 @@ pub(crate) fn mcp_args(scope: &Value, session: &str) -> io::Result<Vec<String>> 
         format!(
             "mcp_servers.swarm_voice={{command={command},args={args},required=true{authority}}}"
         ),
+        // Native memories can delay a large dispatcher thread's resume past its proof window.
+        "-c".into(),
+        "features.memories=false".into(),
     ]);
     Ok(flags)
 }
@@ -229,6 +256,29 @@ fn refusal(reason: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_dispatchers_resume_without_native_memories() {
+        // Memories made resuming a large dispatcher thread outlast the 8 s resume proof.
+        let mut scope = json!({"launch":{"agent":"codex","manager":{
+            "conversation_id":"discord-teammate-fixture","native_cli":true
+        }}});
+        let option = "features.memories=false";
+        for (conversation, native) in [("discord-teammate-fixture", true), ("ordinary", false)] {
+            scope["launch"]["manager"]["conversation_id"] = json!(conversation);
+            scope["launch"]["manager"]["native_cli"] = json!(native);
+            let flags = mcp_args(&scope, "fixture").unwrap();
+            let at = flags.iter().position(|flag| flag == option).unwrap();
+            assert_eq!(flags[at - 1], "-c");
+        }
+        scope["launch"]["agent"] = json!("claude");
+        assert!(
+            !mcp_args(&scope, "fixture")
+                .unwrap()
+                .iter()
+                .any(|flag| flag.contains("memories"))
+        );
+    }
 
     #[test]
     fn hides_model_nudge_for_both_codex_discord_manager_scopes() {

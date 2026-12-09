@@ -90,6 +90,7 @@ fn run_personal(
         );
     }
     let mut pending_event = None;
+    let mut dispatch_wait = None;
     let mut worker_read_after = None;
     let mut worker_send = None;
     let mut next = Instant::now();
@@ -152,19 +153,44 @@ fn run_personal(
                 &mut worker_read_after,
                 &mut worker_send,
             )?;
+            let mut waiting = false;
             if let Some(dispatcher) = &dispatcher {
-                dispatcher.tick_calls(cfg, &mut inbox, &api, Some((&place.dir, &driver)))?;
+                waiting = note_dispatch_wait(
+                    &mut dispatch_wait,
+                    dispatcher.tick_calls(cfg, &mut inbox, &api, Some((&place.dir, &driver))),
+                );
                 driver.discussion_ready.store(
                     !inbox.manager()["binding"].is_null(),
                     std::sync::atomic::Ordering::Release,
                 );
             }
             next = Instant::now()
-                + if cfg.0["calls"].is_object() {
+                + if waiting {
+                    Duration::from_secs(5)
+                } else if cfg.0["calls"].is_object() {
                     Duration::from_millis(200)
                 } else {
                     Duration::from_secs(1)
                 };
+        }
+    }
+}
+
+/// A dispatcher waiting on native reconciliation keeps its Gateway session.
+/// Exiting would only make the service re-identify every few seconds.
+fn note_dispatch_wait(last: &mut Option<String>, result: io::Result<()>) -> bool {
+    match result {
+        Ok(()) => {
+            *last = None;
+            false
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            if last.as_deref() != Some(reason.as_str()) {
+                eprintln!("discord: dispatcher is waiting for native reconciliation: {reason}");
+                *last = Some(reason);
+            }
+            true
         }
     }
 }
@@ -311,6 +337,7 @@ fn run_guild(
             },
         )?
     };
+    let mut dispatch_wait = None;
     let mut worker_read_after = None;
     let mut worker_send: Option<super::worker::Flight> = None;
     let mut guild_events = std::collections::VecDeque::new();
@@ -408,7 +435,10 @@ fn run_guild(
                     let _ = super::team_history::send_gap_notice(cfg, &mut inbox, thread);
                 }
                 if history_ready && let Some(dispatcher) = &dispatcher {
-                    dispatcher.tick_calls(cfg, &mut inbox, thread, Some((&place.dir, &driver)))?;
+                    note_dispatch_wait(
+                        &mut dispatch_wait,
+                        dispatcher.tick_calls(cfg, &mut inbox, thread, Some((&place.dir, &driver))),
+                    );
                 }
             }
             for slot in &mut additional {
@@ -1113,6 +1143,17 @@ fn respond(stream: &mut UnixStream, status: &str, body: Value) -> io::Result<()>
 mod tests {
     use super::*;
     use crate::supervisor::runtime;
+
+    #[test]
+    fn dispatcher_waits_keep_the_gateway_and_report_each_new_reason_once() {
+        let mut last = None;
+        assert!(!note_dispatch_wait(&mut last, Ok(())));
+        assert!(note_dispatch_wait(&mut last, Err(io::Error::other("held"))));
+        assert_eq!(last.as_deref(), Some("held"));
+        assert!(note_dispatch_wait(&mut last, Err(io::Error::other("held"))));
+        assert!(!note_dispatch_wait(&mut last, Ok(())));
+        assert!(last.is_none());
+    }
 
     fn fixture_dir() -> PathBuf {
         let root =

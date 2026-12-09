@@ -723,18 +723,30 @@ impl State {
             };
             let mut previous_id = None;
             if !scope["resume_request"].is_null() {
-                let previous = field(&scope["resume_request"]["binding"], "session")
+                let local = field(&scope["resume_request"]["binding"], "session")
                     .strip_prefix(&format!("{}/", self.endpoint))
-                    .and_then(|id| sessions.get(id))
+                    .filter(|id| runtime::valid_id(id))
                     .ok_or_else(|| io::Error::other("manager predecessor is not retained"))?;
-                if !previous.owns_manager(conversation)
-                    || !previous.manager_parked(&scope["resume_request"])?
-                {
+                let retired = match sessions.get(local) {
+                    Some(previous) => {
+                        previous.owns_manager(conversation)
+                            && previous.manager_parked(&scope["resume_request"])?
+                    }
+                    // A deleted predecessor proves retirement only through its witness.
+                    None => manager::deletion(&self.root, local)?
+                        .ok_or_else(|| io::Error::other("manager predecessor is not retained"))
+                        .map(|witness| {
+                            witness["manager"]["launch"]["manager"]["conversation_id"]
+                                == conversation
+                                && witness["retire"]["request"] == scope["resume_request"]
+                        })?,
+                };
+                if !retired {
                     return Err(io::Error::other(
                         "manager predecessor is not proved retired",
                     ));
                 }
-                previous_id = Some(previous.id.clone());
+                previous_id = Some(local.to_owned());
             } else if existing.is_none()
                 && sessions
                     .values()
@@ -1104,6 +1116,8 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                             | "manager-retire"
                             | "manager-retire-resume-v1"
                             | manager::QUOTA_RETIRE_CAP
+                            | manager::STEERED_RETIRE_CAP
+                            | manager::EXITED_RETIRE_CAP
                             | manager::NATIVE_CLI_CAP
                             | crate::discord::enrolled_worker::CAP
                     )
@@ -1487,19 +1501,41 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                     reply(&writer,state,body)
                 }),
             "manager_retire" | "manager_retire_status" if caps.contains(&"manager-retire") =>
-                state.session(&request).and_then(|session| {
-                    if request["manager_retire_request"]["replacement"] == manager::QUOTA_REPLACEMENT
-                        && !caps.contains(&manager::QUOTA_RETIRE_CAP)
-                    {
-                        return Err(io::Error::other("quota retirement capability was not negotiated"));
+                (|| {
+                    let replacement = &request["manager_retire_request"]["replacement"];
+                    for (cause, cap, name) in [
+                        (manager::QUOTA_REPLACEMENT, manager::QUOTA_RETIRE_CAP, "quota"),
+                        (manager::STEERED_REPLACEMENT, manager::STEERED_RETIRE_CAP, "steered"),
+                        (manager::EXITED_REPLACEMENT, manager::EXITED_RETIRE_CAP, "exited"),
+                    ] {
+                        if replacement == cause && !caps.contains(&cap) {
+                            return Err(io::Error::other(format!("{name} retirement capability was not negotiated")));
+                        }
                     }
+                    let session = match state.session(&request) {
+                        Ok(session) => session,
+                        Err(error) => {
+                            // A deleted dispatcher answers from the witness its deletion left.
+                            let deleted = match field(&request, "session_id").split_once('/') {
+                                Some((endpoint, local)) if endpoint == state.endpoint && runtime::valid_id(local) => {
+                                    let _deletion = state.deletion_gate.lock().unwrap();
+                                    session::retire_deleted(&state.root, local, &request)?
+                                }
+                                _ => None,
+                            };
+                            return match deleted {
+                                Some(body) => reply(&writer, state, body),
+                                None => Err(error),
+                            };
+                        }
+                    };
                     let body = match session.manager_retire(&request) {
                         Err(error) if error.to_string() == manager_terminal::UNRESOLVED =>
                             json!({"op":"error","error_code":manager_terminal::CODE,"error":"unsent terminal draft prevents dispatcher replacement"}),
                         result => result?,
                     };
                     reply(&writer,state,body)
-                }),
+                })(),
             "worker_mail" if caps.contains(&crate::teammate::MAIL_CAP) => mail::request(state,&request).and_then(|body| reply(&writer,state,body)),
             "late_worker_mail" | "late_mail_target" if caps.contains(&late_mail_peer::CAP) => late_mail::request(state, &request, &stream).and_then(|body| reply(&writer, state, body)),
             "claude_batch_takeover" if caps.contains(&"claude-batch-takeover-v1") => {

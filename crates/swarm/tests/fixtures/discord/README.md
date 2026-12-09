@@ -80,6 +80,40 @@ that the request holds retirement, the old writer exits before a same-account
 successor resumes the same thread, and the failed input is retained without
 replay.
 
+## Owner input in the dispatcher terminal
+
+Apply `codex-manager-steered.patch` after the two patches above and rebuild the
+fake binary. Use the Rust invocation above with `SWARM_MANAGER_STEERED_FIXTURE=1`
+and the `pinned_go_owner_protocol_and_scoped_launch` test filter. The dispatcher's
+turn settles first. An Enter on the empty composer is then written through a real
+terminal attachment, and the test checks that it holds Discord input only for its
+grace period. The fake then reports a turn the owner typed into the dispatcher's
+terminal. The test checks that the steered manager is reported but never offered
+input, retires once quiet, and that a single successor resumes the same native
+thread.
+
+## Stopped, deleted and interrupted dispatchers
+
+Use the steered fake binary above and the same Rust invocation with
+`SWARM_MANAGER_RESILIENCE_FIXTURE` set to one scenario and the
+`pinned_go_owner_protocol_and_scoped_launch` test filter:
+
+- `deleted-parked`: the idle dispatcher parks, then its session is deleted.
+- `killed-bound`: the bound dispatcher is killed.
+- `deleted-bound`: the bound dispatcher is killed, then deleted.
+- `deleted-running`: the running dispatcher is deleted, which stops it first.
+- `killed-busy`: the dispatcher is killed with its turn still open.
+- `killed-twice`: the successor is killed again at once. No new dispatcher may
+  start until five minutes after the previous replacement.
+- `backend-lost`: the dispatcher's native app-server is killed while its
+  terminal keeps running. The dispatcher must stop itself and be replaced.
+
+Append `+restart` to any scenario to restart the connector right after its
+first recovery step. In every scenario a new owner DM arrives after the
+failure. The test checks that exactly one successor takes it. A parked
+dispatcher's successor must keep the same native thread. In `killed-busy` the
+interrupted DM must stay unreplayed with one notice telling its owner.
+
 ## Ordinary worker mailbox
 
 The text fixture launches a real Rust worker through the owner protocol. The

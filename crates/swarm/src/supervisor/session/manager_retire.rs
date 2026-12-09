@@ -16,6 +16,19 @@ impl Session {
         }
     }
 
+    /// The identity a deleted dispatcher leaves behind, with its park proof if it had one.
+    pub(in crate::supervisor) fn manager_deletion_witness(&self) -> io::Result<Option<Value>> {
+        if self.manager.is_null() {
+            return Ok(None);
+        }
+        let parked = self
+            .manager_retirement_record()?
+            .filter(|_| self.verified_exit().is_some());
+        Ok(Some(json!({"schema":1,"id":self.id,"agent":self.agent,
+            "session_instance":codex_receipt::provider_instance(&self.agent, &self.token),
+            "manager":self.manager,"retire":parked.map(|record| json!({"request":record["request"]}))})))
+    }
+
     pub(in crate::supervisor) fn manager_parked(&self, request: &Value) -> io::Result<bool> {
         Ok(self
             .manager_retirement_record()?
@@ -56,6 +69,8 @@ impl Session {
         let id = field(input, "operation_id");
         let op = field(input, "op");
         let quota = request["replacement"] == crate::supervisor::manager::QUOTA_REPLACEMENT;
+        let steered = request["replacement"] == crate::supervisor::manager::STEERED_REPLACEMENT;
+        let exited = request["replacement"] == crate::supervisor::manager::EXITED_REPLACEMENT;
         if self.manager.is_null()
             || !matches!(self.agent.as_str(), "codex" | "claude")
             || input["body_version"] != 1
@@ -64,15 +79,19 @@ impl Session {
                 != codex_receipt::provider_instance(&self.agent, &self.token)
             || request["binding"]["conversation_id"]
                 != self.manager["launch"]["manager"]["conversation_id"]
-            || !request["replacement"].is_null() && !quota
+            || !request["replacement"].is_null() && !quota && !steered && !exited
+            || steered
+                && (self.agent != "codex" || request["expected_turn"]["externally_steered"] != true)
             || quota
                 && (self.agent != "codex"
                     || request["expected_turn"]["reason"] != "error"
                     || request["expected_turn"]["state"] != "completed")
-            || !matches!(
-                field(&request["expected_turn"], "state"),
-                "idle" | "completed"
-            )
+            || exited != (field(&request["expected_turn"], "state") == "unknown")
+            || !exited
+                && !matches!(
+                    field(&request["expected_turn"], "state"),
+                    "idle" | "completed"
+                )
             || id != crate::supervisor::manager::retirement_id(request)?
         {
             return Err(io::Error::other(
@@ -105,16 +124,17 @@ impl Session {
                 "unknown"
             }));
         }
-        let intent = crate::discord::connector_intent(&self.manager)?;
-        if intent["manager"]["session"] != session
-            || intent["manager"]["generation"] != request["generation"]
-            || !intent["manager"]["input"].is_null()
-            || intent["manager"]["retirement"]["request"] != *request
-            || intent["manager"]["retirement"]["operation_id"] != id
-        {
-            return Err(io::Error::other(
-                "retirement is outside persisted connector custody",
-            ));
+        connector_custody(&self.manager, session, request, id)?;
+        if exited {
+            // Nothing is left to park: a verified exit already stopped the native writer.
+            if self.verified_exit().is_none() {
+                return Err(io::Error::other("manager has not exited"));
+            }
+            runtime::write_json(
+                &self.dir.join("manager-retire.json"),
+                &json!({"token":self.token,"request":request}),
+            )?;
+            return Ok(reply("retired"));
         }
         let status = self
             .manager_operation(&json!({"op":"manager_runtime","session_id":session,
@@ -124,6 +144,8 @@ impl Session {
             || status["turn"] != request["expected_turn"]
             || if quota {
                 status["provider_exhausted"] != true || status["retirement_ready"] != true
+            } else if steered {
+                status["retirement_ready"] != true
             } else {
                 status["ready_for_input"] != true
                     || self.agent == "claude" && status["retirement_ready"] != true
@@ -142,4 +164,69 @@ impl Session {
         }
         Ok(reply("prepared"))
     }
+}
+
+fn connector_custody(manager: &Value, session: &str, request: &Value, id: &str) -> io::Result<()> {
+    let intent = crate::discord::connector_intent(manager)?;
+    if intent["manager"]["session"] != session
+        || intent["manager"]["generation"] != request["generation"]
+        || !intent["manager"]["input"].is_null()
+        || intent["manager"]["retirement"]["request"] != *request
+        || intent["manager"]["retirement"]["operation_id"] != id
+    {
+        return Err(io::Error::other(
+            "retirement is outside persisted connector custody",
+        ));
+    }
+    Ok(())
+}
+
+/// Retirement of a dispatcher whose session was deleted, answered from its deletion witness.
+pub(in crate::supervisor) fn retire_deleted(
+    root: &Path,
+    local: &str,
+    input: &Value,
+) -> io::Result<Option<Value>> {
+    let Some(mut witness) = crate::supervisor::manager::deletion(root, local)? else {
+        return Ok(None);
+    };
+    let session = field(input, "session_id");
+    let request = &input["manager_retire_request"];
+    let id = field(input, "operation_id");
+    let op = field(input, "op");
+    let manager = &witness["manager"];
+    if input["body_version"] != 1
+        || request["binding"]["session"] != session
+        || request["binding"]["session_instance"] != witness["session_instance"]
+        || request["binding"]["conversation_id"] != manager["launch"]["manager"]["conversation_id"]
+        || request["binding"]["provider"] != witness["agent"]
+        || id != crate::supervisor::manager::retirement_id(request)?
+    {
+        return Err(io::Error::other(
+            "invalid or stale manager retirement request",
+        ));
+    }
+    let reply = |state| {
+        Some(json!({"op":op,"operation_id":id,"session_id":session,
+            "manager_retire":{"operation_id":id,"state":state}}))
+    };
+    if witness["retire"]["request"] == *request {
+        return Ok(reply("retired"));
+    }
+    if !witness["retire"].is_null() {
+        return Err(io::Error::other(
+            "a different retirement already owns this manager",
+        ));
+    }
+    // A park that never completed before deletion proves nothing; only an exit replacement does.
+    if op == "manager_retire_status"
+        || request["replacement"] != crate::supervisor::manager::EXITED_REPLACEMENT
+    {
+        return Ok(reply("unknown"));
+    }
+    let _effect = crate::discord::lock_manager_mail_effect(manager)?;
+    connector_custody(manager, session, request, id)?;
+    witness["retire"] = json!({"request":request});
+    crate::supervisor::manager::save_deletion(root, &witness)?;
+    Ok(reply("retired"))
 }

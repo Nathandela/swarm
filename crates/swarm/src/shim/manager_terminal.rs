@@ -18,7 +18,13 @@ pub(super) fn unresolved(state: &State) -> bool {
     if !state.manager {
         return false;
     }
-    let input = state.manager_terminal.lock().unwrap();
+    let mut input = state.manager_terminal.lock().unwrap();
+    if !input.durable_draft {
+        // An Enter that starts nothing never changes status, so recheck on every probe.
+        let observation =
+            runtime::read_json(&state.dir.join("observation.json")).unwrap_or(Value::Null);
+        let _ = clear_settled(state, &mut input, &observation);
+    }
     input.durable_draft
         || input.deletion_uncertain
         || !matches!(fs::symlink_metadata(state.dir.join(FILE)), Err(err) if err.kind() == io::ErrorKind::NotFound)
@@ -76,6 +82,32 @@ pub(super) fn guard_dispatch(state: &State, request: &Value, held: bool) -> io::
     Ok(())
 }
 
+/// Codex starts a turn at once for submitted text, so a quiet idle composer after this was empty.
+const SUBMIT_GRACE_MS: u64 = 10_000;
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            elapsed.as_millis().try_into().unwrap_or(u64::MAX)
+        })
+}
+
+fn settled(record: &Value, status: &Value, now: u64) -> bool {
+    resolved(record, status)
+        || record["version"] == 1
+            && record["class"] == "submitted"
+            && known_status(status)
+            && status["Turn"] == "idle"
+            && record["baseline_turn"] == status["Turn"]
+            && record["baseline_interaction"] == status["Interaction"]
+            && now
+                >= record["submitted_at"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    .saturating_add(SUBMIT_GRACE_MS)
+}
+
 fn known_turn(turn: &str) -> bool {
     matches!(turn, "active" | "idle")
 }
@@ -94,7 +126,7 @@ fn submitted_record(observation: &Value, token: &str) -> Option<Value> {
     let status = &observation["status"];
     (observation["token"] == token && known_status(status)).then(|| {
         json!({"version":1,"class":"submitted","baseline_turn":status["Turn"],
-            "baseline_interaction":status["Interaction"]})
+            "baseline_interaction":status["Interaction"],"submitted_at":now_millis()})
     })
 }
 
@@ -129,17 +161,22 @@ pub(super) fn observe(state: &State, observation: &Value) -> io::Result<()> {
     if let Some(mut input) = input_guard
         && !input.durable_draft
     {
-        let path = state.dir.join(FILE);
-        if observation["token"] == state.token
-            && runtime::read_json(&path)
-                .is_ok_and(|record| resolved(&record, &observation["status"]))
-            && fs::remove_file(path).is_ok()
-        {
-            input.deletion_uncertain = true;
-        }
-        if input.deletion_uncertain {
-            input.deletion_uncertain = File::open(&state.dir)?.sync_all().is_err();
-        }
+        clear_settled(state, &mut input, observation)?;
+    }
+    Ok(())
+}
+
+fn clear_settled(state: &State, input: &mut Input, observation: &Value) -> io::Result<()> {
+    let path = state.dir.join(FILE);
+    if observation["token"] == state.token
+        && runtime::read_json(&path)
+            .is_ok_and(|record| settled(&record, &observation["status"], now_millis()))
+        && fs::remove_file(path).is_ok()
+    {
+        input.deletion_uncertain = true;
+    }
+    if input.deletion_uncertain {
+        input.deletion_uncertain = File::open(&state.dir)?.sync_all().is_err();
     }
     Ok(())
 }
@@ -179,6 +216,31 @@ mod tests {
                 decode_probe(Ok(json!({"type":"ok","unresolved":unresolved}))).unwrap(),
                 unresolved
             );
+        }
+    }
+
+    #[test]
+    fn submitted_enter_that_starts_nothing_clears_after_grace() {
+        let record = json!({"version":1,"class":"submitted","baseline_turn":"idle",
+            "baseline_interaction":"none","submitted_at":1_000});
+        let idle = json!({"Process":"running","Turn":"idle","Interaction":"none"});
+        assert!(!settled(&record, &idle, 1_000 + SUBMIT_GRACE_MS - 1));
+        assert!(settled(&record, &idle, 1_000 + SUBMIT_GRACE_MS));
+        let active = json!({"Process":"running","Turn":"active","Interaction":"none"});
+        assert!(settled(&record, &active, 1_000));
+        // A submission recorded before submission times existed is long past its grace.
+        let mut legacy = record.clone();
+        legacy.as_object_mut().unwrap().remove("submitted_at");
+        assert!(settled(&legacy, &idle, SUBMIT_GRACE_MS));
+        // Unsent drafts and unproven terminal states stay held.
+        let mut draft = record.clone();
+        draft["class"] = json!("draft");
+        assert!(!settled(&draft, &idle, u64::MAX));
+        for status in [
+            json!({"Process":"lost","Turn":"idle","Interaction":"none"}),
+            json!({"Process":"running","Turn":"unknown","Interaction":"none"}),
+        ] {
+            assert!(!settled(&record, &status, u64::MAX));
         }
     }
 

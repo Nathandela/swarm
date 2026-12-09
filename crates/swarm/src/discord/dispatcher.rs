@@ -173,6 +173,9 @@ pub(super) struct Dispatcher {
     #[cfg(test)]
     pub(super) invalidate_late_before_effect: std::cell::Cell<bool>,
     idle_since: std::cell::Cell<Option<Instant>>,
+    held_reason: std::cell::RefCell<String>,
+    /// The owner DM waiting behind a held dispatcher, and since when.
+    stalled: std::cell::RefCell<Option<(String, Instant)>>,
     released_pins: std::cell::RefCell<std::collections::HashSet<String>>,
     next_quiet_probe: std::cell::Cell<Option<Instant>>,
     quiet_cursor: std::cell::Cell<Option<(u64, u64)>>,
@@ -212,6 +215,8 @@ impl Dispatcher {
             #[cfg(test)]
             invalidate_late_before_effect: std::cell::Cell::new(false),
             idle_since: std::cell::Cell::new(None),
+            held_reason: Default::default(),
+            stalled: Default::default(),
             released_pins: Default::default(),
             next_quiet_probe: std::cell::Cell::new(None),
             quiet_cursor: Default::default(),
@@ -258,6 +263,73 @@ impl Dispatcher {
     }
 
     pub(super) fn tick_calls(
+        &self,
+        cfg: &Config,
+        inbox: &mut Inbox,
+        api: &impl Audience,
+        calls: Option<(&Path, &super::call_runtime::Driver)>,
+    ) -> io::Result<()> {
+        let result = self.advance(cfg, inbox, api, calls);
+        let held = result.is_err()
+            || inbox.manager_exit_held()
+            || !self.held_reason.borrow().is_empty()
+            || inbox.manager()["input"].is_null();
+        let noticed = self.notice_stall(cfg, inbox, api, held);
+        result.and(noticed)
+    }
+
+    /// An owner DM left waiting behind a held dispatcher is answered with why, once.
+    fn notice_stall(
+        &self,
+        cfg: &Config,
+        inbox: &mut Inbox,
+        api: &impl Audience,
+        held: bool,
+    ) -> io::Result<()> {
+        let waiting = held
+            .then(|| inbox.next_prepared())
+            .flatten()
+            .map(|row| field(&row["route"], "message_id").to_owned());
+        let due = {
+            let mut stalled = self.stalled.borrow_mut();
+            match (&waiting, stalled.as_ref()) {
+                (None, _) => *stalled = None,
+                (Some(id), Some((seen, _))) if seen == id => {}
+                (Some(id), _) => *stalled = Some((id.clone(), Instant::now())),
+            }
+            stalled
+                .as_ref()
+                .filter(|(_, since)| since.elapsed() >= STALL_NOTICE_AFTER)
+                .map(|(id, _)| id.clone())
+        };
+        if let Some(id) = due {
+            inbox.stage_manager_notice(&id, "unavailable")?;
+        }
+        let now = millis()?;
+        for (key, waiting) in inbox.manager_notices() {
+            if !waiting {
+                inbox.drop_manager_notice(&key)?;
+                continue;
+            }
+            let entry = inbox.publication(&key);
+            if entry["retry_at"].as_u64().is_some_and(|retry| retry > now) {
+                continue;
+            }
+            let manager = inbox.manager().clone();
+            match inbox.claim_publication(&key, &manager, &entry, |inbox| {
+                inbox.manager_notice_source(&key)
+            }) {
+                Ok(()) => {
+                    Self::post_claimed(cfg, inbox, api, &key, field(&entry, "body"), None, &[])?
+                }
+                Err(PublicationClaimError::BeforeWrite(_)) => {}
+                Err(PublicationClaimError::Commit(error)) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn advance(
         &self,
         cfg: &Config,
         inbox: &mut Inbox,
@@ -345,10 +417,7 @@ impl Dispatcher {
                 inbox.recheck_exited_manager_startup(None);
                 row
             }
-            Ok(ManagerSession::BoundExited) => {
-                inbox.hold_exited_manager();
-                return Ok(());
-            }
+            Ok(ManagerSession::BoundExited) => return self.replace_exited(inbox, state),
             Ok(ManagerSession::StartupExited(instance)) => {
                 let operation = field(&state, "launch_operation");
                 let exact_pending = inbox.pending_startup_matches(&instance);
@@ -403,6 +472,11 @@ impl Dispatcher {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
             {
+                if crate::ipc::refused_with(&error, crate::shim::manager_terminal::UNRESOLVED) {
+                    self.report_hold(&format!(
+                        "discord: dispatcher {session} holds Discord input behind unsent text typed into its terminal; open it in Swarm and press Enter (an empty Enter is enough)"
+                    ));
+                }
                 return Ok(());
             }
             Err(err) => return Err(err),
@@ -424,9 +498,13 @@ impl Dispatcher {
             }
             inbox.set_manager(state.clone())?;
         }
-        if state["binding"] != status["binding"] || status["turn"]["externally_steered"] == true {
+        if state["binding"] != status["binding"] {
             return Err(invalid("native manager requires owner reconciliation"));
         }
+        if status["turn"]["externally_steered"] == true {
+            return self.replace_steered(inbox, state, &status);
+        }
+        self.held_reason.borrow_mut().clear();
         inbox.clear_exited_manager_hold();
         let late_wake = super::late_mail::late_note(&state["input"]["worker_wake"]);
         if late_wake
@@ -692,6 +770,13 @@ impl Dispatcher {
     }
 
     #[cfg(test)]
+    pub(super) fn fixture_stall_elapsed(&self) {
+        if let Some((_, since)) = self.stalled.borrow_mut().as_mut() {
+            *since -= STALL_NOTICE_AFTER;
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn fixture_reply_clock(&self, now: Option<u64>) {
         TEST_MILLIS.with(|clock| clock.set(now));
         self.next_quiet_probe.set(None);
@@ -832,6 +917,89 @@ impl Dispatcher {
         self.checkpoint_retirement(inbox, inbox.manager().clone(), status, None)
     }
 
+    /// Owner terminal input fences the manager's ledger for good. Once its own turn and
+    /// tools are quiet and no Discord effect is in flight, resume the same native thread
+    /// under a successor instead of holding Discord forever.
+    fn replace_steered(&self, inbox: &mut Inbox, state: Value, status: &Value) -> io::Result<()> {
+        self.idle_since.set(None);
+        if status["binding"]["provider"] == "codex"
+            && steered_replacement_ready(&state, status, inbox.pending_publications().is_empty())
+            && self
+                .owner
+                .can_replace(crate::supervisor::manager::STEERED_RETIRE_CAP)
+        {
+            eprintln!(
+                "discord: dispatcher {} was typed into directly; resuming its conversation under a successor",
+                field(&state, "session")
+            );
+            return self.checkpoint_retirement(
+                inbox,
+                state,
+                status,
+                Some(crate::supervisor::manager::STEERED_REPLACEMENT),
+            );
+        }
+        self.report_hold(&format!(
+            "discord: dispatcher {} was typed into directly; Discord input waits until its turn and tools are quiet",
+            field(&state, "session")
+        ));
+        Ok(())
+    }
+
+    /// A bound dispatcher that stopped or was deleted cannot take Discord input again. Once
+    /// the supervisor verifies its exit, resume its conversation under a successor.
+    fn replace_exited(&self, inbox: &mut Inbox, state: Value) -> io::Result<()> {
+        self.idle_since.set(None);
+        // A dispatcher that keeps stopping right after its replacement waits, as in Go.
+        let previous = state["history"]
+            .as_array()
+            .and_then(|history| history.last());
+        if let Some(at) = previous
+            .filter(|entry| entry["replacement"] == crate::supervisor::manager::EXITED_REPLACEMENT)
+            .and_then(|entry| entry["replaced_at"].as_u64())
+        {
+            let next = at.saturating_add(REPLACEMENT_BACKOFF_MS);
+            if millis()? < next {
+                self.report_hold(&format!(
+                    "discord: dispatcher {} stopped soon after it replaced another; the next replacement waits until {next}",
+                    field(&state, "session")
+                ));
+                return Ok(());
+            }
+        }
+        if !self
+            .owner
+            .can_replace(crate::supervisor::manager::EXITED_RETIRE_CAP)
+        {
+            inbox.hold_exited_manager();
+            return Ok(());
+        }
+        eprintln!(
+            "discord: dispatcher {} stopped; resuming its conversation under a successor",
+            field(&state, "session")
+        );
+        // Its DM may be half answered: tell the owner rather than replay it.
+        let interrupted = field(&state["input"], "source_id").to_owned();
+        self.checkpoint_retirement(
+            inbox,
+            state,
+            &json!({"turn":{"state":"unknown"}}),
+            Some(crate::supervisor::manager::EXITED_REPLACEMENT),
+        )?;
+        if interrupted.is_empty() {
+            return Ok(());
+        }
+        inbox.stage_manager_notice(&interrupted, "interrupted")
+    }
+
+    fn report_hold(&self, reason: &str) {
+        let mut held = self.held_reason.borrow_mut();
+        if *held != reason {
+            eprintln!("{reason}");
+            *held = reason.to_owned();
+        }
+    }
+
     fn checkpoint_quota(
         &self,
         inbox: &mut Inbox,
@@ -922,7 +1090,9 @@ impl Dispatcher {
         let phase = self.owner.retirement(checkpoint, true)?;
         let quota =
             checkpoint["request"]["replacement"] == crate::supervisor::manager::QUOTA_REPLACEMENT;
-        if quota && phase != "retired" {
+        // A replacement never yields to queued input: its predecessor cannot take it.
+        let replacement = !checkpoint["request"]["replacement"].is_null();
+        if replacement && phase != "retired" {
             self.owner.retirement(checkpoint, false)?;
             return Ok(());
         }
@@ -930,7 +1100,7 @@ impl Dispatcher {
             let _ = self.owner.retirement(checkpoint, false);
             return Ok(());
         }
-        let queued = if quota {
+        let queued = if replacement {
             true
         } else {
             let binding = &state["binding"];
@@ -978,6 +1148,9 @@ impl Dispatcher {
         let mut retained = previous.clone();
         if quota {
             retained["exhausted_input"] = checkpoint["exhausted_input"].clone();
+        }
+        if previous["replacement"] == crate::supervisor::manager::EXITED_REPLACEMENT {
+            retained["replaced_at"] = json!(millis()?);
         }
         let history = &mut state["history"];
         if history.is_null() {
@@ -2286,18 +2459,45 @@ thread_local! {
     static TEST_MILLIS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+fn steered_replacement_ready(state: &Value, status: &Value, published: bool) -> bool {
+    state["input"].is_null()
+        && published
+        && status["retirement_ready"] == true
+        && matches!(field(&status["turn"], "state"), "idle" | "completed")
+        && !state["worker_actions"].as_object().is_some_and(|actions| {
+            actions
+                .values()
+                .any(|action| matches!(field(action, "state"), "queued" | "executing"))
+        })
+}
+
 fn activation_direct_input(manager: &Value, runtime: &Value) -> Option<bool> {
     let turn = &runtime["turn"];
     if turn["externally_steered"] == true {
         return Some(true);
     }
-    let expected = if manager["resume_request"].is_object() {
+    // A steered or exited predecessor's ledger is abandoned; its successor's starts clean.
+    let fresh = [
+        crate::supervisor::manager::STEERED_REPLACEMENT,
+        crate::supervisor::manager::EXITED_REPLACEMENT,
+    ];
+    let expected = if manager["resume_request"].is_object()
+        && !fresh
+            .iter()
+            .any(|cause| manager["resume_request"]["replacement"] == *cause)
+    {
         manager["resume_request"]["expected_turn"]["external_input"].as_u64()?
     } else {
         0
     };
     Some(turn["external_input"].as_u64()? != expected)
 }
+
+/// The quiet period before replacing a dispatcher that stopped soon after its own replacement.
+const REPLACEMENT_BACKOFF_MS: u64 = 5 * 60_000;
+
+/// How long an owner DM waits behind a held dispatcher before Discord hears why.
+const STALL_NOTICE_AFTER: Duration = Duration::from_secs(120);
 
 fn millis() -> io::Result<u64> {
     #[cfg(test)]
@@ -2339,6 +2539,37 @@ mod tests {
             activation_direct_input(&fresh, &json!({"turn":{"externally_steered":true}})),
             Some(true)
         );
+    }
+
+    #[test]
+    fn successor_of_a_steered_manager_starts_from_a_clean_ledger() {
+        let steered = json!({"resume_request":{
+            "replacement":crate::supervisor::manager::STEERED_REPLACEMENT,
+            "expected_turn":{"external_input":1,"externally_steered":true}}});
+        let status = |counter| json!({"turn":{"external_input":counter}});
+        assert_eq!(activation_direct_input(&steered, &status(0)), Some(false));
+        assert_eq!(activation_direct_input(&steered, &status(1)), Some(true));
+    }
+
+    #[test]
+    fn only_a_quiet_steered_manager_without_dispatcher_effects_is_replaced() {
+        let quiet = json!({"retirement_ready":true,
+            "turn":{"state":"idle","externally_steered":true,"external_input":1}});
+        let idle = json!({"input":null});
+        assert!(steered_replacement_ready(&idle, &quiet, true));
+        // An unsettled Discord turn or publication keeps its original custody.
+        assert!(!steered_replacement_ready(
+            &json!({"input":{"operation":"x"}}),
+            &quiet,
+            true
+        ));
+        assert!(!steered_replacement_ready(&idle, &quiet, false));
+        let queued = json!({"input":null,"worker_actions":{"a":{"kind":"send","state":"queued"}}});
+        assert!(!steered_replacement_ready(&queued, &quiet, true));
+        // The owner's own turn or tool calls are still running.
+        let mut busy = quiet.clone();
+        busy["retirement_ready"] = json!(false);
+        assert!(!steered_replacement_ready(&idle, &busy, true));
     }
 
     #[test]
@@ -2629,6 +2860,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unreachable_supervisor_never_retires_a_bound_dispatcher() {
+        owner_dm_after_draft(ReplyFixture::SupervisorGone);
+    }
+
+    #[test]
+    fn held_dispatcher_tells_the_owner_once_that_a_waiting_dm_is_saved() {
+        owner_dm_after_draft(ReplyFixture::StalledExit);
+    }
+
+    #[test]
     fn exited_startup_manager_reports_hold_only_with_exact_applied_launch() {
         owner_dm_after_draft(ReplyFixture::StartupExit);
     }
@@ -2797,6 +3038,8 @@ mod tests {
     enum ReplyFixture {
         Final,
         BoundExit,
+        StalledExit,
+        SupervisorGone,
         StartupExit,
         Edited,
         Ordered(bool),
@@ -3887,6 +4130,12 @@ mod tests {
             ReplyFixture::BoundExit => {
                 bound_exit_holds_receipts(&dispatcher, &cfg, inbox, &api, &state, &dir);
             }
+            ReplyFixture::StalledExit => {
+                stalled_dm_is_noticed_once(&dispatcher, &cfg, inbox, &api, &state)
+            }
+            ReplyFixture::SupervisorGone => {
+                unreachable_supervisor_never_retires(&dispatcher, &cfg, inbox, &api, &socket)
+            }
             ReplyFixture::Ordered(final_reply) => {
                 ordered_publications(&dispatcher, &cfg, inbox, &api, &state, &dir, final_reply);
             }
@@ -3941,6 +4190,56 @@ mod tests {
         assert_eq!(fs::read(&ledger).unwrap(), prepared);
         assert_eq!(state.lock().unwrap().sends, 2);
         assert!(api.posted.borrow().is_empty());
+    }
+
+    /// A missing daemon socket proves nothing about the dispatcher, which may still be running.
+    fn unreachable_supervisor_never_retires(
+        dispatcher: &Dispatcher,
+        cfg: &Config,
+        mut inbox: Inbox,
+        api: &MockDiscord,
+        socket: &Path,
+    ) {
+        dispatcher.tick(cfg, &mut inbox, api).unwrap();
+        assert!(inbox.manager()["binding"].is_object());
+        let away = socket.with_extension("away");
+        fs::rename(socket, &away).unwrap();
+        for _ in 0..2 {
+            assert!(dispatcher.tick(cfg, &mut inbox, api).is_err());
+        }
+        fs::rename(&away, socket).unwrap();
+        assert!(
+            inbox.manager()["retirement"].is_null(),
+            "{}",
+            inbox.manager()
+        );
+        assert!(!inbox.manager_exit_held());
+    }
+
+    /// A supervisor that cannot replace the stopped dispatcher still holds; the owner hears why.
+    fn stalled_dm_is_noticed_once(
+        dispatcher: &Dispatcher,
+        cfg: &Config,
+        mut inbox: Inbox,
+        api: &MockDiscord,
+        state: &Mutex<Record>,
+    ) {
+        dispatcher.tick(cfg, &mut inbox, api).unwrap();
+        state.lock().unwrap().row["status"]["Process"] = json!("exited");
+        dispatcher.tick(cfg, &mut inbox, api).unwrap();
+        assert!(inbox.manager_exit_held());
+        api.admit(cfg, &mut inbox, &source(cfg, "102")).unwrap();
+        dispatcher.tick(cfg, &mut inbox, api).unwrap();
+        assert!(api.posted.borrow().is_empty(), "a short wait stays quiet");
+        dispatcher.fixture_stall_elapsed();
+        for _ in 0..3 {
+            dispatcher.tick(cfg, &mut inbox, api).unwrap();
+        }
+        let posted = api.posted.borrow();
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert_eq!(posted[0].1, super::super::receipt::MANAGER_UNAVAILABLE);
+        assert!(inbox.manager_exit_held());
+        assert_eq!(inbox.next_prepared().unwrap()["route"]["message_id"], "102");
     }
 
     fn legacy_publication(
