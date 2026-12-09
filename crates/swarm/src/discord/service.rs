@@ -50,7 +50,7 @@ pub(super) fn run(place: &Place, cfg: &Config, unattended: bool) -> io::Result<(
 fn run_personal(
     place: &Place,
     cfg: &Config,
-    bridge: Bridge,
+    mut bridge: Bridge,
     mut inbox: Inbox,
     api: Discord,
 ) -> io::Result<()> {
@@ -63,7 +63,7 @@ fn run_personal(
             .unwrap_or("");
         inbox.checkpoint(baseline)?;
     }
-    let dispatcher = super::dispatcher::Dispatcher::open(cfg, &place.dir)?;
+    let dispatcher = bridge.dispatcher(super::dispatcher::Dispatcher::open(cfg, &place.dir)?);
     if let Some(dispatcher) = &dispatcher {
         dispatcher.adopt(inbox.manager());
     }
@@ -229,7 +229,7 @@ impl<'a> LinkedDiscussion<'a> {
             inbox.checkpoint("")?;
         }
         let thread = super::team_thread::ThreadAudience { route, api };
-        let dispatcher = super::dispatcher::Dispatcher::open(&cfg, &directory)?;
+        let dispatcher = super::dispatcher::Dispatcher::open(&cfg, &directory)?.ok();
         if let Some(dispatcher) = &dispatcher {
             dispatcher.adopt(inbox.manager());
         }
@@ -356,7 +356,7 @@ fn run_guild(
     let thread = super::team_thread::Route::configured(cfg)?
         .map(|route| super::team_thread::ThreadAudience { route, api: &api });
     let dispatcher = if thread.is_some() {
-        super::dispatcher::Dispatcher::open(cfg, &place.dir)?
+        bridge.dispatcher(super::dispatcher::Dispatcher::open(cfg, &place.dir)?)
     } else {
         None
     };
@@ -967,6 +967,7 @@ struct Bridge {
     identity: (u64, u64),
     lock_id: (u64, u64),
     notices: Option<super::schedule_notice::Watch>,
+    disabled_reason: String,
 }
 
 impl Bridge {
@@ -978,9 +979,18 @@ impl Bridge {
             identity: (meta.dev(), meta.ino()),
             lock_id: (0, 0),
             notices: None,
+            disabled_reason: String::new(),
         };
         this.listener.set_nonblocking(true)?;
         Ok(this)
+    }
+
+    /// Keeps the reason a dispatcher is disabled for /status.
+    fn dispatcher(
+        &mut self,
+        opened: Result<super::dispatcher::Dispatcher, String>,
+    ) -> Option<super::dispatcher::Dispatcher> {
+        opened.map_err(|reason| self.disabled_reason = reason).ok()
     }
 
     fn serve(
@@ -996,15 +1006,7 @@ impl Bridge {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(err) => return Err(err),
         };
-        match request(
-            &mut client,
-            cfg,
-            inbox,
-            sequence,
-            native,
-            calls,
-            self.notices.as_ref(),
-        ) {
+        match request(&mut client, cfg, inbox, sequence, native, calls, Some(self)) {
             Ok(stop) => Ok(stop),
             Err(_) => Ok(false), // A bad local request must not stop Gateway.
         }
@@ -1028,7 +1030,7 @@ fn request(
     sequence: u64,
     native: bool,
     calls: &str,
-    notices: Option<&super::schedule_notice::Watch>,
+    bridge: Option<&Bridge>,
 ) -> io::Result<bool> {
     stream.set_write_timeout(Some(STOP_WAIT))?;
     let stop = {
@@ -1111,7 +1113,10 @@ fn request(
                 "manager_startup_exit_held": inbox.manager_startup_exit_held(),
                 "worker_deliveries":inbox.worker_status()
             });
-            if let Some(watch) = notices {
+            if let Some(bridge) = bridge.filter(|bridge| !bridge.disabled_reason.is_empty()) {
+                status["connector"]["disabled_reason"] = json!(bridge.disabled_reason);
+            }
+            if let Some(watch) = bridge.and_then(|bridge| bridge.notices.as_ref()) {
                 match watch.issues() {
                     Ok(issues) if !issues.is_empty() => status["schedule_notices"] = json!(issues),
                     Ok(_) => {}
@@ -2109,6 +2114,37 @@ mod tests {
         );
         server.join().unwrap();
         assert!(!socket.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn private_runtime_reports_why_the_dispatcher_is_disabled() {
+        let dir = fixture_dir();
+        let cfg = config();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        let socket = dir.join("bridge.sock");
+        let mut bridge = Bridge::new(socket.clone(), runtime::bind(&socket).unwrap()).unwrap();
+        bridge.disabled_reason = "native dispatcher disabled: daemon lacks manager-launch".into();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if bridge
+                    .serve(&cfg, &mut inbox, 0, false, "inactive")
+                    .unwrap()
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("bound shutdown did not stop bridge");
+        });
+        let status = super::super::local::call(&dir, "status", "", None).unwrap();
+        assert_eq!(
+            status["connector"]["disabled_reason"],
+            "native dispatcher disabled: daemon lacks manager-launch"
+        );
+        super::super::local::call(&dir, "shutdown", "", Some(("issued", &json!({})))).unwrap();
+        server.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

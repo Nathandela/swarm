@@ -937,7 +937,7 @@ mod tests {
             assert!(
                 super::super::dispatcher::Dispatcher::open(&cfg, &place)
                     .unwrap()
-                    .is_none()
+                    .is_err()
             );
             let legacy = Client::dial(Path::new(cfg.text("daemon_socket")), CAPS).unwrap();
             assert!(!legacy.supports("manager-launch"));

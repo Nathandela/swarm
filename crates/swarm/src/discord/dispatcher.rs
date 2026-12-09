@@ -185,10 +185,13 @@ pub(super) struct Dispatcher {
 }
 
 impl Dispatcher {
-    pub(super) fn open(cfg: &Config, place: &Path) -> io::Result<Option<Self>> {
+    /// The dispatcher, or the logged reason it is disabled.
+    pub(super) fn open(cfg: &Config, place: &Path) -> io::Result<Result<Self, String>> {
         let owner = Manager::new(cfg)?;
-        if owner.verify_supervisor().is_err() {
-            return Ok(None);
+        if let Err(error) = owner.verify_supervisor() {
+            let reason = format!("native dispatcher disabled: {error}");
+            eprintln!("discord: {reason}");
+            return Ok(Err(reason));
         }
         let dir = fs::canonicalize(place)?.join("manager-v1");
         runtime::private_dir(&dir)?;
@@ -227,7 +230,7 @@ impl Dispatcher {
             socket_identity: (meta.dev(), meta.ino()),
         };
         this.listener.set_nonblocking(true)?;
-        Ok(Some(this))
+        Ok(Ok(this))
     }
 
     pub(super) fn start_send_authority(
@@ -3440,6 +3443,28 @@ mod tests {
     #[test]
     fn exited_startup_manager_reports_hold_only_with_exact_applied_launch() {
         owner_dm_after_draft(ReplyFixture::StartupExit);
+    }
+
+    #[test]
+    fn an_unverified_supervisor_disables_the_dispatcher_with_its_reason() {
+        let dir =
+            crate::test_temp::root().join(format!("u-{}", &runtime::random_id().unwrap()[..12]));
+        runtime::private_dir(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let cfg = Config(
+            json!({"version":1,"enabled":true,"name":"fixture","mode":"personal",
+            "installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400",
+            "daemon_socket":dir.join("daemon.sock"),"work_dir":dir,"manager_cli":"codex","supervisor":{"state_dir":dir}}),
+        );
+        let Err(reason) = Dispatcher::open(&cfg, &dir).unwrap() else {
+            panic!("a missing supervisor must disable the dispatcher");
+        };
+        assert!(
+            reason.starts_with("native dispatcher disabled: "),
+            "{reason}"
+        );
+        assert!(reason.len() > "native dispatcher disabled: ".len());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
