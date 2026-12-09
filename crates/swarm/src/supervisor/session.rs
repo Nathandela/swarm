@@ -140,8 +140,10 @@ impl Prepared {
         } else {
             super::manager::account(&home)?
         });
-        let predecessor = &scope["resume_request"]["binding"];
-        if scope["resume_request"]["replacement"] == super::manager::QUOTA_REPLACEMENT
+        let resume = super::manager::native_resume(&scope).cloned();
+        if resume
+            .as_ref()
+            .is_some_and(|resume| resume["replacement"] == super::manager::QUOTA_REPLACEMENT)
             && self.provider.env.iter().any(|(key, value)| {
                 matches!(key.as_str(), "OPENAI_API_KEY" | "CODEX_HOME") && !value.is_empty()
             })
@@ -150,7 +152,8 @@ impl Prepared {
                 "quota recovery requires the ambient Codex login",
             ));
         }
-        if !predecessor.is_null() {
+        if let Some(resume) = resume {
+            let predecessor = &resume["binding"];
             let native = field(predecessor, "native_session_id");
             if predecessor["login_epoch"] != scope["account"]
                 || !codex_receipt::canonical_thread(native)

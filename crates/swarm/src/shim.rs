@@ -251,7 +251,9 @@ fn serve(dir: &Path) -> io::Result<()> {
     } else {
         Command::new(executable)
     };
-    if scope["resume_request"]["replacement"] == crate::supervisor::manager::QUOTA_REPLACEMENT {
+    if crate::supervisor::manager::native_resume(scope).is_some_and(|resume| {
+        resume["replacement"] == crate::supervisor::manager::QUOTA_REPLACEMENT
+    }) {
         crate::supervisor::manager::ambient_codex_account(scope)?;
     }
     let mut environment = runtime::launch_env(&Value::Null);
@@ -577,7 +579,8 @@ fn serve(dir: &Path) -> io::Result<()> {
                 &app_args,
             )?;
             backend = Some(owner);
-            if let Some(native) = scope["resume_request"]["binding"]["native_session_id"].as_str() {
+            if let Some(native) = crate::supervisor::manager::native_resume(scope)
+                .and_then(|resume| resume["binding"]["native_session_id"].as_str()) {
                 if !providers::codex_receipt::canonical_thread(native)
                     || argv.first().map(String::as_str) != Some("resume")
                     || argv.get(1).map(String::as_str) != Some(native)

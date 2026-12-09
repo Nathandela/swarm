@@ -535,8 +535,9 @@ impl State {
                 ));
             }
             let mut binding = scope.clone();
-            let previous = &scope["resume_request"];
-            if scope["launch"]["agent"] == "claude" && !previous.is_null() {
+            if scope["launch"]["agent"] == "claude"
+                && let Some(previous) = manager::native_resume(scope)
+            {
                 let predecessor =
                     self.session(&json!({"session_id":previous["binding"]["session"]}))?;
                 if !predecessor.manager_parked(previous)? {

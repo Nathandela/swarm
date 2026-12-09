@@ -605,7 +605,8 @@ mod tests {
         for (route, selected) in Route::additional(&cfg).unwrap() {
             let directory = route.directory(&place).unwrap();
             runtime::private_dir(&directory).unwrap();
-            let scope = super::super::manager_scope_for_directory(places(), &directory).unwrap();
+            let scope =
+                super::super::manager_scope_for_directory(places(), &directory, None).unwrap();
             assert_eq!(scope["channel_id"], route.thread);
             assert_eq!(scope["call_place"], json!(place));
             let mut inbox = Inbox::open(&directory, &selected).unwrap();
@@ -642,12 +643,44 @@ mod tests {
             .is_err()
         );
         assert!(
-            super::super::manager_scope_for_directory(places(), &place.join("d-unenrolled"))
+            super::super::manager_scope_for_directory(places(), &place.join("d-unenrolled"), None)
                 .is_err()
         );
         let mut duplicate = cfg;
         duplicate.0["team_discussions"][1] = duplicate.0["team_discussions"][0].clone();
         assert!(Route::additional(&duplicate).is_err());
+        std::fs::remove_dir_all(place).unwrap();
+    }
+
+    #[test]
+    fn a_persisted_provider_keeps_its_scope_after_the_configured_provider_changes() {
+        use super::super::config::Place;
+        let place =
+            std::env::temp_dir().join(format!("swarm-switch-{}", runtime::random_id().unwrap()));
+        runtime::private_dir(&place).unwrap();
+        let place = place.canonicalize().unwrap();
+        let cfg = Config(
+            json!({"enabled":true,"mode":"teammate","manager_cli":"claude","installation_id":"fixture",
+            "application_id":"3","owner_id":"4","guild_ids":["1"],"daemon_socket":"/tmp/supervisor-scope",
+            "team_discussion":{"guild_id":"1","thread_id":"2"},
+            "team_discussions":[{"guild_id":"1","thread_id":"8"}]}),
+        );
+        let places = || vec![(Place::fixture(place.clone()), cfg.clone())];
+        let (route, _) = Route::additional(&cfg).unwrap().remove(0);
+        let directory = route.directory(&place).unwrap();
+        runtime::private_dir(&directory).unwrap();
+        for directory in [&place, &directory] {
+            let scope =
+                super::super::manager_scope_for_directory(places(), directory, Some("codex"))
+                    .unwrap();
+            assert_eq!(scope["launch"]["agent"], "codex");
+            assert!(scope["claude_home"].is_null());
+            assert!(scope["project_authority"].is_null());
+        }
+        assert!(
+            super::super::manager_scope_for_directory(places(), &directory, Some("opencode"))
+                .is_err()
+        );
         std::fs::remove_dir_all(place).unwrap();
     }
 
@@ -809,7 +842,11 @@ mod tests {
         let route = Route::configured(&cfg).unwrap().unwrap();
         let manager = super::super::manager::Manager::new(&cfg).unwrap();
         let auth = dir.join("manager-v1/bridge.auth");
-        let launch = manager.launch_request(&auth.with_file_name("bridge.sock"), &auth);
+        let launch = manager.launch_request(
+            &auth.with_file_name("bridge.sock"),
+            &auth,
+            cfg.text("manager_cli"),
+        );
         let scope = json!({"launch":launch,"installation_id":"fixture","application_id":"3",
             "owner_id":"4","channel_id":"2","guild_id":"1","supervisor_socket":"/tmp/team-native"});
         let mut inbox = Inbox::open(&dir, &cfg).unwrap();

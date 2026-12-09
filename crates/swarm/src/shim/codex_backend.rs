@@ -370,7 +370,7 @@ impl Observation {
 
     fn initial_manager_name<'a>(&self, manager: &'a Value) -> Option<&'a str> {
         if manager.is_null()
-            || !manager["resume_request"].is_null()
+            || crate::supervisor::manager::native_resume(manager).is_some()
             || self.joined
             || !self.missing_rollout
             || !self.schedule_ready()
@@ -694,8 +694,8 @@ fn bind_manager_proof(
     if manager.is_null() || observation.thread.is_empty() {
         return Ok(());
     }
-    if manager["resume_request"]["binding"]["native_session_id"]
-        .as_str()
+    if crate::supervisor::manager::native_resume(manager)
+        .and_then(|resume| resume["binding"]["native_session_id"].as_str())
         .is_some_and(|expected| expected != observation.thread)
     {
         return Err(io::Error::other("manager joined a different native thread"));
@@ -1418,6 +1418,33 @@ mod tests {
             .unwrap();
         assert_eq!(observation.initial_manager_name(&manager), None);
         assert!(!observation.manager_ingress_ready());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_fresh_successor_of_another_provider_names_its_thread() {
+        let root =
+            crate::test_temp::root().join(format!("switch-{}", runtime::random_id().unwrap()));
+        runtime::private_dir(&root).unwrap();
+        let thread = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+        let observation = Observation {
+            thread: thread.into(),
+            idle: true,
+            missing_rollout: true,
+            proof: Some(
+                codex_proof::Ledger::open(&root, &json!({"native_session_id":thread})).unwrap(),
+            ),
+            ..Observation::default()
+        };
+        let successor = |provider: &str| {
+            json!({"launch":{"agent":"codex","name":"Personal dispatcher"},
+                "resume_request":{"binding":{"provider":provider,"native_session_id":"previous"}}})
+        };
+        assert_eq!(
+            observation.initial_manager_name(&successor("claude")),
+            Some("Personal dispatcher")
+        );
+        assert_eq!(observation.initial_manager_name(&successor("codex")), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 
