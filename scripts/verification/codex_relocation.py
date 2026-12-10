@@ -51,6 +51,17 @@ def contexts(rollout):
     return [row["payload"] for row in events if row["type"] == "turn_context"]
 
 
+def drift_native_configuration(config, ancestor):
+    """Rewrite config.toml the way Codex does and leave a `.codex` file that holds no config."""
+    rewritten = config.with_name(".config.toml.drift")
+    rewritten.write_text(config.read_text() + "\n[notice]\nhide_rate_limit_model_nudge=true\n")
+    rewritten.chmod(0o600)
+    inode = config.stat().st_ino
+    os.replace(rewritten, config)
+    assert config.stat().st_ino != inode
+    (ancestor / ".codex").touch(mode=0o600)
+
+
 def verify_context(row, cwd):
     assert row["cwd"] == str(cwd), row.get("cwd")
     assert row["sandbox_policy"]["type"] in ("read-only", "workspace-write"), row.get("sandbox_policy")
@@ -212,13 +223,21 @@ def rehearse(binary, provider, implementation, root):
             assert moved_thread == thread
         contexts_seen.append(verify_context(contexts(rollout)[-1], selected))
         sessions = [original, moved]
+        drift_accepted = None
+        if implementation == "rust":
+            drift_native_configuration(config, root)
         for index in (2, 3):
             env["SWARM_FIXTURE_SESSION_ID"] = IDS[implementation][index]
-            with daemon(binary, env, root / f"ordinary-resume-{index}.log"):
+            log = root / f"ordinary-resume-{index}.log"
+            with daemon(binary, env, log):
                 resumed, resumed_thread = launch_turn(selected, index, sessions[-1])
                 assert resumed_thread == thread and resumed not in sessions
                 sessions.append(resumed)
             contexts_seen.append(verify_context(contexts(rollout)[-1], selected))
+            if implementation == "rust" and index == 2:
+                drift_accepted = next((line for line in log.read_text().splitlines()
+                                       if "resume accepted native configuration drift" in line), None)
+                assert drift_accepted, log.read_text()
         if implementation == "rust":
             assert contexts_seen == ["read-only"] * len(PROMPTS), contexts_seen
         assert list((home / ".codex/sessions").rglob("*.jsonl")) == [rollout]
@@ -230,6 +249,7 @@ def rehearse(binary, provider, implementation, root):
                 "original_rollout_prefix_sha256": hashlib.sha256(prefix).hexdigest(),
                 "changed_authority_refused": authority_refused,
                 "replacement_rollout_refused": replacement_refused, "inputs": len(observed),
+                "configuration_drift_accepted": drift_accepted,
                 "turn_context_checkout": ["original", "selected", "selected", "selected"],
                 "turn_context_sandbox": contexts_seen}
     finally:

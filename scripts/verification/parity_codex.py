@@ -491,13 +491,12 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
             print("managed Codex worker and exact native thread survived owner restart")
             if resume_check:
                 fixtures.wait_for(lambda: fixtures.generation(owner["pid"]) is None,"old managed shim reaped")
+                # Codex rewrites its own config by atomic replace; the board resume below accepts that drift.
                 config=native_home/"config.toml"
-                saved=config.read_bytes()
-                config.write_bytes(saved.replace(b"127.0.0.1:",b"127.0.0.2:"))
-                try:
-                    assert launch(identity,"error").get("error_code")=="invalid_field"
-                finally:
-                    config.write_bytes(saved)
+                rewritten=config.with_name(".config.toml.drift")
+                rewritten.write_bytes(config.read_bytes()+b"\n[notice]\nhide_rate_limit_model_nudge=true\n")
+                rewritten.chmod(0o600)
+                os.replace(rewritten,config)
                 if sys.platform == "linux":
                     for name in ("config.toml", "requirements.toml", "managed_config.toml"):
                         policy = Path("/etc/codex") / name
@@ -544,6 +543,7 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
                 resumed_state=root/"state/rust-v1"/resumed.split("/")[1]
                 assert json.loads((resumed_state/"observation.json").read_text())["conversation_id"]==thread
                 assert any(row["id"]==resumed and row["resumed_from"]==identity for row in json.loads(invoke("ls","--json")))
+                assert b"resume accepted native configuration drift" in (root/"daemon.log").read_bytes()
                 fixtures.wait_for(lambda: b"Native loopback reply." in invoke("peek",resumed),"resumed native viewer displays prior reply",timeout=15)
                 assert native_turns() == 1, "resuming must not replay the original user turn"
                 assert launch(identity,"error").get("error_code")=="invalid_field"

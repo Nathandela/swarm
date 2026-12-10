@@ -46,7 +46,15 @@ fn config(path: &Path) -> io::Result<Value> {
                 format!("{:x}", Sha256::digest(data))
             ]))
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
+        // A `.codex` that is a regular file cannot hold a config.
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(Value::Null)
+        }
         Err(err) => Err(err),
     }
 }
@@ -126,7 +134,48 @@ fn no_forced_preferences() -> io::Result<()> {
     }
 }
 
+/// Reduces each config fingerprint to presence. Codex rewrites its own config files, so a new
+/// inode or content is accepted drift; a config that appears or disappears still changes
+/// authority (ADR-032 D1).
+fn presence(profile: &Value) -> Value {
+    let mut profile = profile.clone();
+    let mark = |config: &mut Value| {
+        if !config.is_null() {
+            *config = json!(true);
+        }
+    };
+    for (key, value) in profile.as_object_mut().into_iter().flatten() {
+        match key.as_str() {
+            "config" | "cwd_config" => mark(value),
+            "project" => value
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry.get_mut(3))
+                .for_each(mark),
+            _ => {}
+        }
+    }
+    profile
+}
+
+/// Names the config files whose content or inode changed under an accepted origin.
+pub(crate) fn config_drift(old: &Value, current: &Value) -> Vec<&'static str> {
+    let now = current["project"].as_array();
+    let project = old["project"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|entry| !entry[3].is_null() && !now.is_some_and(|now| now.contains(entry)));
+    ["config", "cwd_config"]
+        .into_iter()
+        .filter(|key| old[*key] != current[*key])
+        .chain(project.then_some("project"))
+        .collect()
+}
+
 pub(crate) fn same_origin(old: &Value, current: &Value) -> bool {
+    let (old, current) = (&presence(old), &presence(current));
     [
         "home",
         "native_home",
@@ -141,6 +190,7 @@ pub(crate) fn same_origin(old: &Value, current: &Value) -> bool {
 }
 
 pub(crate) fn relocation_origin(old: &Value, current: &Value) -> bool {
+    let (old, current) = (&presence(old), &presence(current));
     [
         "home",
         "native_home",
@@ -960,6 +1010,68 @@ mod tests {
         chosen["project"][0][3] = Value::Null;
         chosen["project"][1][2] = json!(8);
         assert!(!relocation_origin(&source, &chosen));
+    }
+
+    /// Provider rewrites of a config file are accepted drift; presence and home are authority.
+    fn accepts_only_config_rewrites(origin: fn(&Value, &Value) -> bool, old: &Value, new: &Value) {
+        assert!(origin(old, new));
+        for pointer in ["/config", "/cwd_config", "/project/0/3", "/project/1/3"] {
+            let mut changed = new.clone();
+            let config = changed.pointer_mut(pointer).unwrap();
+            *config = if config.is_null() {
+                json!([1, 99, "added"])
+            } else {
+                Value::Null
+            };
+            assert!(!origin(old, &changed), "{pointer}");
+        }
+        for (key, value) in [
+            ("home", json!("/other")),
+            ("native_home", json!("/other/.codex")),
+            ("native_home_id", json!([1, 99])),
+        ] {
+            let mut changed = new.clone();
+            changed[key] = value;
+            assert!(!origin(old, &changed), "{key}");
+        }
+    }
+
+    #[test]
+    fn rewritten_config_content_keeps_the_native_origin() {
+        let old = json!({"home":"/home","native_home":"/home/.codex","native_home_id":[1,2],
+        "config":[1,3,"preferences"],"cwd_config":[1,4,"checkout"],"system_policy":"absent-v1",
+        "project":[["/projects/work",1,5,null],["/projects",1,6,[1,7,"project"]]]});
+        let mut rewritten = old.clone();
+        rewritten["config"] = json!([1, 8, "rewritten"]);
+        rewritten["cwd_config"] = json!([1, 9, "rewritten"]);
+        rewritten["project"][1][3] = json!([1, 10, "rewritten"]);
+        accepts_only_config_rewrites(same_origin, &old, &rewritten);
+        assert_eq!(
+            config_drift(&old, &rewritten),
+            ["config", "cwd_config", "project"]
+        );
+        assert!(config_drift(&old, &old).is_empty());
+
+        let mut source = old.clone();
+        source["cwd_config"] = Value::Null;
+        let mut chosen = rewritten;
+        chosen["cwd_config"] = Value::Null;
+        chosen["project"][0] = json!(["/projects/new", 1, 11, null]);
+        accepts_only_config_rewrites(relocation_origin, &source, &chosen);
+        assert_eq!(config_drift(&source, &chosen), ["config", "project"]);
+    }
+
+    #[test]
+    fn a_codex_file_in_an_ancestor_holds_no_config() -> io::Result<()> {
+        let root = crate::test_temp::root()
+            .canonicalize()?
+            .join(format!("codex-file-{}", runtime::random_id()?));
+        runtime::private_dir(&root)?;
+        File::create(root.join(".codex"))?;
+        let found = config(&root.join(".codex/config.toml"));
+        fs::remove_dir_all(root)?;
+        assert_eq!(found?, Value::Null);
+        Ok(())
     }
 
     #[test]

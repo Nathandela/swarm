@@ -184,6 +184,41 @@ mod tests {
     }
 
     #[test]
+    fn resume_accepts_settings_drift_but_not_another_home_or_account() {
+        let root = std::env::temp_dir().join(format!(
+            "claude-drift-{}",
+            crate::supervisor::runtime::random_id().unwrap()
+        ));
+        crate::supervisor::runtime::private_dir(&root.join(".claude")).unwrap();
+        let home = std::fs::canonicalize(&root).unwrap();
+        let settings = home.join(".claude/settings.json");
+        let read = |key: &str| {
+            let entries = vec![
+                ("HOME".to_owned(), home.to_str().unwrap().to_owned()),
+                ("ANTHROPIC_API_KEY".to_owned(), key.to_owned()),
+            ];
+            profile(&entries, &json!([]), &Value::Null).unwrap()
+        };
+        crate::supervisor::runtime::write_json(&settings, &json!({"model":"opus"})).unwrap();
+        let original = read("fixture");
+        crate::supervisor::runtime::write_json(
+            &settings,
+            &json!({"model":"sonnet","statusLine":{"type":"command","command":"true"}}),
+        )
+        .unwrap();
+        let drifted = read("fixture");
+        assert_ne!(original["settings"], drifted["settings"]);
+        assert!(same_resume_profile(&original, &drifted));
+        assert!(!same_resume_profile(&original, &read("another account")));
+        for (key, value) in [("home", json!("/other")), ("home_id", json!([0, 0]))] {
+            let mut moved = drifted.clone();
+            moved[key] = value;
+            assert!(!same_resume_profile(&original, &moved), "{key}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn floor_version_and_option_arguments() {
         assert!(version("1.9.9 (Claude Code)").is_err());
         assert!(version("3.0.0-preview (Claude Code)").is_err());
@@ -605,6 +640,14 @@ pub(crate) fn profile(
         "origin":origin,"settings":text_hash(&settings.to_string()),
         "options":options.as_object().cloned().unwrap_or_default(),
     }))
+}
+
+/// Resume keeps the native home and account. Claude and its user rewrite settings.json, so a
+/// settings change is accepted drift (ADR-032 D1); credential helpers are refused by profile().
+pub(crate) fn same_resume_profile(old: &Value, current: &Value) -> bool {
+    ["home", "home_id", "origin"]
+        .iter()
+        .all(|key| old[*key] == current[*key])
 }
 
 /// Pinned ordinary Go records retain a launch key, but carry no historical OAuth identity.

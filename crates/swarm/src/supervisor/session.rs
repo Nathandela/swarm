@@ -633,11 +633,14 @@ impl Session {
         }
         let mut environment = runtime::launch_env(&launch["env"]);
         let current = providers::claude::profile(&environment, &launch["env"], &info["options"])?;
-        let same = ["home", "home_id", "origin", "settings"]
-            .iter()
-            .all(|key| current[*key] == info[*key]);
-        if !same {
+        if !providers::claude::same_resume_profile(info, &current) {
             return Err(io::Error::other("Claude native profile or account changed"));
+        }
+        if info["settings"] != current["settings"] {
+            eprintln!(
+                "daemon: resume accepted native configuration drift for {} (claude settings)",
+                self.id
+            );
         }
         let home = Path::new(field(info, "home"));
         let previous = &meta["claude_resume"];
@@ -951,6 +954,14 @@ impl Session {
                 })
         {
             return Err(io::Error::other("Codex native origin or authority changed"));
+        }
+        let drift = codex_continuity::config_drift(old, &current);
+        if !drift.is_empty() {
+            eprintln!(
+                "daemon: resume accepted native configuration drift for {} (codex {})",
+                self.id,
+                drift.join(", ")
+            );
         }
         let path = old["path"]
             .as_str()
