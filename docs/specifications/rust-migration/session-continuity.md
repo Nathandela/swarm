@@ -26,6 +26,11 @@ Transcript reviews of Claude and Codex sessions found the same manual remedies a
 | 4 | `resume_from` carries the name, tag and lineage. `swarm reattach` and raw relaunches with `resume_conversation_id` still create unrelated sessions. |
 | 5 | The board opens the relocation prompt only for a relocation or a missing source directory, and otherwise shows `Resume failed: <error>`. The daemon logs `daemon: resume refused for "<source>": <error>`, with the source quoted, for every resume that fails to reserve or start. |
 
+## Accepted limits
+
+- A session created by 1.0.11 has no routing record. It resumes when the current routing is the vendor default, even if it used a custom provider before. The exposure is toward the vendor's default endpoint, and the account check still applies.
+- The 60 s Codex resume proof starts after the app-server has started. It fits inside the 85 s daemon wait only while app-server startup takes less than 25 s.
+
 ## Next steps
 
 - **Carry sessions through an upgrade.** Activation stops every writer, and nothing relaunches the sessions afterwards. Record the running roster before activation, stop it gracefully, then reopen each session with `resume_from` under the new release, retrying transient failures. Report every session that could not reopen. Adopting live shims of the same shim wire, protocol and state ABI would avoid the stop entirely. It needs its own qualification.
