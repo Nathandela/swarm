@@ -318,7 +318,21 @@ mod observation_tests {
             "../../tests/fixtures/claude-2.1.340-idle.raw"
         ));
         let screen = parser.screen();
-        assert!(manager_empty_composer(screen));
+        assert!(empty_composer(screen));
+    }
+
+    // A configured status line moves Claude 2.1.340 to the alternate screen with two
+    // footer lines below the composer.
+    #[test]
+    fn idle_claude_composer_with_a_status_line_is_empty() {
+        let mut parser = vt100::Parser::new(32.try_into().unwrap(), 120.try_into().unwrap(), 0);
+        parser.process(include_bytes!(
+            "../../tests/fixtures/claude-2.1.340-alt-status-line.raw"
+        ));
+        assert!(parser.screen().alternate_screen());
+        assert!(empty_composer(parser.screen()));
+        parser.process(b"\x1b[0mhello\x1b[29;3H");
+        assert!(!empty_composer(parser.screen()));
     }
 
     #[test]
@@ -329,7 +343,7 @@ mod observation_tests {
         ));
         // Owner text over the placeholder, cursor parked back at the prompt column.
         parser.process(b"\x1b[7;3H\x1b[0mhello\x1b[7;3H");
-        assert!(!manager_empty_composer(parser.screen()));
+        assert!(!empty_composer(parser.screen()));
     }
 
     #[test]
@@ -411,35 +425,6 @@ pub(crate) fn empty_composer(screen: &vt100::Screen) -> bool {
     composer(screen, "", "")
 }
 
-pub(crate) fn manager_empty_composer(screen: &vt100::Screen) -> bool {
-    if screen.alternate_screen() {
-        return empty_composer(screen);
-    }
-    let (row, col) = screen.cursor_position();
-    let (_, cols) = screen.size();
-    if row < 1 || col != 2 || !screen.bracketed_paste() {
-        return false;
-    }
-    let mut lines = screen.rows(0, cols.get()).skip(usize::from(row - 1));
-    let above = lines.next();
-    let composer = lines.next();
-    let below = lines.next();
-    // Claude shows an idle placeholder suggestion in dim text; typed text is never dim.
-    let placeholder = (2..cols.get()).all(|col| {
-        screen
-            .cell(row, col)
-            .is_none_or(|cell| !cell.has_contents() || cell.dim())
-    });
-    above.is_some_and(|line| {
-        line.ends_with('─') && line.chars().take_while(|ch| *ch == '─').count() >= 8
-    }) && composer.is_some_and(|line| line.starts_with('❯'))
-        && placeholder
-        && below.is_some_and(|line| {
-            line.chars().count() == usize::from(cols.get()) && line.chars().all(|ch| ch == '─')
-        })
-        && lines.any(|line| line.contains("manual mode on"))
-}
-
 pub(crate) fn rendered_paste(screen: &vt100::Screen, text: &str) -> bool {
     let newlines = text.bytes().filter(|&byte| byte == b'\n').count();
     composer(
@@ -450,15 +435,21 @@ pub(crate) fn rendered_paste(screen: &vt100::Screen, text: &str) -> bool {
 }
 
 fn composer(screen: &vt100::Screen, draft: &str, footer: &str) -> bool {
-    if !screen.bracketed_paste() || !screen.alternate_screen() {
+    if !screen.bracketed_paste() {
         return false;
     }
-    let (rows, cols) = screen.size();
-    let (rows, cols) = (rows.get(), cols.get());
+    let cols = screen.size().1.get();
     let (row, col) = screen.cursor_position();
-    if usize::from(col) != draft.len() + 2 || row < 1 || row.checked_add(3) != Some(rows) {
+    if usize::from(col) != draft.len() + 2 || row < 1 {
         return false;
     }
+    // Claude shows an idle placeholder suggestion in dim text; typed text is never dim.
+    let placeholder = draft.is_empty()
+        && (2..cols).all(|col| {
+            screen
+                .cell(row, col)
+                .is_none_or(|cell| !cell.has_contents() || cell.dim())
+        });
     let mut lines = screen.rows(0, cols).skip(usize::from(row - 1));
     let separator =
         |s: String| s.chars().count() == usize::from(cols) && s.chars().all(|c| c == '─');
@@ -467,12 +458,10 @@ fn composer(screen: &vt100::Screen, draft: &str, footer: &str) -> bool {
         line.ends_with('─') && line.chars().take_while(|c| *c == '─').count() >= 8
     }) && lines.next().is_some_and(|line| {
         line.strip_prefix('❯')
-            .is_some_and(|body| body.trim() == draft)
+            .is_some_and(|body| placeholder || body.trim() == draft)
     }) && lines.next().is_some_and(separator)
-        && (footer.is_empty()
-            || lines
-                .next()
-                .is_some_and(|line| line.trim_start().starts_with(footer)))
+        // Status lines and mode hints below the composer vary with settings and versions.
+        && (footer.is_empty() || lines.any(|line| line.trim_start().starts_with(footer)))
 }
 
 pub(crate) fn startup_attention(screen: &vt100::Screen) -> bool {

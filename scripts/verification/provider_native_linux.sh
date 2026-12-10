@@ -57,6 +57,9 @@ case "$witness" in
       enrolled|enrolled-deleted|vm|park|vm-worktree|vm-revoked)
         test "$#" -le 4
         set -- "--${4:-enrolled}" ;;
+      vm-status-line)
+        test "$#" -eq 4
+        set -- --vm --status-line ;;
       enrolled-codex|enrolled-codex-missing-reply|enrolled-codex-send|enrolled-codex-send-revoked|enrolled-codex-replaced-issuer|failover-to-codex|failover-to-claude)
         test "$#" -eq 5
         extra_provider=$(realpath "$5")
