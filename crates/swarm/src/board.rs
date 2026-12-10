@@ -1116,6 +1116,7 @@ impl Board {
         if request.source.scheduled {
             self.notice = format!("Unable to reopen scheduled conversation: {error}");
         } else if request.source.can_relocate(self.can_relocate)
+            && (request.relocate || !request.source.directory().exists())
             && self
                 .by_id(&request.source.id)
                 .is_some_and(|row| request.source.matches(row))
@@ -2250,6 +2251,39 @@ mod tests {
         ));
         assert!(board.modal.is_none());
         assert!(!board.notice.is_empty());
+    }
+
+    /// A refusal is not a lost path: the directory prompt opens only for a relocation or a
+    /// source directory that no longer exists.
+    #[test]
+    fn resume_refusal_opens_the_selector_only_for_relocation_or_a_missing_directory() {
+        let existing = std::env::temp_dir().canonicalize().unwrap();
+        let error = "Codex native origin or authority changed";
+        for (cwd, relocate, selector) in [
+            (existing.to_str().unwrap(), false, false),
+            (existing.to_str().unwrap(), true, true),
+            ("/unavailable/fixture", false, true),
+        ] {
+            let row = json!({"id":"codex", "agent":"codex", "name":"Source", "cwd":cwd,
+                "group":"completed", "status":{"Process":"exited"}});
+            let mut board = Board {
+                rows: vec![row.clone()],
+                can_relocate: true,
+                ..Board::default()
+            };
+            board.rebuild_sections();
+            let mut request = resume::Request::original(resume::Source::from_row(&row), (80, 24));
+            request.relocate = relocate;
+            board.resume_failed(request, error);
+            assert_eq!(
+                matches!(board.modal, Some(Modal::Relocate(_))),
+                selector,
+                "{cwd} {relocate}"
+            );
+            if !selector {
+                assert_eq!(board.notice, format!("Resume failed: {error}"));
+            }
+        }
     }
 
     #[test]

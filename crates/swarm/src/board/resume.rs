@@ -61,7 +61,7 @@ pub(super) struct Request {
     pub(super) source: Source,
     cwd: PathBuf,
     geometry: (u16, u16),
-    relocate: bool,
+    pub(super) relocate: bool,
 }
 
 impl Request {

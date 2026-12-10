@@ -1395,6 +1395,10 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                         }
                     },
                 };
+                let source = field(&request["launch"]["options"], "resume_from");
+                if !source.is_empty() && message["op"] == "error" {
+                    eprintln!("daemon: resume refused for {source}: {}", field(&message, "error"));
+                }
                 reply(&writer, state, message)
             }
             "rename" | "set_tag" => (|| {
