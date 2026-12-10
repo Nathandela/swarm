@@ -6,7 +6,7 @@ if [ "$#" -lt 3 ] || [ "$#" -gt 5 ]; then
   echo 'usage: provider_native_linux.sh STAGED_FIXTURE PROVIDER_EXECUTABLE WITNESS.py [MODE [CODEX_EXECUTABLE]]' >&2
   exit 2
 fi
-if [ "$#" -eq 5 ] && [ "$3" != rust_claude_manager.py ] && [ "$3" != rust_cross_provider_handoff.py ]; then
+if [ "$#" -eq 5 ] && [ "$3" != rust_claude_manager.py ] && [ "$3" != rust_cross_provider_handoff.py ] && [ "$3" != rust_upgrade_carry.py ]; then
   exit 2
 fi
 fixture_dir=$(realpath "$1")
@@ -72,9 +72,12 @@ case "$witness" in
     test "$#" -eq 3
     set -- ;;
   rust_upgrade_carry.py)
-    test "$#" -eq 3
+    test "$#" -eq 5
+    test "$4" = codex
     test -x "$fixture_dir/swarm-next"
-    set -- /fixture/swarm /fixture/swarm-next /native/claude ;;
+    extra_provider=$(realpath "$5")
+    test -x "$extra_provider"
+    set -- /fixture/swarm /fixture/swarm-next /native/claude /native/codex ;;
   rust_claude_worker_input.py)
     test -x "$fixture_dir/producer"
     case "${4:-personal}" in

@@ -1,9 +1,11 @@
-"""Carry running Claude sessions through a managed activation with a loopback model.
+"""Carry Claude and Codex sessions through a managed activation with loopback models.
 
-A private managed installation holds two stamped builds. One Claude session ran a turn
-and one never did. `swarm upgrade --activate` must stop both, reap a dead writer marker,
-switch the release, restart the daemon on the new build and reopen both sessions with
-the same name and tag, the first one on its original conversation.
+A private managed installation holds two stamped builds. A Claude and a Codex session
+ran a turn and a Claude session never did. `swarm upgrade --activate` must stop them,
+reap a dead writer marker, switch the release, restart the daemon on the new build and
+reopen all three with the same name and tag, the first two on their conversations.
+After the owner stops one successor and every Swarm process is killed, as in a crash,
+`swarm restore` must reopen the others and leave the stopped one alone.
 """
 import hashlib
 import http.server
@@ -22,6 +24,7 @@ import time
 sys.dont_write_bytecode = True
 from native_fixture_sandbox import guarded, check_guards
 from rust_claude_worker_input import Provider, save
+from parity_codex import model_fixture
 
 TASK = "Reply with a short synthetic test answer."
 
@@ -70,12 +73,15 @@ def managed(root, old, new):
     return install, second
 
 
-def verify(old, new, installed, root, server):
+def verify(old, new, installed, codex, root, server):
     home, work, state, tools = [root / name for name in ("home", "work", "s", "bin")]
-    for directory in (home, work, state, tools, home / ".claude"):
+    for directory in (home, work, state, tools, home / ".claude", home / ".codex"):
         directory.mkdir(mode=0o700)
-    shutil.copyfile(installed, tools / "claude")
-    (tools / "claude").chmod(0o700)
+    for name, binary in (("claude", installed), ("codex", codex)):
+        shutil.copyfile(binary, tools / name)
+        (tools / name).chmod(0o700)
+    codex_model, _ = model_fixture(root, False)
+    ports = [server.server_port, codex_model.server_port]
     install, target = managed(root, old, new)
     swarm = install / "swarm"
     sock = str(root / "d")
@@ -83,7 +89,7 @@ def verify(old, new, installed, root, server):
                LANG="en_US.UTF-8", ANTHROPIC_API_KEY="synthetic-carry",
                SWARM_DAEMON_STATE=str(state), SWARM_DAEMON_SOCK=sock,
                SWARM_DAEMON_LOCK=str(root / "owner.lock"), SWARM_DAEMON_LOG=str(root / "owner.log"))
-    guard = lambda argv: guarded(argv, root, [server.server_port])
+    guard = lambda argv: guarded(argv, root, ports)
     version = subprocess.check_output(guard([tools / "claude", "--version"]), env=env, text=True).split()[0]
     save(home / ".claude.json", dict(hasCompletedOnboarding=True, lastOnboardingVersion=version,
          theme="dark", projects={str(work): dict(hasTrustDialogAccepted=True)},
@@ -92,7 +98,7 @@ def verify(old, new, installed, root, server):
         ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
         CLAUDE_CODE_TMPDIR=str(root), CLAUDE_CODE_MAX_RETRIES="0")))
-    check_guards(root, [server.server_port])
+    check_guards(root, ports)
 
     def cli(*args, timeout=15):
         run = subprocess.run(guard([swarm, *args]), env=env, cwd=work, capture_output=True, timeout=timeout)
@@ -133,36 +139,58 @@ def verify(old, new, installed, root, server):
             time.sleep(.2)
         raise AssertionError(label)
 
-    def answered(sid):
+    def answered(sid, reply=b"Synthetic native input processed"):
         display = cli("peek", sid)
         if b"trust the files" in display and b"trust this folder" in display:
             cli("send", sid, "--key", "enter")
-        return b"Synthetic native input processed" in display
+        return reply in display
 
     def rows():
         return {row["id"]: row for row in json.loads(cli("ls", "--json"))}
+
+    def live():
+        return {row["name"]: row for row in rows().values() if row["status"]["Process"] == "running"}
 
     def conversation(sid):
         proof = state / "rust-v1" / sid.split("/")[1] / "observation.json"
         return proof.exists() and json.loads(proof.read_text()).get("conversation_id")
 
+    def crash():
+        """Kill every process in this sandbox except this witness and its ancestors."""
+        keep, pid = {os.getpid()}, os.getpid()
+        while pid > 1:
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[1])
+            keep.add(pid)
+        for entry in Path("/proc").iterdir():
+            if entry.name.isdigit() and int(entry.name) not in keep:
+                try:
+                    os.kill(int(entry.name), 9)
+                except ProcessLookupError:
+                    pass
+
     subprocess.Popen(guard([swarm, "daemon"]), env=env, cwd=work, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
     eventually(lambda: Path(sock).exists(), "daemon")
-    resumed = cli("spawn", "--cli", "claude", "--name", "carry resumed", "--dir", str(work),
-                  "--prompt", TASK).decode().strip()
-    eventually(lambda: answered(resumed), "original loopback turn")
-    native = eventually(lambda: conversation(resumed), "original conversation id")
+    claude = cli("spawn", "--cli", "claude", "--name", "carry claude", "--dir", str(work),
+                 "--prompt", TASK).decode().strip()
+    eventually(lambda: answered(claude), "Claude loopback turn")
+    codex = cli("spawn", "--cli", "codex", "--name", "carry codex", "--dir", str(work),
+                "--prompt", TASK, timeout=120).decode().strip()
+    eventually(lambda: answered(codex, b"Native loopback reply."), "Codex loopback turn", 60)
+    native = {"carry claude": eventually(lambda: conversation(claude), "Claude conversation"),
+              "carry codex": eventually(lambda: conversation(codex), "Codex conversation")}
     _, launched = request("launch", launch=dict(agent="claude", name="carry fresh", cwd=str(work),
                                                 env=[f"{k}={v}" for k, v in env.items()], cols=100, rows=30,
                                                 options={}))
     fresh = launched["session"]["id"]
-    for sid, tag in ((resumed, "WIP"), (fresh, "REVIEW")):
-        assert request("set_tag", session_id=sid, tag=tag)[1]["op"] == "ok"
+    tags = {"carry claude": "WIP", "carry codex": "CODEX", "carry fresh": "REVIEW"}
+    for sid, name in ((claude, "carry claude"), (codex, "carry codex"), (fresh, "carry fresh")):
+        assert request("set_tag", session_id=sid, tag=tags[name])[1]["op"] == "ok"
+    before = {"carry claude": claude, "carry codex": codex}
 
     start = time.monotonic()
     run = subprocess.run(guard([swarm, "upgrade", "--activate"]), env=env, cwd=work,
-                         capture_output=True, timeout=600)
+                         capture_output=True, timeout=900)
     print(run.stdout.decode(errors="replace"))
     assert run.returncode == 0, run.stderr.decode(errors="replace")
     print(f"activation with carry took {time.monotonic() - start:.1f}s")
@@ -170,33 +198,50 @@ def verify(old, new, installed, root, server):
     hello, _ = request("list")
     assert hello["build_version"] == target.split("-")[0], hello
     assert not (install / "inflight" / "2147483647-1").exists(), "dead writer marker was reaped"
-    after = {row["name"]: row for row in rows().values() if row["status"]["Process"] == "running"}
-    assert set(after) == {"carry resumed", "carry fresh"}, after
-    assert after["carry resumed"]["tag"] == "WIP" and after["carry fresh"]["tag"] == "REVIEW"
-    assert after["carry resumed"]["resumed_from"] == resumed, after["carry resumed"]
-    successor = after["carry resumed"]["id"]
-    eventually(lambda: conversation(successor) == native, "resumed on the original conversation", 60)
+    after = live()
+    assert set(after) == set(tags), after
+    assert all(after[name]["tag"] == tag for name, tag in tags.items()), after
+    for name, original in before.items():
+        assert after[name]["resumed_from"] == original, after[name]
+        eventually(lambda: conversation(after[name]["id"]) == native[name], f"{name} conversation kept", 90)
     carry = json.loads(cli("upgrade", "status"))["carry"]
     assert carry["phase"] == "done" and not carry["activation"], carry
+    assert "env" not in json.dumps(carry["sessions"]), "printed manifest omits environments"
     assert {e["name"]: e["outcome"] for e in carry["sessions"]} == {
-        "carry resumed": "resumed", "carry fresh": "fresh"}, carry
-    # A crash after the carry: the resumed agent is gone, restore brings it back once.
-    cli("kill", successor)
-    eventually(lambda: rows()[successor]["status"]["Process"] != "running", "stopped successor")
+        "carry claude": "resumed", "carry codex": "resumed", "carry fresh": "fresh"}, carry
+
+    # The owner stops one agent, then the host crashes: every Swarm process dies.
+    cli("kill", after["carry fresh"]["id"])
+    eventually(lambda: "carry fresh" not in live(), "owner stop")
+    crash()
+    time.sleep(1)
     plan = cli("restore", "--dry-run").decode()
     print(plan)
-    assert f"resume   carry resumed from {successor}" in plan and "running  carry fresh" in plan, plan
-    print(cli("restore", timeout=200).decode())
-    again = {row["name"]: row for row in rows().values() if row["status"]["Process"] == "running"}
-    assert again["carry resumed"]["resumed_from"] == successor and again["carry resumed"]["tag"] == "WIP"
-    assert again["carry fresh"]["id"] == after["carry fresh"]["id"], "running agent was not relaunched"
-    eventually(lambda: conversation(again["carry resumed"]["id"]) == native, "restored conversation", 60)
-    print(f"Claude {version}: activation carried a resumed and a fresh session with name and tag;"
-          f" conversation {native} kept")
+    assert "carry manifest recorded" in plan, plan
+    restored = subprocess.run(guard([swarm, "restore"]), env=env, cwd=work, capture_output=True, timeout=600)
+    print(restored.stdout.decode(errors="replace"))
+    assert restored.returncode == 0, restored.stderr.decode(errors="replace")
+    report = restored.stdout.decode()
+    assert "skipped" in report and "carry fresh" in report, report
+    again = live()
+    assert set(again) == {"carry claude", "carry codex"}, again
+    outcomes = {e["name"]: e for e in json.loads(cli("upgrade", "status"))["carry"]["sessions"]}
+    for name in before:
+        assert again[name]["tag"] == tags[name] and again[name]["cwd"] == str(work), again[name]
+        # A killed writer without an exit record still holds its conversation (swarm-dy0.2),
+        # so a crash reopens these fresh, with the refusals recorded.
+        assert outcomes[name]["outcome"] in ("resumed", "fresh"), outcomes[name]
+        assert outcomes[name]["outcome"] == "resumed" or "resumed:" in outcomes[name]["detail"]
+    second = subprocess.run(guard([swarm, "restore"]), env=env, cwd=work, capture_output=True, timeout=300)
+    assert second.returncode == 0 and set(live()) == set(again), second.stdout
+    assert {r["id"] for r in live().values()} == {r["id"] for r in again.values()}, "restore is idempotent"
+    print(f"Claude {version} and Codex carried with name, tag and conversation; restore after a crash"
+          " reopened them once with name and tag and left the owner-stopped agent alone:",
+          {name: outcomes[name]["outcome"] for name in before})
 
 
 if __name__ == "__main__":
-    old, new, provider = sys.argv[1:4]
+    old, new, provider, codex = sys.argv[1:5]
     root = Path(tempfile.mkdtemp(prefix="uc-", dir=Path("/tmp").resolve()))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     server.daemon_threads = True
@@ -204,7 +249,7 @@ if __name__ == "__main__":
     server.sentinel = root / "must-not-exist"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        verify(old, new, provider, root, server)
+        verify(old, new, provider, codex, root, server)
     finally:
         server.shutdown()
         for log in ("install/carry.log", "owner.log"):
