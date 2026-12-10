@@ -129,9 +129,15 @@ pub(super) fn acquire(state: &State, request: &Value) -> io::Result<Vec<Value>> 
         match reservation {
             Ok(session) => match state.start(&session) {
                 Ok(view)=>json!({"conversation_id":id,"session":view}),
-                Err(err)=>json!({"conversation_id":id,"session_id":format!("{}/{}",state.endpoint,session.id),"error":err.to_string()}),
+                Err(err)=>{
+                    super::log_resume_refusal(&id, &err);
+                    json!({"conversation_id":id,"session_id":format!("{}/{}",state.endpoint,session.id),"error":err.to_string()})
+                }
             },
-            Err(err)=>json!({"conversation_id":id,"error":err.to_string()}),
+            Err(err)=>{
+                super::log_resume_refusal(&id, &err);
+                json!({"conversation_id":id,"error":err.to_string()})
+            }
         }
     }).collect())
 }

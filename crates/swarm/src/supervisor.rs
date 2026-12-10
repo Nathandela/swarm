@@ -830,6 +830,17 @@ impl State {
     }
 }
 
+/// One daemon log line per refused resume; the source is quoted so it cannot forge a line.
+fn resume_refusal(source: &str, error: impl std::fmt::Display) -> String {
+    format!("daemon: resume refused for {source:?}: {error}")
+}
+
+fn log_resume_refusal(source: &str, error: impl std::fmt::Display) {
+    if !source.is_empty() {
+        eprintln!("{}", resume_refusal(source, error));
+    }
+}
+
 pub(crate) fn endpoint(root: &std::path::Path) -> String {
     let digest = Sha256::digest(root.as_os_str().as_bytes());
     format!(
@@ -1395,9 +1406,8 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                         }
                     },
                 };
-                let source = field(&request["launch"]["options"], "resume_from");
-                if !source.is_empty() && message["op"] == "error" {
-                    eprintln!("daemon: resume refused for {source}: {}", field(&message, "error"));
+                if message["op"] == "error" {
+                    log_resume_refusal(field(&request["launch"]["options"], "resume_from"), field(&message, "error"));
                 }
                 reply(&writer, state, message)
             }
@@ -1972,6 +1982,18 @@ fn attachment(
 mod manager_reservation_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn resume_refusal_log_line_quotes_the_source() {
+        assert_eq!(
+            resume_refusal("ep-1/abc", "native authority changed"),
+            "daemon: resume refused for \"ep-1/abc\": native authority changed"
+        );
+        assert_eq!(
+            resume_refusal("x\ndaemon: forged", "e"),
+            "daemon: resume refused for \"x\\ndaemon: forged\": e"
+        );
+    }
 
     fn fixture(root: &std::path::Path, rows: BTreeMap<String, Arc<Session>>) -> State {
         State {

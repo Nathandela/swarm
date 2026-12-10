@@ -24,7 +24,7 @@ Transcript reviews of Claude and Codex sessions found the same manual remedies a
 | 2 | Open. A shim killed without cleanup leaves no exit record, and its conversation stays held. A Codex app-server can outlive its shim, so the check must cover it. |
 | 3 | Codex `thread/resume` allows 60 s inside the 85 s owner wait and the 100 s client wait. Named constants and a unit test keep the order. |
 | 4 | `resume_from` carries the name, tag and lineage. `swarm reattach` and raw relaunches with `resume_conversation_id` still create unrelated sessions. |
-| 5 | The board opens the relocation prompt only for a relocation or a missing source directory, and otherwise shows `Resume failed: <error>`. The daemon logs `daemon: resume refused for <source>: <error>` for a failed owner `launch` with `resume_from`. |
+| 5 | The board opens the relocation prompt only for a relocation or a missing source directory, and otherwise shows `Resume failed: <error>`. The daemon logs `daemon: resume refused for "<source>": <error>`, with the source quoted, for every resume that fails to reserve or start. |
 
 ## Next steps
 

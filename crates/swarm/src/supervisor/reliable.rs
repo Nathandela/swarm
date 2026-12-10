@@ -213,9 +213,13 @@ fn handle_bound(
             .shift_remove("dispatcher_proof");
     }
     let is_manager = managed.is_some();
+    let source = field(&launch["options"], "resume_from").to_owned();
     let session = match state.reserve(&json!({"launch":launch}), caps, managed, mailbox) {
         Ok(s) => s,
-        Err(e) => return Ok(refusal(id, "invalid_field", &format!("launch: {e}"))),
+        Err(e) => {
+            super::log_resume_refusal(&source, &e);
+            return Ok(refusal(id, "invalid_field", &format!("launch: {e}")));
+        }
     };
     let mut record = json!({"schema":1,"operation_id":id,"request_hash":hash,"state":"outcome_unknown","session_id":session.id});
     if prior
@@ -239,7 +243,10 @@ fn handle_bound(
     }
     let view = match state.start(&session) {
         Ok(v) => v,
-        Err(e) => return Ok(refusal(id, "outcome_unknown", &e.to_string())),
+        Err(e) => {
+            super::log_resume_refusal(&source, &e);
+            return Ok(refusal(id, "outcome_unknown", &e.to_string()));
+        }
     };
     record["state"] = json!("applied");
     runtime::write_json(&path, &record)?;

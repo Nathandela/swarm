@@ -245,7 +245,7 @@ def rehearse(binary, provider, implementation, root):
                     assert [row["id"] for row in listed(env)] == before
                     assert observed == list(PROMPTS[:2]), observed
                     routing_refused = True
-                assert f"daemon: resume refused for {sessions[-1]}:" in (root / "rerouted.log").read_text()
+                assert f'daemon: resume refused for "{sessions[-1]}":' in (root / "rerouted.log").read_text()
             finally:
                 config.write_text(saved)
             drift_native_configuration(config, root)
