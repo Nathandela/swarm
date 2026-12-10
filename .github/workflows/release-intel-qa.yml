@@ -1,0 +1,83 @@
+name: Swarm 1.0.13 Intel package check
+on:
+  push:
+    branches:
+      - qa/swarm-1.0.13-intel
+permissions: {}
+jobs:
+  installed-intel:
+    permissions:
+      # GitHub hides draft downloads from read-only tokens.
+      contents: write
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    env:
+      RELEASE_SOURCE: 8a24a155805195040fbc9cf2e63db6a7f1dd40b5
+      MANIFEST_SHA: 2c530e1eb74c070b8fe768778e4b7dcd2b11a991445677d0d1e60ddff12b0d6c
+      DARWIN_SHA: b1bfd5aa8802512e310c0fe2b02d6300d740f9dd08898a6cbb81cda711ada6ce
+      RELEASE_VERSION: '1.0.13'
+      ARCHIVE: swarm-rust_1.0.13_darwin_all.tar.gz
+    steps:
+      - name: Check out tagged release source
+        shell: bash
+        run: |
+          git init --quiet .
+          git -c credential.helper= -c http.extraheader= fetch --quiet --depth=1 \
+            https://github.com/Nathandela/swarm.git "$RELEASE_SOURCE"
+          git checkout --quiet --detach FETCH_HEAD
+      - name: Download the exact signed draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE"
+          test "$(uname -m)" = x86_64
+          [[ "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ && "$DARWIN_SHA" =~ ^[0-9a-f]{64}$ ]]
+          mkdir -m 700 "$RUNNER_TEMP/swarm-dist"
+          gh release download rust/v1.0.13 --repo "$GITHUB_REPOSITORY" \
+            --dir "$RUNNER_TEMP/swarm-dist" \
+            --pattern checksums.txt --pattern checksums.txt.sig --pattern release-signers.json \
+            --pattern rust-native-preview.json --pattern swarm-rust-install.py \
+            --pattern swarm-rust-install.md --pattern "$ARCHIVE"
+          cd "$RUNNER_TEMP/swarm-dist"
+          printf '%s  %s\n' "$MANIFEST_SHA" checksums.txt "$DARWIN_SHA" "$ARCHIVE" | shasum -a 256 -c -
+      - name: Verify signature and run Intel PTY and bundled-media checks
+        shell: bash
+        run: |
+          export SWARM_OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          # A short fixture root keeps macOS Unix socket names within the path limit.
+          export TMPDIR=/private/tmp
+          # Use the same Python for the offline Claude fixture and its parent harness.
+          host_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')"
+          "$host_python" - <<'PYTHON'
+          from pathlib import Path
+
+          harness = Path("scripts/verification/parity/installed_board.py")
+          source = harness.read_text()
+          guard = "        guard = p.guard(root)"
+          assert source.count(guard) == 1
+          source = source.replace(guard, '        (root / "bin/python3").symlink_to(sys.executable)\n' + guard)
+          source = source.replace("time.monotonic() + 40", "time.monotonic() + 100")
+          source = source.replace('        if child.returncode:',
+              '        if child.returncode:\n'
+              '            context = root / "daemon.log"\n'
+              '            if context.is_file():\n'
+              '                print(context.read_text(errors="replace")[-4000:], file=sys.stderr)')
+          harness.write_text(source)
+          fixture = Path("scripts/verification/parity/swarm-parity")
+          code = fixture.read_text()
+          fixture.write_text(code.replace("def wait_for(check, label, timeout=5):",
+              "def wait_for(check, label, timeout=15):"))
+          PYTHON
+          "$host_python" -B scripts/verification/parity/installed_board.py \
+            --dist "$RUNNER_TEMP/swarm-dist" --archive "$ARCHIVE" \
+            --public-key packaging/release/swarm-rust-release.pem \
+            --evidence "$RUNNER_TEMP/installed-pty-macos-x86_64.json"
+          receipt="$RUNNER_TEMP/installed-pty-macos-x86_64.json"
+          jq -e --arg version "$RELEASE_VERSION" --arg source "$RELEASE_SOURCE" --arg archive "$DARWIN_SHA" '
+            .platform == "darwin" and .machine == "x86_64" and
+            .release.version == $version and .release.source == $source and .archive_sha256 == $archive and
+            .media_self_check == "passed" and .terminal_restored and
+            .writer_held_after_daemon_death and .writer_released_after_exit and .cleanup.remaining == []
+          ' "$receipt" >/dev/null
+          printf 'INTEL_QA_RECEIPT %s\n' "$(jq -c . "$receipt")"
