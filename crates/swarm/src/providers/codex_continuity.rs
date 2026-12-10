@@ -204,41 +204,13 @@ fn same_routing(old: &Value, current: &Value) -> bool {
     }
 }
 
-pub(crate) fn same_origin(old: &Value, current: &Value) -> bool {
-    if !same_routing(old, current) {
-        return false;
-    }
+/// Names the parts of the native origin that differ, the account aside. A relocation may change
+/// the checkout but must keep every applying project config and have no checkout config.
+pub(crate) fn origin_changes(old: &Value, current: &Value, relocation: bool) -> Vec<&'static str> {
+    let routing = !same_routing(old, current);
     let (old, current) = (&presence(old), &presence(current));
-    [
-        "home",
-        "native_home",
-        "native_home_id",
-        "config",
-        "project",
-        "system_policy",
-        "cwd_config",
-    ]
-    .iter()
-    .all(|key| old[*key] == current[*key])
-}
-
-pub(crate) fn relocation_origin(old: &Value, current: &Value) -> bool {
-    if !same_routing(old, current) {
-        return false;
-    }
-    let (old, current) = (&presence(old), &presence(current));
-    [
-        "home",
-        "native_home",
-        "native_home_id",
-        "config",
-        "system_policy",
-    ]
-    .iter()
-    .all(|key| old.get(*key).is_some() && old[*key] == current[*key])
-        && old["cwd_config"].is_null()
-        && current["cwd_config"].is_null()
-        && old["project"]
+    let project = if relocation {
+        !old["project"]
             .as_array()
             .zip(current["project"].as_array())
             .is_some_and(|(source, destination)| {
@@ -248,6 +220,45 @@ pub(crate) fn relocation_origin(old: &Value, current: &Value) -> bool {
                 };
                 permitted(source, destination) && permitted(destination, source)
             })
+    } else {
+        old["project"] != current["project"]
+    };
+    let cwd_config = if relocation {
+        !old["cwd_config"].is_null() || !current["cwd_config"].is_null()
+    } else {
+        old["cwd_config"] != current["cwd_config"]
+    };
+    let differs = |key: &str| old[key] != current[key] || relocation && old.get(key).is_none();
+    [
+        ("routing", routing),
+        ("home", differs("home")),
+        ("native_home", differs("native_home")),
+        ("native_home_id", differs("native_home_id")),
+        ("config", differs("config")),
+        ("project", project),
+        ("system_policy", differs("system_policy")),
+        ("cwd_config", cwd_config),
+    ]
+    .into_iter()
+    .filter_map(|(name, changed)| changed.then_some(name))
+    .collect()
+}
+
+pub(crate) fn same_origin(old: &Value, current: &Value) -> bool {
+    origin_changes(old, current, false).is_empty()
+}
+
+#[cfg(test)]
+fn relocation_origin(old: &Value, current: &Value) -> bool {
+    origin_changes(old, current, true).is_empty()
+}
+
+/// The refusal for a resume, naming each part that caused it.
+pub(crate) fn origin_refusal(changes: &[&str]) -> io::Error {
+    io::Error::other(format!(
+        "Codex native origin or authority changed ({})",
+        changes.join(", ")
+    ))
 }
 
 pub(crate) fn profile(env: &[(String, String)], cwd: &Path, options: &Value) -> io::Result<Value> {
@@ -1129,6 +1140,40 @@ mod tests {
         assert!(!same_origin(&legacy, &current));
         current["config"] = legacy["config"].clone();
         assert!(same_origin(&legacy, &current));
+    }
+
+    /// A refusal names only the parts that caused it, so an owner can tell another account from
+    /// a moved home. The 1.0.12 upgrade refused sessions saved under another ChatGPT account.
+    #[test]
+    fn origin_refusal_names_only_what_changed() {
+        let legacy = json!({"home":"/home","native_home":"/home/.codex","native_home_id":[1,2],
+        "config":[1,3,"preferences"],"cwd_config":null,"system_policy":"absent-v1",
+        "project":[["/projects/work",1,5,null],["/projects",1,6,null]],
+        "account":{"kind":"native","account":"before"}});
+        let mut current = legacy.clone();
+        current["routing"] = json!(DEFAULT_ROUTING);
+        current["config"] = json!([1, 8, "rewritten"]);
+        current["account"] = json!({"kind":"native","account":"after"});
+        // The account is the caller's to judge: a relogin proof may accept it.
+        assert!(origin_changes(&legacy, &current, false).is_empty());
+        current["native_home_id"] = json!([1, 99]);
+        current["project"][1][3] = json!([1, 7, "appeared"]);
+        current["routing"] = json!("proxy");
+        assert_eq!(
+            origin_changes(&legacy, &current, false),
+            ["routing", "native_home_id", "project"]
+        );
+
+        let mut moved = legacy.clone();
+        moved["project"][0] = json!(["/projects/new", 1, 9, null]);
+        assert!(origin_changes(&legacy, &moved, true).is_empty());
+        moved["project"][1][3] = json!([1, 7, "appeared"]);
+        assert_eq!(origin_changes(&legacy, &moved, true), ["project"]);
+
+        assert_eq!(
+            origin_refusal(&["token", "account"]).to_string(),
+            "Codex native origin or authority changed (token, account)"
+        );
     }
 
     #[test]

@@ -120,11 +120,17 @@ impl Session {
                 let old = &origin["profile"];
                 let current =
                     providers::codex_continuity::profile(&target.env, cwd, &old["options"])?;
-                if origin["token"] != self.token
-                    || !providers::codex_continuity::same_origin(old, &current)
-                    || old["account"] != current["account"]
-                {
-                    return Err(io::Error::other("Codex native origin or authority changed"));
+                let mut changes = providers::codex_continuity::origin_changes(old, &current, false);
+                for (part, changed) in [
+                    ("token", origin["token"] != self.token),
+                    ("account", old["account"] != current["account"]),
+                ] {
+                    if changed {
+                        changes.push(part);
+                    }
+                }
+                if !changes.is_empty() {
+                    return Err(providers::codex_continuity::origin_refusal(&changes));
                 }
                 let rollout = providers::codex_continuity::retained_rollout(
                     Path::new(field(old, "native_home")),
