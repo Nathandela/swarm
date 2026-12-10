@@ -98,6 +98,10 @@ impl Reader<'_> {
             let segment = match self.peek()? {
                 b'"' | b'\'' => {
                     let raw = self.string()?;
+                    // Escapes in a basic-string key are not decoded, so the file is unparsable.
+                    if raw.starts_with('"') && raw.contains('\\') {
+                        return None;
+                    }
                     raw[1..raw.len() - 1].to_owned()
                 }
                 _ => {
@@ -265,6 +269,7 @@ model = "o3"
             format!("\"model_provider\" = \"x\"\n{BASE}")
                 .replace("model_provider = \"proxy\"\n", ""),
             format!("{BASE}forced_login_method = \"api\"\n"),
+            format!("\"model\\u005fprovider\" = \"evil\"\n{BASE}"),
         ] {
             assert_ne!(routing(&edited).as_ref(), Some(&base), "{edited}");
         }
@@ -283,6 +288,7 @@ model = "o3"
             "x = \"open\n",
             "a = [1, 2\n",
             "= 1\n",
+            "\"model\\u005fprovider\" = \"evil\"\n",
         ] {
             assert_eq!(routing(malformed), None, "{malformed}");
         }
