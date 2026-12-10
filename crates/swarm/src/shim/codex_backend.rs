@@ -339,6 +339,8 @@ struct Observation {
     missing_rollout: bool,
     scheduled_turn: Option<ScheduledTurn>,
     requests_unverified: bool,
+    /// Server requests the observer cannot classify, held until Codex reports them resolved.
+    unverified: std::collections::BTreeSet<String>,
     pilot_final: Option<Value>,
     pilot_user: Option<Value>,
     idle: bool,
@@ -349,7 +351,7 @@ impl Observation {
     fn schedule_ready(&self) -> bool {
         (self.joined || self.missing_rollout)
             && !self.ambiguous
-            && !self.requests_unverified
+            && !self.unverified()
             && self.idle
             && self.turn.is_none()
             && self.requests.is_empty()
@@ -359,7 +361,7 @@ impl Observation {
     fn quota_retirement_turn(&self) -> Option<Value> {
         if !self.joined
             || self.ambiguous
-            || self.requests_unverified
+            || self.unverified()
             || self.turn.is_some()
             || !self.requests.is_empty()
         {
@@ -388,11 +390,15 @@ impl Observation {
         })
     }
 
+    fn unverified(&self) -> bool {
+        self.requests_unverified || !self.unverified.is_empty()
+    }
+
     fn manager_ingress_ready(&self) -> bool {
         self.joined
             && self.idle
             && !self.ambiguous
-            && !self.requests_unverified
+            && !self.unverified()
             && self.requests.is_empty()
     }
 
@@ -430,6 +436,12 @@ impl Observation {
                 return true;
             }
             return false;
+        }
+        // Codex may resolve an unclassified request under another thread or none.
+        if method == "serverRequest/resolved"
+            && self.unverified.remove(&payload["requestId"].to_string())
+        {
+            return true;
         }
         if self.thread.is_empty() || field(payload, "threadId") != self.thread {
             return false;
@@ -470,7 +482,7 @@ impl Observation {
                 self.requests.remove(&payload["requestId"].to_string());
             }
             _ if !method.is_empty() && !message["id"].is_null() => {
-                self.requests_unverified = true;
+                self.unverified.insert(message["id"].to_string());
             }
             _ => return false,
         }
@@ -564,7 +576,7 @@ fn persist_observation(observation: &mut Observation, target: &SemanticTarget<'_
     let mut view = json!({
         "token":target.token, "conversation_id":observation.thread, "status":observation.status(),
         "rollout":observation.rollout,
-        "backend_available":!observation.ambiguous, "requests_available":observation.joined && !observation.ambiguous && !observation.requests_unverified,
+        "backend_available":!observation.ambiguous, "requests_available":observation.joined && !observation.ambiguous && !observation.unverified(),
         "schedule_ready":target.schedule.is_some() && observation.schedule_ready(),
         "manager_quota_turn":observation.quota_retirement_turn(),
         "manager_ingress_ready": observation.manager_ingress_ready(),
@@ -670,7 +682,9 @@ fn observe_frame(observation: &mut Observation, message: &Value, target: &Semant
         && !field(message, "method").is_empty()
         && !message["id"].is_null()
         && field(&message["params"], "threadId").is_empty();
-    observation.requests_unverified |= unscoped_request;
+    if unscoped_request {
+        observation.unverified.insert(message["id"].to_string());
+    }
     let changed = observation.apply(message, target.cwd);
     let updated = observation.guard.as_mut().is_some_and(|guard| {
         let before = guard.view();
@@ -780,7 +794,7 @@ fn submit(
         || observation.ambiguous
         || !(observation.joined
             || launch.is_some() && observation.missing_rollout && manager_nonce.is_none())
-        || observation.requests_unverified
+        || observation.unverified()
         || !observation.idle
         || observation.turn.is_some()
         || !observation.requests.is_empty()
@@ -1369,6 +1383,66 @@ mod tests {
         );
         thread["id"] = json!("019dc0a0-6bd5-71e1-9bd7-629de956bfe5");
         assert!(turn.proof(&thread, id, &target).is_none());
+    }
+
+    fn joined_idle_manager(thread: &str) -> Observation {
+        Observation {
+            thread: thread.into(),
+            joined: true,
+            idle: true,
+            ..Observation::default()
+        }
+    }
+
+    // 2026-12-09 stall: one server request the observer cannot classify latched
+    // requests_unverified for the life of the shim, so owner DMs queued for hours.
+    #[test]
+    fn a_resolved_unclassified_thread_request_restores_manager_ingress() {
+        let thread = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+        let cwd = Path::new("/");
+        let mut observation = joined_idle_manager(thread);
+        observation.apply(
+            &json!({"id":7,"method":"item/permissions/requestApproval","params":{"threadId":thread}}),
+            cwd,
+        );
+        assert!(!observation.manager_ingress_ready());
+        observation.apply(
+            &json!({"method":"serverRequest/resolved","params":{"threadId":thread,"requestId":7}}),
+            cwd,
+        );
+        assert!(observation.manager_ingress_ready());
+    }
+
+    #[test]
+    fn a_resolved_unscoped_request_restores_manager_ingress() {
+        let root =
+            crate::test_temp::root().join(format!("unscoped-{}", runtime::random_id().unwrap()));
+        runtime::private_dir(&root).unwrap();
+        let thread = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+        let manager = json!({"launch":{"name":"Personal dispatcher"}});
+        let target = SemanticTarget {
+            dir: &root,
+            schedule: None,
+            token: "token",
+            manager: &manager,
+            state: None,
+            cwd: Path::new("/"),
+        };
+        let mut observation = joined_idle_manager(thread);
+        observe_frame(
+            &mut observation,
+            &json!({"id":"a-1","method":"attestation/generate","params":{}}),
+            &target,
+        );
+        assert!(!observation.manager_ingress_ready());
+        // Codex resolves it against whichever thread it reports, possibly none of ours.
+        observe_frame(
+            &mut observation,
+            &json!({"method":"serverRequest/resolved","params":{"threadId":"","requestId":"a-1"}}),
+            &target,
+        );
+        assert!(observation.manager_ingress_ready());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
