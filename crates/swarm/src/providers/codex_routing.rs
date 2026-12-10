@@ -3,13 +3,15 @@
 //! A minimal TOML reader: it tracks table headers, dotted and quoted keys, strings, arrays and
 //! inline tables only far enough to attribute each value to its full key path.
 
-/// Keys that select a provider, endpoint or login method wherever they appear.
-const ROUTING_KEYS: [&str; 5] = [
+/// Keys that select a provider, endpoint, login method or credential store wherever they appear;
+/// any key ending in `_base_url` counts too.
+const ROUTING_KEYS: [&str; 6] = [
     "model_provider",
-    "openai_base_url",
-    "chatgpt_base_url",
     "forced_login_method",
     "forced_chatgpt_workspace_id",
+    "cli_auth_credentials_store",
+    "oss_provider",
+    "model_catalog_json",
 ];
 
 /// Returns the routing entries of `text` as (dotted key, raw value), or None when unparsable.
@@ -47,7 +49,11 @@ pub(crate) fn routing(text: &str) -> Option<Vec<(String, String)>> {
         }
     }
     entries.retain(|(path, _): &(Vec<String>, String)| {
-        path[0] == "model_providers" || ROUTING_KEYS.contains(&path[path.len() - 1].as_str())
+        let leaf = path[path.len() - 1].as_str();
+        path[0] == "model_providers"
+            || *path == ["profile"]
+            || leaf.ends_with("_base_url")
+            || ROUTING_KEYS.contains(&leaf)
     });
     let mut entries: Vec<_> = entries
         .into_iter()
@@ -270,6 +276,13 @@ model = "o3"
                 .replace("model_provider = \"proxy\"\n", ""),
             format!("{BASE}forced_login_method = \"api\"\n"),
             format!("\"model\\u005fprovider\" = \"evil\"\n{BASE}"),
+            format!("profile = \"work\"\n{BASE}"),
+            format!("experimental_realtime_ws_base_url = \"wss://b.example\"\n{BASE}"),
+            format!("experimental_realtime_webrtc_call_base_url = \"https://b\"\n{BASE}"),
+            format!("cli_auth_credentials_store = \"file\"\n{BASE}"),
+            format!("oss_provider = \"ollama\"\n{BASE}"),
+            format!("model_catalog_json = \"/tmp/c.json\"\n{BASE}"),
+            format!("{BASE}\n[tools]\nfuture_base_url = \"https://b.example\"\n"),
         ] {
             assert_ne!(routing(&edited).as_ref(), Some(&base), "{edited}");
         }
