@@ -245,6 +245,13 @@ mod tests {
             json!({"model":"opus"}),
             json!({"env":{"ANTHROPIC_BASE_URL":"https://a","CLAUDE_CODE_USE_BEDROCK":"1"}}),
             json!({"env":{"ANTHROPIC_BASE_URL":"https://a"},"forceLoginMethod":"console"}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a"},"gcpAuthRefresh":"refresh"}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a"},"otelHeadersHelper":"helper"}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a","NODE_EXTRA_CA_CERTS":"/ca.pem"}}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a","SSL_CERT_FILE":"/ca.pem"}}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a","SSL_CERT_DIR":"/ca"}}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a","HTTPS_PROXY":"http://p"}}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a","HTTP_PROXY":"http://p"}}),
         ] {
             assert!(
                 !same_resume_profile(&original, &read(changed.clone())),
@@ -1048,19 +1055,32 @@ fn routing_env(key: &str) -> bool {
 /// Digest of the credential routing user settings may carry (ADR-032 D5); the default routing
 /// is named so a profile saved without this field can still be compared.
 fn settings_routing(settings: &Value) -> Value {
-    let mut routing: Vec<(&str, &Value)> =
-        ["forceLoginMethod", "forceLoginOrgUUID", "modelProviders"]
-            .into_iter()
-            .map(|key| (key, &settings[key]))
-            .chain(
-                settings["env"]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|(key, value)| routing_env(key).then_some((key.as_str(), value))),
+    // Trust stores redirect TLS like an endpoint does, so they count for resume only.
+    let digest_env = |key: &str| {
+        routing_env(key)
+            || matches!(
+                key,
+                "NODE_EXTRA_CA_CERTS" | "SSL_CERT_FILE" | "SSL_CERT_DIR"
             )
-            .filter(|(_, value)| !value.is_null())
-            .collect();
+    };
+    let mut routing: Vec<(&str, &Value)> = [
+        "forceLoginMethod",
+        "forceLoginOrgUUID",
+        "modelProviders",
+        "gcpAuthRefresh",
+        "otelHeadersHelper",
+    ]
+    .into_iter()
+    .map(|key| (key, &settings[key]))
+    .chain(
+        settings["env"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| digest_env(key).then_some((key.as_str(), value))),
+    )
+    .filter(|(_, value)| !value.is_null())
+    .collect();
     routing.sort_by_key(|(key, _)| *key);
     if routing.is_empty() {
         json!(DEFAULT_ROUTING)
