@@ -26,15 +26,27 @@ Transcript reviews of Claude and Codex sessions found the same manual remedies a
 | 4 | `resume_from` carries the name, tag and lineage. `swarm reattach` and raw relaunches with `resume_conversation_id` still create unrelated sessions. |
 | 5 | The board opens the relocation prompt only for a relocation or a missing source directory, and otherwise shows `Resume failed: <error>`. The daemon logs `daemon: resume refused for "<source>": <error>`, with the source quoted, for every resume that fails to reserve or start. |
 
+## Upgrade carry
+
+`swarm upgrade --activate` and `--rollback` carry running sessions when a daemon answers. They first record a manifest, `carry.json` in the installation root, with each session's agent, name, tag, directory, environment, size, conversation, manager flag and whether it started the upgrade. A detached worker, `swarm upgrade carry`, then does the rest. It runs in its own session and, under a systemd user manager, its own `systemd-run --user --scope`, so the end of the calling shell, session or unit does not stop it or the daemon it starts.
+
+The worker stops this installation's Discord connector unit, waits up to five minutes for running turns to finish and stops every session, the caller last. It closes open boards, stops the daemon and switches the release. Writer markers whose process is gone, or whose PID names a newer process, are removed under the exclusive lease. The worker starts the daemon from the installation launcher with the saved daemon environment and restarts the connector. Each session reopens with `resume_from`, which keeps name, tag and lineage. A refused Claude or Codex resume falls back to external resume by conversation id, then to a fresh launch, each in the recorded directory with the recorded name and tag. A conversation without a transcript reopens fresh directly. The carry never relocates: if the recorded directory is gone the agent fails with `directory missing: <path>` and can be restored once the directory is back. Dispatcher sessions are left to the connector. Sessions stopped mid-turn, and the caller, receive a short note. A failed switch still reopens every session on the active release.
+
+Each step is saved in the manifest. The command prints one line per session (`resumed`, `resumed-external`, `fresh`, `running`, `connector` or `failed` with the reason) and exits non-zero on any failure. `swarm upgrade status` includes the manifest.
+
+`swarm restore` reopens the agents of the latest manifest at any time: it finishes an interrupted carry, and after a crash or reboot it reopens each agent from its latest successor. An agent already running from its recorded session or conversation is left alone, so the command is idempotent. `swarm restore --dry-run` lists the action for each agent.
+
+`swarm upgrade --unattended` stages and activates only when no writer runs. It carries sessions only with `--carry`, for example `ExecStart=.../swarm upgrade --unattended --carry` in the nightly unit. Without it, run `swarm upgrade --activate` after a nightly stage.
+
 ## Accepted limits
 
 - A session created by 1.0.11 has no routing record. It resumes when the current routing is the vendor default, even if it used a custom provider before. The exposure is toward the vendor's default endpoint, and the account check still applies.
+- The carry runs in the release that is active before the switch. The first release with the carry helps only the upgrade that leaves it. The connector is managed only through a systemd user unit that launches this installation; on macOS the connector must be stopped by hand.
 - The 60 s Codex resume proof starts after the app-server has started. It fits inside the 85 s daemon wait only while app-server startup takes less than 25 s.
 
 ## Next steps
 
-- **Carry sessions through an upgrade.** Activation stops every writer, and nothing relaunches the sessions afterwards. Record the running roster before activation, stop it gracefully, then reopen each session with `resume_from` under the new release, retrying transient failures. Report every session that could not reopen. Adopting live shims of the same shim wire, protocol and state ABI would avoid the stop entirely. It needs its own qualification.
-- **Reap dead `inflight` markers.** A writer killed without cleanup leaves a marker that defers every later activation.
+- **Adopt live shims.** Adopting live shims of the same shim wire, protocol and state ABI would avoid stopping sessions during an upgrade. It needs its own qualification.
 - **Follow Claude conversation changes.** A session that ran `/clear`, `/resume` or a compacted continuation is refused as ambiguous. Resume the latest conversation its hooks reported.
 - **Keep the dispatcher account stable.** The Claude manager account fingerprint includes the `settings.json` digest, so a settings edit retires a running Claude dispatcher.
 - **Admit OpenCode updates.** OpenCode resume requires the exact executable and version.
