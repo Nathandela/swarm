@@ -351,6 +351,16 @@ struct Observation {
     ambiguous: bool,
 }
 
+/// Holds a server request id until resolved; refuses a full set or an id that is not a number or
+/// string, which the caller must then treat as permanently unverified.
+fn hold(requests: &mut std::collections::BTreeSet<String>, id: &Value) -> bool {
+    if requests.len() >= 128 || !(id.is_number() || id.is_string()) {
+        return false;
+    }
+    requests.insert(id.to_string());
+    true
+}
+
 impl Observation {
     fn schedule_ready(&self) -> bool {
         (self.joined || self.missing_rollout)
@@ -392,6 +402,12 @@ impl Observation {
         } else {
             name
         })
+    }
+
+    fn hold_unverified(&mut self, message: &Value) {
+        if !hold(&mut self.unverified, &message["id"]) {
+            self.requests_unverified = true;
+        }
     }
 
     fn unverified(&self) -> bool {
@@ -474,20 +490,14 @@ impl Observation {
             "item/commandExecution/requestApproval"
             | "item/fileChange/requestApproval"
             | "item/tool/requestUserInput" => {
-                if self.requests.len() >= 128
-                    || !(message["id"].is_number() || message["id"].is_string())
-                {
+                if !hold(&mut self.requests, &message["id"]) {
                     self.requests_unverified = true;
-                    return true;
                 }
-                self.requests.insert(message["id"].to_string());
             }
             "serverRequest/resolved" => {
                 self.requests.remove(&payload["requestId"].to_string());
             }
-            _ if !method.is_empty() && !message["id"].is_null() => {
-                self.unverified.insert(message["id"].to_string());
-            }
+            _ if !method.is_empty() && !message["id"].is_null() => self.hold_unverified(message),
             _ => return false,
         }
         true
@@ -687,7 +697,7 @@ fn observe_frame(observation: &mut Observation, message: &Value, target: &Semant
         && !message["id"].is_null()
         && field(&message["params"], "threadId").is_empty();
     if unscoped_request {
-        observation.unverified.insert(message["id"].to_string());
+        observation.hold_unverified(message);
     }
     let changed = observation.apply(message, target.cwd);
     let updated = observation.guard.as_mut().is_some_and(|guard| {
@@ -1456,6 +1466,54 @@ mod tests {
             &target,
         );
         assert!(observation.manager_ingress_ready());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unclassified_requests_overflowing_or_malformed_latch_unverified() {
+        let thread = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+        let cwd = Path::new("/");
+        let request = |id: Value| json!({"id":id,"method":"item/permissions/requestApproval","params":{"threadId":thread}});
+        let mut observation = joined_idle_manager(thread);
+        observation.apply(&request(json!({"forged":1})), cwd);
+        assert!(observation.requests_unverified);
+        assert!(observation.unverified.is_empty());
+
+        let mut observation = joined_idle_manager(thread);
+        for id in 0..129 {
+            observation.apply(&request(json!(id)), cwd);
+        }
+        assert_eq!(observation.unverified.len(), 128);
+        assert!(observation.requests_unverified);
+    }
+
+    #[test]
+    fn unscoped_requests_overflowing_or_malformed_latch_unverified() {
+        let root = crate::test_temp::root()
+            .join(format!("unscoped-cap-{}", runtime::random_id().unwrap()));
+        runtime::private_dir(&root).unwrap();
+        let thread = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+        let manager = json!({"launch":{"name":"Personal dispatcher"}});
+        let target = SemanticTarget {
+            dir: &root,
+            schedule: None,
+            token: "token",
+            manager: &manager,
+            state: None,
+            cwd: Path::new("/"),
+        };
+        let request = |id: Value| json!({"id":id,"method":"attestation/generate","params":{}});
+        let mut observation = joined_idle_manager(thread);
+        observe_frame(&mut observation, &request(json!([1])), &target);
+        assert!(observation.requests_unverified);
+        assert!(observation.unverified.is_empty());
+
+        let mut observation = joined_idle_manager(thread);
+        for id in 0..129 {
+            observe_frame(&mut observation, &request(json!(id)), &target);
+        }
+        assert_eq!(observation.unverified.len(), 128);
+        assert!(observation.requests_unverified);
         std::fs::remove_dir_all(root).unwrap();
     }
 
