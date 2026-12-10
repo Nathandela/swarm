@@ -53,6 +53,9 @@ fn main() -> ExitCode {
     if args.first().is_some_and(|s| s == "upgrade") {
         return ExitCode::from(upgrade::run(&args[1..]));
     }
+    if args.first().is_some_and(|s| s == "restore") {
+        return ExitCode::from(upgrade::run(&args));
+    }
     let read_only = args.first().is_some_and(|arg| {
         [
             "--help",

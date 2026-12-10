@@ -197,7 +197,7 @@ pub(crate) fn launcher() -> io::Result<PathBuf> {
     }
 }
 
-const USAGE: &str = "usage: swarm upgrade [--stage|--activate|--rollback|--unattended] [--allow-downgrade] [--json] [--dist DIRECTORY]";
+const USAGE: &str = "usage: swarm upgrade [--stage|--activate|--rollback|--unattended [--carry]] [--allow-downgrade] [--json] [--dist DIRECTORY]\n       swarm restore [--dry-run]";
 
 fn external_owner() -> (&'static str, &'static str) {
     let exe = std::env::current_exe()
@@ -269,6 +269,8 @@ pub(crate) fn run(args: &[std::ffi::OsString]) -> u8 {
         "allow-downgrade",
         "json",
         "check-media",
+        "carry",
+        "dry-run",
     ];
     let Some(args) = args
         .iter()
@@ -290,7 +292,14 @@ pub(crate) fn run(args: &[std::ffi::OsString]) -> u8 {
     let operation = args.first().map(String::as_str).filter(|name| {
         matches!(
             *name,
-            "status" | "stage" | "activate" | "rollback" | "seal-go-rollback"
+            "status"
+                | "stage"
+                | "activate"
+                | "rollback"
+                | "seal-go-rollback"
+                | "carry"
+                | "carry-restore"
+                | "restore"
         )
     });
     let args = if operation.is_some() {
@@ -330,8 +339,19 @@ pub(crate) fn run(args: &[std::ffi::OsString]) -> u8 {
         .find(|name| set.contains(*name))
         .or(operation)
         .unwrap_or("check");
-    if operation == Some("seal-go-rollback") && !args.is_empty() {
-        eprintln!("usage: swarm upgrade seal-go-rollback");
+    // Only restore has a dry run, and it takes no other option.
+    if operation == Some("restore") && set.iter().any(|name| name != "dry-run")
+        || operation != Some("restore") && set.contains("dry-run")
+    {
+        eprintln!("{USAGE}");
+        return 2;
+    }
+    if matches!(
+        operation,
+        Some("seal-go-rollback" | "carry" | "carry-restore")
+    ) && !args.is_empty()
+    {
+        eprintln!("usage: swarm upgrade {}", operation.unwrap_or_default());
         return 2;
     }
     let result = (|| -> io::Result<u8> {
@@ -369,6 +389,8 @@ pub(crate) fn run(args: &[std::ffi::OsString]) -> u8 {
                 json: set.contains("json"),
                 allow_downgrade: set.contains("allow-downgrade"),
                 check_media: set.contains("check-media"),
+                carry: set.contains("carry"),
+                dry_run: set.contains("dry-run"),
             },
         )
     })();
@@ -376,4 +398,15 @@ pub(crate) fn run(args: &[std::ffi::OsString]) -> u8 {
         eprintln!("swarm upgrade: {error}");
         1
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dry_run_belongs_to_restore_alone() {
+        let args = |line: &str| line.split(' ').map(Into::into).collect::<Vec<_>>();
+        assert_eq!(super::run(&args("--activate --dry-run")), 2);
+        assert_eq!(super::run(&args("restore --activate")), 2);
+        assert_eq!(super::run(&args("restore --json")), 2);
+    }
 }

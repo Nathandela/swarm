@@ -1,4 +1,5 @@
 //! Cold install transactions with one durable route switch.
+pub(super) mod carry;
 pub(super) mod first_install;
 
 use super::{archive, go_cutover, invalid, owner_file, signers};
@@ -31,6 +32,9 @@ pub(super) struct Options<'a> {
     pub json: bool,
     pub allow_downgrade: bool,
     pub check_media: bool,
+    /// Lets `--unattended` carry running sessions; interactive activation always does.
+    pub carry: bool,
+    pub dry_run: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -754,6 +758,35 @@ fn check(
     0
 }
 
+/// Removes inflight markers whose writer is gone or whose PID now names another process.
+fn reap_dead_writers(root: &Path) -> io::Result<Vec<String>> {
+    let inflight = root.join("inflight");
+    let mut reaped = Vec::new();
+    for entry in fs::read_dir(&inflight)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let Some((pid, birth)) = name
+            .split_once('-')
+            .and_then(|(pid, birth)| Some((pid.parse::<u32>().ok()?, birth.parse::<u64>().ok()?)))
+        else {
+            continue;
+        };
+        let dead = match runtime::birth(pid) {
+            Ok(current) => current != birth,
+            Err(error) => {
+                error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+            }
+        };
+        if dead {
+            fs::remove_file(inflight.join(&name))?;
+            reaped.push(name);
+        }
+    }
+    if !reaped.is_empty() {
+        File::open(&inflight)?.sync_all()?;
+    }
+    Ok(reaped)
+}
+
 fn writer_locks(root: &Path) -> io::Result<Vec<File>> {
     let mut custody = vec![secure_lock(&root.join("writers.lock"))?];
     let scope = crate::ipc::state_path()?;
@@ -775,6 +808,10 @@ fn writer_locks(root: &Path) -> io::Result<Vec<File>> {
             }
         }
     }
+    // With the exclusive lease held, a marker whose process is gone can no longer write.
+    for name in reap_dead_writers(root)? {
+        eprintln!("upgrade: reaped dead writer marker {name}");
+    }
     if fs::read_dir(root.join("inflight"))?
         .next()
         .transpose()?
@@ -787,7 +824,73 @@ fn writer_locks(root: &Path) -> io::Result<Vec<File>> {
     Ok(custody)
 }
 
+/// Whether the route already left `from`, so a rerun does not switch twice.
+fn already_switched(root: &Path, from: &str) -> io::Result<bool> {
+    Ok(!from.is_empty() && route(root)?.active != from)
+}
+
+fn field_of(path: &Path, key: &str) -> io::Result<String> {
+    Ok(value(path)?[key].as_str().unwrap_or_default().to_owned())
+}
+
+/// Refuses an activation or rollback that cannot switch, before any session is stopped.
+fn precheck(root: &Path, step: &str) -> io::Result<()> {
+    if go_cutover::Binding::open(root)?.is_some() {
+        return Err(invalid(
+            "managed generation changes require finalizing the Go cutover",
+        ));
+    }
+    let current = route(root)?;
+    if step == "rollback" {
+        return current
+            .previous
+            .map(drop)
+            .ok_or_else(|| invalid("no previous release slot"));
+    }
+    let pending = root.join("staged.json");
+    let route_id = fs::read_link(root.join("current"))?;
+    if exists(&pending)?
+        && matches_route(
+            &serde_json::from_value(value(&pending)?)?,
+            &current,
+            &route_id,
+        )
+    {
+        Ok(())
+    } else {
+        Err(invalid("no stage for the active release"))
+    }
+}
+
 pub(super) fn run(root: &Path, exe: &Path, opts: Options<'_>) -> io::Result<u8> {
+    if matches!(opts.step, "carry" | "carry-restore") {
+        return carry::work(root, exe, opts.step == "carry-restore");
+    }
+    if opts.step == "restore" {
+        return carry::restore(root, exe, &opts);
+    }
+    if opts.step == "unattended" && opts.carry {
+        // Stage first; a stage then activates like an interactive activation.
+        let stage = Options {
+            step: "stage",
+            dist: opts.dist.clone(),
+            ..opts
+        };
+        transaction(root, exe, &stage)?;
+        if field_of(&root.join("upgrade.json"), "outcome")? != "staged" {
+            return Ok(0);
+        }
+        let activate = Options {
+            step: "activate",
+            ..stage
+        };
+        return run(root, exe, activate);
+    }
+    if matches!(opts.step, "activate" | "rollback")
+        && let Some(code) = carry::begin(root, exe, &opts)?
+    {
+        return Ok(code);
+    }
     match transaction(root, exe, &opts) {
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             let defer = matches!(opts.step, "activate" | "rollback" | "unattended");
@@ -862,7 +965,8 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
         println!(
             "{}",
             json!({"owner":"self","active":current.active,"previous":current.previous,"held":current.held,
-            "staged":staged,"unfinished_writers":unfinished,"active_may_have_written":exists(&root.join("effects").join(&current.active))?})
+            "staged":staged,"unfinished_writers":unfinished,"active_may_have_written":exists(&root.join("effects").join(&current.active))?,
+            "carry":carry::load(&root.join(carry::MANIFEST)).ok().map(|m| carry::shown(&m))})
         );
         return Ok(0);
     }
@@ -1012,6 +1116,8 @@ mod tests {
                     json: false,
                     allow_downgrade: false,
                     check_media: false,
+                    carry: false,
+                    dry_run: false,
                 }
             )
             .unwrap(),
@@ -1019,6 +1125,77 @@ mod tests {
         );
         assert!(!root.join(go_cutover::ROLLBACK_SEAL).exists());
         drop(holder);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn carry_precheck_refuses_before_any_session_stops() {
+        let root = crate::test_temp::root()
+            .join(format!("swarm-precheck-{}", runtime::random_id().unwrap()));
+        dir(&root).unwrap();
+        for name in ["releases", "routes"] {
+            dir(&root.join(name)).unwrap();
+        }
+        let old = format!("0.1.0-{}", "a".repeat(40));
+        dir(&root.join("releases").join(&old)).unwrap();
+        durable(&root.join("releases").join(&old).join("swarm"), b"", 0o755).unwrap();
+        symlink("current/swarm", root.join("swarm")).unwrap();
+        let first = Route {
+            active: old.clone(),
+            previous: None,
+            held: None,
+        };
+        point(&root, first).unwrap();
+        assert!(precheck(&root, "activate").is_err());
+        assert!(precheck(&root, "rollback").is_err());
+        let stage = Stage {
+            route: Some(fs::read_link(root.join("current")).unwrap()),
+            from: old,
+            to: format!("0.2.0-{}", "b".repeat(40)),
+            downgrade: false,
+        };
+        save(&root.join("staged.json"), &stage).unwrap();
+        assert!(precheck(&root, "activate").is_ok());
+        assert!(!already_switched(&root, &stage.from).unwrap());
+        assert!(!already_switched(&root, "").unwrap());
+        dir(&root.join("releases").join(&stage.to)).unwrap();
+        durable(
+            &root.join("releases").join(&stage.to).join("swarm"),
+            b"",
+            0o755,
+        )
+        .unwrap();
+        let next = Route {
+            active: stage.to.clone(),
+            previous: Some(stage.from.clone()),
+            held: None,
+        };
+        point(&root, next).unwrap();
+        assert!(already_switched(&root, &stage.from).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_provably_dead_inflight_markers_are_reaped() {
+        let root =
+            crate::test_temp::root().join(format!("swarm-reap-{}", runtime::random_id().unwrap()));
+        dir(&root).unwrap();
+        dir(&root.join("inflight")).unwrap();
+        let pid = std::process::id();
+        let birth = runtime::birth(pid).unwrap();
+        let live = format!("{pid}-{birth}");
+        let recycled = format!("{pid}-{}", birth + 1);
+        let gone = format!("{}-1", i32::MAX);
+        for name in [&live, &recycled, &gone] {
+            durable(&root.join("inflight").join(name), b"gen", 0o600).unwrap();
+        }
+        let mut reaped = reap_dead_writers(&root).unwrap();
+        reaped.sort();
+        let mut expected = vec![gone.clone(), recycled.clone()];
+        expected.sort();
+        assert_eq!(reaped, expected);
+        assert!(root.join("inflight").join(&live).exists());
+        assert!(!root.join("inflight").join(&gone).exists());
         fs::remove_dir_all(root).unwrap();
     }
 
