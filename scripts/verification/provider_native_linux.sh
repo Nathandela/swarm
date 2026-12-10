@@ -71,6 +71,10 @@ case "$witness" in
   rust_claude_schedule.py)
     test "$#" -eq 3
     set -- ;;
+  rust_upgrade_carry.py)
+    test "$#" -eq 3
+    test -x "$fixture_dir/swarm-next"
+    set -- /fixture/swarm /fixture/swarm-next /native/claude ;;
   rust_claude_worker_input.py)
     test -x "$fixture_dir/producer"
     case "${4:-personal}" in
