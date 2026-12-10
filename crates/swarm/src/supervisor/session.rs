@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+/// How long the daemon waits for a Codex shim to answer, including its resume proof.
+pub(crate) const CODEX_READY: Duration = Duration::from_secs(85);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Starting,
@@ -633,11 +636,14 @@ impl Session {
         }
         let mut environment = runtime::launch_env(&launch["env"]);
         let current = providers::claude::profile(&environment, &launch["env"], &info["options"])?;
-        let same = ["home", "home_id", "origin", "settings"]
-            .iter()
-            .all(|key| current[*key] == info[*key]);
-        if !same {
+        if !providers::claude::same_resume_profile(info, &current) {
             return Err(io::Error::other("Claude native profile or account changed"));
+        }
+        if info["settings"] != current["settings"] {
+            eprintln!(
+                "daemon: resume accepted native configuration drift for {} (claude settings)",
+                self.id
+            );
         }
         let home = Path::new(field(info, "home"));
         let previous = &meta["claude_resume"];
@@ -951,6 +957,14 @@ impl Session {
                 })
         {
             return Err(io::Error::other("Codex native origin or authority changed"));
+        }
+        let drift = codex_continuity::config_drift(old, &current);
+        if !drift.is_empty() {
+            eprintln!(
+                "daemon: resume accepted native configuration drift for {} (codex {})",
+                self.id,
+                drift.join(", ")
+            );
         }
         let path = old["path"]
             .as_str()
@@ -1394,13 +1408,15 @@ impl Session {
         let resumed = meta["claude_resume"]["conversation_id"].as_str();
         let codex = meta["codex_resume"]["thread"].as_str();
         let deadline = Instant::now()
-            + Duration::from_secs(match self.agent.as_str() {
-                "claude" if resumed.is_some() => 8,
-                "opencode" => 45,
-                "codex" => 85,
-                "hermes" if self.hermes_native => 75,
-                _ => 3,
-            });
+            + match self.agent.as_str() {
+                "codex" => CODEX_READY,
+                agent => Duration::from_secs(match agent {
+                    "claude" if resumed.is_some() => 8,
+                    "opencode" => 45,
+                    "hermes" if self.hermes_native => 75,
+                    _ => 3,
+                }),
+            };
         loop {
             if self.dial().is_ok() {
                 if self.agent == "opencode" {

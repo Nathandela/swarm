@@ -465,7 +465,9 @@ fn advance(state: &State, source: &Arc<Session>, doc: &mut Value) -> io::Result<
         "agent":record["agent"],"cwd":view["cwd"],"env":record["source_env"],"cols":80,"rows":24,
         "options":{"resume_from":source_id},
     }});
-    let replacement = state.reserve_with_recovery(&launch, &[], None, None, Some(nonce))?;
+    let replacement = state
+        .reserve_with_recovery(&launch, &[], None, None, Some(nonce))
+        .inspect_err(|e| super::log_resume_refusal(&source_id, e))?;
     let actual = replacement.maintenance_identity()?;
     doc["records"][id]["replacement_id"] = json!(replacement.id);
     doc["records"][id]["state"] = json!("waiting");
@@ -476,7 +478,9 @@ fn advance(state: &State, source: &Arc<Session>, doc: &mut Value) -> io::Result<
             "replacement no longer uses the pinned installation; no launch attempted",
         );
     }
-    state.start(&replacement)?;
+    state
+        .start(&replacement)
+        .inspect_err(|e| super::log_resume_refusal(&source_id, e))?;
     if replacement.maintenance_joined(field(&record, "conversation_id")) {
         doc["records"][id]["state"] = json!("complete");
         save(root, doc)?;

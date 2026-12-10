@@ -7,6 +7,7 @@ pub(crate) mod codex_context_guard;
 pub(crate) mod codex_continuity;
 pub(crate) mod codex_proof;
 pub(crate) mod codex_receipt;
+pub(crate) mod codex_routing;
 pub(crate) mod hermes;
 pub(crate) mod opencode;
 pub(crate) mod opencode_handoff;

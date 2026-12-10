@@ -1377,7 +1377,7 @@ fn claude_manager_evidence(state: &State) -> io::Result<Value> {
 fn claude_manager_has_empty_composer(state: &State) -> bool {
     let terminal = state.control.lock().unwrap();
     *terminal == 0
-        && providers::claude::manager_empty_composer(state.screen.lock().unwrap().parser.screen())
+        && providers::claude::empty_composer(state.screen.lock().unwrap().parser.screen())
 }
 
 fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
@@ -1487,7 +1487,7 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                     let quiescent = native["binding"] == *binding
                         && native["thread_state"] == "idle"
                         && native["externally_steered"] != true
-                        && providers::claude::manager_empty_composer(
+                        && providers::claude::empty_composer(
                             state.screen.lock().unwrap().parser.screen(),
                         );
                     (native, quiescent)
@@ -1619,7 +1619,7 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                     let held = manager_terminal::unresolved(state);
                     if !held
                         && (**owner != 0
-                            || !providers::claude::manager_empty_composer(
+                            || !providers::claude::empty_composer(
                                 state.screen.lock().unwrap().parser.screen(),
                             ))
                     {

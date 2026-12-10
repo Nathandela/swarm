@@ -560,6 +560,13 @@ def verify(swarm, provider, test, root, server):
         env["SWARM_CLAUDE_MANAGER_FIXTURE_VM"] = "1"
         if server.vm_revoked:
             env["SWARM_CLAUDE_MANAGER_FIXTURE_VM_REVOKED"] = "1"
+    if server.status_line:
+        # Production homes often configure a status line; it replaces Claude's
+        # "? for shortcuts" footer and must not hide an idle composer.
+        settings_path = home / ".claude/settings.json"
+        settings = json.loads(settings_path.read_text()) if settings_path.is_file() else {}
+        settings["statusLine"] = dict(type="command", command="echo fixture-status")
+        save(settings_path, settings)
     if server.enrolled:
         server.approved = root / "approved"
         server.unapproved = root / "unapproved"
@@ -809,6 +816,7 @@ if __name__ == "__main__":
     modes.add_argument("--enrolled-codex-replaced-issuer", type=Path)
     modes.add_argument("--failover-to-codex", type=Path)
     modes.add_argument("--failover-to-claude", type=Path)
+    parser.add_argument("--status-line", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="cm-", dir="/tmp") as name, \
             http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
@@ -820,6 +828,7 @@ if __name__ == "__main__":
         server.rate_limited = 0
         server.vm = args.vm or args.vm_worktree or args.vm_revoked or bool(server.failover)
         server.vm_revoked = args.vm_revoked
+        server.status_line = args.status_line
         server.worktree = args.vm_worktree
         server.replaced_issuer = args.enrolled_codex_replaced_issuer is not None
         server.missing_reply = args.enrolled_codex_missing_reply is not None

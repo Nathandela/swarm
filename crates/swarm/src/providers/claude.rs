@@ -184,6 +184,95 @@ mod tests {
     }
 
     #[test]
+    fn resume_accepts_settings_drift_but_not_another_home_or_account() {
+        let root = std::env::temp_dir().join(format!(
+            "claude-drift-{}",
+            crate::supervisor::runtime::random_id().unwrap()
+        ));
+        crate::supervisor::runtime::private_dir(&root.join(".claude")).unwrap();
+        let home = std::fs::canonicalize(&root).unwrap();
+        let settings = home.join(".claude/settings.json");
+        let read = |key: &str| {
+            let entries = vec![
+                ("HOME".to_owned(), home.to_str().unwrap().to_owned()),
+                ("ANTHROPIC_API_KEY".to_owned(), key.to_owned()),
+            ];
+            profile(&entries, &json!([]), &Value::Null).unwrap()
+        };
+        crate::supervisor::runtime::write_json(&settings, &json!({"model":"opus"})).unwrap();
+        let original = read("fixture");
+        crate::supervisor::runtime::write_json(
+            &settings,
+            &json!({"model":"sonnet","statusLine":{"type":"command","command":"true"}}),
+        )
+        .unwrap();
+        let drifted = read("fixture");
+        assert_ne!(original["settings"], drifted["settings"]);
+        assert!(same_resume_profile(&original, &drifted));
+        assert!(!same_resume_profile(&original, &read("another account")));
+        for (key, value) in [("home", json!("/other")), ("home_id", json!([0, 0]))] {
+            let mut moved = drifted.clone();
+            moved[key] = value;
+            assert!(!same_resume_profile(&original, &moved), "{key}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resume_refuses_credential_routing_changes_in_settings() {
+        let root = std::env::temp_dir().join(format!(
+            "claude-routing-{}",
+            crate::supervisor::runtime::random_id().unwrap()
+        ));
+        crate::supervisor::runtime::private_dir(&root.join(".claude")).unwrap();
+        let home = std::fs::canonicalize(&root).unwrap();
+        let read = |settings: Value| {
+            crate::supervisor::runtime::write_json(&home.join(".claude/settings.json"), &settings)
+                .unwrap();
+            let entries = vec![
+                ("HOME".to_owned(), home.to_str().unwrap().to_owned()),
+                ("ANTHROPIC_API_KEY".to_owned(), "fixture".to_owned()),
+            ];
+            profile(&entries, &json!([]), &Value::Null).unwrap()
+        };
+        let routed = |url: &str| json!({"env":{"ANTHROPIC_BASE_URL":url}});
+        let original = read(json!({"model":"opus","env":{"ANTHROPIC_BASE_URL":"https://a"}}));
+        let preferences = read(json!({"model":"sonnet","statusLine":{"type":"command"},
+            "env":{"ANTHROPIC_BASE_URL":"https://a","DISABLE_TELEMETRY":"1"}}));
+        assert!(same_resume_profile(&original, &preferences));
+        for changed in [
+            routed("https://b"),
+            json!({"model":"opus"}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a","CLAUDE_CODE_USE_BEDROCK":"1"}}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a"},"forceLoginMethod":"console"}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a"},"gcpAuthRefresh":"refresh"}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a"},"otelHeadersHelper":"helper"}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a","NODE_EXTRA_CA_CERTS":"/ca.pem"}}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a","SSL_CERT_FILE":"/ca.pem"}}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a","SSL_CERT_DIR":"/ca"}}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a","HTTPS_PROXY":"http://p"}}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a","HTTP_PROXY":"http://p"}}),
+        ] {
+            assert!(
+                !same_resume_profile(&original, &read(changed.clone())),
+                "{changed}"
+            );
+        }
+
+        // Profiles saved by 1.0.11 carry no routing digest.
+        let mut legacy = original.clone();
+        legacy.as_object_mut().unwrap().remove("routing");
+        let same = read(json!({"model":"opus","env":{"ANTHROPIC_BASE_URL":"https://a"}}));
+        assert!(same_resume_profile(&legacy, &same));
+        assert!(!same_resume_profile(&legacy, &preferences));
+        assert!(same_resume_profile(
+            &legacy,
+            &read(json!({"model":"haiku"}))
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn floor_version_and_option_arguments() {
         assert!(version("1.9.9 (Claude Code)").is_err());
         assert!(version("3.0.0-preview (Claude Code)").is_err());
@@ -309,6 +398,43 @@ pub(crate) fn canonical_id(id: &str) -> bool {
 mod observation_tests {
     use super::*;
 
+    // Idle Claude 2.1.340 manager screen at the dispatcher's 32x120 size. It shows
+    // a dim placeholder suggestion and a footer without "? for shortcuts".
+    #[test]
+    fn idle_claude_2_1_340_composer_is_empty() {
+        let mut parser = vt100::Parser::new(32.try_into().unwrap(), 120.try_into().unwrap(), 0);
+        parser.process(include_bytes!(
+            "../../tests/fixtures/claude-2.1.340-idle.raw"
+        ));
+        let screen = parser.screen();
+        assert!(empty_composer(screen));
+    }
+
+    // A configured status line moves Claude 2.1.340 to the alternate screen with two
+    // footer lines below the composer.
+    #[test]
+    fn idle_claude_composer_with_a_status_line_is_empty() {
+        let mut parser = vt100::Parser::new(32.try_into().unwrap(), 120.try_into().unwrap(), 0);
+        parser.process(include_bytes!(
+            "../../tests/fixtures/claude-2.1.340-alt-status-line.raw"
+        ));
+        assert!(parser.screen().alternate_screen());
+        assert!(empty_composer(parser.screen()));
+        parser.process(b"\x1b[0mhello\x1b[29;3H");
+        assert!(!empty_composer(parser.screen()));
+    }
+
+    #[test]
+    fn typed_claude_draft_is_not_an_empty_composer() {
+        let mut parser = vt100::Parser::new(32.try_into().unwrap(), 120.try_into().unwrap(), 0);
+        parser.process(include_bytes!(
+            "../../tests/fixtures/claude-2.1.340-idle.raw"
+        ));
+        // Owner text over the placeholder, cursor parked back at the prompt column.
+        parser.process(b"\x1b[7;3H\x1b[0mhello\x1b[7;3H");
+        assert!(!empty_composer(parser.screen()));
+    }
+
     #[test]
     fn late_child_exit_does_not_finish_a_new_parent_turn() {
         let mut observation = Observation::default();
@@ -388,32 +514,6 @@ pub(crate) fn empty_composer(screen: &vt100::Screen) -> bool {
     composer(screen, "", "")
 }
 
-pub(crate) fn manager_empty_composer(screen: &vt100::Screen) -> bool {
-    if screen.alternate_screen() {
-        return empty_composer(screen);
-    }
-    let (row, col) = screen.cursor_position();
-    let (_, cols) = screen.size();
-    if row < 1 || col != 2 || !screen.bracketed_paste() {
-        return false;
-    }
-    let mut lines = screen.rows(0, cols.get()).skip(usize::from(row - 1));
-    let above = lines.next();
-    let composer = lines.next();
-    let below = lines.next();
-    let footer = lines.next();
-    above.is_some_and(|line| {
-        line.ends_with('─') && line.chars().take_while(|ch| *ch == '─').count() >= 8
-    }) && composer.is_some_and(|line| {
-        line.strip_prefix('❯')
-            .is_some_and(|tail| tail.trim().is_empty())
-    }) && below.is_some_and(|line| {
-        line.chars().count() == usize::from(cols.get()) && line.chars().all(|ch| ch == '─')
-    }) && footer
-        .is_some_and(|line| line.contains("manual mode on") && line.contains("? for shortcuts"))
-        && lines.all(|line| line.trim().is_empty())
-}
-
 pub(crate) fn rendered_paste(screen: &vt100::Screen, text: &str) -> bool {
     let newlines = text.bytes().filter(|&byte| byte == b'\n').count();
     composer(
@@ -424,15 +524,21 @@ pub(crate) fn rendered_paste(screen: &vt100::Screen, text: &str) -> bool {
 }
 
 fn composer(screen: &vt100::Screen, draft: &str, footer: &str) -> bool {
-    if !screen.bracketed_paste() || !screen.alternate_screen() {
+    if !screen.bracketed_paste() {
         return false;
     }
-    let (rows, cols) = screen.size();
-    let (rows, cols) = (rows.get(), cols.get());
+    let cols = screen.size().1.get();
     let (row, col) = screen.cursor_position();
-    if usize::from(col) != draft.len() + 2 || row < 1 || row.checked_add(3) != Some(rows) {
+    if usize::from(col) != draft.len() + 2 || row < 1 {
         return false;
     }
+    // Claude shows an idle placeholder suggestion in dim text; typed text is never dim.
+    let placeholder = draft.is_empty()
+        && (2..cols).all(|col| {
+            screen
+                .cell(row, col)
+                .is_none_or(|cell| !cell.has_contents() || cell.dim())
+        });
     let mut lines = screen.rows(0, cols).skip(usize::from(row - 1));
     let separator =
         |s: String| s.chars().count() == usize::from(cols) && s.chars().all(|c| c == '─');
@@ -441,12 +547,20 @@ fn composer(screen: &vt100::Screen, draft: &str, footer: &str) -> bool {
         line.ends_with('─') && line.chars().take_while(|c| *c == '─').count() >= 8
     }) && lines.next().is_some_and(|line| {
         line.strip_prefix('❯')
-            .is_some_and(|body| body.trim() == draft)
+            .is_some_and(|body| placeholder || body.trim() == draft)
     }) && lines.next().is_some_and(separator)
-        && (footer.is_empty()
-            || lines
-                .next()
-                .is_some_and(|line| line.trim_start().starts_with(footer)))
+        && {
+            // Status lines and mode hints below the composer vary with settings and versions,
+            // but a selection menu or a panel there means the composer is not what has focus.
+            let below: Vec<String> = lines.collect();
+            below
+                .iter()
+                .all(|line| !line.trim().starts_with(['❯', '›', '╭', '│', '╰']))
+                && (footer.is_empty()
+                    || below
+                        .iter()
+                        .any(|line| line.trim_start().starts_with(footer)))
+        }
 }
 
 pub(crate) fn startup_attention(screen: &vt100::Screen) -> bool {
@@ -491,6 +605,54 @@ mod schedule_tests {
             None
         );
         assert!(canonical_id(&new_conversation().unwrap()));
+    }
+
+    #[test]
+    fn idle_composer_refuses_a_menu_or_panel_below() {
+        let idle = "\x1b[?1049h\x1b[?2004h\x1b[5;1H───────────── Test ─\x1b[6;1H❯  \x1b[7;1H────────────────────";
+        for (below, empty) in [
+            ("  ? for shortcuts", true),
+            ("  ⏵⏵ auto mode on", true),
+            ("❯ 1. Yes", false),
+            ("  › 2. No", false),
+            ("╭──────────────────╮", false),
+            ("│ Select model     │", false),
+            ("╰──────────────────╯", false),
+        ] {
+            let mut parser = vt100::Parser::new(10.try_into().unwrap(), 20.try_into().unwrap(), 0);
+            parser.process(format!("{idle}\x1b[9;1H{below}\x1b[6;3H").as_bytes());
+            assert_eq!(empty_composer(parser.screen()), empty, "{below}");
+        }
+    }
+
+    #[test]
+    fn rendered_paste_on_the_main_screen_requires_the_exact_paste() {
+        let draft = "[Pasted text #1 +2 lines]";
+        let screen = |below: &str| {
+            let mut parser = vt100::Parser::new(10.try_into().unwrap(), 40.try_into().unwrap(), 0);
+            parser.process(
+                format!(
+                    "\x1b[?2004h\x1b[5;1H{}\x1b[6;1H❯ {draft}\x1b[7;1H{}\x1b[8;1H{below}\x1b[6;{}H",
+                    "─".repeat(40),
+                    "─".repeat(40),
+                    draft.len() + 3
+                )
+                .as_bytes(),
+            );
+            parser
+        };
+        let footer = "  paste again to expand";
+        assert!(!screen(footer).screen().alternate_screen());
+        assert!(rendered_paste(screen(footer).screen(), "a\nb\nc"));
+        assert!(!rendered_paste(screen(footer).screen(), "a\nb"));
+        assert!(!rendered_paste(
+            screen("  ? for shortcuts").screen(),
+            "a\nb\nc"
+        ));
+        assert!(!rendered_paste(
+            screen(&format!("{footer}\x1b[9;1H❯ 1. Yes")).screen(),
+            "a\nb\nc"
+        ));
     }
 }
 
@@ -588,8 +750,24 @@ pub(crate) fn profile(
     Ok(json!({
         "home":home,"home_id":[info.dev(),info.ino()],"path":env_value("PATH"),
         "origin":origin,"settings":text_hash(&settings.to_string()),
+        "routing":settings_routing(&settings),
         "options":options.as_object().cloned().unwrap_or_default(),
     }))
+}
+
+/// Resume keeps the native home and account. Claude and its user rewrite settings.json, so a
+/// settings change is accepted drift (ADR-032 D1); credential helpers are refused by profile()
+/// and credential routing must match (D5). A profile saved by 1.0.11 has no routing digest, so
+/// its routing is proved only by unchanged settings or a current default routing.
+pub(crate) fn same_resume_profile(old: &Value, current: &Value) -> bool {
+    let routing = match old.get("routing") {
+        Some(routing) => routing == &current["routing"],
+        None => old["settings"] == current["settings"] || current["routing"] == DEFAULT_ROUTING,
+    };
+    routing
+        && ["home", "home_id", "origin"]
+            .iter()
+            .all(|key| old[*key] == current[*key])
 }
 
 /// Pinned ordinary Go records retain a launch key, but carry no historical OAuth identity.
@@ -899,6 +1077,78 @@ fn transcript_record(
     ))
 }
 
+/// Environment keys that route Claude credentials or select another account or endpoint.
+fn routing_env(key: &str) -> bool {
+    key.starts_with("ANTHROPIC_")
+        || key.starts_with("AWS_")
+        || key.starts_with("GOOGLE_")
+        || key.starts_with("VERTEX_")
+        || key.starts_with("CLAUDE_CODE_HOST_")
+        || key.starts_with("CLAUDE_CODE_GATEWAY_")
+        || key.starts_with("CLAUDE_CODE_OAUTH_")
+        || key.starts_with("CLAUDE_CODE_USE_")
+        || matches!(
+            key,
+            "CLAUDE_CONFIG_DIR"
+                | "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+                | "CLAUDE_CODE_ACCOUNT_UUID"
+                | "CLAUDE_CODE_API_KEY"
+                | "CLAUDE_CODE_API_KEY_HELPER_TTL_MS"
+                | "CLAUDE_CODE_FEDERATION_PROFILE"
+                | "CLAUDE_CODE_PROFILE"
+                | "CLAUDE_CODE_DEFAULT_PROFILE"
+                | "CLAUDE_CODE_MANAGED_SETTINGS_PATH"
+                | "CLAUDE_CODE_REMOTE_SETTINGS_PATH"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "NO_PROXY"
+                | "http_proxy"
+                | "https_proxy"
+                | "all_proxy"
+                | "no_proxy"
+        )
+}
+
+/// Digest of the credential routing user settings may carry (ADR-032 D5); the default routing
+/// is named so a profile saved without this field can still be compared.
+fn settings_routing(settings: &Value) -> Value {
+    // Trust stores redirect TLS like an endpoint does, so they count for resume only.
+    let digest_env = |key: &str| {
+        routing_env(key)
+            || matches!(
+                key,
+                "NODE_EXTRA_CA_CERTS" | "SSL_CERT_FILE" | "SSL_CERT_DIR"
+            )
+    };
+    let mut routing: Vec<(&str, &Value)> = [
+        "forceLoginMethod",
+        "forceLoginOrgUUID",
+        "modelProviders",
+        "gcpAuthRefresh",
+        "otelHeadersHelper",
+    ]
+    .into_iter()
+    .map(|key| (key, &settings[key]))
+    .chain(
+        settings["env"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| digest_env(key).then_some((key.as_str(), value))),
+    )
+    .filter(|(_, value)| !value.is_null())
+    .collect();
+    routing.sort_by_key(|(key, _)| *key);
+    if routing.is_empty() {
+        json!(DEFAULT_ROUTING)
+    } else {
+        json!(text_hash(&json!(routing).to_string()))
+    }
+}
+
+const DEFAULT_ROUTING: &str = "default";
+
 /// Bind only authority-neutral project and managed settings and verify their
 /// physical ancestors. User settings are separately bound by profile().
 fn dynamic_settings(settings: &Value) -> bool {
@@ -977,39 +1227,8 @@ pub(crate) fn project_authority(
             .into_iter()
             .any(|key| !source[key].is_null() && source[key] != "")
             || source.get("env").is_some_and(|env| {
-                env.as_object().is_none_or(|vars| {
-                    vars.keys().any(|key| {
-                        key.starts_with("ANTHROPIC_")
-                            || key.starts_with("AWS_")
-                            || key.starts_with("GOOGLE_")
-                            || key.starts_with("VERTEX_")
-                            || key.starts_with("CLAUDE_CODE_HOST_")
-                            || key.starts_with("CLAUDE_CODE_GATEWAY_")
-                            || key.starts_with("CLAUDE_CODE_OAUTH_")
-                            || key.starts_with("CLAUDE_CODE_USE_")
-                            || matches!(
-                                key.as_str(),
-                                "CLAUDE_CONFIG_DIR"
-                                    | "CLAUDE_SECURESTORAGE_CONFIG_DIR"
-                                    | "CLAUDE_CODE_ACCOUNT_UUID"
-                                    | "CLAUDE_CODE_API_KEY"
-                                    | "CLAUDE_CODE_API_KEY_HELPER_TTL_MS"
-                                    | "CLAUDE_CODE_FEDERATION_PROFILE"
-                                    | "CLAUDE_CODE_PROFILE"
-                                    | "CLAUDE_CODE_DEFAULT_PROFILE"
-                                    | "CLAUDE_CODE_MANAGED_SETTINGS_PATH"
-                                    | "CLAUDE_CODE_REMOTE_SETTINGS_PATH"
-                                    | "HTTP_PROXY"
-                                    | "HTTPS_PROXY"
-                                    | "ALL_PROXY"
-                                    | "NO_PROXY"
-                                    | "http_proxy"
-                                    | "https_proxy"
-                                    | "all_proxy"
-                                    | "no_proxy"
-                            )
-                    })
-                })
+                env.as_object()
+                    .is_none_or(|vars| vars.keys().any(|key| routing_env(key)))
             })
         {
             return Err(io::Error::other(
