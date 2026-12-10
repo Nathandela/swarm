@@ -292,7 +292,14 @@ pub(crate) fn run(args: &[std::ffi::OsString]) -> u8 {
     let operation = args.first().map(String::as_str).filter(|name| {
         matches!(
             *name,
-            "status" | "stage" | "activate" | "rollback" | "seal-go-rollback" | "carry" | "restore"
+            "status"
+                | "stage"
+                | "activate"
+                | "rollback"
+                | "seal-go-rollback"
+                | "carry"
+                | "carry-restore"
+                | "restore"
         )
     });
     let args = if operation.is_some() {
