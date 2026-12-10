@@ -943,21 +943,19 @@ impl Session {
             self.verify_effective()?.to_owned()
         };
         let current = codex_continuity::profile(&env, &cwd, &old["options"])?;
-        let relocation = relocate && cwd != self.effective;
-        let same_authority = if relocation {
-            codex_continuity::relocation_origin(old, &current)
-        } else {
-            codex_continuity::same_origin(old, &current)
-        };
-        if !same_authority
-            || old["account"] != current["account"]
-                && !relogin.is_some_and(|proof| {
-                    proof["from"] == old["account"]
-                        && proof["to"] == current["account"]
-                        && proof["thread"] == thread
-                })
+        let mut changes =
+            codex_continuity::origin_changes(old, &current, relocate && cwd != self.effective);
+        if old["account"] != current["account"]
+            && !relogin.is_some_and(|proof| {
+                proof["from"] == old["account"]
+                    && proof["to"] == current["account"]
+                    && proof["thread"] == thread
+            })
         {
-            return Err(codex_continuity::origin_refusal(old, &current, relocation));
+            changes.push("account");
+        }
+        if !changes.is_empty() {
+            return Err(codex_continuity::origin_refusal(&changes));
         }
         let drift = codex_continuity::config_drift(old, &current);
         if !drift.is_empty() {

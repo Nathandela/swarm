@@ -206,7 +206,7 @@ fn same_routing(old: &Value, current: &Value) -> bool {
 
 /// Names the parts of the native origin that differ, the account aside. A relocation may change
 /// the checkout but must keep every applying project config and have no checkout config.
-fn origin_changes(old: &Value, current: &Value, relocation: bool) -> Vec<&'static str> {
+pub(crate) fn origin_changes(old: &Value, current: &Value, relocation: bool) -> Vec<&'static str> {
     let routing = !same_routing(old, current);
     let (old, current) = (&presence(old), &presence(current));
     let project = if relocation {
@@ -248,16 +248,13 @@ pub(crate) fn same_origin(old: &Value, current: &Value) -> bool {
     origin_changes(old, current, false).is_empty()
 }
 
-pub(crate) fn relocation_origin(old: &Value, current: &Value) -> bool {
+#[cfg(test)]
+fn relocation_origin(old: &Value, current: &Value) -> bool {
     origin_changes(old, current, true).is_empty()
 }
 
-/// The refusal for a resume whose origin or account changed, naming each changed part.
-pub(crate) fn origin_refusal(old: &Value, current: &Value, relocation: bool) -> io::Error {
-    let mut changes = origin_changes(old, current, relocation);
-    if old["account"] != current["account"] {
-        changes.push("account");
-    }
+/// The refusal for a resume, naming each part that caused it.
+pub(crate) fn origin_refusal(changes: &[&str]) -> io::Error {
     io::Error::other(format!(
         "Codex native origin or authority changed ({})",
         changes.join(", ")
@@ -1145,10 +1142,10 @@ mod tests {
         assert!(same_origin(&legacy, &current));
     }
 
-    /// A refusal names what changed, so an owner can tell another account from a moved home.
-    /// The 1.0.12 upgrade refused sessions saved under another ChatGPT account.
+    /// A refusal names only the parts that caused it, so an owner can tell another account from
+    /// a moved home. The 1.0.12 upgrade refused sessions saved under another ChatGPT account.
     #[test]
-    fn origin_refusal_names_what_changed() {
+    fn origin_refusal_names_only_what_changed() {
         let legacy = json!({"home":"/home","native_home":"/home/.codex","native_home_id":[1,2],
         "config":[1,3,"preferences"],"cwd_config":null,"system_policy":"absent-v1",
         "project":[["/projects/work",1,5,null],["/projects",1,6,null]],
@@ -1156,36 +1153,26 @@ mod tests {
         let mut current = legacy.clone();
         current["routing"] = json!(DEFAULT_ROUTING);
         current["config"] = json!([1, 8, "rewritten"]);
-        let refusal =
-            |old: &Value, new: &Value, relocation| origin_refusal(old, new, relocation).to_string();
-        assert_eq!(
-            refusal(&legacy, &current, false),
-            "Codex native origin or authority changed ()"
-        );
         current["account"] = json!({"kind":"native","account":"after"});
-        assert_eq!(
-            refusal(&legacy, &current, false),
-            "Codex native origin or authority changed (account)"
-        );
+        // The account is the caller's to judge: a relogin proof may accept it.
+        assert!(origin_changes(&legacy, &current, false).is_empty());
         current["native_home_id"] = json!([1, 99]);
         current["project"][1][3] = json!([1, 7, "appeared"]);
         current["routing"] = json!("proxy");
         assert_eq!(
-            refusal(&legacy, &current, false),
-            "Codex native origin or authority changed (routing, native_home_id, project, account)"
+            origin_changes(&legacy, &current, false),
+            ["routing", "native_home_id", "project"]
         );
 
         let mut moved = legacy.clone();
-        moved["account"] = current["account"].clone();
         moved["project"][0] = json!(["/projects/new", 1, 9, null]);
-        assert_eq!(
-            refusal(&legacy, &moved, true),
-            "Codex native origin or authority changed (account)"
-        );
+        assert!(origin_changes(&legacy, &moved, true).is_empty());
         moved["project"][1][3] = json!([1, 7, "appeared"]);
+        assert_eq!(origin_changes(&legacy, &moved, true), ["project"]);
+
         assert_eq!(
-            refusal(&legacy, &moved, true),
-            "Codex native origin or authority changed (project, account)"
+            origin_refusal(&["token", "account"]).to_string(),
+            "Codex native origin or authority changed (token, account)"
         );
     }
 
