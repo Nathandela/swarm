@@ -751,7 +751,7 @@ fn serve(dir: &Path) -> io::Result<()> {
         let mut owner = json!({
             "token": token, "pid": pid, "birth": runtime::birth(pid)?,
             "worker_pid": child.id(),
-            "worker_birth": opencode.as_ref().map(|backend| backend.worker_birth()),
+            "worker_birth": opencode.as_ref().map_or_else(|| runtime::birth(child.id()).ok(), |backend| Some(backend.worker_birth())),
         });
         if bootstrap["late_mail_route"].is_object()
             && let Ok(process) = crate::supervisor::late_mail_peer::snapshot(child.id())

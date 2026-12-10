@@ -608,7 +608,7 @@ impl Session {
         if self.agent != "claude"
             || !self.owner_interactive
             || self.schedule.is_some()
-            || !self.exit()?["error"].is_null()
+            || !self.stopped_exit()?["error"].is_null()
             || !owner_gone(&self.dir, &self.token)?
         {
             return Err(io::Error::other(
@@ -768,7 +768,8 @@ impl Session {
 
     pub(super) fn owns_claude_conversation(&self, id: &str) -> bool {
         if self.agent != "claude"
-            || self.exit().is_ok() && owner_gone(&self.dir, &self.token).is_ok_and(|gone| gone)
+            || self.stopped_exit().is_ok()
+                && owner_gone(&self.dir, &self.token).is_ok_and(|gone| gone)
         {
             return false;
         }
@@ -861,7 +862,7 @@ impl Session {
         if self.agent != "codex"
             || !self.owner_interactive
             || self.schedule.is_some()
-            || !self.exit()?["error"].is_null()
+            || !self.stopped_exit()?["error"].is_null()
             || !owner_gone(&self.dir, &self.token)?
         {
             return Err(io::Error::other(
@@ -1028,7 +1029,8 @@ impl Session {
 
     pub(super) fn owns_codex_thread(&self, id: &str) -> bool {
         self.agent == "codex"
-            && !(self.exit().is_ok() && owner_gone(&self.dir, &self.token).is_ok_and(|gone| gone))
+            && !(self.stopped_exit().is_ok()
+                && owner_gone(&self.dir, &self.token).is_ok_and(|gone| gone))
             && (self.semantic_thread().is_ok_and(|thread| thread == id)
                 || runtime::read_json(&self.dir.join("session.json"))
                     .ok()
@@ -1400,6 +1402,20 @@ impl Session {
 
     fn exit(&self) -> io::Result<Value> {
         exit_report(&self.dir, &self.token)
+    }
+
+    /// The exit report, or for a writer killed without one (crash, OOM, reboot) a clean
+    /// stop once its shim, worker and Codex app-server are provably gone (ADR-032 D4).
+    fn stopped_exit(&self) -> io::Result<Value> {
+        match self.exit() {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && writer_released(&self.dir, &self.token)? =>
+            {
+                Ok(json!({"token":self.token,"code":null,"signal":null}))
+            }
+            result => result,
+        }
     }
 
     pub(super) fn await_ready(&self) -> io::Result<()> {
@@ -2940,6 +2956,58 @@ pub(crate) fn exit_report(dir: &Path, token: &str) -> io::Result<Value> {
     Ok(exit)
 }
 
+/// Whether a process identity was recorded before this boot, so it cannot be running.
+fn previous_boot(record: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let boot = fs::read_to_string("/proc/stat").ok().and_then(|stat| {
+            stat.lines()
+                .find_map(|line| line.strip_prefix("btime ")?.trim().parse::<u64>().ok())
+        });
+        let written = fs::metadata(record)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+        if let (Some(boot), Some(written)) = (boot, written) {
+            return written.as_secs() < boot;
+        }
+    }
+    let _ = record;
+    false
+}
+
+/// `pid` no longer runs the process born at `birth`; an unknown birth proves nothing
+/// unless the PID is free.
+fn process_gone(pid: u32, birth: Option<u64>) -> io::Result<bool> {
+    match runtime::birth(pid) {
+        Ok(actual) => Ok(birth.is_some_and(|birth| actual != birth)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// A writer without an exit report releases its conversation only when its shim, its
+/// provider worker and any Codex app-server it started are all gone.
+fn writer_released(dir: &Path, token: &str) -> io::Result<bool> {
+    if !owner_gone(dir, token)? {
+        return Ok(false);
+    }
+    let path = dir.join("owner.json");
+    let owner = runtime::read_json(&path)?;
+    let Some(worker) = owner["worker_pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+    else {
+        return Ok(false);
+    };
+    Ok(
+        (previous_boot(&path) || process_gone(worker, owner["worker_birth"].as_u64())?)
+            && std::os::unix::net::UnixStream::connect(dir.join("b")).is_err(),
+    )
+}
+
 pub(crate) fn owner_gone(dir: &Path, token: &str) -> io::Result<bool> {
     let owner = match runtime::read_json(&dir.join("owner.json")) {
         Ok(v) => v,
@@ -2960,13 +3028,10 @@ pub(crate) fn owner_gone(dir: &Path, token: &str) -> io::Result<bool> {
     if owner["token"] != token {
         return Err(io::Error::other("unproven shim owner record"));
     }
-    match runtime::birth(pid as u32) {
-        Ok(actual) => Ok(actual != birth),
-        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
-            Ok(true)
-        }
-        Err(e) => Err(e),
+    if previous_boot(&dir.join("owner.json")) {
+        return Ok(true);
     }
+    process_gone(pid as u32, Some(birth))
 }
 
 #[cfg(test)]
@@ -3002,6 +3067,98 @@ mod schedule_custody_tests {
         )
         .unwrap();
         assert!(!session.workspace_unconfirmed());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod writer_hold_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    /// A codex session whose shim and worker identities are `shim` and `worker`, with no
+    /// exit record.
+    fn crashed(shim: (u32, u64), worker: (u32, u64)) -> (Session, PathBuf) {
+        let id = runtime::random_id().unwrap();
+        let dir = crate::test_temp::root().join(&id);
+        runtime::private_dir(&dir).unwrap();
+        let token = runtime::random_id().unwrap();
+        runtime::write_json(
+            &dir.join("session.json"),
+            &json!({
+                "schema":1, "id":id, "token":token, "created_at":now(), "name":"fixture",
+                "cwd":dir, "provider":{"name":"codex","mode":"managed"},
+                "codex_resume":{"thread":"thread-1"},
+            }),
+        )
+        .unwrap();
+        runtime::write_json(
+            &dir.join("owner.json"),
+            &json!({"token":token,"pid":shim.0,"birth":shim.1,"worker_pid":worker.0,"worker_birth":worker.1}),
+        )
+        .unwrap();
+        (Session::load(dir.clone()).unwrap(), dir)
+    }
+
+    fn me() -> (u32, u64) {
+        let pid = std::process::id();
+        (pid, runtime::birth(pid).unwrap())
+    }
+
+    fn killed() -> (u32, u64) {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let identity = (child.id(), runtime::birth(child.id()).unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        identity
+    }
+
+    #[test]
+    fn a_killed_shim_and_worker_without_exit_record_release_the_conversation() {
+        let (session, dir) = crashed(killed(), killed());
+        assert!(!session.owns_codex_thread("thread-1"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_live_shim_or_worker_keeps_the_conversation() {
+        let (session, dir) = crashed(me(), killed());
+        assert!(session.owns_codex_thread("thread-1"));
+        fs::remove_dir_all(dir).unwrap();
+        let (session, dir) = crashed(killed(), me());
+        assert!(session.owns_codex_thread("thread-1"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reused_pid_with_another_start_time_releases_the_conversation() {
+        let (pid, birth) = me();
+        let (session, dir) = crashed((pid, birth + 1), (pid, birth + 1));
+        assert!(!session.owns_codex_thread("thread-1"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_app_server_still_listening_keeps_the_conversation() {
+        let (session, dir) = crashed(killed(), killed());
+        let _server = UnixListener::bind(dir.join("b")).unwrap();
+        assert!(session.owns_codex_thread("thread-1"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn processes_recorded_before_this_boot_are_dead() {
+        let (session, dir) = crashed(me(), me());
+        let owner = fs::File::options()
+            .write(true)
+            .open(dir.join("owner.json"))
+            .unwrap();
+        owner.set_modified(std::time::UNIX_EPOCH).unwrap();
+        assert!(!session.owns_codex_thread("thread-1"));
         fs::remove_dir_all(dir).unwrap();
     }
 }
