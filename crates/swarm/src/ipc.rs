@@ -157,6 +157,13 @@ pub(crate) fn refused_with(err: &io::Error, detail: &str) -> bool {
         .is_some_and(|err| err.0 == detail)
 }
 
+/// The supervisor refused a launch before it took effect.
+pub(crate) fn launch_refused(err: &io::Error) -> bool {
+    err.get_ref()
+        .and_then(|err| err.downcast_ref::<Refusal>())
+        .is_some_and(|err| err.1)
+}
+
 pub(crate) struct Client {
     stream: UnixStream,
     endpoint: String,

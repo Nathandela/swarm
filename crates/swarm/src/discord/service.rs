@@ -50,7 +50,7 @@ pub(super) fn run(place: &Place, cfg: &Config, unattended: bool) -> io::Result<(
 fn run_personal(
     place: &Place,
     cfg: &Config,
-    bridge: Bridge,
+    mut bridge: Bridge,
     mut inbox: Inbox,
     api: Discord,
 ) -> io::Result<()> {
@@ -63,41 +63,22 @@ fn run_personal(
             .unwrap_or("");
         inbox.checkpoint(baseline)?;
     }
-    let dispatcher = super::dispatcher::Dispatcher::open(cfg, &place.dir)?;
-    if let Some(dispatcher) = &dispatcher {
-        dispatcher.adopt(inbox.manager());
-    }
-    let _enrolled = dispatcher
-        .as_ref()
-        .filter(|_| cfg.text("project_access") == "enrolled")
-        .map(|dispatcher| dispatcher.start_send_authority(cfg))
-        .transpose()?;
-    let Some((gateway_socket, cursor)) = open_after_budget(
-        || gateway::open(cfg),
-        |pause| serve_for(&bridge, cfg, &mut inbox, pause),
-    )?
+    let mut dispatcher = bridge.dispatcher(super::dispatcher::Dispatcher::open(cfg, &place.dir)?);
+    let mut _enrolled = attach(cfg, &inbox, dispatcher.as_ref())?;
+    let Some((mut driver, mut scope)) =
+        personal_gateway(place, cfg, &bridge, &mut inbox, &api, dispatcher.as_ref())?
     else {
         return Ok(());
     };
-    repair(&mut inbox, |before| api.owner_history(cfg, before, 100))?;
-    // Serialize binding the call control socket with normal disconnect.
-    let call_start = cfg.0["calls"].is_object().then(|| place.lock()).transpose();
-    let scope = match &call_start {
-        Ok(_) => dispatcher.as_ref().map(|dispatcher| dispatcher.scope(cfg)),
-        Err(_) => None,
-    };
-    let driver =
-        super::call_runtime::Driver::start(gateway_socket, cursor, cfg, &place.dir, scope.clone());
-    drop(call_start);
-    driver.discussion_ready.store(
-        !inbox.manager()["binding"].is_null(),
-        std::sync::atomic::Ordering::Release,
-    );
     if dispatcher.is_none() {
         eprintln!(
             "discord: personal Gateway connected. Verified requests are queued locally pending native dispatcher support."
         );
     }
+    let mut reprobe = Reprobe {
+        next: Some(Instant::now() + REPROBE_EVERY),
+        ..Default::default()
+    };
     let mut pending_event = None;
     let mut dispatch_wait = None;
     let mut worker_read_after = None;
@@ -172,6 +153,37 @@ fn run_personal(
                     !inbox.manager()["binding"].is_null(),
                     std::sync::atomic::Ordering::Release,
                 );
+            } else {
+                match reprobe.tick(&mut bridge, cfg, &mut inbox, &api, || {
+                    super::dispatcher::Dispatcher::open(cfg, &place.dir)
+                }) {
+                    Ok(Some(found)) => {
+                        eprintln!(
+                            "discord: native dispatcher is available; adopting it on this Gateway"
+                        );
+                        _enrolled = attach(cfg, &inbox, Some(&found))?;
+                        dispatcher = Some(found);
+                        if cfg.0["calls"].is_object() {
+                            // Calls start with the Gateway reader, so only a new one
+                            // takes them under the adopted dispatcher's scope.
+                            drop(driver);
+                            let Some(reopened) = personal_gateway(
+                                place,
+                                cfg,
+                                &bridge,
+                                &mut inbox,
+                                &api,
+                                dispatcher.as_ref(),
+                            )?
+                            else {
+                                return Ok(());
+                            };
+                            (driver, scope) = reopened;
+                        }
+                    }
+                    // A notice that cannot be staged or posted keeps the Gateway too.
+                    held => waiting = note_dispatch_wait(&mut dispatch_wait, held.map(drop)),
+                }
             }
             next = Instant::now()
                 + if waiting {
@@ -182,6 +194,90 @@ fn run_personal(
                     Duration::from_secs(1)
                 };
         }
+    }
+}
+
+/// Opens the personal Gateway, repairs the DMs it missed and starts its reader.
+/// Calls run only under a dispatcher's scope. `None` means a stop arrived while waiting.
+fn personal_gateway(
+    place: &Place,
+    cfg: &Config,
+    bridge: &Bridge,
+    inbox: &mut Inbox,
+    api: &Discord,
+    dispatcher: Option<&super::dispatcher::Dispatcher>,
+) -> io::Result<Option<(super::call_runtime::Driver, Option<Value>)>> {
+    let Some((socket, cursor)) = open_after_budget(
+        || gateway::open(cfg),
+        |pause| serve_for(bridge, cfg, inbox, pause),
+    )?
+    else {
+        return Ok(None);
+    };
+    repair(inbox, |before| api.owner_history(cfg, before, 100))?;
+    // Serialize binding the call control socket with normal disconnect.
+    let call_start = cfg.0["calls"].is_object().then(|| place.lock()).transpose();
+    let scope = match &call_start {
+        Ok(_) => dispatcher.map(|dispatcher| dispatcher.scope(cfg)),
+        Err(_) => None,
+    };
+    let driver = super::call_runtime::Driver::start(socket, cursor, cfg, &place.dir, scope.clone());
+    drop(call_start);
+    driver.discussion_ready.store(
+        !inbox.manager()["binding"].is_null(),
+        std::sync::atomic::Ordering::Release,
+    );
+    Ok(Some((driver, scope)))
+}
+
+/// Adopts the persisted launch and, for an enrolled project, starts send authority.
+fn attach(
+    cfg: &Config,
+    inbox: &Inbox,
+    dispatcher: Option<&super::dispatcher::Dispatcher>,
+) -> io::Result<Option<super::enrolled_worker::authority::Service>> {
+    let Some(dispatcher) = dispatcher else {
+        return Ok(None);
+    };
+    dispatcher.adopt(inbox.manager());
+    (cfg.text("project_access") == "enrolled")
+        .then(|| dispatcher.start_send_authority(cfg))
+        .transpose()
+}
+
+const REPROBE_EVERY: Duration = Duration::from_secs(60);
+
+/// Without a usable dispatcher the Gateway stays connected: re-probe it every
+/// minute and tell a waiting owner why, once per held DM
+/// (v0.29.32:internal/discord/teammate_outbox.go:168-187).
+#[derive(Default)]
+struct Reprobe {
+    next: Option<Instant>,
+    stalled: Option<(String, Instant)>,
+}
+
+impl Reprobe {
+    fn tick<T>(
+        &mut self,
+        bridge: &mut Bridge,
+        cfg: &Config,
+        inbox: &mut Inbox,
+        api: &impl super::dispatcher::Audience,
+        open: impl FnOnce() -> io::Result<Result<T, String>>,
+    ) -> io::Result<Option<T>> {
+        if self.next.is_none_or(|at| Instant::now() >= at) {
+            self.next = Some(Instant::now() + REPROBE_EVERY);
+            let opened = open()
+                .unwrap_or_else(|error| Err(format!("native dispatcher unavailable: {error}")));
+            if let Some(found) = bridge.dispatcher(opened) {
+                return Ok(Some(found));
+            }
+        }
+        let reason = bridge.disabled_reason.clone();
+        super::dispatcher::notice_stall(cfg, inbox, api, &mut self.stalled, true, |inbox, id| {
+            inbox.stage_disabled_notice(id, &reason)
+        })?;
+        Ok(None)
     }
 }
 
@@ -229,7 +325,9 @@ impl<'a> LinkedDiscussion<'a> {
             inbox.checkpoint("")?;
         }
         let thread = super::team_thread::ThreadAudience { route, api };
-        let dispatcher = super::dispatcher::Dispatcher::open(&cfg, &directory)?;
+        let dispatcher = super::dispatcher::Dispatcher::open(&cfg, &directory)?
+            .map_err(|reason| eprintln!("discord: {reason}"))
+            .ok();
         if let Some(dispatcher) = &dispatcher {
             dispatcher.adopt(inbox.manager());
         }
@@ -356,7 +454,7 @@ fn run_guild(
     let thread = super::team_thread::Route::configured(cfg)?
         .map(|route| super::team_thread::ThreadAudience { route, api: &api });
     let dispatcher = if thread.is_some() {
-        super::dispatcher::Dispatcher::open(cfg, &place.dir)?
+        bridge.dispatcher(super::dispatcher::Dispatcher::open(cfg, &place.dir)?)
     } else {
         None
     };
@@ -967,6 +1065,7 @@ struct Bridge {
     identity: (u64, u64),
     lock_id: (u64, u64),
     notices: Option<super::schedule_notice::Watch>,
+    disabled_reason: String,
 }
 
 impl Bridge {
@@ -978,9 +1077,27 @@ impl Bridge {
             identity: (meta.dev(), meta.ino()),
             lock_id: (0, 0),
             notices: None,
+            disabled_reason: String::new(),
         };
         this.listener.set_nonblocking(true)?;
         Ok(this)
+    }
+
+    /// Keeps the reason a dispatcher is disabled for /status, logging each new one once.
+    fn dispatcher<T>(&mut self, opened: Result<T, String>) -> Option<T> {
+        match opened {
+            Ok(dispatcher) => {
+                self.disabled_reason.clear();
+                Some(dispatcher)
+            }
+            Err(reason) => {
+                if reason != self.disabled_reason {
+                    eprintln!("discord: {reason}");
+                    self.disabled_reason = reason;
+                }
+                None
+            }
+        }
     }
 
     fn serve(
@@ -996,15 +1113,7 @@ impl Bridge {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(err) => return Err(err),
         };
-        match request(
-            &mut client,
-            cfg,
-            inbox,
-            sequence,
-            native,
-            calls,
-            self.notices.as_ref(),
-        ) {
+        match request(&mut client, cfg, inbox, sequence, native, calls, Some(self)) {
             Ok(stop) => Ok(stop),
             Err(_) => Ok(false), // A bad local request must not stop Gateway.
         }
@@ -1028,7 +1137,7 @@ fn request(
     sequence: u64,
     native: bool,
     calls: &str,
-    notices: Option<&super::schedule_notice::Watch>,
+    bridge: Option<&Bridge>,
 ) -> io::Result<bool> {
     stream.set_write_timeout(Some(STOP_WAIT))?;
     let stop = {
@@ -1111,7 +1220,10 @@ fn request(
                 "manager_startup_exit_held": inbox.manager_startup_exit_held(),
                 "worker_deliveries":inbox.worker_status()
             });
-            if let Some(watch) = notices {
+            if let Some(bridge) = bridge.filter(|bridge| !bridge.disabled_reason.is_empty()) {
+                status["connector"]["disabled_reason"] = json!(bridge.disabled_reason);
+            }
+            if let Some(watch) = bridge.and_then(|bridge| bridge.notices.as_ref()) {
                 match watch.issues() {
                     Ok(issues) if !issues.is_empty() => status["schedule_notices"] = json!(issues),
                     Ok(_) => {}
@@ -2109,6 +2221,112 @@ mod tests {
         );
         server.join().unwrap();
         assert!(!socket.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn private_runtime_reports_why_the_dispatcher_is_disabled() {
+        let dir = fixture_dir();
+        let cfg = config();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        let socket = dir.join("bridge.sock");
+        let mut bridge = Bridge::new(socket.clone(), runtime::bind(&socket).unwrap()).unwrap();
+        bridge.disabled_reason = "native dispatcher disabled: daemon lacks manager-launch".into();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if bridge
+                    .serve(&cfg, &mut inbox, 0, false, "inactive")
+                    .unwrap()
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("bound shutdown did not stop bridge");
+        });
+        let status = super::super::local::call(&dir, "status", "", None).unwrap();
+        assert_eq!(
+            status["connector"]["disabled_reason"],
+            "native dispatcher disabled: daemon lacks manager-launch"
+        );
+        super::super::local::call(&dir, "shutdown", "", Some(("issued", &json!({})))).unwrap();
+        server.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unusable_dispatcher_keeps_the_dm_queued_tells_the_owner_once_then_is_adopted() {
+        use super::super::{dispatcher::Audience, rest::Post};
+        use crate::supervisor::mail_files::Captured;
+        use std::cell::RefCell;
+        struct Owner(RefCell<Vec<String>>);
+        impl Audience for Owner {
+            fn current(&self, _: &Config, _: &str) -> io::Result<Option<Value>> {
+                Ok(None)
+            }
+            fn verify(&self, _: &Config) -> io::Result<()> {
+                Ok(())
+            }
+            fn post(
+                &self,
+                _: &Config,
+                _: &str,
+                body: &str,
+                _: Option<&str>,
+                _: &[Captured],
+            ) -> Post {
+                self.0.borrow_mut().push(body.into());
+                Post::Unconfirmed
+            }
+        }
+        fn disabled(opens: &mut u32) -> io::Result<Result<(), String>> {
+            *opens += 1;
+            Ok(Err("native dispatcher disabled: fixture".into()))
+        }
+        let dir = fixture_dir();
+        let cfg = config();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("400").unwrap();
+        inbox.admit(&owner_source("401", "hello")).unwrap().unwrap();
+        let socket = dir.join("bridge.sock");
+        let mut bridge = Bridge::new(socket.clone(), runtime::bind(&socket).unwrap()).unwrap();
+        let owner = Owner(RefCell::new(Vec::new()));
+        let mut reprobe = Reprobe::default();
+        let mut opens = 0;
+        for _ in 0..2 {
+            let found = reprobe.tick(&mut bridge, &cfg, &mut inbox, &owner, || {
+                disabled(&mut opens)
+            });
+            assert!(found.unwrap().is_none());
+        }
+        assert_eq!(opens, 1, "the re-probe waits a minute");
+        assert!(owner.0.borrow().is_empty(), "a short wait stays quiet");
+        assert_eq!(
+            bridge.disabled_reason,
+            "native dispatcher disabled: fixture"
+        );
+
+        reprobe.stalled.as_mut().unwrap().1 -= super::super::dispatcher::STALL_NOTICE_AFTER;
+        for _ in 0..3 {
+            let found = reprobe.tick(&mut bridge, &cfg, &mut inbox, &owner, || {
+                disabled(&mut opens)
+            });
+            assert!(found.unwrap().is_none());
+        }
+        assert_eq!(
+            *owner.0.borrow(),
+            [
+                "The dispatcher is unavailable: native dispatcher disabled: fixture. Your message is saved and will be answered once it is back."
+            ]
+        );
+        assert_eq!(inbox.next_prepared().unwrap()["route"]["message_id"], "401");
+
+        reprobe.next = Some(Instant::now());
+        let found = reprobe.tick(&mut bridge, &cfg, &mut inbox, &owner, || Ok(Ok(())));
+        assert_eq!(found.unwrap(), Some(()));
+        assert!(bridge.disabled_reason.is_empty());
+        assert_eq!(owner.0.borrow().len(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 

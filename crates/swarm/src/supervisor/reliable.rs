@@ -188,22 +188,12 @@ fn handle_bound(
                 "manager launch is not the connector's persisted operation",
             ));
         }
-        if manager["generation"].as_u64().unwrap_or(0) > 1 {
-            let request = &manager["resume_request"];
-            if request["generation"]
-                .as_u64()
-                .and_then(|n| n.checked_add(1))
-                != manager["generation"].as_u64()
-                || request["binding"]["conversation_id"]
-                    != scope["launch"]["manager"]["conversation_id"]
-            {
-                return Ok(refusal(
-                    id,
-                    "manager_launch_prerequisite",
-                    "manager successor lacks its exact retired predecessor",
-                ));
-            }
-            scope["resume_request"] = request.clone();
+        if !carry_successor(scope, manager) {
+            return Ok(refusal(
+                id,
+                "manager_launch_prerequisite",
+                "manager successor lacks its exact retired predecessor",
+            ));
         }
         scope["launch_operation"] = json!(id);
         scope["request_hash"] = json!(hash);
@@ -254,4 +244,55 @@ fn handle_bound(
     record["state"] = json!("applied");
     runtime::write_json(&path, &record)?;
     Ok(json!({"op":"launch","operation_id":id,"session":view}))
+}
+
+/// Carries the connector's successor request into its launch scope, including a
+/// reconstruct that suppresses the resume; false when it lacks its exact predecessor.
+fn carry_successor(scope: &mut Value, manager: &Value) -> bool {
+    if manager["generation"].as_u64().unwrap_or(0) <= 1 {
+        return true;
+    }
+    let request = &manager["resume_request"];
+    if request["generation"]
+        .as_u64()
+        .and_then(|n| n.checked_add(1))
+        != manager["generation"].as_u64()
+        || request["binding"]["conversation_id"] != scope["launch"]["manager"]["conversation_id"]
+    {
+        return false;
+    }
+    scope["resume_request"] = request.clone();
+    if manager["reconstruct"] == true {
+        scope["reconstruct"] = json!(true);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::supervisor::manager::native_resume;
+
+    #[test]
+    fn a_reconstructed_successor_launch_scope_never_resumes() {
+        let manager = |reconstruct: bool| {
+            let mut manager = json!({"generation":2,"resume_request":{"generation":1,
+                "binding":{"provider":"claude","conversation_id":"c","native_session_id":"conv"}}});
+            if reconstruct {
+                manager["reconstruct"] = json!(true);
+            }
+            manager
+        };
+        let scope = json!({"launch":{"agent":"claude","manager":{"conversation_id":"c"}}});
+        let mut resumed = scope.clone();
+        assert!(carry_successor(&mut resumed, &manager(false)));
+        assert!(native_resume(&resumed).is_some());
+        // The supervisor passes no --resume for a successor the connector reconstructed.
+        let mut fresh = scope.clone();
+        assert!(carry_successor(&mut fresh, &manager(true)));
+        assert_eq!(fresh["resume_request"], manager(true)["resume_request"]);
+        assert!(native_resume(&fresh).is_none());
+        let mut other = json!({"launch":{"agent":"claude","manager":{"conversation_id":"x"}}});
+        assert!(!carry_successor(&mut other, &manager(false)));
+    }
 }

@@ -217,10 +217,7 @@ pub(super) fn snapshot(id: &str, source: &str) -> io::Result<PathBuf> {
 
 pub(super) fn dispose_refused(path: &Path, e: &io::Error, verb: &str) {
     // A lost acknowledgement can leave a live worker reading this file.
-    if e.get_ref()
-        .and_then(|inner| inner.downcast_ref::<super::Refusal>())
-        .is_some_and(|r| r.1)
-    {
+    if super::launch_refused(e) {
         let _ = fs::remove_file(path);
         if let Some(dir) = path.parent() {
             let _ = fs::remove_dir(dir);

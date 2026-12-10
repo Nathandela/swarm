@@ -130,21 +130,81 @@ fn manager_scope_for_directory(
 }
 
 pub(crate) fn native_manager_available(socket: &str) -> bool {
-    ipc::state_path()
-        .and_then(|root| Place::enrolled(&root))
-        .is_ok_and(|places| {
-            places.into_iter().any(|(place, cfg)| {
-                if cfg.text("daemon_socket") != socket {
-                    return false;
+    static LOGGED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let Ok(places) = ipc::state_path().and_then(|root| Place::enrolled(&root)) else {
+        return false;
+    };
+    let launch = manager_launch(
+        places.iter().map(|(place, cfg)| (place.dir.as_path(), cfg)),
+        socket,
+    );
+    let mut logged = LOGGED.lock().unwrap_or_else(|poison| poison.into_inner());
+    match launch {
+        Ok(available) => {
+            logged.clear();
+            available
+        }
+        Err(error) => {
+            let error = error.to_string();
+            if *logged != error {
+                eprintln!("swarm: native Discord manager unavailable: {error}");
+                *logged = error;
+            }
+            false
+        }
+    }
+}
+
+/// Whether an enrolled place on `socket` can launch a manager; the first refusal otherwise.
+fn manager_launch<'a>(
+    places: impl IntoIterator<Item = (&'a Path, &'a Config)>,
+    socket: &str,
+) -> io::Result<bool> {
+    let mut refusal = None;
+    for (dir, cfg) in places {
+        if cfg.text("daemon_socket") != socket {
+            continue;
+        }
+        let children = team_thread::Route::additional(cfg).unwrap_or_default();
+        for cfg in std::iter::once(cfg).chain(children.iter().map(|(_, child)| child)) {
+            match launch_agent(dir, cfg) {
+                Ok(_) => return Ok(true),
+                Err(error) => {
+                    refusal.get_or_insert(error);
                 }
-                manager_scope(&place.dir, &cfg, cfg.text("manager_cli")).is_ok()
-                    || team_thread::Route::additional(&cfg).is_ok_and(|routes| {
-                        routes.into_iter().any(|(_, child)| {
-                            manager_scope(&place.dir, &child, child.text("manager_cli")).is_ok()
-                        })
-                    })
-            })
+            }
+        }
+    }
+    refusal.map_or(Ok(false), Err)
+}
+
+/// The provider a place launches: manager_cli, or manager_fallback with the primary's
+/// refusal when only the fallback qualifies.
+fn launch_agent<'a>(dir: &Path, cfg: &'a Config) -> io::Result<(&'a str, Option<io::Error>)> {
+    let primary = cfg.text("manager_cli");
+    let Err(refusal) = manager_scope(dir, cfg, primary) else {
+        return Ok((primary, None));
+    };
+    let fallback = cfg.text("manager_fallback");
+    if !fallback.is_empty() && fallback != primary && manager_scope(dir, cfg, fallback).is_ok() {
+        return Ok((fallback, Some(refusal)));
+    }
+    Err(refusal)
+}
+
+/// Doctor findings for each configured manager provider, with the exact launch refusal.
+fn manager_launch_findings(dir: &Path, cfg: &Config) -> Vec<Value> {
+    ["manager_cli", "manager_fallback"]
+        .into_iter()
+        .map(|key| cfg.text(key))
+        .filter(|agent| !agent.is_empty())
+        .map(|agent| {
+            doctor::finding(
+                &format!("manager launch ({agent})"),
+                manager_scope(dir, cfg, agent).map(|_| "qualified for native launch"),
+            )
         })
+        .collect()
 }
 
 /// Enrollment authorizes the discussion; which qualified provider holds it is connector custody.
@@ -874,6 +934,7 @@ fn doctor(place: &Place, cfg: &Config, channel: Option<&str>) -> io::Result<bool
             .and_then(|client| cfg.check_supervisor(&client, &caps))
             .map(|_| "manager capabilities negotiated"),
     ));
+    findings.extend(manager_launch_findings(&place.dir, cfg));
     match crate::providers::manager_health(cfg.text("manager_cli"), place.supervisor_root()) {
         Ok((version, login)) => {
             findings.push(doctor::finding("native manager CLI", Ok(&version)));
@@ -921,4 +982,79 @@ fn connect_accepts_only_a_qualified_manager_fallback() {
 #[ignore = "requires the isolated original Go supervisor and guild REST fixture"]
 fn native_go_retained_guild_preparation() {
     legacy_team::native_prepare_witness();
+}
+
+#[cfg(test)]
+fn group_writable_claude_place() -> (std::path::PathBuf, Config) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::test_temp::root().join(format!(
+        "m-{}",
+        &crate::supervisor::runtime::random_id().unwrap()[..12]
+    ));
+    crate::supervisor::runtime::private_dir(&dir).unwrap();
+    let dir = std::fs::canonicalize(dir).unwrap();
+    let settings = dir.join(".claude");
+    std::fs::create_dir(&settings).unwrap();
+    std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let cfg = Config(
+        json!({"version":1,"enabled":true,"name":"fixture","mode":"personal",
+        "installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400",
+        "daemon_socket":dir.join("daemon.sock"),"work_dir":dir,"manager_cli":"claude",
+        "manager_fallback":"codex","supervisor":{"state_dir":dir}}),
+    );
+    (dir, cfg)
+}
+
+#[cfg(test)]
+#[test]
+fn daemon_manager_probe_returns_the_exact_launch_refusal() {
+    let (dir, mut cfg) = group_writable_claude_place();
+    // Without a fallback that qualifies, the primary's refusal disables the manager.
+    cfg.0["manager_fallback"] = json!("");
+    let socket = cfg.text("daemon_socket").to_owned();
+    let error = manager_launch([(dir.as_path(), &cfg)], &socket).unwrap_err();
+    assert!(error.to_string().contains("group-writable"), "{error}");
+    assert!(!manager_launch([(dir.as_path(), &cfg)], "/other.sock").unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_primary_launches_the_qualified_fallback() {
+    let (dir, cfg) = group_writable_claude_place();
+    let (agent, refusal) = launch_agent(&dir, &cfg).unwrap();
+    assert_eq!(agent, "codex");
+    assert!(
+        refusal.unwrap().to_string().contains("group-writable"),
+        "the primary's refusal is kept for the log"
+    );
+    let socket = cfg.text("daemon_socket").to_owned();
+    assert!(manager_launch([(dir.as_path(), &cfg)], &socket).unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn doctor_reports_each_manager_launch_refusal_with_its_path() {
+    let (dir, cfg) = group_writable_claude_place();
+    let findings = manager_launch_findings(&dir, &cfg);
+    let claude = findings
+        .iter()
+        .find(|finding| finding["check"] == "manager launch (claude)")
+        .unwrap();
+    assert_eq!(claude["status"], "fail");
+    let detail = claude["detail"].as_str().unwrap();
+    assert!(
+        detail.contains(&format!(
+            "{} is group-writable",
+            dir.join(".claude").display()
+        )),
+        "{detail}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding["check"] == "manager launch (codex)")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

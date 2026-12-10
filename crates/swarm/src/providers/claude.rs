@@ -131,6 +131,29 @@ mod tests {
     }
 
     #[test]
+    fn a_group_writable_settings_directory_names_its_path_mode_and_fix() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "claude-authority-{}",
+            crate::supervisor::runtime::random_id().unwrap()
+        ));
+        crate::supervisor::runtime::private_dir(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let settings = root.join(".claude");
+        std::fs::create_dir(&settings).unwrap();
+        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let error = project_authority(&root, &root).unwrap_err().to_string();
+        let path = settings.display();
+        assert!(
+            error.contains(&format!("{path} is group-writable")),
+            "{error}"
+        );
+        assert!(error.contains("0775"), "{error}");
+        assert!(error.contains(&format!("chmod go-w {path}")), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn an_explicit_default_profile_cannot_select_another_directory() {
         let root = std::env::temp_dir().join(format!(
             "claude-default-{}",
@@ -911,9 +934,21 @@ pub(crate) fn project_authority(
         let identity = safe_directory(path)?;
         if identity.is_some() {
             let info = path.symlink_metadata()?;
+            let mode = info.mode() & 0o7777;
+            if mode & 0o022 != 0 {
+                let kind = if mode & 0o020 != 0 {
+                    "group-writable"
+                } else {
+                    "world-writable"
+                };
+                return Err(io::Error::other(format!(
+                    "Claude settings directory {} is {kind} (mode {mode:04o}); fix: chmod go-w {}",
+                    path.display(),
+                    path.display()
+                )));
+            }
             // SAFETY: geteuid does not modify process state.
             if (info.uid() != 0 && info.uid() != unsafe { libc::geteuid() })
-                || info.mode() & 0o022 != 0
                 || identity != Some(json!([info.dev(), info.ino()]))
             {
                 return Err(io::Error::other(
