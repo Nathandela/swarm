@@ -4,7 +4,7 @@
 //! rerun finishes from the manifest without stopping or launching a session twice.
 mod live;
 
-use super::{Options, owner_file, precheck, save, secure_lock, value};
+use super::{Options, exists, owner_file, precheck, route, save, secure_lock, value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fs, io, path::Path};
@@ -12,6 +12,8 @@ use std::{fs, io, path::Path};
 pub(super) const MANIFEST: &str = "carry.json";
 const NUDGE: &str = "The Swarm host was upgraded and this session was restarted while you were working. Please continue where you left off.";
 const CALLER_NUDGE: &str = "The Swarm upgrade you started has finished and this session was restarted. Run `swarm upgrade status` to read the carry report, then continue.";
+/// Outcomes a rerun of the carry reconsiders.
+const PENDING: [&str; 3] = ["", "failed", "launching"];
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 #[serde(default)]
@@ -50,24 +52,34 @@ pub(super) struct Manifest {
     pub connector: bool,
     /// Why the release switch did not happen; empty after a successful switch.
     pub activation: String,
+    pub recorded_at: String,
+    /// The active release when the manifest was recorded.
+    pub release: String,
+    pub connector_error: String,
     pub sessions: Vec<Entry>,
 }
 
 /// Process control used by the carry. Tests substitute a recording fake.
 pub(super) trait Host {
-    /// Stops the Discord connector and reports whether it was running.
-    fn stop_connector(&mut self) -> io::Result<bool>;
-    /// Stops every session not yet stopped, waiting a bounded time for idle turns.
-    fn stop(&mut self, sessions: &mut [Entry]) -> io::Result<()>;
-    /// Closes the remaining writers, stops the daemon and switches the release.
-    fn switch(&mut self, step: &str) -> io::Result<()>;
-    /// Starts the daemon detached from the upgrader, then the connector if it ran.
-    fn start(&mut self, connector: bool) -> io::Result<()>;
+    /// Whether this installation's Discord connector runs.
+    fn connector(&mut self) -> io::Result<bool>;
+    fn stop_connector(&mut self) -> io::Result<()>;
+    /// Stops every session not yet stopped, waiting a bounded time for idle turns, and
+    /// adds sessions launched meanwhile.
+    fn stop(&mut self, sessions: &mut Vec<Entry>) -> io::Result<()>;
+    /// Closes the remaining writers, stops the daemon and switches away from `from`,
+    /// unless that already happened.
+    fn switch(&mut self, step: &str, from: &str) -> io::Result<()>;
+    /// Starts the daemon detached from the upgrader.
+    fn start(&mut self) -> io::Result<()>;
+    fn start_connector(&mut self) -> io::Result<()>;
     fn launch(&mut self, entry: &Entry, options: Value) -> io::Result<String>;
     fn set_tag(&mut self, session: &str, tag: &str) -> io::Result<()>;
     fn nudge(&mut self, session: &str, text: &str) -> io::Result<()>;
-    /// A running session of this agent: its recorded session or its conversation.
+    /// A running session of this agent: its recorded session, conversation or successor.
     fn running(&mut self, entry: &Entry) -> io::Result<Option<String>>;
+    /// Why the owner ended this session, if the daemon records it as stopped or deleted.
+    fn ended(&mut self, session: &str) -> io::Result<Option<String>>;
 }
 
 pub(super) fn load(path: &Path) -> io::Result<Manifest> {
@@ -83,7 +95,12 @@ pub(super) fn pending(path: &Path) -> io::Result<bool> {
     }
 }
 
-pub(super) fn record(path: &Path, step: &str, mut sessions: Vec<Entry>) -> io::Result<()> {
+pub(super) fn record(
+    path: &Path,
+    step: &str,
+    release: &str,
+    mut sessions: Vec<Entry>,
+) -> io::Result<()> {
     // The caller is stopped and relaunched last, after every other outcome is durable.
     sessions.sort_by_key(|entry| entry.caller);
     save(
@@ -91,6 +108,8 @@ pub(super) fn record(path: &Path, step: &str, mut sessions: Vec<Entry>) -> io::R
         &Manifest {
             step: step.into(),
             phase: "stopping".into(),
+            recorded_at: crate::supervisor::runtime::timestamp_now(),
+            release: release.into(),
             sessions,
             ..Manifest::default()
         },
@@ -108,14 +127,21 @@ pub(super) fn begin(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<O
             return Ok(None);
         };
         precheck(root, opts.step)?;
-        record(&path, opts.step, sessions)?;
+        live::refuse_blockers(&root.join("writers.lock"))?;
+        record(&path, opts.step, &route(root)?.active, sessions)?;
     }
-    // If this process belongs to a carried session it ends here; the worker goes on.
-    let status = live::spawn_worker(root, exe)?.wait()?;
+    finish(root, exe, "carry", opts.json)
+}
+
+/// Runs the detached worker and prints its report. If this process belongs to a carried
+/// session it ends while the worker goes on.
+fn finish(root: &Path, exe: &Path, op: &str, as_json: bool) -> io::Result<Option<u8>> {
+    let path = root.join(MANIFEST);
+    let status = live::spawn_worker(root, exe, op)?.wait()?;
     let manifest = load(&path)?;
-    if opts.json {
+    if as_json {
         let receipt = value(&root.join("upgrade.json")).unwrap_or(Value::Null);
-        println!("{}", json!({"upgrade": receipt, "carry": manifest}));
+        println!("{}", json!({"upgrade": receipt, "carry": shown(&manifest)}));
     } else {
         println!("{}", summary(&manifest));
     }
@@ -135,52 +161,63 @@ fn live(root: &Path, exe: &Path) -> live::Live {
     }
 }
 
-/// The detached `swarm upgrade carry` worker.
-pub(super) fn work(root: &Path, exe: &Path) -> io::Result<u8> {
+/// The detached worker: `carry` finishes the carry, `carry-restore` restores.
+pub(super) fn work(root: &Path, exe: &Path, restore: bool) -> io::Result<u8> {
     let _lock = carry_lock(root)?;
-    let manifest = carry(&root.join(MANIFEST), &mut live(root, exe))?;
+    let path = root.join(MANIFEST);
+    let mut host = live(root, exe);
+    let manifest = if restore {
+        restore_with(&path, &mut host)?
+    } else {
+        carry(&path, &mut host)?
+    };
     eprintln!("{}", summary(&manifest));
     Ok(u8::from(failed(&manifest)))
 }
 
-/// `swarm restore`: finishes an unfinished carry, else reopens every recorded agent that
-/// is not running, for example after a crash or a reboot.
+/// `swarm restore`: reopens the recorded agents that are not running, for example after
+/// an interrupted carry, a crash or a reboot. It never stops a session or switches.
 pub(super) fn restore(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
     let path = root.join(MANIFEST);
-    let mut host = live(root, exe);
+    if !exists(&path)? {
+        return Err(io::Error::other("no carry manifest to restore from"));
+    }
     if opts.dry_run {
-        for entry in load(&path)?.sessions {
-            let running = host.running(&entry)?;
-            println!("{}", plan(&entry, running));
+        let manifest = load(&path)?;
+        let mut host = live(root, exe);
+        println!("carry manifest recorded {}", manifest.recorded_at);
+        for entry in &manifest.sessions {
+            let running = host.running(entry)?;
+            let ended = match (&running, entry.session.is_empty()) {
+                (None, false) => host.ended(&entry.session)?,
+                _ => None,
+            };
+            println!("{}", plan(entry, running, ended));
         }
         return Ok(0);
     }
-    if pending(&path)? {
-        return begin(root, exe, opts).map(Option::unwrap_or_default);
-    }
-    let manifest = {
-        let _lock = carry_lock(root)?;
-        restore_with(&path, &mut host)?
-    };
-    println!("{}", summary(&manifest));
-    Ok(u8::from(failed(&manifest)))
+    finish(root, exe, "carry-restore", false).map(Option::unwrap_or_default)
 }
 
 pub(super) fn carry(path: &Path, host: &mut impl Host) -> io::Result<Manifest> {
     let mut manifest = load(path)?;
     if manifest.phase == "stopping" {
         // Whatever stops the switch, every stopped session is relaunched on the active release.
-        let switched = host
-            .stop_connector()
-            .and_then(|running| {
-                manifest.connector |= running;
+        let mut switched = || -> io::Result<()> {
+            if !manifest.connector && host.connector()? {
+                // Recorded first, so an interruption never leaves the connector stopped.
+                manifest.connector = true;
                 save(path, &manifest)?;
-                let stopped = host.stop(&mut manifest.sessions);
-                save(path, &manifest)?;
-                stopped
-            })
-            .and_then(|()| host.switch(&manifest.step));
-        if let Err(error) = switched {
+            }
+            if manifest.connector {
+                host.stop_connector()?;
+            }
+            let stopped = host.stop(&mut manifest.sessions);
+            save(path, &manifest)?;
+            stopped?;
+            host.switch(&manifest.step, &manifest.release)
+        };
+        if let Err(error) = switched() {
             manifest.activation = error.to_string();
         }
         manifest.phase = "switched".into();
@@ -189,12 +226,11 @@ pub(super) fn carry(path: &Path, host: &mut impl Host) -> io::Result<Manifest> {
     if manifest.phase != "switched" {
         return Ok(manifest);
     }
-    host.start(manifest.connector)?;
+    restart(path, host, &mut manifest)?;
     for _ in 0..2 {
         for index in 0..manifest.sessions.len() {
-            if matches!(manifest.sessions[index].outcome.as_str(), "" | "failed") {
-                reopen(host, &mut manifest.sessions[index])?;
-                save(path, &manifest)?;
+            if PENDING.contains(&manifest.sessions[index].outcome.as_str()) {
+                reopen_saved(path, host, &mut manifest, index)?;
             }
         }
     }
@@ -207,6 +243,33 @@ pub(super) fn carry(path: &Path, host: &mut impl Host) -> io::Result<Manifest> {
     manifest.phase = "done".into();
     save(path, &manifest)?;
     Ok(manifest)
+}
+
+/// Starts the daemon, then the connector the carry stopped; a connector failure is
+/// reported without holding back the sessions.
+fn restart(path: &Path, host: &mut impl Host, manifest: &mut Manifest) -> io::Result<()> {
+    host.start()?;
+    if manifest.connector
+        && manifest.phase != "done"
+        && let Err(error) = host.start_connector()
+    {
+        manifest.connector_error = error.to_string();
+        save(path, manifest)?;
+    }
+    Ok(())
+}
+
+/// Marks the attempt durable before launching, so a rerun checks for its successor.
+fn reopen_saved(
+    path: &Path,
+    host: &mut impl Host,
+    manifest: &mut Manifest,
+    index: usize,
+) -> io::Result<()> {
+    manifest.sessions[index].outcome = "launching".into();
+    save(path, manifest)?;
+    reopen(host, &mut manifest.sessions[index])?;
+    save(path, manifest)
 }
 
 /// The session to resume from: the latest successor, else the original.
@@ -279,19 +342,39 @@ fn reopen(host: &mut impl Host, entry: &mut Entry) -> io::Result<()> {
 /// Reopens every recorded agent that is not running; the core of `swarm restore`.
 pub(super) fn restore_with(path: &Path, host: &mut impl Host) -> io::Result<Manifest> {
     let mut manifest = load(path)?;
-    host.start(false)?;
-    for index in 0..manifest.sessions.len() {
-        reopen(host, &mut manifest.sessions[index])?;
+    if manifest.phase == "stopping" {
+        // The worker died while stopping: reopen only, never stop or switch again.
+        manifest.phase = "switched".into();
+        manifest.activation = "interrupted".into();
         save(path, &manifest)?;
     }
+    restart(path, host, &mut manifest)?;
+    for index in 0..manifest.sessions.len() {
+        let entry = &manifest.sessions[index];
+        if !entry.session.is_empty()
+            && host.running(entry)?.is_none()
+            && let Some(reason) = host.ended(&entry.session)?
+        {
+            let entry = &mut manifest.sessions[index];
+            entry.outcome = "skipped".into();
+            entry.detail = reason;
+            save(path, &manifest)?;
+            continue;
+        }
+        reopen_saved(path, host, &mut manifest, index)?;
+    }
+    manifest.phase = "done".into();
+    save(path, &manifest)?;
     Ok(manifest)
 }
 
 /// What `swarm restore --dry-run` would do for one agent.
-pub(super) fn plan(entry: &Entry, running: Option<String>) -> String {
+pub(super) fn plan(entry: &Entry, running: Option<String>, ended: Option<String>) -> String {
     let name = &entry.name;
     if let Some(id) = running {
         format!("running  {name}: already running as {id}")
+    } else if let Some(reason) = ended {
+        format!("skip     {name}: {reason}")
     } else if entry.manager {
         format!("connector {name}: left to the Discord connector")
     } else if !Path::new(&entry.cwd).is_dir() {
@@ -303,16 +386,39 @@ pub(super) fn plan(entry: &Entry, running: Option<String>) -> String {
     }
 }
 
+/// The manifest as printed: never the session environment, which may hold API keys.
+pub(super) fn shown(manifest: &Manifest) -> Value {
+    let mut value = json!(manifest);
+    for entry in value["sessions"].as_array_mut().into_iter().flatten() {
+        entry.as_object_mut().map(|fields| fields.remove("env"));
+    }
+    value
+}
+
 pub(super) fn failed(manifest: &Manifest) -> bool {
-    !manifest.activation.is_empty() || manifest.sessions.iter().any(|e| e.outcome == "failed")
+    !manifest.activation.is_empty()
+        || !manifest.connector_error.is_empty()
+        || manifest.sessions.iter().any(|e| e.outcome == "failed")
 }
 
 pub(super) fn summary(manifest: &Manifest) -> String {
     let mut lines = vec![if manifest.activation.is_empty() {
-        format!("carry: {} switched", manifest.step)
+        format!(
+            "carry: {} switched (manifest recorded {})",
+            manifest.step, manifest.recorded_at
+        )
     } else {
-        format!("carry: {} failed: {}", manifest.step, manifest.activation)
+        format!(
+            "carry: {} failed: {} (manifest recorded {})",
+            manifest.step, manifest.activation, manifest.recorded_at
+        )
     }];
+    if !manifest.connector_error.is_empty() {
+        lines.push(format!(
+            "connector not restarted: {}",
+            manifest.connector_error
+        ));
+    }
     for entry in &manifest.sessions {
         let outcome = if entry.outcome.is_empty() {
             "pending"
@@ -342,16 +448,24 @@ mod tests {
         calls: Vec<String>,
         refuse: Vec<String>,
         switch_error: Option<String>,
+        connector_error: Option<String>,
+        no_connector: bool,
         running: Vec<String>,
+        ended: Vec<(String, String)>,
     }
 
     impl Host for Fake {
-        fn stop_connector(&mut self) -> io::Result<bool> {
-            assert_eq!(load(&self.manifest).unwrap().phase, "stopping");
-            self.calls.push("stop-connector".into());
-            Ok(true)
+        fn connector(&mut self) -> io::Result<bool> {
+            Ok(!self.no_connector)
         }
-        fn stop(&mut self, sessions: &mut [Entry]) -> io::Result<()> {
+        fn stop_connector(&mut self) -> io::Result<()> {
+            let on_disk = load(&self.manifest).unwrap();
+            assert_eq!(on_disk.phase, "stopping");
+            assert!(on_disk.connector, "recorded before it is stopped");
+            self.calls.push("stop-connector".into());
+            Ok(())
+        }
+        fn stop(&mut self, sessions: &mut Vec<Entry>) -> io::Result<()> {
             for entry in sessions.iter_mut().filter(|entry| !entry.stopped) {
                 self.calls.push(format!("stop {}", entry.id));
                 entry.stopped = true;
@@ -359,17 +473,27 @@ mod tests {
             }
             Ok(())
         }
-        fn switch(&mut self, step: &str) -> io::Result<()> {
+        fn switch(&mut self, step: &str, from: &str) -> io::Result<()> {
+            assert_eq!(from, "old-release");
             self.calls.push(format!("switch {step}"));
             self.switch_error
                 .take()
                 .map_or(Ok(()), |e| Err(io::Error::other(e)))
         }
-        fn start(&mut self, connector: bool) -> io::Result<()> {
-            self.calls.push(format!("start connector={connector}"));
+        fn start(&mut self) -> io::Result<()> {
+            self.calls.push("start".into());
             Ok(())
         }
+        fn start_connector(&mut self) -> io::Result<()> {
+            self.calls.push("start-connector".into());
+            self.connector_error
+                .take()
+                .map_or(Ok(()), |e| Err(io::Error::other(e)))
+        }
         fn launch(&mut self, entry: &Entry, options: Value) -> io::Result<String> {
+            let on_disk = load(&self.manifest).unwrap();
+            let saved = on_disk.sessions.iter().find(|e| e.id == entry.id).unwrap();
+            assert_eq!(saved.outcome, "launching", "the attempt is durable first");
             let call = format!("launch {} {options}", entry.id);
             self.calls.push(call.clone());
             if self
@@ -400,6 +524,13 @@ mod tests {
                 .find(|id| self.running.contains(id))
                 .cloned())
         }
+        fn ended(&mut self, session: &str) -> io::Result<Option<String>> {
+            Ok(self
+                .ended
+                .iter()
+                .find(|(id, _)| id == session)
+                .map(|(_, reason)| reason.clone()))
+        }
     }
 
     fn entry(id: &str, agent: &str) -> Entry {
@@ -421,7 +552,7 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let manifest = dir.join(MANIFEST);
-        record(&manifest, "activate", sessions).unwrap();
+        record(&manifest, "activate", "old-release", sessions).unwrap();
         Fake {
             manifest,
             ..Fake::default()
@@ -449,7 +580,8 @@ mod tests {
                 "stop b",
                 "stop me",
                 "switch activate",
-                "start connector=true",
+                "start",
+                "start-connector",
                 r#"launch a {"resume_from":"a"}"#,
                 r#"launch b {"resume_from":"b"}"#,
                 r#"launch me {"resume_from":"me"}"#,
@@ -503,7 +635,7 @@ mod tests {
         let manifest = run(&mut fake);
         assert!(fake.calls.contains(&"stop d".into()));
         assert!(!fake.calls.iter().any(|call| call.starts_with("launch")));
-        assert!(fake.calls.contains(&"start connector=true".into()));
+        assert!(fake.calls.contains(&"start-connector".into()));
         assert_eq!(manifest.sessions[0].outcome, "connector");
         assert!(!failed(&manifest));
     }
@@ -530,10 +662,7 @@ mod tests {
         manifest.sessions[0].session = "new-a".into();
         save(&fake.manifest, &manifest).unwrap();
         run(&mut fake);
-        assert_eq!(
-            fake.calls,
-            ["start connector=false", r#"launch b {"resume_from":"b"}"#]
-        );
+        assert_eq!(fake.calls, ["start", r#"launch b {"resume_from":"b"}"#]);
         fake.calls.clear();
         let path = fake.manifest.clone();
         carry(&path, &mut fake).unwrap();
@@ -545,7 +674,7 @@ mod tests {
         let mut fake = fixture(vec![entry("a", "codex")]);
         fake.switch_error = Some("a board holds the lease".into());
         let manifest = run(&mut fake);
-        assert!(fake.calls.contains(&"start connector=true".into()));
+        assert!(fake.calls.contains(&"start-connector".into()));
         assert_eq!(manifest.sessions[0].outcome, "resumed");
         assert_eq!(manifest.activation, "a board holds the lease");
         assert!(failed(&manifest));
@@ -612,36 +741,111 @@ mod tests {
         fake.running = vec!["new-b".into()];
         let path = fake.manifest.clone();
         let manifest = restore_with(&path, &mut fake).unwrap();
-        assert_eq!(
-            fake.calls,
-            [
-                "start connector=false",
-                r#"launch a {"resume_from":"new-a"}"#
-            ]
-        );
+        assert_eq!(fake.calls, ["start", r#"launch a {"resume_from":"new-a"}"#]);
         assert_eq!(manifest.sessions[1].outcome, "running");
         assert_eq!(manifest.sessions[1].session, "new-b");
         fake.calls.clear();
         fake.running = vec!["new-a".into(), "new-b".into()];
         restore_with(&path, &mut fake).unwrap();
-        assert_eq!(fake.calls, ["start connector=false"]);
+        assert_eq!(fake.calls, ["start"]);
     }
 
     #[test]
     fn dry_run_names_the_action_for_each_agent() {
         let resumable = entry("a", "codex");
         assert_eq!(
-            plan(&resumable, Some("x".into())),
+            plan(&resumable, Some("x".into()), None),
             "running  a: already running as x"
         );
-        assert_eq!(plan(&resumable, None), "resume   a from a");
+        assert_eq!(plan(&resumable, None, None), "resume   a from a");
         let mut never_ran = entry("b", "claude");
         never_ran.fresh = true;
-        assert_eq!(plan(&never_ran, None), "fresh    b in /");
+        assert_eq!(plan(&never_ran, None, None), "fresh    b in /");
         never_ran.cwd = "/nonexistent/x".into();
         assert_eq!(
-            plan(&never_ran, None),
+            plan(&never_ran, None, None),
             "failed   b: directory missing: /nonexistent/x"
         );
+    }
+
+    #[test]
+    fn a_connector_that_fails_to_start_is_reported_and_sessions_still_reopen() {
+        let mut fake = fixture(vec![entry("a", "codex")]);
+        fake.connector_error = Some("unit failed".into());
+        let manifest = run(&mut fake);
+        assert_eq!(manifest.sessions[0].outcome, "resumed");
+        assert_eq!(manifest.connector_error, "unit failed");
+        assert!(failed(&manifest));
+        assert!(summary(&manifest).contains("unit failed"));
+    }
+
+    #[test]
+    fn printed_views_never_include_the_session_environment() {
+        let mut secret = entry("a", "claude");
+        secret.env = vec!["ANTHROPIC_API_KEY=sk-secret".into()];
+        let mut fake = fixture(vec![secret]);
+        let manifest = run(&mut fake);
+        assert!(!shown(&manifest).to_string().contains("sk-secret"));
+        assert!(!summary(&manifest).contains("sk-secret"));
+        let on_disk = load(&fake.manifest).unwrap();
+        assert_eq!(on_disk.sessions[0].env, ["ANTHROPIC_API_KEY=sk-secret"]);
+    }
+
+    #[test]
+    fn restore_after_an_interrupted_stop_never_stops_or_switches() {
+        let mut fake = fixture(vec![entry("a", "codex"), entry("b", "codex")]);
+        fake.running = vec!["b".into()];
+        let path = fake.manifest.clone();
+        let manifest = restore_with(&path, &mut fake).unwrap();
+        assert_eq!(fake.calls, ["start", r#"launch a {"resume_from":"a"}"#]);
+        assert_eq!(manifest.activation, "interrupted");
+        assert_eq!(manifest.sessions[1].outcome, "running");
+        assert_eq!(load(&path).unwrap().phase, "done");
+    }
+
+    #[test]
+    fn restore_leaves_successors_the_owner_stopped_or_deleted_and_names_the_manifest_age() {
+        let mut fake = fixture(vec![entry("a", "codex"), entry("b", "codex")]);
+        fake.no_connector = true;
+        run(&mut fake);
+        fake.calls.clear();
+        fake.ended = vec![("new-a".into(), "stopped after the carry".into())];
+        let path = fake.manifest.clone();
+        let manifest = restore_with(&path, &mut fake).unwrap();
+        assert_eq!(fake.calls, ["start", r#"launch b {"resume_from":"new-b"}"#]);
+        assert_eq!(manifest.sessions[0].outcome, "skipped");
+        assert_eq!(manifest.sessions[0].detail, "stopped after the carry");
+        assert!(!failed(&manifest));
+        assert!(!manifest.recorded_at.is_empty());
+        assert!(summary(&manifest).contains(&manifest.recorded_at));
+        assert_eq!(
+            plan(
+                &manifest.sessions[0],
+                None,
+                Some("stopped after the carry".into())
+            ),
+            "skip     a: stopped after the carry"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_launch_is_reconsidered_before_launching_again() {
+        let mut fake = fixture(vec![entry("a", "agy")]);
+        let mut manifest = load(&fake.manifest).unwrap();
+        manifest.phase = "switched".into();
+        manifest.sessions[0].outcome = "launching".into();
+        save(&fake.manifest, &manifest).unwrap();
+        fake.running = vec!["a".into()];
+        let manifest = run(&mut fake);
+        assert!(!fake.calls.iter().any(|call| call.starts_with("launch")));
+        assert_eq!(manifest.sessions[0].outcome, "running");
+    }
+
+    #[test]
+    fn no_running_connector_is_neither_stopped_nor_started() {
+        let mut fake = fixture(vec![entry("a", "codex")]);
+        fake.no_connector = true;
+        run(&mut fake);
+        assert!(!fake.calls.iter().any(|call| call.contains("connector")));
     }
 }

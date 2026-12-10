@@ -824,6 +824,11 @@ fn writer_locks(root: &Path) -> io::Result<Vec<File>> {
     Ok(custody)
 }
 
+/// Whether the route already left `from`, so a rerun does not switch twice.
+fn already_switched(root: &Path, from: &str) -> io::Result<bool> {
+    Ok(!from.is_empty() && route(root)?.active != from)
+}
+
 fn field_of(path: &Path, key: &str) -> io::Result<String> {
     Ok(value(path)?[key].as_str().unwrap_or_default().to_owned())
 }
@@ -858,8 +863,8 @@ fn precheck(root: &Path, step: &str) -> io::Result<()> {
 }
 
 pub(super) fn run(root: &Path, exe: &Path, opts: Options<'_>) -> io::Result<u8> {
-    if opts.step == "carry" {
-        return carry::work(root, exe);
+    if matches!(opts.step, "carry" | "carry-restore") {
+        return carry::work(root, exe, opts.step == "carry-restore");
     }
     if opts.step == "restore" {
         return carry::restore(root, exe, &opts);
@@ -961,7 +966,7 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
             "{}",
             json!({"owner":"self","active":current.active,"previous":current.previous,"held":current.held,
             "staged":staged,"unfinished_writers":unfinished,"active_may_have_written":exists(&root.join("effects").join(&current.active))?,
-            "carry":value(&root.join(carry::MANIFEST)).ok()})
+            "carry":carry::load(&root.join(carry::MANIFEST)).ok().map(|m| carry::shown(&m))})
         );
         return Ok(0);
     }
@@ -1151,6 +1156,22 @@ mod tests {
         };
         save(&root.join("staged.json"), &stage).unwrap();
         assert!(precheck(&root, "activate").is_ok());
+        assert!(!already_switched(&root, &stage.from).unwrap());
+        assert!(!already_switched(&root, "").unwrap());
+        dir(&root.join("releases").join(&stage.to)).unwrap();
+        durable(
+            &root.join("releases").join(&stage.to).join("swarm"),
+            b"",
+            0o755,
+        )
+        .unwrap();
+        let next = Route {
+            active: stage.to.clone(),
+            previous: Some(stage.from.clone()),
+            held: None,
+        };
+        point(&root, next).unwrap();
+        assert!(already_switched(&root, &stage.from).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 
