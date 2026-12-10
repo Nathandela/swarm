@@ -5,7 +5,7 @@ ran a turn and a Claude session never did. `swarm upgrade --activate` must stop 
 reap a dead writer marker, switch the release, restart the daemon on the new build and
 reopen all three with the same name and tag, the first two on their conversations.
 After the owner stops one successor and every Swarm process is killed, as in a crash,
-`swarm restore` must reopen the others and leave the stopped one alone.
+`swarm restore` must resume the other two conversations and leave the stopped one alone.
 """
 import hashlib
 import http.server
@@ -228,16 +228,15 @@ def verify(old, new, installed, codex, root, server):
     outcomes = {e["name"]: e for e in json.loads(cli("upgrade", "status"))["carry"]["sessions"]}
     for name in before:
         assert again[name]["tag"] == tags[name] and again[name]["cwd"] == str(work), again[name]
-        # A killed writer without an exit record still holds its conversation (swarm-dy0.2),
-        # so a crash reopens these fresh, with the refusals recorded.
-        assert outcomes[name]["outcome"] in ("resumed", "fresh"), outcomes[name]
-        assert outcomes[name]["outcome"] == "resumed" or "resumed:" in outcomes[name]["detail"]
+        # A writer killed without an exit record releases its conversation (swarm-dy0.2).
+        assert outcomes[name]["outcome"] == "resumed", outcomes[name]
+        assert again[name]["resumed_from"] == after[name]["id"], again[name]
+        eventually(lambda: conversation(again[name]["id"]) == native[name], f"{name} restored", 90)
     second = subprocess.run(guard([swarm, "restore"]), env=env, cwd=work, capture_output=True, timeout=300)
     assert second.returncode == 0 and set(live()) == set(again), second.stdout
     assert {r["id"] for r in live().values()} == {r["id"] for r in again.values()}, "restore is idempotent"
     print(f"Claude {version} and Codex carried with name, tag and conversation; restore after a crash"
-          " reopened them once with name and tag and left the owner-stopped agent alone:",
-          {name: outcomes[name]["outcome"] for name in before})
+          " resumed both conversations once and left the owner-stopped agent alone")
 
 
 if __name__ == "__main__":

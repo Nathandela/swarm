@@ -21,7 +21,7 @@ Transcript reviews of Claude and Codex sessions found the same manual remedies a
 | Rule | State |
 |---|---|
 | 1 | Codex resume and relocation compare configuration presence, not content. Claude resume no longer compares the `settings.json` digest. A `.codex` regular file counts as absent configuration. Credential routing still refuses: both profiles record a digest of the routing keys only (Codex `model_provider`, `model_providers`, base URLs and forced login; Claude routing `env` keys and forced login). Profiles from 1.0.11 lack the digest and resume when the config files are unchanged or the current routing is the default. |
-| 2 | Open. A shim killed without cleanup leaves no exit record, and its conversation stays held. A Codex app-server can outlive its shim, so the check must cover it. |
+| 2 | A writer without an exit record releases its conversation once its shim is gone (PID and start time), its provider worker is gone (start time recorded since this release; an unrecorded worker counts as gone only when its PID is free) and no Codex app-server answers on the session socket. Identities recorded before the current boot count as gone. The hold checks and the Claude and Codex resume preconditions share this rule. |
 | 3 | Codex `thread/resume` allows 60 s inside the 85 s owner wait and the 100 s client wait. Named constants and a unit test keep the order. |
 | 4 | `resume_from` carries the name, tag and lineage. `swarm reattach` and raw relaunches with `resume_conversation_id` still create unrelated sessions. |
 | 5 | The board opens the relocation prompt only for a relocation or a missing source directory, and otherwise shows `Resume failed: <error>`. The daemon logs `daemon: resume refused for "<source>": <error>`, with the source quoted, for every resume that fails to reserve or start. |
@@ -36,7 +36,7 @@ Each step is saved in the manifest. The command prints one line per session (`re
 
 `swarm restore` reopens the agents of the latest manifest in the same detached worker. It never stops a session or switches a release: a carry interrupted while stopping is recorded as `interrupted` and only reopened. Each agent reopens from its latest successor. An agent already running from its recorded session, conversation or a successor resumed from it is left alone, so the command is idempotent. A successor the owner stopped or deleted after the carry is `skipped`. `swarm restore --dry-run` prints the manifest time and the action for each agent. Printed manifests never include session environments.
 
-After a crash or reboot the killed successors leave no exit record, so their conversations stay held and `resume_from` and external resume are refused (swarm-dy0.2). Restore then reopens them fresh, with the refusals recorded, until that is fixed.
+After a crash or reboot the killed successors have no exit record. Rule 2 releases their conversations, so restore resumes them.
 
 `swarm upgrade --unattended` stages and activates only when no writer runs. It carries sessions only with `--carry`, for example `ExecStart=.../swarm upgrade --unattended --carry` in the nightly unit. Without it, run `swarm upgrade --activate` after a nightly stage.
 
