@@ -73,13 +73,14 @@ fn cold_start(
     let expected = bound.map(|_| {
         crate::supervisor::endpoint(&root.canonicalize().unwrap_or_else(|_| root.to_owned()))
     });
-    let child = command(socket, root, saved, bound)?.spawn()?;
+    let child = command(&env::current_exe()?, socket, root, saved, bound)?.spawn()?;
     wait_for_start(child, || {
         reachable(socket, expected.as_deref()).unwrap_or(false)
     })
 }
 
 fn command(
+    exe: &Path,
     socket: &Path,
     root: &Path,
     saved: Option<Vec<String>>,
@@ -90,7 +91,7 @@ fn command(
         .map(|(_, log)| log.to_owned())
         .unwrap_or_else(|| crate::clean::DiagnosticLog::path(root));
     let log = crate::clean::DiagnosticLog::open_owner(&log_path)?;
-    let mut cmd = Command::new(env::current_exe()?);
+    let mut cmd = Command::new(exe);
     if let Some(entries) = saved {
         cmd.env_clear();
         for kv in &entries {
@@ -179,6 +180,35 @@ pub(crate) fn restart() -> io::Result<()> {
     };
     request_restart(&mut client, &std::fs::canonicalize(ipc::state_path()?)?)?;
     ensure_daemon()
+}
+
+/// Stops the configured daemon, if one answers, and waits for it to exit.
+pub(crate) fn stop() -> io::Result<()> {
+    match ipc::Client::dial(&ipc::socket_path()?, &[RESTART]) {
+        Ok(mut client) => request_restart(&mut client, &std::fs::canonicalize(ipc::state_path()?)?),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Starts the daemon from `launcher` with its saved environment unless one already answers.
+/// An upgrade uses the installation launcher, which resolves to the newly active release.
+pub(crate) fn start_saved(launcher: &Path) -> io::Result<()> {
+    let socket = ipc::socket_path()?;
+    if reachable(&socket, None)? {
+        return Ok(());
+    }
+    let root = ipc::state_path()?;
+    let saved = crate::environment::restore(&root).ok();
+    let child = command(launcher, &socket, &root, saved, None)?.spawn()?;
+    wait_for_start(child, || reachable(&socket, None).unwrap_or(false))
 }
 
 /// The board may restart only the owner and build it originally displayed.
@@ -316,7 +346,7 @@ fn converge() -> io::Result<(u8, String)> {
     let pid = runtime::peer_pid(client.stream())?;
     let birth = runtime::birth(pid)?;
     // The replacement opens its log and execs successfully before it asks the old daemon to retire.
-    let mut child = command(&socket, &root, Some(saved), None)?
+    let mut child = command(&env::current_exe()?, &socket, &root, Some(saved), None)?
         .args(["--replace-idle", &pid.to_string(), &birth.to_string()])
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(12);
