@@ -62,6 +62,15 @@ def drift_native_configuration(config, ancestor):
     (ancestor / ".codex").touch(mode=0o600)
 
 
+def reroute_native_configuration(config):
+    """Point the fixture model provider at another endpoint: credential routing, not drift."""
+    text = config.read_text()
+    rerouted = text.replace('base_url="http://127.0.0.1:', 'base_url="http://127.0.0.2:', 1)
+    assert rerouted != text
+    config.write_text(rerouted)
+    return text
+
+
 def verify_context(row, cwd):
     assert row["cwd"] == str(cwd), row.get("cwd")
     assert row["sandbox_policy"]["type"] in ("read-only", "workspace-write"), row.get("sandbox_policy")
@@ -224,7 +233,20 @@ def rehearse(binary, provider, implementation, root):
         contexts_seen.append(verify_context(contexts(rollout)[-1], selected))
         sessions = [original, moved]
         drift_accepted = None
+        routing_refused = None
         if implementation == "rust":
+            env["SWARM_FIXTURE_SESSION_ID"] = IDS[implementation][2]
+            saved = reroute_native_configuration(config)
+            try:
+                with daemon(binary, env, root / "rerouted.log"):
+                    before = [row["id"] for row in listed(env)]
+                    rejected = request(selected, sessions[-1])
+                    assert rejected["op"] == "error" and "authority" in rejected.get("error", "").lower(), rejected
+                    assert [row["id"] for row in listed(env)] == before
+                    assert observed == list(PROMPTS[:2]), observed
+                    routing_refused = True
+            finally:
+                config.write_text(saved)
             drift_native_configuration(config, root)
         for index in (2, 3):
             env["SWARM_FIXTURE_SESSION_ID"] = IDS[implementation][index]
@@ -250,6 +272,7 @@ def rehearse(binary, provider, implementation, root):
                 "changed_authority_refused": authority_refused,
                 "replacement_rollout_refused": replacement_refused, "inputs": len(observed),
                 "configuration_drift_accepted": drift_accepted,
+                "credential_routing_refused": routing_refused,
                 "turn_context_checkout": ["original", "selected", "selected", "selected"],
                 "turn_context_sandbox": contexts_seen}
     finally:

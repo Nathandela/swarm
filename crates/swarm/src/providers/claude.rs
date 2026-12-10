@@ -219,6 +219,53 @@ mod tests {
     }
 
     #[test]
+    fn resume_refuses_credential_routing_changes_in_settings() {
+        let root = std::env::temp_dir().join(format!(
+            "claude-routing-{}",
+            crate::supervisor::runtime::random_id().unwrap()
+        ));
+        crate::supervisor::runtime::private_dir(&root.join(".claude")).unwrap();
+        let home = std::fs::canonicalize(&root).unwrap();
+        let read = |settings: Value| {
+            crate::supervisor::runtime::write_json(&home.join(".claude/settings.json"), &settings)
+                .unwrap();
+            let entries = vec![
+                ("HOME".to_owned(), home.to_str().unwrap().to_owned()),
+                ("ANTHROPIC_API_KEY".to_owned(), "fixture".to_owned()),
+            ];
+            profile(&entries, &json!([]), &Value::Null).unwrap()
+        };
+        let routed = |url: &str| json!({"env":{"ANTHROPIC_BASE_URL":url}});
+        let original = read(json!({"model":"opus","env":{"ANTHROPIC_BASE_URL":"https://a"}}));
+        let preferences = read(json!({"model":"sonnet","statusLine":{"type":"command"},
+            "env":{"ANTHROPIC_BASE_URL":"https://a","DISABLE_TELEMETRY":"1"}}));
+        assert!(same_resume_profile(&original, &preferences));
+        for changed in [
+            routed("https://b"),
+            json!({"model":"opus"}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a","CLAUDE_CODE_USE_BEDROCK":"1"}}),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://a"},"forceLoginMethod":"console"}),
+        ] {
+            assert!(
+                !same_resume_profile(&original, &read(changed.clone())),
+                "{changed}"
+            );
+        }
+
+        // Profiles saved by 1.0.11 carry no routing digest.
+        let mut legacy = original.clone();
+        legacy.as_object_mut().unwrap().remove("routing");
+        let same = read(json!({"model":"opus","env":{"ANTHROPIC_BASE_URL":"https://a"}}));
+        assert!(same_resume_profile(&legacy, &same));
+        assert!(!same_resume_profile(&legacy, &preferences));
+        assert!(same_resume_profile(
+            &legacy,
+            &read(json!({"model":"haiku"}))
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn floor_version_and_option_arguments() {
         assert!(version("1.9.9 (Claude Code)").is_err());
         assert!(version("3.0.0-preview (Claude Code)").is_err());
@@ -638,16 +685,24 @@ pub(crate) fn profile(
     Ok(json!({
         "home":home,"home_id":[info.dev(),info.ino()],"path":env_value("PATH"),
         "origin":origin,"settings":text_hash(&settings.to_string()),
+        "routing":settings_routing(&settings),
         "options":options.as_object().cloned().unwrap_or_default(),
     }))
 }
 
 /// Resume keeps the native home and account. Claude and its user rewrite settings.json, so a
-/// settings change is accepted drift (ADR-032 D1); credential helpers are refused by profile().
+/// settings change is accepted drift (ADR-032 D1); credential helpers are refused by profile()
+/// and credential routing must match (D5). A profile saved by 1.0.11 has no routing digest, so
+/// its routing is proved only by unchanged settings or a current default routing.
 pub(crate) fn same_resume_profile(old: &Value, current: &Value) -> bool {
-    ["home", "home_id", "origin"]
-        .iter()
-        .all(|key| old[*key] == current[*key])
+    let routing = match old.get("routing") {
+        Some(routing) => routing == &current["routing"],
+        None => old["settings"] == current["settings"] || current["routing"] == DEFAULT_ROUTING,
+    };
+    routing
+        && ["home", "home_id", "origin"]
+            .iter()
+            .all(|key| old[*key] == current[*key])
 }
 
 /// Pinned ordinary Go records retain a launch key, but carry no historical OAuth identity.
@@ -957,6 +1012,65 @@ fn transcript_record(
     ))
 }
 
+/// Environment keys that route Claude credentials or select another account or endpoint.
+fn routing_env(key: &str) -> bool {
+    key.starts_with("ANTHROPIC_")
+        || key.starts_with("AWS_")
+        || key.starts_with("GOOGLE_")
+        || key.starts_with("VERTEX_")
+        || key.starts_with("CLAUDE_CODE_HOST_")
+        || key.starts_with("CLAUDE_CODE_GATEWAY_")
+        || key.starts_with("CLAUDE_CODE_OAUTH_")
+        || key.starts_with("CLAUDE_CODE_USE_")
+        || matches!(
+            key,
+            "CLAUDE_CONFIG_DIR"
+                | "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+                | "CLAUDE_CODE_ACCOUNT_UUID"
+                | "CLAUDE_CODE_API_KEY"
+                | "CLAUDE_CODE_API_KEY_HELPER_TTL_MS"
+                | "CLAUDE_CODE_FEDERATION_PROFILE"
+                | "CLAUDE_CODE_PROFILE"
+                | "CLAUDE_CODE_DEFAULT_PROFILE"
+                | "CLAUDE_CODE_MANAGED_SETTINGS_PATH"
+                | "CLAUDE_CODE_REMOTE_SETTINGS_PATH"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "NO_PROXY"
+                | "http_proxy"
+                | "https_proxy"
+                | "all_proxy"
+                | "no_proxy"
+        )
+}
+
+/// Digest of the credential routing user settings may carry (ADR-032 D5); the default routing
+/// is named so a profile saved without this field can still be compared.
+fn settings_routing(settings: &Value) -> Value {
+    let mut routing: Vec<(&str, &Value)> =
+        ["forceLoginMethod", "forceLoginOrgUUID", "modelProviders"]
+            .into_iter()
+            .map(|key| (key, &settings[key]))
+            .chain(
+                settings["env"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(key, value)| routing_env(key).then_some((key.as_str(), value))),
+            )
+            .filter(|(_, value)| !value.is_null())
+            .collect();
+    routing.sort_by_key(|(key, _)| *key);
+    if routing.is_empty() {
+        json!(DEFAULT_ROUTING)
+    } else {
+        json!(text_hash(&json!(routing).to_string()))
+    }
+}
+
+const DEFAULT_ROUTING: &str = "default";
+
 /// Bind only authority-neutral project and managed settings and verify their
 /// physical ancestors. User settings are separately bound by profile().
 fn dynamic_settings(settings: &Value) -> bool {
@@ -1035,39 +1149,8 @@ pub(crate) fn project_authority(
             .into_iter()
             .any(|key| !source[key].is_null() && source[key] != "")
             || source.get("env").is_some_and(|env| {
-                env.as_object().is_none_or(|vars| {
-                    vars.keys().any(|key| {
-                        key.starts_with("ANTHROPIC_")
-                            || key.starts_with("AWS_")
-                            || key.starts_with("GOOGLE_")
-                            || key.starts_with("VERTEX_")
-                            || key.starts_with("CLAUDE_CODE_HOST_")
-                            || key.starts_with("CLAUDE_CODE_GATEWAY_")
-                            || key.starts_with("CLAUDE_CODE_OAUTH_")
-                            || key.starts_with("CLAUDE_CODE_USE_")
-                            || matches!(
-                                key.as_str(),
-                                "CLAUDE_CONFIG_DIR"
-                                    | "CLAUDE_SECURESTORAGE_CONFIG_DIR"
-                                    | "CLAUDE_CODE_ACCOUNT_UUID"
-                                    | "CLAUDE_CODE_API_KEY"
-                                    | "CLAUDE_CODE_API_KEY_HELPER_TTL_MS"
-                                    | "CLAUDE_CODE_FEDERATION_PROFILE"
-                                    | "CLAUDE_CODE_PROFILE"
-                                    | "CLAUDE_CODE_DEFAULT_PROFILE"
-                                    | "CLAUDE_CODE_MANAGED_SETTINGS_PATH"
-                                    | "CLAUDE_CODE_REMOTE_SETTINGS_PATH"
-                                    | "HTTP_PROXY"
-                                    | "HTTPS_PROXY"
-                                    | "ALL_PROXY"
-                                    | "NO_PROXY"
-                                    | "http_proxy"
-                                    | "https_proxy"
-                                    | "all_proxy"
-                                    | "no_proxy"
-                            )
-                    })
-                })
+                env.as_object()
+                    .is_none_or(|vars| vars.keys().any(|key| routing_env(key)))
             })
         {
             return Err(io::Error::other(

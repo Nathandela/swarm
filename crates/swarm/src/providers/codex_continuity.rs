@@ -31,7 +31,20 @@ fn owned(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn config(path: &Path) -> io::Result<Value> {
+/// Names a profile whose config files carry no credential routing (ADR-032 D5).
+pub(crate) const DEFAULT_ROUTING: &str = "default";
+
+fn routing_digest(routing: &[Value]) -> Value {
+    if routing.is_empty() {
+        json!(DEFAULT_ROUTING)
+    } else {
+        json!(format!("{:x}", Sha256::digest(json!(routing).to_string())))
+    }
+}
+
+/// Fingerprints one config file and adds its credential routing entries to `routing`. An
+/// unparsable file contributes its whole digest, so any change to it refuses resume.
+fn config(path: &Path, routing: &mut Vec<Value>) -> io::Result<Value> {
     match owned(path) {
         Ok(file) => {
             let meta = file.metadata()?;
@@ -40,11 +53,19 @@ fn config(path: &Path) -> io::Result<Value> {
             if data.len() > 1024 * 1024 {
                 return Err(io::Error::other("Codex native config exceeds proof limit"));
             }
-            Ok(json!([
-                meta.dev(),
-                meta.ino(),
-                format!("{:x}", Sha256::digest(data))
-            ]))
+            let digest = format!("{:x}", Sha256::digest(&data));
+            match std::str::from_utf8(&data)
+                .ok()
+                .and_then(super::codex_routing::routing)
+            {
+                Some(entries) => routing.extend(
+                    entries
+                        .into_iter()
+                        .map(|(key, value)| json!([path, key, value])),
+                ),
+                None => routing.push(json!([path, "unparsable", digest])),
+            }
+            Ok(json!([meta.dev(), meta.ino(), digest]))
         }
         // A `.codex` that is a regular file cannot hold a config.
         Err(err)
@@ -174,7 +195,19 @@ pub(crate) fn config_drift(old: &Value, current: &Value) -> Vec<&'static str> {
         .collect()
 }
 
+/// A profile saved by 1.0.11 has no routing digest: its routing is proved only by unchanged
+/// config files or a current default routing.
+fn same_routing(old: &Value, current: &Value) -> bool {
+    match old.get("routing") {
+        Some(routing) => routing == &current["routing"],
+        None => current["routing"] == DEFAULT_ROUTING || config_drift(old, current).is_empty(),
+    }
+}
+
 pub(crate) fn same_origin(old: &Value, current: &Value) -> bool {
+    if !same_routing(old, current) {
+        return false;
+    }
     let (old, current) = (&presence(old), &presence(current));
     [
         "home",
@@ -190,6 +223,9 @@ pub(crate) fn same_origin(old: &Value, current: &Value) -> bool {
 }
 
 pub(crate) fn relocation_origin(old: &Value, current: &Value) -> bool {
+    if !same_routing(old, current) {
+        return false;
+    }
     let (old, current) = (&presence(old), &presence(current));
     [
         "home",
@@ -274,6 +310,9 @@ pub(crate) fn profile(env: &[(String, String)], cwd: &Path, options: &Value) -> 
             json!({"kind":"native","account":format!("{:x}",Sha256::digest(id))})
         }
     };
+    let mut routing = Vec::new();
+    let config_file = config(&home.join("config.toml"), &mut routing)?;
+    let cwd_config = config(&cwd.join("config.toml"), &mut routing)?;
     let mut project = Vec::new();
     for ancestor in cwd.ancestors() {
         let metadata = ancestor.metadata()?;
@@ -281,13 +320,13 @@ pub(crate) fn profile(env: &[(String, String)], cwd: &Path, options: &Value) -> 
             ancestor,
             metadata.dev(),
             metadata.ino(),
-            config(&ancestor.join(".codex/config.toml"))?
+            config(&ancestor.join(".codex/config.toml"), &mut routing)?
         ]));
     }
     Ok(
         json!({"home":root,"native_home":home,"native_home_id":[info.dev(),info.ino()],"path":value("PATH"),
-        "config":config(&home.join("config.toml"))?,"project":project,"account":account,
-        "system_policy":"absent-v1", "cwd_config":config(&cwd.join("config.toml"))?,
+        "config":config_file,"project":project,"account":account,
+        "system_policy":"absent-v1", "cwd_config":cwd_config,"routing":routing_digest(&routing),
         "options":options.as_object().cloned().unwrap_or_default()}),
     )
 }
@@ -1039,7 +1078,7 @@ mod tests {
     #[test]
     fn rewritten_config_content_keeps_the_native_origin() {
         let old = json!({"home":"/home","native_home":"/home/.codex","native_home_id":[1,2],
-        "config":[1,3,"preferences"],"cwd_config":[1,4,"checkout"],"system_policy":"absent-v1",
+        "config":[1,3,"preferences"],"cwd_config":[1,4,"checkout"],"system_policy":"absent-v1","routing":"default",
         "project":[["/projects/work",1,5,null],["/projects",1,6,[1,7,"project"]]]});
         let mut rewritten = old.clone();
         rewritten["config"] = json!([1, 8, "rewritten"]);
@@ -1062,13 +1101,73 @@ mod tests {
     }
 
     #[test]
+    fn credential_routing_changes_refuse_but_preference_rewrites_do_not() {
+        let old = json!({"home":"/home","native_home":"/home/.codex","native_home_id":[1,2],
+        "config":[1,3,"preferences"],"cwd_config":null,"system_policy":"absent-v1",
+        "project":[["/projects/work",1,5,null]],"routing":"proxy-a"});
+        let mut rewritten = old.clone();
+        rewritten["config"] = json!([1, 8, "rewritten"]);
+        assert!(same_origin(&old, &rewritten));
+        assert!(relocation_origin(&old, &rewritten));
+        rewritten["routing"] = json!("proxy-b");
+        assert!(!same_origin(&old, &rewritten));
+        assert!(!relocation_origin(&old, &rewritten));
+    }
+
+    /// Profiles saved by 1.0.11 carry no routing digest: unknown routing is accepted only when
+    /// the config files are unchanged or the current routing is the provider default.
+    #[test]
+    fn legacy_profiles_without_routing_accept_only_provable_routing() {
+        let legacy = json!({"home":"/home","native_home":"/home/.codex","native_home_id":[1,2],
+        "config":[1,3,"preferences"],"cwd_config":null,"system_policy":"absent-v1",
+        "project":[["/projects/work",1,5,null]]});
+        let mut current = legacy.clone();
+        current["routing"] = json!(DEFAULT_ROUTING);
+        current["config"] = json!([1, 8, "rewritten"]);
+        assert!(same_origin(&legacy, &current));
+        current["routing"] = json!("proxy");
+        assert!(!same_origin(&legacy, &current));
+        current["config"] = legacy["config"].clone();
+        assert!(same_origin(&legacy, &current));
+    }
+
+    #[test]
+    fn profile_routing_digest_names_only_credential_routing() -> io::Result<()> {
+        let root = crate::test_temp::root()
+            .canonicalize()?
+            .join(format!("codex-routing-{}", runtime::random_id()?));
+        runtime::private_dir(&root.join(".codex"))?;
+        let file = root.join(".codex/config.toml");
+        let digest = |text: &str| -> io::Result<Value> {
+            let mut routing = Vec::new();
+            fs::write(&file, text)?;
+            config(&file, &mut routing)?;
+            Ok(routing_digest(&routing))
+        };
+        let plain = digest("model = \"gpt-5\"\n")?;
+        let proxy =
+            digest("model_provider = \"p\"\n[model_providers.p]\nbase_url = \"https://a\"\n")?;
+        let moved =
+            digest("model_provider = \"p\"\n[model_providers.p]\nbase_url = \"https://b\"\n")?;
+        let malformed = digest("model = \n")?;
+        let edited = digest("model = \n# edited\n")?;
+        fs::remove_dir_all(root)?;
+        assert_eq!(plain, json!(DEFAULT_ROUTING));
+        assert_ne!(proxy, plain);
+        assert_ne!(proxy, moved);
+        assert_ne!(malformed, plain);
+        assert_ne!(malformed, edited);
+        Ok(())
+    }
+
+    #[test]
     fn a_codex_file_in_an_ancestor_holds_no_config() -> io::Result<()> {
         let root = crate::test_temp::root()
             .canonicalize()?
             .join(format!("codex-file-{}", runtime::random_id()?));
         runtime::private_dir(&root)?;
         File::create(root.join(".codex"))?;
-        let found = config(&root.join(".codex/config.toml"));
+        let found = config(&root.join(".codex/config.toml"), &mut Vec::new());
         fs::remove_dir_all(root)?;
         assert_eq!(found?, Value::Null);
         Ok(())
