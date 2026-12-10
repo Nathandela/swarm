@@ -59,3 +59,7 @@ python3 scripts/verification/parity/test_board.py --supervisor "$prefix/swarm" -
 ```
 
 This run covers the signed November 26 development archive. Release qualification requires rebuilding and running the same checks against the selected release source.
+
+## Session carry on December 10
+
+`scripts/verification/provider_native_linux.sh FIXTURE claude rust_upgrade_carry.py` ran in the bwrap harness with two stamped debug builds (`1.0.98`, `1.0.99`) of the carry branch in a private managed installation and Claude 2.1.341 against the loopback model. `swarm upgrade --activate` stopped a Claude session that had run a turn and one that never had, reaped a dead writer marker, activated `1.0.99`, restarted the daemon on that build and reopened the first with `resume_from` on its original conversation and the second fresh, both with name and tag, in 9.1 s. After the resumed successor was killed, `swarm restore --dry-run` listed it for resume and the other as running, and `swarm restore` reopened only the killed one. The first run waited the full five-minute idle bound because a session without a turn reports `Turn: unknown`; the carry now waits only for `Turn: active`. The harness has no systemd user manager, so the worker used the `setsid` fallback. Codex was covered by unit tests only.
