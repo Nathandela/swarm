@@ -943,7 +943,8 @@ impl Session {
             self.verify_effective()?.to_owned()
         };
         let current = codex_continuity::profile(&env, &cwd, &old["options"])?;
-        let same_authority = if relocate && cwd != self.effective {
+        let relocation = relocate && cwd != self.effective;
+        let same_authority = if relocation {
             codex_continuity::relocation_origin(old, &current)
         } else {
             codex_continuity::same_origin(old, &current)
@@ -956,7 +957,7 @@ impl Session {
                         && proof["thread"] == thread
                 })
         {
-            return Err(io::Error::other("Codex native origin or authority changed"));
+            return Err(codex_continuity::origin_refusal(old, &current, relocation));
         }
         let drift = codex_continuity::config_drift(old, &current);
         if !drift.is_empty() {

@@ -111,7 +111,7 @@ impl Session {
         }
         let current = codex_continuity::profile(&env, &cwd, &old["options"])?;
         if old["account"] != current["account"] || !codex_continuity::same_origin(old, &current) {
-            return Err(io::Error::other("Codex native origin or authority changed"));
+            return Err(codex_continuity::origin_refusal(old, &current, false));
         }
         let rollout = codex_continuity::retained_rollout(
             Path::new(field(old, "native_home")),

@@ -124,7 +124,9 @@ impl Session {
                     || !providers::codex_continuity::same_origin(old, &current)
                     || old["account"] != current["account"]
                 {
-                    return Err(io::Error::other("Codex native origin or authority changed"));
+                    return Err(providers::codex_continuity::origin_refusal(
+                        old, &current, false,
+                    ));
                 }
                 let rollout = providers::codex_continuity::retained_rollout(
                     Path::new(field(old, "native_home")),
