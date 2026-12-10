@@ -17,6 +17,10 @@ use tungstenite::{
     Error, Message, WebSocket, client::client_with_config, protocol::WebSocketConfig,
 };
 
+/// How long the shim waits for `thread/resume` to prove the exact idle source thread. Large
+/// threads took 17-40 s to resume (beads swarm-kce).
+const RESUME_PROOF: Duration = Duration::from_secs(60);
+
 pub(super) struct Backend {
     child: Option<Child>,
 }
@@ -112,7 +116,7 @@ impl Channel {
             joined: true,
             ..Observation::default()
         };
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + RESUME_PROOF;
         while Instant::now() < deadline {
             let Some(frame) = read(&mut self.connection)? else {
                 continue;
@@ -1334,6 +1338,16 @@ pub(super) fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A caller must never give up while a successor may still start: the shim's resume proof
+    /// fits inside the daemon's readiness wait, which fits inside the client launch timeout.
+    #[test]
+    fn codex_resume_deadlines_nest_and_cover_large_threads() {
+        use crate::supervisor::session::CODEX_READY;
+        assert!(RESUME_PROOF > Duration::from_secs(40), "{RESUME_PROOF:?}");
+        assert!(RESUME_PROOF < CODEX_READY);
+        assert!(CODEX_READY < crate::ipc::launch_timeout("codex"));
+    }
 
     #[test]
     fn scheduled_finish_is_bound_to_native_root_turn_and_last_assistant_item() {

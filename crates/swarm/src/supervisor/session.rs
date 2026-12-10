@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+/// How long the daemon waits for a Codex shim to answer, including its resume proof.
+pub(crate) const CODEX_READY: Duration = Duration::from_secs(85);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Starting,
@@ -1405,13 +1408,15 @@ impl Session {
         let resumed = meta["claude_resume"]["conversation_id"].as_str();
         let codex = meta["codex_resume"]["thread"].as_str();
         let deadline = Instant::now()
-            + Duration::from_secs(match self.agent.as_str() {
-                "claude" if resumed.is_some() => 8,
-                "opencode" => 45,
-                "codex" => 85,
-                "hermes" if self.hermes_native => 75,
-                _ => 3,
-            });
+            + match self.agent.as_str() {
+                "codex" => CODEX_READY,
+                agent => Duration::from_secs(match agent {
+                    "claude" if resumed.is_some() => 8,
+                    "opencode" => 45,
+                    "hermes" if self.hermes_native => 75,
+                    _ => 3,
+                }),
+            };
         loop {
             if self.dial().is_ok() {
                 if self.agent == "opencode" {
