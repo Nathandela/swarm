@@ -3186,11 +3186,12 @@ mod writer_hold_tests {
     }
 
     #[test]
-    fn identities_recorded_under_another_boot_id_are_dead() {
+    fn a_changed_boot_id_releases_only_when_the_current_boot_id_is_known() {
+        let current = boot_id();
         let (session, dir) = crashed_with(me(), me(), json!({"boot_id":"previous-boot"}));
-        assert!(!session.owns_codex_thread("thread-1"));
+        assert_eq!(session.owns_codex_thread("thread-1"), current.is_none());
         fs::remove_dir_all(dir).unwrap();
-        if let Some(current) = boot_id() {
+        if let Some(current) = current {
             let (session, dir) = crashed_with(me(), me(), json!({"boot_id":current}));
             assert!(session.owns_codex_thread("thread-1"));
             fs::remove_dir_all(dir).unwrap();
