@@ -549,8 +549,18 @@ fn composer(screen: &vt100::Screen, draft: &str, footer: &str) -> bool {
         line.strip_prefix('❯')
             .is_some_and(|body| placeholder || body.trim() == draft)
     }) && lines.next().is_some_and(separator)
-        // Status lines and mode hints below the composer vary with settings and versions.
-        && (footer.is_empty() || lines.any(|line| line.trim_start().starts_with(footer)))
+        && {
+            // Status lines and mode hints below the composer vary with settings and versions,
+            // but a selection menu or a panel there means the composer is not what has focus.
+            let below: Vec<String> = lines.collect();
+            below
+                .iter()
+                .all(|line| !line.trim().starts_with(['❯', '›', '╭', '│', '╰']))
+                && (footer.is_empty()
+                    || below
+                        .iter()
+                        .any(|line| line.trim_start().starts_with(footer)))
+        }
 }
 
 pub(crate) fn startup_attention(screen: &vt100::Screen) -> bool {
@@ -595,6 +605,54 @@ mod schedule_tests {
             None
         );
         assert!(canonical_id(&new_conversation().unwrap()));
+    }
+
+    #[test]
+    fn idle_composer_refuses_a_menu_or_panel_below() {
+        let idle = "\x1b[?1049h\x1b[?2004h\x1b[5;1H───────────── Test ─\x1b[6;1H❯  \x1b[7;1H────────────────────";
+        for (below, empty) in [
+            ("  ? for shortcuts", true),
+            ("  ⏵⏵ auto mode on", true),
+            ("❯ 1. Yes", false),
+            ("  › 2. No", false),
+            ("╭──────────────────╮", false),
+            ("│ Select model     │", false),
+            ("╰──────────────────╯", false),
+        ] {
+            let mut parser = vt100::Parser::new(10.try_into().unwrap(), 20.try_into().unwrap(), 0);
+            parser.process(format!("{idle}\x1b[9;1H{below}\x1b[6;3H").as_bytes());
+            assert_eq!(empty_composer(parser.screen()), empty, "{below}");
+        }
+    }
+
+    #[test]
+    fn rendered_paste_on_the_main_screen_requires_the_exact_paste() {
+        let draft = "[Pasted text #1 +2 lines]";
+        let screen = |below: &str| {
+            let mut parser = vt100::Parser::new(10.try_into().unwrap(), 40.try_into().unwrap(), 0);
+            parser.process(
+                format!(
+                    "\x1b[?2004h\x1b[5;1H{}\x1b[6;1H❯ {draft}\x1b[7;1H{}\x1b[8;1H{below}\x1b[6;{}H",
+                    "─".repeat(40),
+                    "─".repeat(40),
+                    draft.len() + 3
+                )
+                .as_bytes(),
+            );
+            parser
+        };
+        let footer = "  paste again to expand";
+        assert!(!screen(footer).screen().alternate_screen());
+        assert!(rendered_paste(screen(footer).screen(), "a\nb\nc"));
+        assert!(!rendered_paste(screen(footer).screen(), "a\nb"));
+        assert!(!rendered_paste(
+            screen("  ? for shortcuts").screen(),
+            "a\nb\nc"
+        ));
+        assert!(!rendered_paste(
+            screen(&format!("{footer}\x1b[9;1H❯ 1. Yes")).screen(),
+            "a\nb\nc"
+        ));
     }
 }
 
