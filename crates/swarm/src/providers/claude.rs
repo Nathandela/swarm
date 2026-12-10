@@ -309,6 +309,29 @@ pub(crate) fn canonical_id(id: &str) -> bool {
 mod observation_tests {
     use super::*;
 
+    // Idle Claude 2.1.340 manager screen at the dispatcher's 32x120 size. It shows
+    // a dim placeholder suggestion and a footer without "? for shortcuts".
+    #[test]
+    fn idle_claude_2_1_340_composer_is_empty() {
+        let mut parser = vt100::Parser::new(32.try_into().unwrap(), 120.try_into().unwrap(), 0);
+        parser.process(include_bytes!(
+            "../../tests/fixtures/claude-2.1.340-idle.raw"
+        ));
+        let screen = parser.screen();
+        assert!(manager_empty_composer(screen));
+    }
+
+    #[test]
+    fn typed_claude_draft_is_not_an_empty_composer() {
+        let mut parser = vt100::Parser::new(32.try_into().unwrap(), 120.try_into().unwrap(), 0);
+        parser.process(include_bytes!(
+            "../../tests/fixtures/claude-2.1.340-idle.raw"
+        ));
+        // Owner text over the placeholder, cursor parked back at the prompt column.
+        parser.process(b"\x1b[7;3H\x1b[0mhello\x1b[7;3H");
+        assert!(!manager_empty_composer(parser.screen()));
+    }
+
     #[test]
     fn late_child_exit_does_not_finish_a_new_parent_turn() {
         let mut observation = Observation::default();
@@ -401,17 +424,20 @@ pub(crate) fn manager_empty_composer(screen: &vt100::Screen) -> bool {
     let above = lines.next();
     let composer = lines.next();
     let below = lines.next();
-    let footer = lines.next();
+    // Claude shows an idle placeholder suggestion in dim text; typed text is never dim.
+    let placeholder = (2..cols.get()).all(|col| {
+        screen
+            .cell(row, col)
+            .is_none_or(|cell| !cell.has_contents() || cell.dim())
+    });
     above.is_some_and(|line| {
         line.ends_with('─') && line.chars().take_while(|ch| *ch == '─').count() >= 8
-    }) && composer.is_some_and(|line| {
-        line.strip_prefix('❯')
-            .is_some_and(|tail| tail.trim().is_empty())
-    }) && below.is_some_and(|line| {
-        line.chars().count() == usize::from(cols.get()) && line.chars().all(|ch| ch == '─')
-    }) && footer
-        .is_some_and(|line| line.contains("manual mode on") && line.contains("? for shortcuts"))
-        && lines.all(|line| line.trim().is_empty())
+    }) && composer.is_some_and(|line| line.starts_with('❯'))
+        && placeholder
+        && below.is_some_and(|line| {
+            line.chars().count() == usize::from(cols.get()) && line.chars().all(|ch| ch == '─')
+        })
+        && lines.any(|line| line.contains("manual mode on"))
 }
 
 pub(crate) fn rendered_paste(screen: &vt100::Screen, text: &str) -> bool {
