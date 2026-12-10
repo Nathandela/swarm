@@ -2956,24 +2956,21 @@ pub(crate) fn exit_report(dir: &Path, token: &str) -> io::Result<Value> {
     Ok(exit)
 }
 
-/// Whether a process identity was recorded before this boot, so it cannot be running.
-fn previous_boot(record: &Path) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let boot = fs::read_to_string("/proc/stat").ok().and_then(|stat| {
-            stat.lines()
-                .find_map(|line| line.strip_prefix("btime ")?.trim().parse::<u64>().ok())
-        });
-        let written = fs::metadata(record)
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
-        if let (Some(boot), Some(written)) = (boot, written) {
-            return written.as_secs() < boot;
-        }
-    }
-    let _ = record;
-    false
+/// This boot's identity (Linux), recorded with each shim identity.
+pub(crate) fn boot_id() -> Option<String> {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+}
+
+/// The record names another boot, so none of its processes can be running. Records
+/// without a boot id rely on PID and start time alone.
+fn previous_boot(owner: &Value) -> bool {
+    owner["boot_id"]
+        .as_str()
+        .zip(boot_id())
+        .is_some_and(|(recorded, current)| recorded != current)
 }
 
 /// `pid` no longer runs the process born at `birth`; an unknown birth proves nothing
@@ -2988,24 +2985,47 @@ fn process_gone(pid: u32, birth: Option<u64>) -> io::Result<bool> {
     }
 }
 
+/// A recorded group leader and every process left in its group are gone. A wrapper can
+/// exit while the real CLI it started keeps writing in the same group.
+fn leader_gone(owner: &Value, pid: &str, birth: &str) -> io::Result<bool> {
+    let pid = owner[pid].as_u64().and_then(|pid| i32::try_from(pid).ok());
+    let birth = owner[birth].as_u64();
+    let (Some(pid), false) = (pid.filter(|pid| *pid > 1), birth == Some(0)) else {
+        return Ok(false);
+    };
+    // SAFETY: kill with signal 0 only probes the process group.
+    let group_empty = unsafe { libc::kill(-pid, 0) } == -1
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    Ok(process_gone(pid as u32, birth)? && group_empty)
+}
+
+/// Whether something accepts on the app-server socket within a short bound.
+fn socket_answers(path: PathBuf) -> bool {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(std::os::unix::net::UnixStream::connect(path).is_ok());
+    });
+    // A connect that does not finish counts as an answer: the hold stays.
+    receiver
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or(true)
+}
+
 /// A writer without an exit report releases its conversation only when its shim, its
 /// provider worker and any Codex app-server it started are all gone.
 fn writer_released(dir: &Path, token: &str) -> io::Result<bool> {
     if !owner_gone(dir, token)? {
         return Ok(false);
     }
-    let path = dir.join("owner.json");
-    let owner = runtime::read_json(&path)?;
-    let Some(worker) = owner["worker_pid"]
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok())
-    else {
-        return Ok(false);
-    };
-    Ok(
-        (previous_boot(&path) || process_gone(worker, owner["worker_birth"].as_u64())?)
-            && std::os::unix::net::UnixStream::connect(dir.join("b")).is_err(),
-    )
+    let owner = runtime::read_json(&dir.join("owner.json"))?;
+    if previous_boot(&owner) {
+        return Ok(true);
+    }
+    let app_server_gone = owner["app_server_pid"].is_null()
+        || leader_gone(&owner, "app_server_pid", "app_server_birth")?;
+    Ok(leader_gone(&owner, "worker_pid", "worker_birth")?
+        && app_server_gone
+        && !socket_answers(dir.join("b")))
 }
 
 pub(crate) fn owner_gone(dir: &Path, token: &str) -> io::Result<bool> {
@@ -3028,7 +3048,7 @@ pub(crate) fn owner_gone(dir: &Path, token: &str) -> io::Result<bool> {
     if owner["token"] != token {
         return Err(io::Error::other("unproven shim owner record"));
     }
-    if previous_boot(&dir.join("owner.json")) {
+    if previous_boot(&owner) {
         return Ok(true);
     }
     process_gone(pid as u32, Some(birth))
@@ -3079,6 +3099,10 @@ mod writer_hold_tests {
     /// A codex session whose shim and worker identities are `shim` and `worker`, with no
     /// exit record.
     fn crashed(shim: (u32, u64), worker: (u32, u64)) -> (Session, PathBuf) {
+        crashed_with(shim, worker, json!({}))
+    }
+
+    fn crashed_with(shim: (u32, u64), worker: (u32, u64), extra: Value) -> (Session, PathBuf) {
         let id = runtime::random_id().unwrap();
         let dir = crate::test_temp::root().join(&id);
         runtime::private_dir(&dir).unwrap();
@@ -3092,11 +3116,11 @@ mod writer_hold_tests {
             }),
         )
         .unwrap();
-        runtime::write_json(
-            &dir.join("owner.json"),
-            &json!({"token":token,"pid":shim.0,"birth":shim.1,"worker_pid":worker.0,"worker_birth":worker.1}),
-        )
-        .unwrap();
+        let mut owner = json!({"token":token,"pid":shim.0,"birth":shim.1,"worker_pid":worker.0,"worker_birth":worker.1});
+        for (key, value) in extra.as_object().unwrap() {
+            owner[key] = value.clone();
+        }
+        runtime::write_json(&dir.join("owner.json"), &owner).unwrap();
         (Session::load(dir.clone()).unwrap(), dir)
     }
 
@@ -3150,15 +3174,76 @@ mod writer_hold_tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
-    fn processes_recorded_before_this_boot_are_dead() {
+    fn a_live_writer_holds_even_when_its_record_looks_older_than_boot() {
         let (session, dir) = crashed(me(), me());
         let owner = fs::File::options()
             .write(true)
             .open(dir.join("owner.json"))
             .unwrap();
         owner.set_modified(std::time::UNIX_EPOCH).unwrap();
+        assert!(session.owns_codex_thread("thread-1"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn identities_recorded_under_another_boot_id_are_dead() {
+        let (session, dir) = crashed_with(me(), me(), json!({"boot_id":"previous-boot"}));
         assert!(!session.owns_codex_thread("thread-1"));
+        fs::remove_dir_all(dir).unwrap();
+        if let Some(current) = boot_id() {
+            let (session, dir) = crashed_with(me(), me(), json!({"boot_id":current}));
+            assert!(session.owns_codex_thread("thread-1"));
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_dead_wrapper_holds_while_its_process_group_runs() {
+        use std::io::Write as _;
+        use std::os::unix::process::CommandExt;
+        let mut wrapper = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & read line"])
+            .stdin(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let identity = (wrapper.id(), runtime::birth(wrapper.id()).unwrap());
+        wrapper.stdin.take().unwrap().write_all(b"\n").unwrap();
+        wrapper.wait().unwrap();
+        let (session, dir) = crashed(killed(), identity);
+        let held = session.owns_codex_thread("thread-1");
+        // SAFETY: the group is this test's own dummy sleep.
+        unsafe { libc::kill(-(identity.0 as i32), libc::SIGKILL) };
+        fs::remove_dir_all(dir).unwrap();
+        assert!(held, "the real CLI may still write in the wrapper's group");
+    }
+
+    #[test]
+    fn a_live_app_server_holds_and_a_dead_one_releases() {
+        let (session, dir) = crashed_with(
+            killed(),
+            killed(),
+            json!({"app_server_pid":me().0,"app_server_birth":me().1}),
+        );
+        assert!(session.owns_codex_thread("thread-1"));
+        fs::remove_dir_all(dir).unwrap();
+        let dead = killed();
+        let (session, dir) = crashed_with(
+            killed(),
+            killed(),
+            json!({"app_server_pid":dead.0,"app_server_birth":dead.1}),
+        );
+        assert!(!session.owns_codex_thread("thread-1"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unknown_worker_identity_holds() {
+        let (session, dir) = crashed(killed(), (1, 5));
+        assert!(session.owns_codex_thread("thread-1"));
+        fs::remove_dir_all(dir).unwrap();
+        let (session, dir) = crashed(killed(), (killed().0, 0));
+        assert!(session.owns_codex_thread("thread-1"));
         fs::remove_dir_all(dir).unwrap();
     }
 }

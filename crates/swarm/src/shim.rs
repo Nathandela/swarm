@@ -752,7 +752,12 @@ fn serve(dir: &Path) -> io::Result<()> {
             "token": token, "pid": pid, "birth": runtime::birth(pid)?,
             "worker_pid": child.id(),
             "worker_birth": opencode.as_ref().map_or_else(|| runtime::birth(child.id()).ok(), |backend| Some(backend.worker_birth())),
+            "boot_id": crate::supervisor::session::boot_id(),
         });
+        if let Some(server) = backend.as_ref().and_then(|backend| backend.pid()) {
+            owner["app_server_pid"] = json!(server);
+            owner["app_server_birth"] = json!(runtime::birth(server)?);
+        }
         if bootstrap["late_mail_route"].is_object()
             && let Ok(process) = crate::supervisor::late_mail_peer::snapshot(child.id())
         {

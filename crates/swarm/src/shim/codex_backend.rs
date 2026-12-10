@@ -50,6 +50,13 @@ impl Backend {
     }
 }
 
+impl Backend {
+    /// The app-server's PID, recorded so a crashed shim's thread stays held while it runs.
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+}
+
 impl Drop for Backend {
     fn drop(&mut self) {
         let _ = self.shutdown();
