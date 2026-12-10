@@ -1,10 +1,11 @@
 //! The Gateway startup handshake is shared by connector verification and replay tests.
-use super::config::{Config, invalid, load_token};
+use super::config::{Config, invalid, load_token, snowflake};
+use crate::supervisor::runtime;
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::{Message, WebSocket, client_tls_with_config, protocol::WebSocketConfig};
 
 const HOST: &str = "gateway.discord.gg";
@@ -50,8 +51,78 @@ fn with_team_intents<T>(
     }
 }
 
+/// Discord resets a bot token after 1000 IDENTIFY calls in 24 hours, so a
+/// crash-looping connector must not identify on every restart.
+const IDENTIFY_PER_HOUR: usize = 20;
+const _: () = assert!(IDENTIFY_PER_HOUR * 24 < 1000);
+
+/// A spent IDENTIFY budget; callers wait in process until `retry_at`.
+#[derive(Debug)]
+struct BudgetSpent {
+    retry_at: u64,
+    wait: u64,
+}
+
+impl std::fmt::Display for BudgetSpent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "IDENTIFY budget spent; retry in {}s", self.wait)
+    }
+}
+
+impl std::error::Error for BudgetSpent {}
+
+pub(super) fn identify_retry_at(error: &io::Error) -> Option<SystemTime> {
+    error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<BudgetSpent>())
+        .map(|spent| UNIX_EPOCH + Duration::from_secs(spent.retry_at))
+}
+
+/// Discord counts IDENTIFY per application, and the token directory may be read-only.
+fn ledger_path(state: &Path, config: &Config) -> io::Result<PathBuf> {
+    let application = config.text("application_id");
+    if !snowflake(application) {
+        return Err(invalid("invalid Discord application_id"));
+    }
+    Ok(state.join(format!("discord-identify-{application}.json")))
+}
+
+/// Records one IDENTIFY in the application's ledger, or refuses when the rolling hour is spent.
+pub(super) fn admit_identify(ledger: &Path, now: u64) -> io::Result<()> {
+    let _lease = runtime::lock_for(&ledger.with_extension("lock"), TIMEOUT)?;
+    let mut recent: Vec<u64> = match runtime::read_json(ledger) {
+        Ok(data) => serde_json::from_value(data).map_err(io::Error::other),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+    .map_err(|error| {
+        io::Error::other(format!(
+            "Discord IDENTIFY ledger {} is unreadable: {error}",
+            ledger.display()
+        ))
+    })?;
+    // An entry from a clock that has since been corrected backwards no longer counts.
+    recent.retain(|at| *at <= now && now < at.saturating_add(3_600));
+    if recent.len() >= IDENTIFY_PER_HOUR {
+        let retry_at = recent
+            .iter()
+            .min()
+            .map_or(now, |at| at.saturating_add(3_600));
+        return Err(io::Error::other(BudgetSpent {
+            retry_at,
+            wait: retry_at - now,
+        }));
+    }
+    recent.push(now);
+    runtime::write_json(ledger, &json!(recent))
+}
+
 fn open_once(config: &Config, intents: u64, team: bool) -> io::Result<(Connection, Cursor)> {
-    let token = load_token(Path::new(config.text("token_file")))?;
+    let token_file = Path::new(config.text("token_file"));
+    let token = load_token(token_file)?;
+    let state = crate::ipc::state_path()?;
+    std::fs::create_dir_all(&state)?;
+    let ledger = ledger_path(&state, config)?;
     let timeout = Instant::now() + TIMEOUT;
     let mut stream = None;
     for address in (HOST, 443).to_socket_addrs()? {
@@ -72,7 +143,7 @@ fn open_once(config: &Config, intents: u64, team: bool) -> io::Result<(Connectio
         .max_frame_size(Some(MAX_FRAME));
     let (mut socket, _) = client_tls_with_config(URL, stream, Some(limits), None)
         .map_err(|_| io::Error::other("Discord Gateway TLS or WebSocket handshake failed"))?;
-    let cursor = ready_with(&mut socket, config, &token, intents, team)?;
+    let cursor = ready_with(&mut socket, config, &token, intents, team, &ledger)?;
     if config.0["calls"].is_object() {
         use tungstenite::stream::MaybeTlsStream;
         match socket.get_mut() {
@@ -156,7 +227,11 @@ pub(super) fn ready(
     token: &str,
 ) -> io::Result<Cursor> {
     let team = team_calls(config);
-    ready_with(socket, config, token, intents(config, team), team)
+    let ledger = std::env::temp_dir().join(format!(
+        "swarm-identify-ready-{}.json",
+        runtime::random_id()?
+    ));
+    ready_with(socket, config, token, intents(config, team), team, &ledger)
 }
 
 fn intents(config: &Config, team: bool) -> u64 {
@@ -178,6 +253,7 @@ pub(super) fn ready_with(
     token: &str,
     intents: u64,
     team: bool,
+    ledger: &Path,
 ) -> io::Result<Cursor> {
     let timeout = Instant::now() + TIMEOUT;
     let hello = next(socket, timeout)?;
@@ -188,6 +264,10 @@ pub(super) fn ready_with(
     if hello["op"] != 10 {
         return Err(invalid("Discord Gateway did not send Hello"));
     }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    admit_identify(ledger, now.as_secs())?;
     send(
         socket,
         json!({"op": 2, "d": {
@@ -282,6 +362,152 @@ pub(super) fn send(socket: &mut WebSocket<impl Read + Write>, event: Value) -> i
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    fn identify_ledger(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "swarm-identify-{name}-{}",
+            crate::supervisor::runtime::random_id().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("bot.identify.json")
+    }
+
+    #[test]
+    fn identify_budget_refuses_a_restart_loop_before_discord_resets_the_token() {
+        let ledger = identify_ledger("loop");
+        let start = 1_800_000_000;
+        for restart in 0..IDENTIFY_PER_HOUR as u64 {
+            admit_identify(&ledger, start + restart * 10).unwrap();
+        }
+        let refused = admit_identify(&ledger, start + 300).unwrap_err();
+        assert!(refused.to_string().contains("IDENTIFY budget"), "{refused}");
+        // A refusal is not an IDENTIFY and must not consume budget.
+        assert!(admit_identify(&ledger, start + 310).is_err());
+    }
+
+    #[test]
+    fn identify_budget_recovers_once_the_hour_has_passed() {
+        let ledger = identify_ledger("recover");
+        let start = 1_800_000_000;
+        for restart in 0..IDENTIFY_PER_HOUR as u64 {
+            admit_identify(&ledger, start + restart).unwrap();
+        }
+        assert!(admit_identify(&ledger, start + 3_599).is_err());
+        admit_identify(&ledger, start + 3_600).unwrap();
+    }
+
+    #[test]
+    fn identify_entries_from_a_clock_that_ran_ahead_are_dropped() {
+        let ledger = identify_ledger("future");
+        let start = 1_800_000_000;
+        let ahead = start + 86_400;
+        for restart in 0..IDENTIFY_PER_HOUR as u64 {
+            admit_identify(&ledger, ahead + restart).unwrap();
+        }
+        // The clock is corrected backwards: the future entries no longer hold the budget.
+        admit_identify(&ledger, start).unwrap();
+    }
+
+    #[test]
+    fn identify_budget_refusal_carries_retry_at_for_callers_and_doctor() {
+        let ledger = identify_ledger("typed");
+        let start = 1_800_000_000;
+        for restart in 0..IDENTIFY_PER_HOUR as u64 {
+            admit_identify(&ledger, start + restart).unwrap();
+        }
+        let refused = admit_identify(&ledger, start + 300).unwrap_err();
+        assert_eq!(
+            identify_retry_at(&refused),
+            Some(std::time::UNIX_EPOCH + Duration::from_secs(start + 3_600))
+        );
+        let finding = super::super::doctor::finding("Gateway", Err(refused));
+        assert_eq!(finding["detail"], "IDENTIFY budget spent; retry in 3300s");
+        assert_eq!(identify_retry_at(&io::Error::other("other")), None);
+    }
+
+    #[test]
+    fn concurrent_identify_admissions_never_exceed_the_hourly_cap() {
+        let ledger = identify_ledger("concurrent");
+        let admitted: usize = (0..2)
+            .map(|_| {
+                let ledger = ledger.clone();
+                std::thread::spawn(move || {
+                    (0..IDENTIFY_PER_HOUR)
+                        .filter(|_| admit_identify(&ledger, 1_800_000_000).is_ok())
+                        .count()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .sum();
+        assert_eq!(admitted, IDENTIFY_PER_HOUR);
+    }
+
+    #[test]
+    fn corrupt_identify_ledger_refuses_instead_of_resetting_the_budget() {
+        use std::os::unix::fs::PermissionsExt;
+        let ledger = identify_ledger("corrupt");
+        std::fs::write(&ledger, b"not json").unwrap();
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let refused = admit_identify(&ledger, 1_800_000_000).unwrap_err();
+        assert!(refused.to_string().contains("IDENTIFY ledger"), "{refused}");
+        assert_eq!(std::fs::read(&ledger).unwrap(), b"not json");
+    }
+
+    #[test]
+    fn gateway_failure_before_hello_costs_no_identify() {
+        let ledger = identify_ledger("pre-hello");
+        let (client, server) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut ws = tungstenite::accept(server).unwrap();
+            ws.close(None).unwrap();
+            let _ = ws.flush();
+        });
+        let (mut ws, _) = tungstenite::client("ws://localhost", client).unwrap();
+        let config = Config(json!({"mode":"personal","application_id":"123"}));
+        assert!(ready_with(&mut ws, &config, "fixture", 1 << 12, false, &ledger).is_err());
+        server.join().unwrap();
+        assert!(!ledger.exists());
+    }
+
+    #[test]
+    fn identify_ledger_lives_in_state_so_a_read_only_token_directory_connects() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::test_temp::root().join(format!(
+            "swarm-identify-ro-{}",
+            crate::supervisor::runtime::random_id().unwrap()
+        ));
+        let (state, tokens) = (root.join("state"), root.join("tokens"));
+        crate::supervisor::runtime::private_dir(&state).unwrap();
+        crate::supervisor::runtime::private_dir(&tokens).unwrap();
+        std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let config = Config(json!({
+            "mode":"personal","application_id":"123",
+            "token_file": tokens.join("bot").to_str().unwrap()
+        }));
+        let ledger = ledger_path(&state, &config).unwrap();
+        assert_eq!(ledger, state.join("discord-identify-123.json"));
+        assert!(ledger_path(&state, &Config(json!({"application_id":"../x"}))).is_err());
+        let (client, server) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut ws = tungstenite::accept(server).unwrap();
+            send(&mut ws, json!({"op":10, "d":{"heartbeat_interval":45000}})).unwrap();
+            assert_eq!(next(&mut ws, Instant::now() + TIMEOUT).unwrap()["op"], 2);
+            send(
+                &mut ws,
+                json!({"op":0, "s":1, "t":"READY", "d":{"application":{"id":"123"},"user":{"id":"123","bot":true}}}),
+            )
+            .unwrap();
+        });
+        let (mut ws, _) = tungstenite::client("ws://localhost", client).unwrap();
+        let ready = ready_with(&mut ws, &config, "fixture", 1 << 12, false, &ledger);
+        server.join().unwrap();
+        std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(ready.is_ok());
+        let recent = crate::supervisor::runtime::read_json(&ledger).unwrap();
+        assert_eq!(recent.as_array().map(Vec::len), Some(1));
+    }
 
     #[test]
     fn denied_team_membership_intent_retries_once_with_team_voice_off() {
