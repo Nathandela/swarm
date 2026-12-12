@@ -1,5 +1,6 @@
 //! Go-compatible worker mailbox. Note, sequence and pending index commit together.
 pub(crate) mod late;
+mod retention;
 
 use super::mail_files::{Captured, Descriptor, MAX_BYTES};
 use bbolt_rs::{
@@ -96,10 +97,6 @@ fn open_path(root: &Path, create: bool) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn now() -> io::Result<String> {
-    OffsetDateTime::now_utc().format(&Rfc3339).map_err(io_error)
-}
-
 fn descriptors<'tx>(tx: &impl TxApi<'tx>, key: &[u8]) -> io::Result<Vec<Descriptor>> {
     let Some(root) = tx.bucket(b"note-files") else {
         return Ok(Vec::new());
@@ -169,6 +166,13 @@ pub(super) fn submit(
     if !fresh {
         return Err(io_error("worker mailbox: expired new note"));
     }
+    // Bolt stats count the original pages until commit.
+    let count = tx.bucket(b"notes").map_or(0, |notes| notes.stats().key_n());
+    let now = OffsetDateTime::now_utc();
+    let removed = retention::prune(&mut tx, root, now)?;
+    if count - removed >= 8192 {
+        return Err(io_error("worker mailbox backlog full"));
+    }
     let sequence = {
         let mut queue = tx
             .create_bucket_if_not_exists(b"pending")
@@ -189,16 +193,13 @@ pub(super) fn submit(
         ("Answer", json!("")),
         ("State", json!("queued")),
         ("Sequence", json!(sequence)),
-        ("Created", json!(now()?)),
+        ("Created", json!(now.format(&Rfc3339).map_err(io_error)?)),
         ("Settled", json!(ZERO)),
     ] {
         obj.insert(name.into(), value);
     }
     {
         let mut notes = tx.create_bucket_if_not_exists(b"notes").map_err(io_error)?;
-        if notes.stats().key_n() >= 8192 {
-            return Err(io_error("worker mailbox backlog full"));
-        }
         notes
             .put(&key, serde_json::to_vec(&note)?)
             .map_err(io_error)?;
@@ -946,8 +947,11 @@ pub(super) fn settle(
             .map_err(io_error)?;
     }
     if terminal && note["Settled"] == ZERO {
-        note["Settled"] = json!(now()?);
-        let stamp = crate::ipc::spawn::now_ms().to_be_bytes();
+        let at = OffsetDateTime::now_utc();
+        note["Settled"] = json!(at.format(&Rfc3339).map_err(io_error)?);
+        let stamp = u64::try_from(at.unix_timestamp_nanos() / 1_000_000)
+            .map_err(io_error)?
+            .to_be_bytes();
         tx.create_bucket_if_not_exists(b"settled")
             .map_err(io_error)?
             .put([stamp.as_slice(), &key].concat(), &key)
