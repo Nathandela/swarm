@@ -1,24 +1,35 @@
 """Smoke-test schedule management through a built binary in a private directory."""
 import json
-import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 
+from parity_ipc import p
+
 
 def verify(binary, root):
-    state = root / "state"
-    repo = root / "gaston"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q", repo], check=True)
-    subprocess.run(["git", "-C", repo, "-c", "user.name=Schedule QA", "-c",
-                    "user.email=qa@localhost", "commit", "--allow-empty", "-qm", "base"], check=True)
-    env = dict(os.environ, SWARM_DAEMON_STATE=str(state), SWARM_DAEMON_SOCK=str(root / "swarm.sock"))
+    for name in ("bin", "home", "runtime", "tmp", "work", "state"):
+        (root / name).mkdir(mode=0o700)
+    repo = root / "work"
+    staged = root / "bin/swarm"
+    shutil.copyfile(binary, staged)
+    staged.chmod(0o700)
+    guard = p.guard(root)
+    env = dict(p.environment(root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+               GIT_TERMINAL_PROMPT="0")
+    for args in (
+        ["init", "-q", "--template="],
+        ["-c", "user.name=Schedule QA", "-c", "user.email=qa@localhost",
+         "commit", "--allow-empty", "-qm", "base"],
+    ):
+        subprocess.run([*guard, "git", *args], cwd=repo, env=env, check=True,
+                       stdin=subprocess.DEVNULL, timeout=15)
 
     def command(*args, stdin=None, check=True):
-        return subprocess.run([binary, "schedule", *args], env=env, text=True,
-                              input=stdin, capture_output=True, check=check)
+        return subprocess.run([*guard, staged, "schedule", *args], cwd=repo, env=env,
+                              text=True, input=stdin or "", capture_output=True, check=check, timeout=15)
 
     def read(*args, stdin=None):
         return json.loads(command(*args, stdin=stdin).stdout)
@@ -56,5 +67,7 @@ def verify(binary, root):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="sqa-") as temp:
-        verify(str(Path(sys.argv[1]).resolve()), Path(temp))
+    if not __debug__:
+        raise SystemExit("schedule verification requires Python assertions")
+    with tempfile.TemporaryDirectory(prefix="sqa-", dir=Path("/tmp").resolve()) as temp:
+        verify(p.binary_path(Path(sys.argv[1]).resolve()), Path(temp))

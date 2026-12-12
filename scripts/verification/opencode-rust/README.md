@@ -85,7 +85,7 @@ To stop, send SIGTERM to the queue only after checking its PID and birth from
 Retain private evidence in the run root and copy only scrubbed observations
 for publication.
 
-## Mixed 24-hour development workload
+## Mixed 24-hour and 72-hour development workloads
 
 Use a new queue root. Stage the five native probe files above and `mixed.py`.
 Place the offline `scripts/verification/parity/claude` executable at
@@ -93,18 +93,37 @@ Place the offline `scripts/verification/parity/claude` executable at
 Codex fixture at `$test_root/bin/codex`. Build `./cmd/swarm-fake-codex` from
 development source `7202a48dd1eca0bb1c9f3ff422291ca7f871e74a`.
 
-Add `--mixed` to the queue command. This runs one 24-hour stage. It keeps
+Add `--mixed` to the queue command for one 24-hour stage. For the multi-day trial,
+use `--mixed --stage 72h` on a **new** root. Both run at a 45-second interval
+with a restart every ten inputs. Mixed mode rejects multiple stage selectors
+and the one-hour selector before launching a process. It keeps
 the native OpenCode and a Claude fixture PTY alive on the same daemon,
 observes attach, resize and exact echoed input, and checks both sessions
-after SIGKILL and rejoin. On real minute boundaries, the scheduler claims
+after SIGKILL and rejoin. Once per full hour, an owner subscriber leaves a
+tagged event unread for 30 seconds while a separate client drives the PTY,
+then verifies the retained event. The independent pressure test exercises
+a saturated transport. On real minute boundaries, the scheduler claims
 one occurrence in a separate workspace, starts a Codex fixture turn,
 observes its proved completion, releases the workspace and deletes the
 stopped fixture session while retaining schedule history. The private
 Discord control receiver verifies the installation-bound publication and
 coalesces exact retry. It uses a Unix endpoint and synthetic receipts.
 
-Every sample measures per-role RSS, kernel CPU, threads and descriptors.
-The mixed runner also records read/write bytes. The scheduler's tick
+The queue checks free space before launch and throughout execution. Leave at
+least 5 GiB or 10% of the host volume free, whichever is larger, plus scratch.
+A separate Linux tmpfs needs 1 GiB recovery space plus scratch. Reserve
+512 MiB per mixed day. The per-stage usage cap remains 512 MiB even at 72 hours.
+The watchdog stops on critical memory pressure, less than 10% available memory
+or 75% of a monitored task or descriptor limit. It requires read access to
+the host's aggregate process counters outside the child sandbox.
+
+Each stage records `resources.jsonl.gz` on a five-second clock and on
+lifecycle transitions, with one last observation 60 seconds after drain.
+It includes per-role RSS, kernel CPU, threads, descriptors, I/O and
+hard-link-deduplicated logical and allocated bytes. `result.json` records
+the sample count, file digest and separate hourly RSS series by process
+identity. Short or restarted series cannot establish an uninterrupted
+24-hour memory slope. The scheduler's tick
 driver emits real wall-clock ticks without installing an OS timer. The
 native scheduler parity gate independently checks timer installation,
 cold environment restoration and invocation of the generated unit.
@@ -113,7 +132,8 @@ Protected Discord Gateway and call checks are separate release gates.
 For a shorter calibration, invoke the platform runner directly with
 `--mixed --duration 90 --interval 3 --restart-every 4 --source "$SOURCE_SHA"`.
 This exercises at least one real minute boundary and reports actual
-cleanup without satisfying the 24-hour gate.
+cleanup without satisfying either sustained gate. Allow an additional minute
+for the post-drain observation.
 
 For the prompt preflight fault trial, also stage `digest_pause.py` and
 `processes.py`. A normal short loopback run with `--digest-pause old`

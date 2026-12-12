@@ -12,7 +12,7 @@ import threading
 import time
 
 from launch import owner_request, owner_stream, read_control, read_frame, send_control, write_frame
-from processes import alive, birth, child_birth, sample
+from processes import alive, child_birth
 from soak import atomic_json
 
 SCHEDULE_PROMPT = 'M11 scheduled fixture. Report the synthetic completion.'
@@ -55,12 +55,14 @@ class DiscordReceiver(socketserver.StreamRequestHandler):
 
 
 class Mixed:
-    def __init__(self, root, env, cli, output, wait, owned):
+    def __init__(self, root, env, cli, output, wait, owned, record, swarm):
         self.root, self.env, self.cli, self.output, self.wait = root, env, cli, output, wait
         self.owned = owned
+        self.record = record
+        self.swarm = swarm
         self.operator = self.job = self.discord = None
         self.stats = {'operator_attaches': 0, 'schedule_ticks': 0, 'scheduled_completions': 0,
-                      'discord_publications': 0, 'scheduled_peaks': {}}
+                      'discord_publications': 0, 'scheduled_peaks': {}, 'subscriber_pauses': 0}
         self.attempts = set()
         self.last_minute = None
 
@@ -73,7 +75,9 @@ class Mixed:
         stage = self.root / 'state/rust-v1' / self.operator.split('/')[-1]
         owner = json.loads((stage / 'owner.json').read_text())
         self.owned['operator_shim'] = (owner['pid'], owner['birth'])
-        self.owned['operator_worker'] = (owner['worker_pid'], birth(owner['worker_pid']))
+        operator_birth = child_birth(owner['worker_pid'], *self.owned['operator_shim'])
+        assert owner['worker_birth'] in (None, operator_birth)
+        self.owned['operator_worker'] = owner['worker_pid'], operator_birth
         # Fixtures use the shared bin directory but keep their observed effects under this stage.
         self.effects = self.root / 'effects'
         self.wait(lambda: all((self.effects / name).is_file() for name in ('size', 'input')), 8)
@@ -104,6 +108,28 @@ class Mixed:
         threading.Thread(target=self.discord.serve_forever, daemon=True).start()
         self.body = self.root / 'discord-body'
         self.body.write_text(DISCORD_BODY)
+
+    def paused_subscriber(self, ordinal, cancelled):
+        """Leave a real owner event unread while a separate client sends exact input."""
+        with owner_stream(self.env, ('subscribe',), timeout=5) as (stream, hello):
+            send_control(stream, dict(op='subscribe', endpoint_id=hello['endpoint_id']))
+            assert read_control(stream)['op'] == 'ok'
+            tag = f'pause-{ordinal}'
+            assert owner_request(self.env, dict(op='set_tag', session_id=self.operator, tag=tag),
+                                 ('subscribe',), timeout=5)['op'] == 'ok'
+            deadline = time.monotonic() + 30
+            self.interaction(ordinal)
+            while time.monotonic() < deadline:
+                assert not cancelled(), 'subscriber trial interrupted'
+                self.tick()
+                time.sleep(0.25)
+            for _ in range(64):
+                event = read_control(stream)
+                assert event['op'] == 'event' and event['endpoint_id'] == hello['endpoint_id']
+                if event['session']['id'] == self.operator and event['session'].get('tag') == tag:
+                    self.stats['subscriber_pauses'] += 1
+                    return
+            raise AssertionError('paused subscriber did not recover the tagged event')
 
     def interaction(self, ordinal):
         marker = f'm11-operator-{ordinal:06}'.encode()
@@ -195,14 +221,19 @@ class Mixed:
         scheduled = 'scheduled_shim', 'scheduled_worker'
         registry = self.root / 'owned.json'
         atomic_json(registry, self.owned)
+        observation = self.record('scheduled_admission', {
+            'scheduled_shim': (*shim, self.swarm, None),
+            'scheduled_worker': (worker_pid, worker_birth, str(self.root / 'bin/codex'), shim),
+        })
         for role in scheduled:
-            pid, _ = self.owned[role]
-            observed = sample(pid)
+            observed = observation['process'][role]
             if role == 'scheduled_shim':
                 assert observed['rss_bytes'] < 256 * 1024 * 1024 and observed['fds'] < 128
             maximum = self.stats['scheduled_peaks'].setdefault(role, {})
             for key, value in observed.items():
-                maximum[key] = max(value, maximum.get(key, 0))
+                if key not in ('pid', 'birth'):
+                    maximum[key] = max(value, maximum.get(key, 0))
+        self.record('scheduled_finishing', {})
         fixture_call(app, '/fixture/schedule-finish', 'POST')
         self.wait(lambda: (stage / 'schedule-finish.json').exists(), 8)
         assert json.loads(fixture_call(app, '/probe'))['turnStarts'] == 1

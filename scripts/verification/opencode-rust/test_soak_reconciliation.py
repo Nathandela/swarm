@@ -1,11 +1,17 @@
-"""Exercise only the fixture's ambiguous admission path against a deterministic clock."""
+"""Exercise soak telemetry and ambiguous admission on disposable local fixtures."""
+import gzip
+from contextlib import nullcontext
 import hashlib
+import json
+import os
 from pathlib import Path
+import time
 from subprocess import CompletedProcess, TimeoutExpired
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from soak import OUTCOME_UNKNOWN, atomic_json, dispatch_prompt
+from mixed import Mixed
+from soak import OUTCOME_UNKNOWN, Resources, atomic_json, disk_usage, dispatch_prompt, file_sha, rss_segments
 
 
 def verify(root):
@@ -66,7 +72,95 @@ def verify(root):
         assert len(calls) == 2 and sum('--text' in args for args, _ in calls) == 1
 
 
+def verify_pause():
+    case = Mock(operator='test/id', stats={'subscriber_pauses': 0})
+    now = 0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def read(_stream):
+        if now == 0:
+            return {'op': 'ok'}
+        assert now == 30
+        return {'op': 'event', 'endpoint_id': 'test', 'session': {'id': 'test/id', 'tag': 'pause-1'}}
+
+    with (
+        patch('mixed.time.monotonic', side_effect=lambda: now),
+        patch('mixed.time.sleep', side_effect=advance),
+        patch('mixed.owner_stream', return_value=nullcontext((object(), {'endpoint_id': 'test'}))),
+        patch('mixed.send_control'),
+        patch('mixed.read_control', side_effect=read),
+        patch('mixed.owner_request', return_value={'op': 'ok'}),
+    ):
+        Mixed.paused_subscriber(case, 1, lambda: False)
+    assert case.stats['subscriber_pauses'] == 1 and case.tick.call_count == 120
+    case.interaction.assert_called_once_with(1)
+
+
+def verify_resources(root):
+    state = root / 'state'
+    state.mkdir()
+    payload = state / 'payload'
+    payload.write_bytes(b'x' * 8192)
+    os.link(payload, root / 'another-name')
+    (root / 'link').symlink_to(state)
+    before = disk_usage(root)
+    assert before['swarm']['logical_bytes'] == state.stat().st_size + 8192
+    assert before['swarm']['allocated_bytes'] == sum(p.stat().st_blocks * 512 for p in [state, payload])
+    assert before['swarm']['files'] == 1 and before['swarm']['inodes'] == 2
+    assert before['scratch']['inodes'] == 1 and before['scratch']['files'] == 0
+
+    sampler = Resources(root, time.monotonic())
+    result = {}
+    with (patch.object(sampler.thread, 'start'),
+          patch('soak.process_identity', return_value=(10, 1)) as identity,
+          patch('soak.executable', return_value='fixture'),
+          patch('soak.sample', return_value={'fds': 3, 'rss_bytes': 2048})):
+        roles = {'daemon': (os.getpid(), 10, 'fixture', None)}
+        sampler.start(roles)
+        try:
+            sampler.record('restarting', {})
+            sampler.record('rejoined', roles)
+            identity.side_effect = [(10, 1), (20, 1)]
+            try:
+                sampler.record('sample')
+            except AssertionError as error:
+                assert 'daemon changed' in str(error)
+            else:
+                raise AssertionError('PID reused during sample')
+            sampler.last -= 11
+            try:
+                sampler.record('sample')
+            except AssertionError as error:
+                assert 'interval missed' in str(error)
+            else:
+                raise AssertionError('sampler accepted lost interval')
+        finally:
+            sampler.close(result)
+    assert result['resource_samples'] == 3 and result['resources_sha256'] == file_sha(sampler.path)
+    with gzip.open(sampler.path, 'rb') as log:
+        rows = [json.loads(line) for line in log]
+    assert [row['rss_sum_bytes'] for row in rows] == [2048, 0, 2048]
+    assert rows[-1]['process']['daemon']['birth'] == 10
+
+    def series():
+        yield {'event': 'native_ready', 'elapsed_seconds': 0, 'process': {'daemon': {}}}
+        for t in range(0, 16210, 5):
+            stats = {'pid': 1, 'birth': 1 if t < 9100 else 2, 'rss_bytes': t}
+            yield {'event': 'sample', 'elapsed_seconds': t, 'process': {'daemon': stats}}
+
+    earlier, later = rss_segments(series())
+    assert earlier['start'] == 1800 and earlier['bytes_per_hour'] == 3600
+    assert later['start'] == 9100 and later['bytes_per_hour'] is None
+
+
 if __name__ == '__main__':
+    verify_pause()
+    print('Passed paused subscriber, concurrent interaction and continued tick polling')
     with TemporaryDirectory(prefix='oc-receipt-') as tmp:
+        verify_resources(Path(tmp))
         verify(Path(tmp))
+    print('Passed store accounting, PID reuse, lifecycle and missing telemetry checks')
     print('Passed exact durable reconciliation, no-effect refusal, remaining budget, and no repost')

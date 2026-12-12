@@ -3,8 +3,14 @@
 import ctypes
 import os
 from pathlib import Path
+import resource
+import shutil
+import subprocess
 import sys
 
+
+if not __debug__:
+    raise SystemExit('assertions enforce qualification gates')
 
 if sys.platform == 'darwin':
     libc = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
@@ -113,3 +119,76 @@ def thread_wait_snapshot(pid, started):
     except OSError:
         return None
     return None
+
+
+def executable(pid):
+    if sys.platform == 'darwin':
+        path = ctypes.create_string_buffer(4096)
+        ctypes.set_errno(0)
+        if libc.proc_pidpath(pid, path, len(path)) <= 0:
+            if ctypes.get_errno() == 3:
+                raise ProcessLookupError(pid)
+            raise OSError(ctypes.get_errno(), 'proc_pidpath failed')
+        return os.fsdecode(path.value)
+    try:
+        return os.readlink(f'/proc/{pid}/exe')
+    except FileNotFoundError as exc:
+        raise ProcessLookupError(pid) from exc
+
+
+def host_counters():
+    # Count real UIDs only. Linux charges threads to RLIMIT_NPROC.
+    mac = sys.platform == 'darwin'
+    rows = subprocess.check_output(
+        ['/bin/ps', '-A', '-o', 'ruid=' if mac else 'ruid=,nlwp='],
+        text=True, timeout=3, env={'LC_ALL': 'C'}).splitlines()
+    processes = [tuple(map(int, line.split())) for line in rows]
+    user = sum(1 if mac else row[1] for row in processes if row[0] == os.getuid())
+    if mac:
+        level, percent, maximum, files, file_limit = map(int, subprocess.check_output(
+            ['/usr/sbin/sysctl', '-n', 'kern.memorystatus_vm_pressure_level',
+             'kern.memorystatus_level', 'kern.maxproc', 'kern.num_files', 'kern.maxfiles'],
+            text=True, timeout=3).split())
+        critical = level not in (1, 2)
+        tasks = len(processes)
+    else:
+        info = {line.split(':')[0]: int(line.split()[1])
+                for line in Path('/proc/meminfo').read_text().splitlines()}
+        percent = 100 * info['MemAvailable'] // info['MemTotal']
+        # Stop if the whole system spent at least 10% of the last 10 s stalled on memory.
+        psi = Path('/proc/pressure/memory')
+        critical = psi.exists() and any(
+            line.startswith('full ') and float(line.split()[1].split('=')[1]) >= 10
+            for line in psi.read_text().splitlines())
+        tasks = sum(row[1] for row in processes)
+        maximum = min(int(Path('/proc/sys/kernel', key).read_text())
+                      for key in ('threads-max', 'pid_max'))
+        files, unused, file_limit = map(int, Path('/proc/sys/fs/file-nr').read_text().split())
+        files -= unused
+    return dict(available_percent=percent, critical=critical, tasks=tasks,
+                task_limit=maximum, files=files, file_limit=file_limit,
+                user_tasks=user, user_limit=resource.getrlimit(resource.RLIMIT_NPROC)[0],
+                fds=sample(os.getpid())['fds'], fd_limit=resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+
+
+def check_host(scratch, required=0, extra_processes=0):
+    """Check host budgets outside the fixture's PID and mount namespaces."""
+    state = host_counters()
+    if state['critical'] or not 10 <= state['available_percent'] <= 100:
+        raise RuntimeError('host memory pressure')
+    for metric, cap, extra in (
+        ('tasks', 'task_limit', extra_processes), ('user_tasks', 'user_limit', extra_processes),
+        ('files', 'file_limit', 0), ('fds', 'fd_limit', 0),
+    ):
+        if state[cap] != resource.RLIM_INFINITY and (state[metric] + extra) * 4 >= state[cap] * 3:
+            raise RuntimeError(f'host {metric} budget exhausted')
+    scratch = Path(scratch)
+    for volume, path in [('host', Path('/')), ('scratch', scratch)]:
+        disk = shutil.disk_usage(path)
+        floor = max(5 << 30, (disk.total + 9) // 10)
+        if volume == 'scratch' and path.is_relative_to('/dev/shm') and path.stat().st_dev != Path('/').stat().st_dev:
+            floor = 1 << 30
+        if disk.free < floor + (required if volume == 'scratch' else 0):
+            raise RuntimeError(f'insufficient {volume} capacity')
+        state[volume + '_free'] = disk.free
+    return state

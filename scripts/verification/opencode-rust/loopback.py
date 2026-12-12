@@ -15,7 +15,8 @@ import sys
 import threading
 import time
 
-assert __debug__, "assertions enforce the qualification gates"
+if not __debug__:
+    raise SystemExit('assertions enforce qualification gates')
 parser = argparse.ArgumentParser(description='Isolated installed OpenCode and Rust Swarm probe')
 parser.add_argument('root', type=Path)
 parser.add_argument('swarm', type=Path)

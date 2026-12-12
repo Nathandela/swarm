@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare installed Go and Rust release binaries through isolated real PTYs."""
+"""Compare a Go or Rust baseline with a Rust release through isolated real PTYs."""
 
 import argparse
 from contextlib import ExitStack
@@ -18,6 +18,9 @@ import time
 
 from parity_runtime import attach, control, fixtures, read_frame, send_frame
 
+if not __debug__:
+    raise RuntimeError('run with Python assertions enabled')
+
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'opencode-rust'))
 from processes import birth, sample
 
@@ -33,19 +36,22 @@ exec /bin/cat >/dev/null
 
 
 class Arm:
-    def __init__(self, kind, parent):
+    def __init__(self, decoder, parent):
+        assert decoder in ('go', 'rust')
         self.root = Path(tempfile.mkdtemp(prefix='m11-', dir=parent))
-        self.kind = kind
+        self.decoder = decoder
         self.session_ids = []
         self.daemon = None
+        self.observed = {}
 
-    def open(self, binary):
+    def open(self, binary, digest):
         for name in ('bin', 'home', 'runtime', 'tmp', 'work', 'state'):
             (self.root / name).mkdir(mode=0o700)
         self.bin = self.root / 'bin/swarm'
         for source, target in ((binary, self.bin), (fixtures.HERE / 'swarm-parity', self.root / 'bin/driver')):
             shutil.copyfile(source, target)
             target.chmod(0o700)
+        assert fixtures.hash_file(self.bin) == digest, 'executable changed during fixture setup'
         agent = self.root / 'bin/claude'
         agent.write_bytes(ECHO_FIXTURE)
         agent.chmod(0o700)
@@ -73,21 +79,22 @@ class Arm:
 
     def owner(self, ident):
         local = ident.split('/')[-1]
-        if self.kind == 'reference':
+        if self.decoder == 'go':
             obj = json.loads((self.root / 'state' / local / 'meta.json').read_text())
             return obj['shim_pid']
         obj = json.loads((self.root / 'state/rust-v1' / local / 'owner.json').read_text())
         return obj['pid']
 
     def processes(self):
-        matches = fixtures.owned(self.root, None, {})
+        matches = fixtures.owned(self.root, None, self.observed)
         # Frozen binaries live in this arm's bin directory. Match each enclosing shim
         # using its native PID in the Linux guard namespace.
         reference_pids = {self.owner(ident) for ident in self.session_ids}
         observed = {}
-        for pid in matches:
+        for pid, generation in matches.items():
             if fixtures.executable(pid) != str(self.bin):
                 continue
+            assert generation is not None and fixtures.generation(pid) == generation
             native = pid
             if sys.platform.startswith('linux'):
                 stat = Path(f'/proc/{pid}/status').read_text()
@@ -95,6 +102,7 @@ class Arm:
             role = f'shim{native}' if native in reference_pids else 'daemon'
             assert role not in observed, (role, observed)
             observed[role] = (pid, birth(pid), sample(pid))
+            assert fixtures.generation(pid) == generation
         assert len(observed) == len(self.session_ids) + 1 and 'daemon' in observed, observed
         return observed
 
@@ -106,8 +114,9 @@ class Arm:
             except subprocess.TimeoutExpired:
                 self.daemon.kill()
                 self.daemon.wait(5)
-        report = fixtures.reap(self.root, None, {})
+        report = fixtures.reap(self.root, None, self.observed)
         assert not report['remaining'], (self.root, report)
+        shutil.rmtree(self.root)
         return report
 
     def paint(self):
@@ -151,6 +160,7 @@ class Arm:
                     seen.extend(payload)
                     assert len(seen) < 8192
                 if index >= 64:
+                    assert seen == keys + b'\r\n', 'unexpected PTY echo bytes'
                     elapsed.append((time.perf_counter_ns() - started) / 1e6)
             control(connection, 'detach', **fields)
         return elapsed
@@ -167,24 +177,37 @@ class Arm:
         return {role: {'before': before[role][2], 'after': after[role][2]} for role in before}
 
 
-def describe(samples):
+def describe(samples, expected):
+    if len(samples) != expected or not samples or any(x < 0 or not math.isfinite(x) for x in samples):
+        raise ValueError(f'invalid samples: expected {expected}, received {len(samples)}')
     ordered = sorted(samples)
     return {
         'p50': ordered[math.ceil(len(ordered) * .50) - 1],
         'p95': ordered[math.ceil(len(ordered) * .95) - 1],
         'p99': ordered[math.ceil(len(ordered) * .99) - 1],
+        'max': ordered[-1],
         'tail': ordered[-5:],
         'samples': samples,
     }
 
 
+def checked_hash(binary, expected):
+    digest = fixtures.hash_file(binary)
+    if expected is not None and digest != expected:
+        raise ValueError('executable differs from the supplied SHA-256')
+    return digest
+
+
 def main():
-    assert __debug__
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--reference', required=True, type=fixtures.binary_path)
     parser.add_argument('--reference-source', required=True)
+    parser.add_argument('--reference-kind', choices=('go', 'rust'), default='go')
+    parser.add_argument('--reference-sha256', help='expected executable digest from the baseline receipt')
     parser.add_argument('--candidate', required=True, type=fixtures.binary_path)
     parser.add_argument('--candidate-source', required=True)
+    parser.add_argument('--candidate-sha256', help='expected executable digest from the candidate receipt')
+    parser.add_argument('--candidate-first', action='store_true', help='reverse the arm order on alternate runs')
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--scratch', type=Path, default=Path('/tmp').resolve())
     parser.add_argument('--smoke', action='store_true', help='short calibration, no gate claim')
@@ -195,8 +218,10 @@ def main():
             parser.error('both source pins must be full Git commit hashes')
     assert not args.out.exists(), 'fresh evidence path required'
     paint_count, echo_count, idle_seconds, cycles = (2, 30, 3, 3) if args.smoke else (25, 1000, 60, 100)
+    pinned = bool(args.reference_sha256 and args.candidate_sha256)
     result = {'platform': platform.platform(), 'machine': platform.machine(),
               'budgets': BUDGETS, 'operator_quiet_host': args.quiet_host,
+              'receipts_pinned': pinned, 'order': {},
               'smoke': args.smoke, 'result': 'running', 'arm': {},
               'load_before': os.getloadavg()}
     fixtures.GEOMETRY = (120, 200)
@@ -204,46 +229,58 @@ def main():
         fixtures.table()
         with ExitStack() as cleanup:
             pair = []
-            for binary, kind, source in ((args.reference, 'reference', args.reference_source),
-                                         (args.candidate, 'candidate', args.candidate_source)):
-                arm = Arm(kind, args.scratch)
-                evidence = result['arm'][kind] = {'sha256': fixtures.hash_file(binary), 'source': source,
-                                                 'paint_ms': [], 'scratch': str(arm.root)}
+            for label, decoder, binary, source, pin in (
+                    ('reference', args.reference_kind, args.reference, args.reference_source, args.reference_sha256),
+                    ('candidate', 'rust', args.candidate, args.candidate_source, args.candidate_sha256)):
+                digest = checked_hash(binary, pin)
+                arm = Arm(decoder, args.scratch)
+                evidence = result['arm'][label] = {'sha256': digest, 'source': source, 'decoder': decoder,
+                                                  'paint_ms': [], 'scratch': str(arm.root)}
 
                 def close(owned=arm, entry=evidence):
                     entry['cleanup'] = owned.close()
 
                 cleanup.callback(close)
-                arm.open(binary)
+                arm.open(binary, digest)
                 arm.populate(3)
-                pair.append((arm, evidence))
-            for arm, evidence in pair:
-                evidence['echo_ms'] = describe(arm.echo(echo_count))
+                pair.append((label, arm, evidence))
+            if args.candidate_first:
+                pair.reverse()
+            result['order']['echo'] = [label for label, _, _ in pair]
+            for _, arm, evidence in pair:
+                evidence['echo_ms'] = describe(arm.echo(echo_count), echo_count)
+            result['order']['idle'] = list(reversed(result['order']['echo']))
+            for _, arm, evidence in reversed(pair):
                 evidence['attach_cycles'] = arm.cycles(cycles)
                 first = arm.processes()
                 start = time.monotonic()
                 time.sleep(idle_seconds)
                 second = arm.processes()
                 elapsed = time.monotonic() - start
+                assert elapsed >= idle_seconds
                 assert {k: v[:2] for k, v in first.items()} == {k: v[:2] for k, v in second.items()}
-                usage = sum(second[role][2]['cpu_seconds'] - view[2]['cpu_seconds']
-                            for role, view in first.items())
+                deltas = [second[role][2]['cpu_seconds'] - view[2]['cpu_seconds']
+                          for role, view in first.items()]
+                assert all(math.isfinite(cpu) and cpu >= 0 for cpu in deltas)
+                usage = sum(deltas)
                 evidence['idle'] = {'elapsed_seconds': elapsed, 'one_core_percent': 100 * usage / elapsed,
                                     'start': {k: v[2] for k, v in first.items()},
                                     'end': {k: v[2] for k, v in second.items()}}
-            for arm, _ in pair:
+            for _, arm, _ in pair:
                 arm.populate(50)
+            result['order']['paint_first'] = []
             for number in range(paint_count):
-                for arm, evidence in pair[::1 if number % 2 == 0 else -1]:
+                result['order']['paint_first'].append(pair[number % 2][0])
+                for _, arm, evidence in pair[::1 if number % 2 == 0 else -1]:
                     evidence['paint_ms'].append(arm.paint())
-            for _, evidence in pair:
-                evidence['paint_ms'] = describe(evidence['paint_ms'])
+            for _, _, evidence in pair:
+                evidence['paint_ms'] = describe(evidence['paint_ms'], paint_count)
                 evidence['numeric_gates_passed'] = (
                     evidence['paint_ms']['p95'] < BUDGETS['paint_ms']
                     and evidence['echo_ms']['p95'] < BUDGETS['echo_ms']
                     and evidence['idle']['one_core_percent'] <= BUDGETS['idle_cpu_percent']
                 )
-            result['result'] = ('calibrated' if args.smoke or not args.quiet_host else
+            result['result'] = ('calibrated' if args.smoke or not args.quiet_host or not pinned else
                                 'passed' if result['arm']['candidate']['numeric_gates_passed'] else 'failed')
     except BaseException as exc:
         result.update(result='failed', error=repr(exc))

@@ -12,7 +12,7 @@ This is a test and repair contract. The result belongs in a separate dated verif
 
 ## Existing qualification entry points
 
-Run from the checkout with Python assertions enabled inside the isolated environment above. In particular, `schedule_catalog.py` inherits its environment, so give it a private HOME and no live daemon settings, Git hooks, credentials or external network. Set `GO_BIN`, `CANDIDATE`, `TEST_BIN` and `FAKE_CODEX` to absolute paths. Use the full source hashes, the same-source optimized Rust unit test executable for `TEST_BIN`, the [schedule fixture pin](../../verification/rust-schedules.md) for `FAKE_CODEX`, a fresh private evidence directory `OUT` and a short canonical scratch parent `TMPDIR`. Check all tool and fixture prerequisites before starting. The full performance command requires a quiet host. Use `--smoke` without `--quiet-host` only for calibration.
+Run from the checkout with Python assertions enabled inside the isolated environment above. The schedule catalog and provider banner fixtures stage a private executable and use the PTY guard. The catalog fixture uses a private HOME, disables global and system Git configuration and initializes a repository without inherited templates. Set `GO_BIN`, `CANDIDATE`, `TEST_BIN` and `FAKE_CODEX` to absolute paths. Use the full source hashes, the same-source optimized Rust unit test executable for `TEST_BIN`, the [schedule fixture pin](../../verification/rust-schedules.md) for `FAKE_CODEX`, a fresh private evidence directory `OUT` and a short canonical scratch parent `TMPDIR`. Check all tool and fixture prerequisites before starting. The full performance command requires a quiet host. Use `--smoke` without `--quiet-host` only for calibration.
 
 ```sh
 set -eu
@@ -28,17 +28,34 @@ done
 python3 -B "$V/parity/test_board.py" --supervisor "$CANDIDATE" --board "$CANDIDATE" \
   --terminal-restore --tmux "$(command -v tmux)" --restore-evidence "$OUT/restore.json"
 python3 -B "$V/schedule_catalog.py" "$CANDIDATE"
+python3 -B "$V/parity_provider_versions.py" "$CANDIDATE"
+python3 -B "$V/test_pressure.py"
+python3 -B "$V/pressure.py" --candidate "$CANDIDATE" --candidate-sha256 "$CANDIDATE_DIGEST" \
+  --scratch "$TMPDIR" --smoke --out "$OUT/pressure-smoke.json"
+python3 -B "$V/pressure.py" --candidate "$CANDIDATE" --candidate-sha256 "$CANDIDATE_DIGEST" \
+  --scratch "$TMPDIR" --smoke --driver-exit --out "$OUT/pressure-death.json"
+for sessions in 10 50 64 100 250
+do
+  python3 -B "$V/pressure.py" --candidate "$CANDIDATE" --candidate-sha256 "$CANDIDATE_DIGEST" \
+    --scratch "$TMPDIR" --sessions "$sessions" --out "$OUT/pressure-$sessions.json"
+done
 python3 -B "$V/parity_schedule.py" --candidate "$CANDIDATE" --provider "$FAKE_CODEX"
 python3 -B "$V/parity_schedule.py" --candidate "$CANDIDATE" --provider "$FAKE_CODEX" --probe-timeout
 python3 -B "$V/parity_schedule.py" --candidate "$CANDIDATE" --provider "$FAKE_CODEX" --reap-recovery
 python3 -B "$V/m11_performance.py" --reference "$GO_BIN" --reference-source "$GO_SHA" \
   --candidate "$CANDIDATE" --candidate-source "$SOURCE_SHA" --scratch "$TMPDIR" \
+  --reference-sha256 "$GO_DIGEST" --candidate-sha256 "$CANDIDATE_DIGEST" \
   --out "$OUT/external.json" --quiet-host
+python3 -B "$V/m11_performance.py" --reference-kind rust --reference "$BASELINE" \
+  --reference-source "$BASELINE_SHA" --reference-sha256 "$BASELINE_DIGEST" \
+  --candidate "$CANDIDATE" --candidate-source "$SOURCE_SHA" --scratch "$TMPDIR" \
+  --candidate-sha256 "$CANDIDATE_DIGEST" --out "$OUT/rust.json" --quiet-host
 python3 -B "$V/m11_post_dial.py" --candidate "$CANDIDATE" --candidate-source "$SOURCE_SHA" \
-  --test "$TEST_BIN" --scratch "$TMPDIR" --out "$OUT/post-dial.json"
+  --candidate-sha256 "$CANDIDATE_DIGEST" --test "$TEST_BIN" --test-sha256 "$TEST_DIGEST" \
+  --scratch "$TMPDIR" --out "$OUT/post-dial.json" --quiet-host
 ```
 
-The existing M11 reference arm reads Go metadata. For Rust-to-Rust measurements, use the candidate arm's Rust owner decoder for both executables and compare their separate raw samples. Preserve labels identifying baseline and candidate independently of the decoder. Verify actual binary hashes against release receipts before accepting either set. Reject missing samples, incomplete cleanup, or a result marked calibrated, even when the process exits successfully.
+Use the prior installed Rust executable for `BASELINE`, full source revisions for `*_SHA` and the expected executable SHA-256 values from independently verified release or optimized-build receipts for `*_DIGEST`. The default reference decoder reads Go metadata. With `--reference-kind rust` both arms read Rust metadata while preserving distinct labels. Repeat each external comparison with `--candidate-first` and a fresh output path to reverse echo, idle and paint order. Both harnesses require all digest pins and `--quiet-host` for a pass. Reject missing samples, incomplete cleanup, or a result marked calibrated, even when the process exits successfully.
 
 ## Timing and interaction
 
