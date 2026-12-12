@@ -1312,7 +1312,11 @@ impl Session {
         Ok(session)
     }
 
-    pub(super) fn start(&self, log_path: &Path) -> io::Result<()> {
+    pub(super) fn start(
+        &self,
+        log_path: &Path,
+        shims: &Mutex<Vec<std::process::Child>>,
+    ) -> io::Result<()> {
         let log = crate::clean::DiagnosticLog::open_owner(log_path)?;
         let (provider, scheduled) = self
             .launch_plan
@@ -1366,10 +1370,8 @@ impl Session {
         }
         let mut child = shim.spawn()?;
         let mut bootstrap = child.stdin.take().expect("piped shim input");
-        // Even a long-lived supervisor reaps its detached shims when they exit.
-        thread::spawn(move || {
-            let _ = child.wait();
-        });
+        // Register before bootstrap can fail, even if the session is later removed.
+        shims.lock().unwrap().push(child);
         let mut transient = json!({"argv":provider.argv,"schedule":scheduled,"native":provider.native,"hermes":provider.hermes});
         if self.owner_interactive || !self.manager.is_null() || !self.mailbox.is_null() {
             transient["owner_socket"] = json!(crate::ipc::socket_path()?);

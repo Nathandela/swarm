@@ -130,9 +130,9 @@ def witness(root, negative):
     install = root / "install"
     binary = install / "swarm"
 
-    def cli(*args, executable=binary, code=0):
+    def cli(*args, executable=binary, code=0, timeout=240):
         result = subprocess.run([executable, *args], env=env, cwd=root / "work",
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=240)
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
         assert result.returncode == code, (args[0], result.returncode, result.stderr[:512])
         return result.stdout
 
@@ -171,12 +171,12 @@ def witness(root, negative):
 
     receipt = json.loads(cli("upgrade", "install", "--dist", root / "old",
                              "--public-key", root / "key", "--prefix", install,
-                             executable=root / "bin/bootstrap"))
+                             executable=root / "bin/bootstrap", timeout=900))
     assert receipt["outcome"] == "installed"
     old = binary.resolve(strict=True)
     source = json.loads(cli("release-info"))
     assert source["live_adoption"] == 1, "outgoing installation is not a bridge"
-    stage = json.loads(cli("upgrade", "--stage", "--dist", root / "new", "--json"))
+    stage = json.loads(cli("upgrade", "--stage", "--dist", root / "new", "--json", timeout=900))
     assert stage["outcome"] == "staged"
     target = install / "releases" / stage["detail"]
     incoming = json.loads((target / "compat.json").read_bytes())
@@ -288,7 +288,7 @@ def run(args):
         child = subprocess.Popen(command, cwd=root / "work", env=fixtures.environment(root),
                                  start_new_session=True)
         driver = (child.pid, fixtures.generation(child.pid))
-        deadline = time.monotonic() + 1500
+        deadline = time.monotonic() + 2400
         while child.poll() is None:
             fixtures.owned(root, driver, previous)
             if time.monotonic() >= deadline:

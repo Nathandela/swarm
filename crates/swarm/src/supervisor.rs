@@ -133,6 +133,7 @@ struct State {
     endpoint: String,
     socket: PathBuf,
     sessions: RwLock<BTreeMap<String, Arc<Session>>>,
+    shims: Mutex<Vec<std::process::Child>>,
     subscribers: Mutex<Vec<Weak<Subscriber>>>,
     pilot_journal: Option<pilot_journal::Journal>,
     context_guard: context_guard::Store,
@@ -826,11 +827,19 @@ impl State {
         } else {
             crate::clean::DiagnosticLog::path(root)
         };
-        session.start(&log)?;
+        session.start(&log, &self.shims)?;
         session.await_ready()?;
         self.publish(session);
         Ok(session.view(&self.endpoint))
     }
+}
+
+// Only wait for children this daemon spawned. Adopted shims have another parent.
+fn reap_shims(children: &mut Vec<std::process::Child>) {
+    children.retain_mut(|child| match child.try_wait() {
+        Ok(status) => status.is_none(),
+        Err(error) => error.raw_os_error() != Some(libc::ECHILD),
+    });
 }
 
 /// One daemon log line per refused resume; the source is quoted so it cannot forge a line.
@@ -1024,6 +1033,7 @@ fn serve(
         endpoint,
         socket,
         sessions: RwLock::new(sessions),
+        shims: Mutex::default(),
         subscribers: Mutex::new(Vec::new()),
         launch_gate: Mutex::new(()),
         maintenance_gate: Mutex::new(String::new()),
@@ -1034,6 +1044,16 @@ fn serve(
         generation: AtomicU64::new(1),
         schedule_socket: receipt.as_ref().map(|(path, _)| path.clone()),
     });
+    // A blocked provider or draining transaction must not delay another shim's exit.
+    let reaper = state.clone();
+    thread::Builder::new()
+        .name("shim-reaper".into())
+        .spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(100));
+                reap_shims(&mut reaper.shims.lock().unwrap());
+            }
+        })?;
     if state.stopped_go.is_none() {
         if let Some(lease) = installation
             && !lease.register("daemon", &state.root, &state.endpoint, None)
@@ -2052,6 +2072,28 @@ mod manager_reservation_tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn reaps_later_exits_without_waiting_for_a_live_shim_or_stealing_other_children() {
+        use std::process::{Command, Stdio};
+        let mut live = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let mut input = live.stdin.take();
+        let mut unrelated = Command::new("true").spawn().unwrap();
+        let mut children = vec![live, Command::new("true").spawn().unwrap()];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for remaining in [1, 0] {
+            if remaining == 0 {
+                drop(input.take());
+            }
+            while children.len() > remaining {
+                assert!(Instant::now() < deadline);
+                reap_shims(&mut children);
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(children.len(), remaining);
+        }
+        assert!(unrelated.wait().unwrap().success());
+    }
+
+    #[test]
     fn resume_refusal_log_line_quotes_the_source() {
         assert_eq!(
             resume_refusal("ep-1/abc", "native authority changed"),
@@ -2081,6 +2123,7 @@ mod manager_reservation_tests {
             endpoint: "fixture".into(),
             socket: root.join("socket"),
             sessions: RwLock::new(rows),
+            shims: Mutex::default(),
             subscribers: Mutex::new(Vec::new()),
             launch_gate: Mutex::new(()),
             maintenance_gate: Mutex::new(String::new()),
