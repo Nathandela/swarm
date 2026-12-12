@@ -12,6 +12,19 @@ import pressure
 
 
 class PressureTests(unittest.TestCase):
+    def test_proc_denial_must_resolve_for_the_same_process(self):
+        with patch.object(pressure.sys, 'platform', 'linux'), \
+                patch.object(pressure.processes, 'birth', return_value=12), \
+                patch.object(pressure.processes, 'alive', side_effect=[True, True, False]), \
+                patch.object(pressure.processes, 'sample', side_effect=[
+                    PermissionError(), {'fds': 1}, PermissionError(), PermissionError(), PermissionError()
+                ]):
+            self.assertEqual(pressure.metrics(100, 12)['fds'], 1)
+            with self.assertRaises(PermissionError):
+                pressure.metrics(100, 12)
+            with self.assertRaises(ProcessLookupError):
+                pressure.metrics(100, 12)
+
     def test_refuses_unpinned_full_run(self):
         compile(pressure.WORKER, 'private-claude', 'exec')
         args = ['pressure.py', '--candidate', sys.executable, '--sessions', '64',

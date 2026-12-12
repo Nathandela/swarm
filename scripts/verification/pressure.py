@@ -68,7 +68,16 @@ def usage(root):
 def metrics(pid, expected):
     if processes.birth(pid) != expected:
         raise RuntimeError('process identity changed before sample')
-    values = processes.sample(pid)
+    try:
+        values = processes.sample(pid)
+    except PermissionError:
+        if sys.platform != 'linux':
+            raise
+        # Linux can deny /proc/PID/io briefly during exec or exit.
+        time.sleep(0.01)
+        if not processes.alive(pid, expected):
+            raise ProcessLookupError(pid) from None
+        values = processes.sample(pid)
     if processes.birth(pid) != expected:
         raise RuntimeError('process identity changed during sample')
     limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
