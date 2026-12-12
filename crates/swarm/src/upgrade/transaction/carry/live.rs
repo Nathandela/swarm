@@ -1,12 +1,11 @@
 //! The carry's process control on a real host.
-use super::{Entry, Host, source};
+use super::{Entry, Host, MANIFEST, Manifest, source};
 use crate::ipc::{self, Client, field};
 use crate::supervisor::runtime;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -24,7 +23,7 @@ fn dial() -> io::Result<Client> {
 }
 
 /// The daemon, or `None` when none answers.
-fn dial_running() -> io::Result<Option<Client>> {
+pub(super) fn dial_running() -> io::Result<Option<Client>> {
     match dial() {
         Ok(client) => Ok(Some(client)),
         Err(e)
@@ -56,6 +55,13 @@ pub(super) fn snapshot() -> io::Result<Option<Vec<Entry>>> {
     let Some(mut client) = dial_running()? else {
         return Ok(None);
     };
+    if client.endpoint() != crate::supervisor::endpoint(&ipc::state_path()?.canonicalize()?)
+        || client.build_version() != option_env!("SWARM_BUILD_VERSION").unwrap_or("dev")
+    {
+        return Err(io::Error::other(
+            "carry requires the configured local owner on the current release",
+        ));
+    }
     let caller = std::env::var("SWARM_SESSION_ID").unwrap_or_default();
     let saved = crate::environment::restore(&ipc::state_path()?).ok();
     let state = ipc::state_path()?.join("rust-v1");
@@ -106,12 +112,14 @@ pub(super) fn snapshot() -> io::Result<Option<Vec<Entry>>> {
 /// Runs `swarm upgrade carry` in its own session and, under a systemd user manager, its
 /// own scope, so neither the caller's exit nor its unit stop ends the carry or the daemon
 /// it starts.
-pub(super) fn spawn_worker(root: &Path, exe: &Path, op: &str) -> io::Result<Child> {
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(root.join("carry.log"))?;
+pub(super) fn spawn_worker(
+    root: &Path,
+    exe: &Path,
+    expected: Option<&str>,
+    claim: &fs::File,
+) -> io::Result<Child> {
+    let log = super::owner_file(&root.join("carry.log"), true)?;
+    rustix::fs::fcntl_setfl(&log, rustix::fs::OFlags::APPEND)?;
     let scoped = cfg!(target_os = "linux") && {
         let probe = user_systemd("systemd-run")
             .args(["--user", "--scope", "--quiet", "--collect", "true"])
@@ -127,8 +135,21 @@ pub(super) fn spawn_worker(root: &Path, exe: &Path, op: &str) -> io::Result<Chil
         ok
     };
     unscoped_allowed(scoped, std::env::var_os("INVOCATION_ID").is_some())?;
-    let mut cmd = worker_command(exe, scoped, op);
-    cmd.stdout(log.try_clone()?).stderr(log);
+    let mut cmd = worker_command(
+        exe,
+        scoped,
+        if expected.is_some() {
+            "carry"
+        } else {
+            "carry-restore"
+        },
+    );
+    if let Some(hash) = expected {
+        cmd.env(super::EXPECTED_STAGE, hash);
+    }
+    cmd.stdin(claim.try_clone()?)
+        .stdout(log.try_clone()?)
+        .stderr(log);
     spawn_scoped(cmd, scoped)
 }
 
@@ -203,13 +224,13 @@ impl Host for Live {
     }
 
     fn stop_connector(&mut self) -> io::Result<()> {
-        if !systemctl("stop")? {
-            return Err(io::Error::other("could not stop the Discord connector"));
-        }
-        Ok(())
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "carry deferred: a Discord connector is active",
+        ))
     }
 
-    fn stop(&mut self, sessions: &mut Vec<Entry>) -> io::Result<()> {
+    fn stop(&mut self, manifest: &mut Manifest) -> io::Result<()> {
         let mut client = dial()?;
         let deadline = Instant::now() + IDLE_WAIT;
         // Idle sessions stop at once; running turns get until the deadline. The caller
@@ -217,7 +238,11 @@ impl Host for Live {
         loop {
             let live = rows(&mut client)?;
             let mut waiting = false;
-            for entry in sessions.iter_mut().filter(|e| !e.stopped && !e.caller) {
+            for entry in manifest
+                .sessions
+                .iter_mut()
+                .filter(|e| !e.stopped && !e.caller)
+            {
                 let Some(row) = live.get(&entry.id).filter(|row| running(row)) else {
                     entry.stopped = true;
                     continue;
@@ -236,8 +261,9 @@ impl Host for Live {
         }
         // Sessions launched during the wait are carried too.
         if let Some(found) = snapshot()? {
-            include(sessions, found);
+            include(&self.root.join(MANIFEST), manifest, found)?;
         }
+        let sessions = &mut manifest.sessions;
         let live = rows(&mut client)?;
         for entry in sessions.iter_mut().filter(|e| !e.stopped) {
             match live.get(&entry.id).filter(|row| running(row)) {
@@ -263,10 +289,11 @@ impl Host for Live {
 
     fn switch(&mut self, step: &str, from: &str) -> io::Result<()> {
         if super::super::already_switched(&self.root, from)? {
-            eprintln!("carry: the release already switched from {from}");
-            return Ok(());
+            return Err(io::Error::other(
+                "carry source changed during session drain",
+            ));
         }
-        close_boards(&self.root.join("writers.lock"));
+        super::requested_stage(&self.root)?;
         crate::bootstrap::stop()?;
         let options = super::super::Options {
             step,
@@ -274,7 +301,7 @@ impl Host for Live {
             json: true,
             allow_downgrade: false,
             check_media: false,
-            carry: false,
+            carry: true,
             dry_run: false,
         };
         // A schedule tick or a closing board can hold the shared lease for a moment.
@@ -387,93 +414,15 @@ impl Host for Live {
     }
 }
 
-/// Processes holding the installation lease, with their arguments after the executable.
-fn holders(lease: &Path) -> Vec<(i32, Vec<String>)> {
-    let Ok(lease) = fs::canonicalize(lease) else {
-        return Vec::new();
-    };
-    if cfg!(target_os = "linux") {
-        let Ok(processes) = fs::read_dir("/proc") else {
-            return Vec::new();
-        };
-        return processes
-            .flatten()
-            .filter_map(|process| {
-                let pid = process.file_name().to_str()?.parse::<i32>().ok()?;
-                let holds = fs::read_dir(process.path().join("fd"))
-                    .ok()?
-                    .flatten()
-                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == lease));
-                let cmdline = fs::read(process.path().join("cmdline")).ok()?;
-                let args = cmdline
-                    .split(|b| *b == 0)
-                    .filter(|a| !a.is_empty())
-                    .skip(1)
-                    .map(|a| String::from_utf8_lossy(a).into_owned())
-                    .collect();
-                holds.then_some((pid, args))
-            })
-            .collect();
-    }
-    let Ok(out) = Command::new("lsof").arg("-t").arg(&lease).output() else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|pid| {
-            let pid = pid.trim().parse::<i32>().ok()?;
-            let ps = Command::new("ps")
-                .args(["-o", "args=", "-p", &pid.to_string()])
-                .output()
-                .ok()?;
-            let args = String::from_utf8_lossy(&ps.stdout)
-                .split_whitespace()
-                .skip(1)
-                .map(str::to_owned)
-                .collect();
-            Some((pid, args))
-        })
-        .collect()
-}
-
-/// Refuses before anything stops when a writer holds the lease that the carry cannot stop.
-pub(super) fn refuse_blockers(lease: &Path) -> io::Result<()> {
-    let linux = cfg!(target_os = "linux");
-    let blockers: Vec<_> = holders(lease)
-        .into_iter()
-        .filter(|(_, args)| blocking(&args.iter().map(String::as_str).collect::<Vec<_>>(), linux))
-        .map(|(pid, args)| format!("{pid} (swarm {})", args.join(" ")))
-        .collect();
-    if blockers.is_empty() {
-        return Ok(());
-    }
-    Err(io::Error::other(format!(
-        "close these Swarm processes first; the carry cannot stop them: {}",
-        blockers.join(", ")
-    )))
-}
-
-/// Asks open boards to exit: they hold the shared lease and would restart the old daemon.
-fn close_boards(lease: &Path) {
-    if !cfg!(target_os = "linux") {
-        return;
-    }
-    for (pid, args) in holders(lease) {
-        if args.is_empty() {
-            eprintln!("carry: closing board {pid}");
-            // SAFETY: kill sends a signal to a process of this user.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-        }
-    }
-}
-
 /// Any turn that is not idle is waited for, except in a session that never ran one.
 fn working(row: &Value, entry: &Entry) -> bool {
     row["status"]["Turn"] != "idle" && !entry.fresh
 }
 
-/// Adds sessions launched while the carry waited, ahead of the caller.
-fn include(sessions: &mut Vec<Entry>, found: Vec<Entry>) {
+/// Persist late arrivals before their first stop, ahead of the caller.
+fn include(path: &Path, manifest: &mut Manifest, found: Vec<Entry>) -> io::Result<()> {
+    let sessions = &mut manifest.sessions;
+    let before = sessions.len();
     for entry in found {
         if sessions.iter().all(|known| known.id != entry.id) {
             let at = sessions
@@ -483,16 +432,10 @@ fn include(sessions: &mut Vec<Entry>, found: Vec<Entry>) {
             sessions.insert(at, entry);
         }
     }
-}
-
-/// Lease holders the carry cannot stop: long-lived clients everywhere, and boards and the
-/// connector where it cannot close them.
-fn blocking(args: &[&str], linux: bool) -> bool {
-    match args {
-        [] | ["discord", "run", ..] => !linux,
-        ["pilot" | "--pilot" | "watch", ..] => true,
-        _ => false,
+    if sessions.len() != before {
+        super::save(path, manifest)?;
     }
+    Ok(())
 }
 
 fn unscoped_allowed(scoped: bool, in_unit: bool) -> io::Result<()> {
@@ -595,42 +538,29 @@ mod tests {
     }
 
     #[test]
-    fn sessions_launched_during_the_wait_join_before_the_caller() {
+    fn sessions_launched_during_the_wait_join_before_the_caller() -> io::Result<()> {
         let named = |id: &str, caller| Entry {
             id: id.into(),
             caller,
             ..Entry::default()
         };
-        let mut sessions = vec![named("a", false), named("me", true)];
+        let path = crate::test_temp::root().join(format!("late-{}", runtime::random_id()?));
+        let mut manifest = Manifest {
+            phase: "stopping".into(),
+            sessions: vec![named("a", false), named("me", true)],
+            ..Manifest::default()
+        };
         include(
-            &mut sessions,
+            &path,
+            &mut manifest,
             vec![named("a", false), named("late", false), named("me", true)],
-        );
-        let ids: Vec<_> = sessions.iter().map(|e| e.id.as_str()).collect();
+        )?;
+        let saved = super::super::load(&path)?;
+        assert_eq!(saved.phase, "stopping");
+        assert!(!saved.sessions[1].stopped);
+        let ids: Vec<_> = saved.sessions.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["a", "late", "me"]);
-    }
-
-    #[test]
-    fn only_writers_the_carry_cannot_stop_block_it() {
-        for args in [
-            &["shim", "--rust-session", "x"][..],
-            &["daemon"],
-            &["upgrade", "carry"],
-            &["schedule", "tick"],
-            &["manager-mcp"],
-            &["ls", "--json"],
-        ] {
-            assert!(!blocking(args, true), "{args:?}");
-            assert!(!blocking(args, false), "{args:?}");
-        }
-        for args in [&["pilot"][..], &["--pilot"], &["watch", "x"]] {
-            assert!(blocking(args, true), "{args:?}");
-        }
-        // Boards and the connector are closed by the carry on Linux only.
-        assert!(!blocking(&[], true));
-        assert!(blocking(&[], false));
-        assert!(!blocking(&["discord", "run", "--unattended"], true));
-        assert!(blocking(&["discord", "run", "--unattended"], false));
+        fs::remove_file(path)
     }
 
     #[test]

@@ -4,12 +4,14 @@
 //! rerun finishes from the manifest without stopping or launching a session twice.
 mod live;
 
-use super::{Options, exists, owner_file, precheck, route, save, secure_lock, value};
+use super::{Options, Stage, exists, owner_file, precheck, route, save, secure_lock, value};
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, io, path::Path};
+use std::{fs, io, os::fd::AsFd, os::unix::fs::MetadataExt, path::Path};
 
 pub(super) const MANIFEST: &str = "carry.json";
+const EXPECTED_STAGE: &str = "SWARM_CARRY_STAGE_SHA256";
 const NUDGE: &str = "The Swarm host was upgraded and this session was restarted while you were working. Please continue where you left off.";
 const CALLER_NUDGE: &str = "The Swarm upgrade you started has finished and this session was restarted. Run `swarm upgrade status` to read the carry report, then continue.";
 /// Outcomes a rerun of the carry reconsiders.
@@ -66,7 +68,7 @@ pub(super) trait Host {
     fn stop_connector(&mut self) -> io::Result<()>;
     /// Stops every session not yet stopped, waiting a bounded time for idle turns, and
     /// adds sessions launched meanwhile.
-    fn stop(&mut self, sessions: &mut Vec<Entry>) -> io::Result<()>;
+    fn stop(&mut self, manifest: &mut Manifest) -> io::Result<()>;
     /// Closes the remaining writers, stops the daemon and switches away from `from`,
     /// unless that already happened.
     fn switch(&mut self, step: &str, from: &str) -> io::Result<()>;
@@ -83,7 +85,9 @@ pub(super) trait Host {
 }
 
 pub(super) fn load(path: &Path) -> io::Result<Manifest> {
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+    Ok(serde_json::from_reader(io::BufReader::new(owner_file(
+        path, false,
+    )?))?)
 }
 
 /// An unfinished carry must complete before another one starts.
@@ -116,28 +120,108 @@ pub(super) fn record(
     )
 }
 
-/// Activation and rollback carry the running sessions. `None` means no daemon runs, so
-/// the plain transaction applies.
-pub(super) fn begin(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<Option<u8>> {
-    let path = root.join(MANIFEST);
-    if pending(&path)? {
-        eprintln!("upgrade: finishing the unfinished session carry");
-    } else {
-        let Some(sessions) = live::snapshot()? else {
-            return Ok(None);
-        };
-        precheck(root, opts.step)?;
-        live::refuse_blockers(&root.join("writers.lock"))?;
-        record(&path, opts.step, &route(root)?.active, sessions)?;
+fn admission(root: &Path, exe: &Path) -> io::Result<fs::File> {
+    let admin = secure_lock(&root.join("admin.lock"))?;
+    if super::handoff::pending(root)? {
+        return Err(io::Error::other(
+            "resolve the interrupted live switch first",
+        ));
     }
-    finish(root, exe, "carry", opts.json)
+    let current = route(root)?;
+    if exe != super::release_path(root, &current.active)?.join("swarm") {
+        return Err(io::Error::other("use the current managed launcher"));
+    }
+    Ok(admin)
+}
+
+fn stage(root: &Path) -> io::Result<Stage> {
+    precheck(root, "activate")?;
+    let stage: Stage = serde_json::from_value(value(&root.join("staged.json"))?)?;
+    if stage.downgrade {
+        return Err(io::Error::other("a downgrade requires a cold switch"));
+    }
+    Ok(stage)
+}
+
+fn fingerprint(stage: &Stage) -> io::Result<String> {
+    Ok(super::archive::sha(&serde_json::to_vec(stage)?))
+}
+
+fn requested_stage(root: &Path) -> io::Result<Stage> {
+    let selected = stage(root)?;
+    if std::env::var(EXPECTED_STAGE).ok() != Some(fingerprint(&selected)?) {
+        return Err(io::Error::other(
+            "carry request or selected release changed",
+        ));
+    }
+    Ok(selected)
+}
+
+fn verify_operation(root: &Path, stage: &Stage) -> io::Result<()> {
+    let old = super::pair::verify_installation(root, &stage.from)?;
+    let next = super::pair::verify_installation(root, &stage.to)?;
+    super::compatible(&old, &next)?;
+    let latest = super::required(&next, "version")?;
+    if super::version(latest)? <= super::version(super::required(&old, "version")?)?
+        || route(root)?.held.as_deref() == Some(latest)
+    {
+        return Err(io::Error::other("carry requires a newer, unheld release"));
+    }
+    super::release_executable(&super::release_path(root, &stage.from)?, &old, false)?;
+    super::release_executable(&super::release_path(root, &stage.to)?, &next, false)
+}
+
+fn services(root: &Path) -> io::Result<fs::File> {
+    crate::upgrade::pins::services(root).map_err(|e| {
+        if e.kind() == io::ErrorKind::WouldBlock {
+            io::Error::new(
+                e.kind(),
+                "carry deferred: close active boards, watch or pilot clients and stop Discord or scheduled services first",
+            )
+        } else {
+            e
+        }
+    })
+}
+
+/// `None` means no daemon runs, so the plain transaction applies.
+pub(super) fn begin(
+    root: &Path,
+    exe: &Path,
+    opts: &Options<'_>,
+    lock: &fs::File,
+) -> io::Result<Option<u8>> {
+    let admin = admission(root, exe)?;
+    if pending(&root.join(MANIFEST))? {
+        return Err(io::Error::other(
+            "run swarm restore to recover the interrupted carry before upgrading",
+        ));
+    }
+    if live::dial_running()?.is_none() {
+        return Ok(None);
+    }
+    let hash = fingerprint(&stage(root)?)?;
+    services(root)?;
+    drop(admin);
+    finish(root, exe, Some(&hash), opts.json, lock).map(Some)
 }
 
 /// Runs the detached worker and prints its report. If this process belongs to a carried
 /// session it ends while the worker goes on.
-fn finish(root: &Path, exe: &Path, op: &str, as_json: bool) -> io::Result<Option<u8>> {
+fn finish(
+    root: &Path,
+    exe: &Path,
+    expected: Option<&str>,
+    as_json: bool,
+    lock: &fs::File,
+) -> io::Result<u8> {
     let path = root.join(MANIFEST);
-    let status = live::spawn_worker(root, exe, op)?.wait()?;
+    let status = live::spawn_worker(root, exe, expected, lock)?.wait()?;
+    if !status.success() {
+        return Err(io::Error::other(
+            "carry worker did not finish; inspect carry.log and swarm upgrade status",
+        ));
+    }
     let manifest = load(&path)?;
     if as_json {
         let receipt = value(&root.join("upgrade.json")).unwrap_or(Value::Null);
@@ -145,13 +229,27 @@ fn finish(root: &Path, exe: &Path, op: &str, as_json: bool) -> io::Result<Option
     } else {
         println!("{}", summary(&manifest));
     }
-    Ok(Some(u8::from(!status.success() || failed(&manifest))))
+    Ok(u8::from(failed(&manifest)))
 }
 
-fn carry_lock(root: &Path) -> io::Result<fs::File> {
+pub(super) fn carry_lock(root: &Path) -> io::Result<fs::File> {
     let lock = root.join("carry.lock");
     owner_file(&lock, true)?;
     secure_lock(&lock)
+}
+
+fn check_claim(root: &Path, held: &fs::File) -> io::Result<()> {
+    let path = root.join("carry.lock");
+    let disk = owner_file(&path, false)?.metadata()?;
+    let meta = held.metadata()?;
+    // Only the inherited open file description can repeat the parent's exclusive lock.
+    if (meta.dev(), meta.ino()) != (disk.dev(), disk.ino())
+        || !secure_lock(&path).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+    {
+        return Err(io::Error::other("missing inherited session carry claim"));
+    }
+    flock(held, FlockOperation::NonBlockingLockExclusive)?;
+    Ok(())
 }
 
 fn live(root: &Path, exe: &Path) -> live::Live {
@@ -163,16 +261,34 @@ fn live(root: &Path, exe: &Path) -> live::Live {
 
 /// The detached worker: `carry` finishes the carry, `carry-restore` restores.
 pub(super) fn work(root: &Path, exe: &Path, restore: bool) -> io::Result<u8> {
-    let _lock = carry_lock(root)?;
+    let input = io::stdin();
+    let lock = fs::File::from(input.as_fd().try_clone_to_owned()?);
+    check_claim(root, &lock)?;
+    rustix::io::fcntl_setfd(&input, rustix::io::FdFlags::CLOEXEC)?;
+    let admin = admission(root, exe)?;
     let path = root.join(MANIFEST);
     let mut host = live(root, exe);
     let manifest = if restore {
+        drop(admin);
         restore_with(&path, &mut host)?
     } else {
+        let target = requested_stage(root)?;
+        verify_operation(root, &target)?;
+        let _services = services(root)?;
+        let sessions =
+            live::snapshot()?.ok_or_else(|| io::Error::other("carry owner disappeared"))?;
+        check_claim(root, &lock)?;
+        requested_stage(root)?;
+        if pending(&path)? {
+            return Err(io::Error::other("an earlier carry requires restore"));
+        }
+        record(&path, "activate", &target.from, sessions)?;
+        drop(admin);
         carry(&path, &mut host)?
     };
     eprintln!("{}", summary(&manifest));
-    Ok(u8::from(failed(&manifest)))
+    // The waiting client reports per-session errors from this completed manifest.
+    Ok(0)
 }
 
 /// `swarm restore`: reopens the recorded agents that are not running, for example after
@@ -196,7 +312,10 @@ pub(super) fn restore(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result
         }
         return Ok(0);
     }
-    finish(root, exe, "carry-restore", false).map(Option::unwrap_or_default)
+    let lock = carry_lock(root)?;
+    let admin = admission(root, exe)?;
+    drop(admin);
+    finish(root, exe, None, false, &lock)
 }
 
 pub(super) fn carry(path: &Path, host: &mut impl Host) -> io::Result<Manifest> {
@@ -212,7 +331,7 @@ pub(super) fn carry(path: &Path, host: &mut impl Host) -> io::Result<Manifest> {
             if manifest.connector {
                 host.stop_connector()?;
             }
-            let stopped = host.stop(&mut manifest.sessions);
+            let stopped = host.stop(&mut manifest);
             save(path, &manifest)?;
             stopped?;
             host.switch(&manifest.step, &manifest.release)
@@ -465,8 +584,8 @@ mod tests {
             self.calls.push("stop-connector".into());
             Ok(())
         }
-        fn stop(&mut self, sessions: &mut Vec<Entry>) -> io::Result<()> {
-            for entry in sessions.iter_mut().filter(|entry| !entry.stopped) {
+        fn stop(&mut self, manifest: &mut Manifest) -> io::Result<()> {
+            for entry in manifest.sessions.iter_mut().filter(|entry| !entry.stopped) {
                 self.calls.push(format!("stop {}", entry.id));
                 entry.stopped = true;
                 entry.busy = entry.name.starts_with("busy");
@@ -564,6 +683,78 @@ mod tests {
         let manifest = carry(&path, fake).unwrap();
         assert_eq!(load(&path).unwrap().phase, "done");
         manifest
+    }
+
+    #[test]
+    fn carry_claim_survives_parent_exit_and_rejects_a_second_worker() -> io::Result<()> {
+        let fake = fixture(vec![]);
+        let root = fake.manifest.parent().unwrap();
+        let path = root.join("carry.lock");
+        let parent = carry_lock(root)?;
+        let child = parent.try_clone()?;
+        let stranger = owner_file(&path, false)?;
+        check_claim(root, &child)?;
+        assert!(check_claim(root, &stranger).is_err());
+        drop(parent);
+        check_claim(root, &child)?;
+        assert_eq!(
+            carry_lock(root).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        fs::rename(&path, root.join("stale"))?;
+        let new = carry_lock(root)?;
+        assert!(check_claim(root, &child).is_err());
+        drop(new);
+        assert!(check_claim(root, &owner_file(&path, false)?).is_err());
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn worker_claim_commits_to_exact_route_source_and_destination() -> io::Result<()> {
+        let selected = || Stage {
+            from: "source".into(),
+            to: "target".into(),
+            route: Some("routes/route-one".into()),
+            downgrade: false,
+        };
+        let expected = fingerprint(&selected())?;
+        for replaced in [
+            Stage {
+                route: Some("routes/route-two".into()),
+                ..selected()
+            },
+            Stage {
+                from: "other".into(),
+                ..selected()
+            },
+            Stage {
+                to: "other".into(),
+                ..selected()
+            },
+            Stage {
+                downgrade: true,
+                ..selected()
+            },
+        ] {
+            assert_ne!(fingerprint(&replaced)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn service_blocks_carry_without_disturbing_the_saved_manifest() -> io::Result<()> {
+        let fake = fixture(vec![entry("original", "claude")]);
+        let root = fake.manifest.parent().unwrap();
+        let before = fs::read(&fake.manifest)?;
+        let service = crate::upgrade::pins::shared(&root.join("service.lock"), true)?;
+        let refused = services(root).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+        assert!(refused.to_string().contains("Discord"));
+        assert_eq!(before, fs::read(&fake.manifest)?);
+        drop(service);
+        let _claim = services(root)?;
+        assert!(crate::upgrade::pins::shared(&root.join("service.lock"), false).is_err());
+        fs::remove_dir_all(root)
     }
 
     #[test]

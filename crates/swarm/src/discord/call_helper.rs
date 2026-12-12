@@ -189,6 +189,14 @@ impl Helper {
 
 impl Pinned {
     fn command(&self) -> io::Result<Command> {
+        let generation = match self.root.parent() {
+            Some(media) if media.ends_with("media") => media
+                .parent()
+                .map(crate::upgrade::pins::read_pin)
+                .transpose()?
+                .flatten(),
+            _ => None,
+        };
         let root = trusted_dir(&self.root)?;
         if fs::canonicalize(self.path.parent().unwrap())? != self.root
             || Identity::of(&root.metadata()?) != self.root_identity
@@ -208,11 +216,16 @@ impl Pinned {
             .arg(format!("--allow-fs-read={}", self.root.display()))
             .arg("--allow-addons")
             .args(["--input-type=module", "--eval", &source]);
-        // SAFETY: the child closure only calls async-signal-safe fchdir on the
-        // open directory. It performs no Rust I/O after fork.
+        // SAFETY: fchdir and fcntl are async-signal-safe and borrow live descriptors.
         unsafe {
             command.pre_exec(move || {
                 if libc::fchdir(root.as_raw_fd()) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Orphaned media can still load modules after its connector dies.
+                if let Some(pin) = &generation
+                    && libc::fcntl(pin.as_raw_fd(), libc::F_SETFD, 0) == -1
+                {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())

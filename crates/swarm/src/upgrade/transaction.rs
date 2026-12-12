@@ -1,7 +1,11 @@
-//! Cold install transactions with one durable route switch.
+//! Managed install transactions with one durable route switch.
 pub(super) mod carry;
 pub(super) mod first_install;
+pub(crate) mod handoff;
+pub(super) mod pair;
+mod retention;
 
+use super::archive::METADATA_LIMIT;
 use super::{archive, go_cutover, invalid, owner_file, signers};
 use crate::supervisor::runtime;
 use serde::{Deserialize, Serialize};
@@ -10,7 +14,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Seek, Write},
     os::fd::AsRawFd,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
@@ -24,7 +28,6 @@ const CHANNEL_BASE: &str =
 const CHANNEL_MANIFEST: &str = "rust-native-preview.json";
 const ADMIN: [&str; 2] = ["swarm-rust-install.py", "swarm-rust-install.md"];
 const GROUPS: [&str; 3] = ["darwin_all", "linux_arm64", "linux_amd64"];
-const METADATA_LIMIT: usize = 8 * 1024 * 1024;
 
 pub(super) struct Options<'a> {
     pub step: &'a str,
@@ -32,7 +35,7 @@ pub(super) struct Options<'a> {
     pub json: bool,
     pub allow_downgrade: bool,
     pub check_media: bool,
-    /// Lets `--unattended` carry running sessions; interactive activation always does.
+    /// Only an explicit carry request permits restarting sessions.
     pub carry: bool,
     pub dry_run: bool,
 }
@@ -51,7 +54,7 @@ struct Stage {
     downgrade: bool,
 }
 
-fn read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+fn open_regular(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -59,7 +62,11 @@ fn read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     if !file.metadata()?.is_file() {
         return Err(invalid("expected a regular release file"));
     }
-    archive::read_bounded(file, limit)
+    Ok(file)
+}
+
+fn read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    archive::read_bounded(open_regular(path)?, limit)
 }
 
 fn value(path: &Path) -> io::Result<Value> {
@@ -165,6 +172,7 @@ fn release_path(root: &Path, slot: &str) -> io::Result<PathBuf> {
 }
 
 fn card_id(card: &Value) -> io::Result<String> {
+    pair::validate_card(card)?;
     if card["format"] != 1
         || card["managed_format"] != 1
         || card["upgrade_runtime"] != 2
@@ -251,8 +259,16 @@ impl Feed {
         }
     }
     fn get(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+        self.with_reader(name, |reader| archive::read_bounded(reader, limit))
+    }
+
+    fn with_reader<T>(
+        &self,
+        name: &str,
+        consume: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+    ) -> io::Result<T> {
         match self {
-            Self::Local(path) => read(&path.join(name), limit),
+            Self::Local(path) => consume(&mut open_regular(&path.join(name))?),
             Self::Online(agent) => {
                 let mut response =
                     agent
@@ -264,7 +280,7 @@ impl Feed {
                                 "preview channel unavailable",
                             )
                         })?;
-                archive::read_bounded(response.body_mut().as_reader(), limit)
+                consume(&mut response.body_mut().as_reader())
             }
         }
     }
@@ -306,7 +322,7 @@ fn channel_source(input: &[u8], expected: &str, version: &str) -> io::Result<Str
     if archive::sha(input) != expected {
         return Err(invalid("signed channel manifest digest differs"));
     }
-    let manifest: Value = serde_json::from_slice(input)?;
+    let manifest: Value = archive::metadata::parse(input)?;
     let source = required(&manifest, "source")?;
     if manifest["channel"] != "rust-native-preview"
         || manifest["version"] != version
@@ -323,72 +339,115 @@ struct SignedAsset {
     group: &'static str,
     source: String,
     sums: BTreeMap<String, String>,
+    metadata: archive::Documents,
 }
 
 impl SignedAsset {
     fn verify(feed: &Feed, metadata: &[u8], key: &[u8]) -> io::Result<Self> {
+        Self::verify_retained(feed, metadata, key, None)
+    }
+
+    fn verify_retained(
+        feed: &Feed,
+        metadata: &[u8],
+        key: &[u8],
+        accepted_at: Option<u64>,
+    ) -> io::Result<Self> {
         let sig = feed.get("checksums.txt.sig", 4096)?;
         let key = std::str::from_utf8(key).map_err(io::Error::other)?;
-        let sig = std::str::from_utf8(&sig).map_err(io::Error::other)?;
-        let sums = archive::checksums(key, metadata, sig, || {
-            feed.get(signers::FILE, signers::LIMIT)
-        })?;
-        let (version, name, group) = assets(&sums)?;
-        let source = channel_source(
-            &feed.get(CHANNEL_MANIFEST, 4096)?,
-            &sums[CHANNEL_MANIFEST],
-            version,
+        let mut evidence = archive::Documents::new();
+        let (sums, delegated_at) = archive::checksums(
+            key,
+            metadata,
+            std::str::from_utf8(&sig).map_err(io::Error::other)?,
+            accepted_at,
+            || {
+                let auth = feed.get(signers::FILE, signers::LIMIT)?;
+                evidence.insert(signers::FILE.into(), auth.clone());
+                Ok(auth)
+            },
         )?;
-        let version = version.to_owned();
+        if let Some(at) = delegated_at {
+            evidence.insert("accepted-at".into(), at.to_string().into_bytes());
+        }
+        let (version, name, group) = assets(&sums)?;
+        let channel = feed.get(CHANNEL_MANIFEST, 4096)?;
+        let source = channel_source(&channel, &sums[CHANNEL_MANIFEST], version)?;
+        evidence.insert(CHANNEL_MANIFEST.into(), channel);
+        evidence.insert("checksums.txt".into(), metadata.into());
+        evidence.insert("checksums.txt.sig".into(), sig);
         Ok(Self {
-            version,
+            version: version.into(),
             name,
             group,
             source,
             sums,
+            metadata: evidence,
         })
     }
 
-    fn contents(&self, feed: &Feed) -> io::Result<(archive::Files, Value)> {
-        let files = archive::unpack(
-            &feed.get(&self.name, archive::MAX_ARCHIVE)?,
-            &self.sums[&self.name],
-        )?;
-        let card = archive_card(&files, &self.version, self.group)?;
-        if card["source"] != self.source {
-            return Err(invalid(
-                "signed archive source differs from the channel manifest",
-            ));
-        }
-        Ok((files, card))
-    }
-
-    fn add_installer(&self, feed: &Feed, files: &mut archive::Files) -> io::Result<()> {
+    fn installer(&self, feed: &Feed) -> io::Result<archive::Documents> {
+        let mut admin = archive::Documents::new();
         for name in ADMIN {
             let data = feed.get(name, METADATA_LIMIT)?;
             if archive::sha(&data) != self.sums[name] {
                 return Err(invalid("signed installer bytes differ"));
             }
-            files.insert(name.into(), data);
+            admin.insert(name.into(), data);
         }
-        Ok(())
+        Ok(admin)
+    }
+
+    fn contents(
+        &self,
+        source: &mut File,
+        stage: Option<&File>,
+    ) -> io::Result<(archive::Files, Value)> {
+        let (mut files, documents) = archive::unpack(source, &self.sums[&self.name], stage)?;
+        let card = archive_card(&files, &documents, &self.version, self.group)?;
+        if card["source"] != self.source {
+            return Err(invalid(
+                "signed archive source differs from the channel manifest",
+            ));
+        }
+        for name in ADMIN {
+            files.insert(name.into(), self.sums[name].clone());
+        }
+        if files.len() >= archive::MAX_MEMBERS {
+            return Err(invalid("installed release manifest exceeds its limit"));
+        }
+        archive::metadata::check_size(&serde_json::to_vec(&files)?)?;
+        Ok((files, card))
+    }
+
+    fn manifest(&self, feed: &Feed) -> io::Result<(archive::Files, Value)> {
+        let Feed::Local(path) = feed else {
+            return Err(invalid("signed release evidence must be local"));
+        };
+        self.installer(feed)?;
+        self.contents(&mut open_regular(&path.join(&self.name))?, None)
     }
 }
 
-fn archive_card(files: &archive::Files, ver: &str, group: &str) -> io::Result<Value> {
+fn archive_card(
+    files: &archive::Files,
+    documents: &archive::Documents,
+    ver: &str,
+    group: &str,
+) -> io::Result<Value> {
     let get = |name: &str| {
-        files
+        documents
             .get(name)
             .map(Vec::as_slice)
             .ok_or_else(|| invalid("required release member is missing"))
     };
-    let card: Value = serde_json::from_slice(get("compat.json")?)?;
+    let card: Value = archive::metadata::parse(get("compat.json")?)?;
     card_id(&card)?;
     let pins = get("media-pins.json")?;
     if card["version"] != ver || card["media_pins_sha256"] != archive::sha(pins) {
         return Err(invalid("release card does not match signed asset"));
     }
-    let pins: BTreeMap<String, BTreeMap<String, String>> = serde_json::from_slice(pins)?;
+    let pins: BTreeMap<String, BTreeMap<String, String>> = archive::metadata::parse(pins)?;
     let media = match group {
         "darwin_all" => &["darwin-aarch64", "darwin-x86_64"][..],
         "linux_arm64" => &["linux-aarch64"][..],
@@ -442,13 +501,13 @@ fn archive_card(files: &archive::Files, ver: &str, group: &str) -> io::Result<Va
                 return Err(invalid("unexpected pinned media member"));
             }
             let path = format!("media/{platform}/{relative}");
-            if &archive::sha(get(&path)?) != sum {
+            if files.get(&path) != Some(sum) {
                 return Err(invalid("signed media member differs from its pin"));
             }
             expected.insert(path);
         }
     }
-    let inventory: BTreeMap<String, Value> = serde_json::from_slice(get("notices/cargo.json")?)?;
+    let inventory: BTreeMap<String, Value> = archive::metadata::parse(get("notices/cargo.json")?)?;
     expected.extend(
         [
             "notices/cargo.json",
@@ -519,6 +578,7 @@ fn slot_members(
     root: &Path,
     depth: usize,
     result: &mut BTreeMap<String, String>,
+    sync: bool,
 ) -> io::Result<()> {
     use sha2::{Digest, Sha256};
     if depth > 32 {
@@ -529,7 +589,11 @@ fn slot_members(
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            slot_members(&path, root, depth + 1, result)?;
+            let directory = private_directory(&path)?;
+            slot_members(&path, root, depth + 1, result, sync)?;
+            if sync {
+                directory.sync_all()?;
+            }
             continue;
         }
         let name = path
@@ -537,7 +601,7 @@ fn slot_members(
             .unwrap()
             .to_str()
             .ok_or_else(|| invalid("invalid release slot path"))?;
-        if !kind.is_file() || !archive::safe_name(name) || result.len() >= 16_384 {
+        if !kind.is_file() || !archive::safe_name(name) || result.len() >= archive::MAX_MEMBERS {
             return Err(invalid("unsafe release slot member"));
         }
         if name != ".members.json" {
@@ -565,91 +629,137 @@ fn slot_members(
     Ok(())
 }
 
-fn verify_slot(slot: &Path) -> io::Result<Value> {
-    let meta = fs::symlink_metadata(slot)?;
-    if !meta.is_dir() || meta.uid() != runtime::uid() || meta.mode() & 0o077 != 0 {
+fn private_directory(path: &Path) -> io::Result<File> {
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)?;
+    let meta = dir.metadata()?;
+    if meta.uid() != runtime::uid() || meta.mode() & 0o077 != 0 {
         return Err(invalid("release slot is absent or unsafe"));
     }
-    let members: BTreeMap<String, String> = serde_json::from_slice(&archive::read_bounded(
+    Ok(dir)
+}
+
+fn slot_inventory(slot: &Path) -> io::Result<(Value, archive::Files)> {
+    private_directory(slot)?;
+    let members: archive::Files = archive::metadata::parse(&archive::read_bounded(
         owner_file(&slot.join(".members.json"), false)?,
         METADATA_LIMIT,
     )?)?;
+    if members.len() >= archive::MAX_MEMBERS {
+        return Err(invalid("release slot has too many members"));
+    }
     let mut actual = BTreeMap::new();
-    slot_members(slot, slot, 0, &mut actual)?;
+    slot_members(slot, slot, 0, &mut actual, false)?;
     if members != actual {
         return Err(invalid(
             "release slot contents differ from the staged manifest",
         ));
     }
-    let card = value(&slot.join("compat.json"))?;
+    let card = archive::metadata::parse(&read(&slot.join("compat.json"), METADATA_LIMIT)?)?;
     if slot.file_name().and_then(|name| name.to_str()) != Some(card_id(&card)?.as_str()) {
         return Err(invalid("release slot identity differs"));
     }
-    release_executable(slot, &card, false)?;
+    Ok((card, members))
+}
+
+fn verify_slot(root: &Path, name: &str) -> io::Result<Value> {
+    let slot = release_path(root, name)?;
+    let (card, files) = slot_inventory(&slot)?;
+    if exists(&root.join("proofs").join(name))? {
+        let (signed, expected) = pair::cold_proof_inventory(root, name)?;
+        if signed != card || expected != files {
+            return Err(invalid("release slot differs from signed evidence"));
+        }
+    } else if card.get("generation_pins").is_some() {
+        return Err(invalid(
+            "missing signed evidence; stage this exact installed distribution first",
+        ));
+    }
+    release_executable(&slot, &card, false)?;
     Ok(card)
 }
 
-fn write_slot(root: &Path, files: archive::Files, card: &Value, media: bool) -> io::Result<String> {
-    let name = card_id(card)?;
-    let target = release_path(root, &name)?;
-    let manifest: BTreeMap<_, _> = files
-        .iter()
-        .map(|(name, data)| (name, archive::sha(data)))
-        .collect();
-    match fs::symlink_metadata(&target) {
-        Ok(_) => {
-            let existing = verify_slot(&target)?;
-            let previous: BTreeMap<String, String> =
-                serde_json::from_value(value(&target.join(".members.json"))?)?;
-            if &existing != card
-                || previous
-                    .iter()
-                    .any(|(name, sum)| manifest.get(name) != Some(sum))
-                || previous.len() != manifest.len()
-            {
-                return Err(invalid("immutable release slot differs from signed bytes"));
-            }
-            if media {
-                release_executable(&target, card, true)?;
-            }
-            return Ok(name);
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error),
+fn check_reused_slot(slot: &Path, card: &Value, manifest: &archive::Files) -> io::Result<()> {
+    let (existing, previous) = slot_inventory(slot)?;
+    if &existing != card || &previous != manifest {
+        return Err(invalid("immutable release slot differs from signed bytes"));
     }
-    let stage = target
-        .parent()
-        .unwrap()
-        .join(format!(".swarm-stage-{}", runtime::random_id()?));
+    Ok(())
+}
+
+fn same_dir(dir: &File, path: &Path) -> bool {
+    dir.metadata().is_ok_and(|meta| {
+        fs::symlink_metadata(path)
+            .is_ok_and(|disk| (meta.dev(), meta.ino()) == (disk.dev(), disk.ino()))
+    })
+}
+
+fn write_slot(
+    root: &Path,
+    asset: &SignedAsset,
+    feed: &Feed,
+    active: Option<&str>,
+    media: bool,
+) -> io::Result<String> {
+    let name = format!("{}-{}", asset.version, asset.source);
+    let target = release_path(root, &name)?;
+    let parent = target.parent().unwrap();
+    let releases = private_directory(parent)?;
+    let stage_name = format!(".swarm-stage-{}", runtime::random_id()?);
+    let stage = parent.join(&stage_name);
     dir(&stage)?;
+    let held = private_directory(&stage)?;
     let result = (|| {
-        let mut directories = BTreeSet::new();
-        for (relative, contents) in &files {
-            let path = stage.join(relative);
-            let mut parent = stage.clone();
-            for name in Path::new(relative).parent().unwrap().components() {
-                parent.push(name);
-                if directories.insert(parent.clone()) {
-                    dir(&parent)?;
-                }
+        let reused = exists(&target)?;
+        let mut spool = feed.with_reader(&asset.name, |source| archive::spool(&held, source))?;
+        let (manifest, card) = asset.contents(&mut spool, (!reused).then_some(&held))?;
+        let admin = asset.installer(feed)?;
+        if reused {
+            check_reused_slot(&target, &card, &manifest)?;
+        } else {
+            for (relative, data) in &admin {
+                durable(&stage.join(relative), data, archive::file_mode(relative))?;
             }
-            durable(&path, contents, archive::file_mode(relative))?;
+            durable(
+                &stage.join(".members.json"),
+                &serde_json::to_vec(&manifest)?,
+                0o600,
+            )?;
+            let mut actual = archive::Files::new();
+            slot_members(&stage, &stage, 0, &mut actual, true)?;
+            if actual != manifest {
+                return Err(invalid("staged inventory differs from signed bytes"));
+            }
+            held.sync_all()?;
         }
-        durable(
-            &stage.join(".members.json"),
-            &serde_json::to_vec(&manifest)?,
-            0o600,
-        )?;
-        release_executable(&stage, card, media)?;
-        for path in directories.iter().rev() {
-            File::open(path)?.sync_all()?;
+        if !same_dir(&releases, parent) || !same_dir(&held, &stage) {
+            return Err(invalid("release staging directory changed"));
         }
-        File::open(&stage)?.sync_all()?;
-        fs::rename(&stage, &target)?;
-        File::open(target.parent().unwrap())?.sync_all()?;
+        if let Some(active) = active {
+            compatible(&verify_slot(root, active)?, &card)?;
+        }
+        release_executable(if reused { &target } else { &stage }, &card, media)?;
+        spool.rewind()?;
+        pair::retain(root, asset, &spool, &card, &admin, &manifest)?;
+        if !reused {
+            if !same_dir(&releases, parent) || !same_dir(&held, &stage) {
+                return Err(invalid("release staging directory changed"));
+            }
+            first_install::publish(
+                &releases,
+                &std::ffi::CString::new(stage_name)?,
+                &std::ffi::CString::new(name.as_str())?,
+            )?;
+            releases.sync_all()?;
+            if !same_dir(&held, &target) {
+                return Err(invalid("published release directory changed"));
+            }
+        }
         Ok(name)
     })();
-    if result.is_err() {
+    if same_dir(&releases, parent) && same_dir(&held, &stage) {
         let _ = fs::remove_dir_all(&stage);
     }
     result
@@ -789,6 +899,25 @@ fn reap_dead_writers(root: &Path) -> io::Result<Vec<String>> {
 
 fn writer_locks(root: &Path) -> io::Result<Vec<File>> {
     let mut custody = vec![secure_lock(&root.join("writers.lock"))?];
+    custody.extend(state_locks()?);
+    // With the exclusive lease held, a marker whose process is gone can no longer write.
+    for name in reap_dead_writers(root)? {
+        eprintln!("upgrade: reaped dead writer marker {name}");
+    }
+    if fs::read_dir(root.join("inflight"))?
+        .next()
+        .transpose()?
+        .is_some()
+    {
+        return Err(invalid(
+            "unfinished managed writers require offline ownership and effect reconciliation",
+        ));
+    }
+    Ok(custody)
+}
+
+fn state_locks() -> io::Result<Vec<File>> {
+    let mut custody = Vec::new();
     let scope = crate::ipc::state_path()?;
     let daemon = scope.join("daemon.lock");
     let paths = BTreeSet::from([
@@ -807,19 +936,6 @@ fn writer_locks(root: &Path) -> io::Result<Vec<File>> {
                 custody.push(secure_lock(&path)?);
             }
         }
-    }
-    // With the exclusive lease held, a marker whose process is gone can no longer write.
-    for name in reap_dead_writers(root)? {
-        eprintln!("upgrade: reaped dead writer marker {name}");
-    }
-    if fs::read_dir(root.join("inflight"))?
-        .next()
-        .transpose()?
-        .is_some()
-    {
-        return Err(invalid(
-            "unfinished managed writers require offline ownership and effect reconciliation",
-        ));
     }
     Ok(custody)
 }
@@ -869,33 +985,23 @@ pub(super) fn run(root: &Path, exe: &Path, opts: Options<'_>) -> io::Result<u8> 
     if opts.step == "restore" {
         return carry::restore(root, exe, &opts);
     }
-    if opts.step == "unattended" && opts.carry {
-        // Stage first; a stage then activates like an interactive activation.
-        let stage = Options {
-            step: "stage",
-            dist: opts.dist.clone(),
-            ..opts
-        };
-        transaction(root, exe, &stage)?;
-        if field_of(&root.join("upgrade.json"), "outcome")? != "staged" {
-            return Ok(0);
-        }
-        let activate = Options {
-            step: "activate",
-            ..stage
-        };
-        return run(root, exe, activate);
+    let outcome = if matches!(opts.step, "status" | "check") {
+        transaction(root, exe, &opts)
+    } else {
+        mutate(root, exe, &opts)
+    };
+    if matches!(outcome, Ok(0)) && matches!(opts.step, "activate" | "rollback" | "unattended") {
+        retention::maintain(root);
     }
-    if matches!(opts.step, "activate" | "rollback")
-        && let Some(code) = carry::begin(root, exe, &opts)?
-    {
-        return Ok(code);
-    }
-    match transaction(root, exe, &opts) {
+    match outcome {
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             let defer = matches!(opts.step, "activate" | "rollback" | "unattended");
             let outcome = if defer { "deferred-wirebump" } else { "busy" };
-            let detail = "a managed writer or upgrader holds the installation lease";
+            let detail = if error.raw_os_error().is_some() {
+                "a managed writer or upgrader holds the installation lease".to_owned()
+            } else {
+                error.to_string()
+            };
             rendered(
                 opts.json,
                 json!({"outcome":outcome,"detail":detail}),
@@ -911,6 +1017,50 @@ pub(super) fn run(root: &Path, exe: &Path, opts: Options<'_>) -> io::Result<u8> 
     }
 }
 
+fn mutate(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
+    let claim = carry::carry_lock(root)?;
+    if carry::pending(&root.join(carry::MANIFEST))? {
+        return Err(invalid(
+            "unfinished carry requires recovery before another upgrade",
+        ));
+    }
+    if !opts.carry {
+        return transaction(root, exe, opts);
+    }
+    if opts.step == "unattended" {
+        let stage = Options {
+            step: "stage",
+            carry: false,
+            allow_downgrade: false,
+            dist: opts.dist.clone(),
+            ..*opts
+        };
+        let result = transaction(root, exe, &stage)?;
+        if result != 0 || field_of(&root.join("upgrade.json"), "outcome")? != "staged" {
+            return Ok(result);
+        }
+    } else if opts.step != "activate" {
+        return Err(invalid("carry requires activation or unattended staging"));
+    }
+    let activate = Options {
+        step: "activate",
+        dist: None,
+        ..*opts
+    };
+    if let Some(code) = carry::begin(root, exe, &activate, &claim)? {
+        return Ok(code);
+    }
+    transaction(root, exe, &activate)
+}
+
+pub(super) fn hook_target(root: &Path, source: &str) -> io::Result<PathBuf> {
+    let current = route(root)?;
+    if current.active == source || current.previous.as_deref() != Some(source) {
+        return Err(invalid("inactive callback source"));
+    }
+    Ok(release_path(root, &current.active)?.join("swarm"))
+}
+
 fn matches_route(stage: &Stage, current: &Route, route_id: &Path) -> bool {
     stage.from == current.active && stage.route.as_deref() == Some(route_id)
 }
@@ -924,6 +1074,15 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
         return Err(invalid("use the current managed launcher"));
     }
     let binding = go_cutover::Binding::open(root)?;
+    let hot = opts.step == "activate" && !opts.carry && binding.is_none();
+    if !matches!(opts.step, "status" | "check") && handoff::pending(root)? {
+        if hot {
+            return handoff::activate(root, exe, opts);
+        }
+        return Err(invalid(
+            "interrupted live switch requires upgrade --activate",
+        ));
+    }
     if opts.step == "seal-go-rollback" {
         let binding = binding.ok_or_else(|| invalid("installation has no Go cutover binding"))?;
         let _writers = secure_lock(&root.join("writers.lock"))?;
@@ -966,6 +1125,7 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
             "{}",
             json!({"owner":"self","active":current.active,"previous":current.previous,"held":current.held,
             "staged":staged,"unfinished_writers":unfinished,"active_may_have_written":exists(&root.join("effects").join(&current.active))?,
+            "retention":retention::status(root),"handoff_pending":handoff::pending(root)?,
             "carry":carry::load(&root.join(carry::MANIFEST)).ok().map(|m| carry::shown(&m))})
         );
         return Ok(0);
@@ -1014,15 +1174,25 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
             ));
         }
         if action != "stage" {
+            // A pre-bridge bootstrap cannot save the signed evidence of its successor.
+            if opts.step == "stage"
+                && action == "current"
+                && card["generation_pins"] == 1
+                && !exists(&root.join("proofs").join(&current.active))?
+            {
+                if current.active != format!("{}-{}", asset.version, asset.source) {
+                    return Err(invalid(
+                        "same version but different source cannot enroll this release",
+                    ));
+                }
+                write_slot(root, &asset, &feed, None, opts.check_media)?;
+            }
             return report(root, opts, installed, outcome, &reason, latest);
         }
-        let (mut files, target) = asset.contents(&feed)?;
-        compatible(&verify_slot(&active)?, &target)?;
-        asset.add_installer(&feed, &mut files)?;
         let next = Stage {
             route: Some(route_id),
             from: current.active.clone(),
-            to: write_slot(root, files, &target, opts.check_media)?,
+            to: write_slot(root, &asset, &feed, Some(&current.active), opts.check_media)?,
             downgrade: cmp == Ordering::Less,
         };
         save(&pending, &next)?;
@@ -1032,14 +1202,21 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
         staged = Some(next);
     }
 
-    let _custody = writer_locks(root)?;
-    let old = verify_slot(&active)?;
+    let admission = super::pins::barrier(root)?;
+    let _custody = match writer_locks(root) {
+        Err(e) if hot && e.kind() == io::ErrorKind::WouldBlock => {
+            drop(admission);
+            return handoff::activate(root, exe, opts);
+        }
+        result => result?,
+    };
+    let old = verify_slot(root, &current.active)?;
     if opts.step == "rollback" {
         let target = current
             .previous
             .as_deref()
             .ok_or_else(|| invalid("no previous release slot"))?;
-        let previous = verify_slot(&release_path(root, target)?)?;
+        let previous = verify_slot(root, target)?;
         compatible(&old, &previous)?;
         reverse_allowed(root, &current.active, &old, &previous)?;
         point(
@@ -1060,7 +1237,7 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
         );
     }
     let staged = staged.ok_or_else(|| invalid("no stage for the active release"))?;
-    let target = verify_slot(&release_path(root, &staged.to)?)?;
+    let target = verify_slot(root, &staged.to)?;
     compatible(&old, &target)?;
     let latest = required(&target, "version")?;
     if current.held.as_deref() == Some(latest) {
@@ -1097,6 +1274,42 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_self_consistent_reused_slot_cannot_probe_before_signed_comparison() -> io::Result<()> {
+        let root = crate::test_temp::root().join(runtime::random_id()?);
+        dir(&root)?;
+        let card = json!({"format":1,"managed_format":1,"upgrade_runtime":2,"channel":"rust-native-preview",
+            "state_abi":1,"version":"1.0.0","source":"a".repeat(40),"generation_pins":1});
+        let name = card_id(&card)?;
+        dir(&root.join("releases"))?;
+        let slot = release_path(&root, &name)?;
+        dir(&slot)?;
+        let app = b"#!/bin/sh\n: > \"$0.ran\"\nexit 1\n";
+        let compat = serde_json::to_vec(&card)?;
+        durable(&slot.join("swarm"), app, 0o755)?;
+        durable(&slot.join("compat.json"), &compat, 0o644)?;
+        let mut members = archive::Files::from([
+            ("swarm".to_owned(), archive::sha(app)),
+            ("compat.json".to_owned(), archive::sha(&compat)),
+        ]);
+        durable(
+            &slot.join(".members.json"),
+            &serde_json::to_vec(&members)?,
+            0o600,
+        )?;
+        check_reused_slot(&slot, &card, &members)?;
+        members.insert("swarm".into(), archive::sha(b"signed executable"));
+        assert!(check_reused_slot(&slot, &card, &members).is_err());
+        assert!(
+            verify_slot(&root, &name)
+                .unwrap_err()
+                .to_string()
+                .contains("missing signed evidence")
+        );
+        assert!(!slot.join("swarm.ran").try_exists()?);
+        fs::remove_dir_all(root)
+    }
 
     #[test]
     fn go_rollback_seal_fails_when_another_upgrade_holds_the_lease() {
@@ -1313,6 +1526,12 @@ mod tests {
         let record = route(&root).unwrap();
         assert_eq!(record.active, new);
         assert_eq!(record.previous, Some(old.clone()));
+        assert_eq!(
+            hook_target(&root, &old).unwrap(),
+            root.join("releases").join(&new).join("swarm")
+        );
+        assert!(hook_target(&root, &new).is_err());
+        assert!(hook_target(&root, "unrelated").is_err());
         point(
             &root,
             Route {
@@ -1324,6 +1543,7 @@ mod tests {
         .unwrap();
         let restored = route(&root).unwrap();
         assert_eq!(restored.active, stage.from);
+        assert!(hook_target(&root, &new).is_err());
         assert!(!matches_route(
             &stage,
             &restored,

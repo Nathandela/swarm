@@ -1,3 +1,4 @@
+pub(crate) mod adoption;
 mod claude_takeover;
 pub(crate) mod context_guard;
 pub(crate) mod handoff;
@@ -46,7 +47,7 @@ pub(crate) fn export_stopped_go() -> io::Result<()> {
     stopped_go::export::run()
 }
 
-pub(crate) fn run(args: &[String]) -> u8 {
+pub(crate) fn run(args: &[String], installation: Option<&mut crate::upgrade::WriterLease>) -> u8 {
     if args == ["inspect-stopped-go"] {
         return match stopped_go::inspect() {
             Ok(report) => {
@@ -113,7 +114,7 @@ pub(crate) fn run(args: &[String]) -> u8 {
         eprintln!("daemon: not implemented");
         return 1;
     };
-    match serve(configured) {
+    match serve(configured, installation) {
         Ok(()) => 0,
         Err(err) => {
             eprintln!("daemon: serve: {err}");
@@ -124,6 +125,7 @@ pub(crate) fn run(args: &[String]) -> u8 {
 
 struct State {
     late_route: Value,
+    bindings: Option<adoption::Bindings>,
     lock_identity: [u64; 2],
     stopped_go: Option<stopped_go::Store>,
     go_hermes: Option<Mutex<stopped_go::live::hermes_ledger::Ledger>>,
@@ -138,6 +140,7 @@ struct State {
     maintenance_gate: Mutex<String>,
     operation_locks: [Mutex<()>; 64],
     transactions: RwLock<()>,
+    attachments: RwLock<()>,
     deletion_gate: Mutex<()>,
     handoff_wake: SyncSender<()>,
     generation: AtomicU64,
@@ -852,13 +855,20 @@ pub(crate) fn endpoint(root: &std::path::Path) -> String {
     )
 }
 
-fn serve(configured: PathBuf) -> io::Result<()> {
+fn serve(
+    configured: PathBuf,
+    installation: Option<&mut crate::upgrade::WriterLease>,
+) -> io::Result<()> {
     runtime::private_dir(&configured)?;
     let root = fs::canonicalize(configured)?;
     let canonical_lock = root.join("daemon.lock");
     let lock = ipc::env_path("SWARM_DAEMON_LOCK").unwrap_or_else(|| canonical_lock.clone());
     let bound = crate::upgrade::bound_go_state()?.is_some();
     let opted_in = bound || std::env::var(stopped_go::OPT_IN).ok().as_deref() == Some("1");
+    let expected = crate::bootstrap::expected_adoption();
+    if expected.is_some() && (installation.is_none() || opted_in) {
+        return Err(io::Error::other("invalid supervisor adoption root"));
+    }
     let adopt_live = std::env::var(stopped_go::live::OPT_IN).ok().as_deref() == Some("1");
     if adopt_live && !opted_in {
         return Err(io::Error::other(
@@ -933,11 +943,17 @@ fn serve(configured: PathBuf) -> io::Result<()> {
                 match Session::load(entry.path()) {
                     Ok(session) => {
                         if let Err(error) = session.repair_checkout_reservation() {
+                            if expected.is_some() {
+                                return Err(error);
+                            }
                             eprintln!("daemon: worktree reservation {}: {error}", session.id);
                         }
-                        session.reconcile();
+                        if expected.is_none() {
+                            session.reconcile();
+                        }
                         sessions.insert(session.id.clone(), Arc::new(session));
                     }
+                    Err(err) if expected.is_some() => return Err(err),
                     Err(err) => eprintln!(
                         "daemon: session {}: {err}",
                         entry.file_name().to_string_lossy()
@@ -978,6 +994,17 @@ fn serve(configured: PathBuf) -> io::Result<()> {
     } else {
         None
     };
+    let bindings = receipt
+        .as_ref()
+        .and_then(|(path, _)| adoption::bindings(&root, &socket, path).ok());
+    if let Some(expected) = expected {
+        if bindings.is_none() || late_route.is_null() {
+            return Err(io::Error::other(
+                "adoption requires verified receipt listeners",
+            ));
+        }
+        adoption::validate_workers(expected, &adoption::census(&runtime_root, &sessions, true)?)?;
+    }
     let pilot_journal = stopped_go.is_none().then(|| {
         pilot_journal::Journal::load(
             &runtime_root,
@@ -986,6 +1013,7 @@ fn serve(configured: PathBuf) -> io::Result<()> {
     });
     let state = Arc::new(State {
         late_route,
+        bindings,
         lock_identity: [lock_meta.dev(), lock_meta.ino()],
         context_guard: context_guard::Store::open(&root),
         stopped_go,
@@ -1001,11 +1029,21 @@ fn serve(configured: PathBuf) -> io::Result<()> {
         maintenance_gate: Mutex::new(String::new()),
         operation_locks: std::array::from_fn(|_| Mutex::new(())),
         transactions: RwLock::new(()),
+        attachments: RwLock::new(()),
         deletion_gate: Mutex::new(()),
         generation: AtomicU64::new(1),
         schedule_socket: receipt.as_ref().map(|(path, _)| path.clone()),
     });
     if state.stopped_go.is_none() {
+        if let Some(lease) = installation
+            && !lease.register("daemon", &state.root, &state.endpoint, None)
+            && expected.is_some()
+        {
+            return Err(io::Error::other("failed to pin adopting supervisor"));
+        }
+        if expected.is_some() {
+            adoption::await_confirmation(&listener, &state)?;
+        }
         let watcher = state.clone();
         thread::spawn(move || maintenance::run(watcher));
         let handoffs = state.clone();
@@ -1027,6 +1065,7 @@ fn serve(configured: PathBuf) -> io::Result<()> {
                 log.tick();
             }
             thread::sleep(Duration::from_millis(150));
+            let _transaction = monitor.transactions.read().unwrap();
             if let Some(store) = &monitor.stopped_go {
                 adopted.retain(|id| match store.observe_exit(id, &monitor.endpoint) {
                     Ok(Some(row)) => {
@@ -1050,7 +1089,7 @@ fn serve(configured: PathBuf) -> io::Result<()> {
         let stream = incoming?;
         let state = state.clone();
         thread::spawn(move || {
-            let _ = connection(stream, &state);
+            let _ = connection(stream, &state, false);
         });
     }
     Ok(())
@@ -1063,7 +1102,7 @@ fn reply(destination: &Writer, state: &State, mut message: Value) -> io::Result<
     runtime::write_control(&mut *destination.lock().unwrap(), &message)
 }
 
-fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
+fn connection(mut stream: UnixStream, state: &State, adopting: bool) -> io::Result<()> {
     let _cleanup = Close(stream.try_clone()?);
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -1080,6 +1119,18 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
             &writer,
             state,
             json!({"op": "error", "error": "incompatible protocol version"}),
+        );
+    }
+    if adopting
+        && hello["capabilities"] != json!([adoption::CAP])
+        && hello["capabilities"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+    {
+        return reply(
+            &writer,
+            state,
+            json!({"op":"error","error":"supervisor adoption in progress"}),
         );
     }
     let manager_available = state.stopped_go.is_none()
@@ -1151,6 +1202,7 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                         | "semantic-target"
                         | "opencode-history-v1"
                         | "native-requests-v1"
+                        | adoption::CAP
                         | crate::bootstrap::UNATTENDED
                         | crate::bootstrap::RESTART
                 )
@@ -1171,7 +1223,18 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
         welcome["late_mail_route"] = state.late_route.clone();
     }
     reply(&writer, state, welcome)?;
+    if adopting {
+        if caps == [adoption::CAP] {
+            let mut reader = DeadlineReader(&stream, Instant::now() + IO_TIMEOUT);
+            let request = runtime::read_control(&mut reader)?;
+            if request["endpoint_id"] == state.endpoint && request["op"] == "adoption_status" {
+                return adoption::control(&stream, &writer, state, &request);
+            }
+        }
+        return Ok(());
+    }
     if caps.contains(&crate::schedule::catalog::UPLOAD_CAP) {
+        let _transaction = state.transactions.read().unwrap();
         let root = state
             .root
             .parent()
@@ -1196,6 +1259,9 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
             continue;
         }
         let op = field(&request, "op");
+        if matches!(op, "prepare_adoption" | "adoption_status") && caps == [adoption::CAP] {
+            return adoption::control(&stream, &writer, state, &request);
+        }
         if let Some(ledger) = &state.go_hermes
             && (matches!(op, "semantic_send" | "semantic_status")
                 && caps.contains(&"semantic-send")
@@ -1786,6 +1852,8 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                 )
             }),
             "attach" => (|| {
+                let _attachment = state.attachments.try_read()
+                    .map_err(|_| io::Error::other("supervisor adoption in progress"))?;
                 let owner = state.live_go(&request);
                 let shim = if let Some(owner) = &owner {
                     owner.dial()?
@@ -1998,6 +2066,7 @@ mod manager_reservation_tests {
     fn fixture(root: &std::path::Path, rows: BTreeMap<String, Arc<Session>>) -> State {
         State {
             late_route: Value::Null,
+            bindings: None,
             lock_identity: [0, 0],
             context_guard: context_guard::Store::open(root),
             stopped_go: None,
@@ -2017,6 +2086,7 @@ mod manager_reservation_tests {
             maintenance_gate: Mutex::new(String::new()),
             operation_locks: std::array::from_fn(|_| Mutex::new(())),
             transactions: RwLock::new(()),
+            attachments: RwLock::new(()),
             deletion_gate: Mutex::new(()),
             generation: AtomicU64::new(1),
         }

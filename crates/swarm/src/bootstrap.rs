@@ -1,4 +1,7 @@
 //! Interactive board auto-start. Scripting commands only dial an existing daemon.
+pub(crate) use crate::upgrade::transaction::handoff::startup::{
+    admit as admit_adoption, expected_adoption,
+};
 use crate::{ipc, supervisor::runtime};
 use std::collections::BTreeMap;
 use std::env;
@@ -79,7 +82,7 @@ fn cold_start(
     })
 }
 
-fn command(
+pub(crate) fn command(
     exe: &Path,
     socket: &Path,
     root: &Path,
@@ -260,7 +263,7 @@ fn request_restart(client: &mut ipc::Client, dir: &Path) -> io::Result<()> {
     wait_for_exit(client)
 }
 
-fn wait_for_exit(client: &mut ipc::Client) -> io::Result<()> {
+pub(crate) fn wait_for_exit(client: &mut ipc::Client) -> io::Result<()> {
     use std::io::Read;
     let mut reader =
         crate::socket::DeadlineReader(client.stream(), Instant::now() + Duration::from_secs(5));
@@ -428,7 +431,7 @@ fn darwin_text_encoding(value: &OsStr, uid: u32) -> bool {
         && number(region)
 }
 
-fn prepared_environment(root: &Path) -> io::Result<bool> {
+pub(crate) fn prepared_environment(root: &Path) -> io::Result<bool> {
     let saved = crate::environment::restore(root)?;
     let expected: BTreeMap<_, _> = saved
         .iter()

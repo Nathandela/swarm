@@ -539,7 +539,7 @@ impl Session {
             )
             .into());
         }
-        let binary = env::current_exe()?;
+        let binary = crate::upgrade::launcher()?;
         // The remote TUI inherits App Server authority and rejects local overrides.
         if launch.agent != "claude" {
             plan.provider.argv.clear();
@@ -1486,14 +1486,17 @@ impl Session {
     }
 
     fn owner_identity(&self) -> io::Result<(u32, u64)> {
-        let owner = runtime::read_json(&self.dir.join("owner.json"))?;
+        self.verify_owner(&runtime::read_json(&self.dir.join("owner.json"))?)
+    }
+
+    fn verify_owner(&self, owner: &Value) -> io::Result<(u32, u64)> {
         let pid = owner["pid"]
             .as_u64()
             .and_then(|pid| u32::try_from(pid).ok())
             .filter(|pid| *pid > 1)
             .ok_or_else(|| io::Error::other("invalid shim process identity"))?;
         let birth = runtime::birth(pid)?;
-        if field(&owner, "token") != self.token || owner["birth"].as_u64() != Some(birth) {
+        if field(owner, "token") != self.token || owner["birth"].as_u64() != Some(birth) {
             return Err(io::Error::other("shim birth identity mismatch"));
         }
         Ok((pid, birth))
@@ -1507,28 +1510,171 @@ impl Session {
         self.dial_capabilities(owner).map(|(stream, _)| stream)
     }
 
-    fn dial_capabilities(&self, (pid, birth): (u32, u64)) -> io::Result<(UnixStream, Value)> {
-        let mut stream = UnixStream::connect(self.dir.join("p"))?;
+    fn dial_capabilities(&self, owner: (u32, u64)) -> io::Result<(UnixStream, Value)> {
+        let stream = UnixStream::connect(self.dir.join("p"))?;
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        let caps = self.shim_hello(&stream, owner, Instant::now() + IO_TIMEOUT)?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
-        if runtime::peer_pid(&stream)? != pid || runtime::birth(pid)? != birth {
+        self.proven_owner.get_or_init(|| owner);
+        Ok((stream, caps))
+    }
+
+    fn shim_hello(
+        &self,
+        stream: &UnixStream,
+        (pid, birth): (u32, u64),
+        deadline: Instant,
+    ) -> io::Result<Value> {
+        if runtime::peer_pid(stream)? != pid || runtime::birth(pid)? != birth {
             return Err(io::Error::other("shim socket peer identity mismatch"));
         }
         runtime::write_control(
-            &mut stream,
+            &mut crate::socket::DeadlineWriter(stream, deadline),
             &json!({
                 "type": "hello", "wire_version": SHIM_VERSION, "token": self.token
             }),
         )?;
-        let reply = runtime::read_control(&mut stream)?;
+        let reply = runtime::read_control(&mut crate::socket::DeadlineReader(stream, deadline))?;
         if field(&reply, "type") != "hello"
             || reply["wire_version"] != SHIM_VERSION
             || field(&reply, "token") != self.token
         {
             return Err(io::Error::other("shim custody handshake refused"));
         }
-        self.proven_owner.get_or_init(|| (pid, birth));
-        Ok((stream, reply["capabilities"].clone()))
+        Ok(reply["capabilities"].clone())
+    }
+
+    pub(super) fn adoption_owner(
+        &self,
+        deadline: Instant,
+        loading: bool,
+    ) -> io::Result<Option<Value>> {
+        use rustix::io::{FdFlags, fcntl_setfd, ioctl_fionbio};
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect, socket};
+
+        match self.exit() {
+            Ok(report) if owner_gone(&self.dir, &self.token)? => {
+                // Outgoing probes must leave the monitor's transition and publication intact.
+                if loading {
+                    *self.state.lock().unwrap() = (
+                        Phase::Exited,
+                        report["finished_at"]
+                            .as_str()
+                            .map_or_else(now, String::from),
+                    );
+                }
+                return Ok(None);
+            }
+            Ok(_) => return Err(io::Error::other("shim retirement in progress")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let meta = runtime::read_json(&self.dir.join("session.json"))?;
+        if meta["token"] != self.token
+            || meta["id"] != self.id
+            || meta["provider"]["name"] != self.agent
+            || self.schedule.is_some()
+            || self.is_discord_manager()
+            || !self.mailbox.is_null()
+            || self
+                .supervision_pending
+                .load(std::sync::atomic::Ordering::Acquire)
+            || !self.may_occupy_slot()
+        {
+            return Err(io::Error::other("session has unresolved custody"));
+        }
+        self.verify_effective()?;
+        self.verify_adoption_input(&meta)?;
+        let owner = runtime::read_json(&self.dir.join("owner.json"))?;
+        let identity = self.verify_owner(&owner)?;
+        if self
+            .proven_owner
+            .get()
+            .is_some_and(|known| *known != identity)
+            || previous_boot(&owner)
+            || !live_leader(&owner, "worker_pid", "worker_birth")?
+            || (!owner["app_server_pid"].is_null()
+                && !live_leader(&owner, "app_server_pid", "app_server_birth")?)
+        {
+            return Err(io::Error::other("unproved live provider identity"));
+        }
+        // Never block an entire supervisor on a full accept queue during quiescence.
+        let fd = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+        fcntl_setfd(&fd, FdFlags::CLOEXEC)?;
+        ioctl_fionbio(&fd, true)?;
+        connect(&fd, &SocketAddrUnix::new(self.dir.join("p"))?)?;
+        ioctl_fionbio(&fd, false)?;
+        self.shim_hello(&UnixStream::from(fd), identity, deadline)?;
+        if loading {
+            self.proven_owner.get_or_init(|| identity);
+            self.transition(Phase::Running);
+        }
+        Ok(Some(owner))
+    }
+
+    fn verify_adoption_input(&self, meta: &Value) -> io::Result<()> {
+        let root = self
+            .dir
+            .parent()
+            .ok_or_else(|| io::Error::other("missing adoption root"))?;
+        let scope = root
+            .parent()
+            .ok_or_else(|| io::Error::other("missing supervisor root"))?;
+        let id = format!("{}/{}", super::endpoint(scope), self.id);
+        let unresolved = || io::Error::other("unconfirmed provider input");
+        let pending = |path: &Path| match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(unresolved()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        };
+        if self.agent == "opencode" {
+            opencode::initial::verify_resume(
+                &self.dir,
+                &self.token,
+                &self.opencode_native()?,
+                meta,
+            )?;
+            let launch = runtime::read_json(&self.dir.join("opencode-launch.json"))?;
+            if launch["token"] != self.token || launch["ready"] != true {
+                return Err(unresolved());
+            }
+            let last = self.dir.join("opencode-last-prompt.json");
+            if pending(&last)? {
+                let op = runtime::read_json(&last)?;
+                let record = opencode::receipts::read(
+                    &self.dir,
+                    &self.token,
+                    &id,
+                    op.as_str().ok_or_else(unresolved)?,
+                )?
+                .ok_or_else(unresolved)?;
+                if record["kind"] != "prompt" || record["receipt"]["state"] == "outcome_unknown" {
+                    return Err(unresolved());
+                }
+            }
+        } else if self.hermes_native {
+            self.hermes_descriptor()?;
+            let last = self.dir.join("hermes-semantic/pending.json");
+            if pending(&last)? {
+                let op = runtime::read_json(&last)?;
+                let receipt = self
+                    .hermes_semantic_status(op.as_str().ok_or_else(unresolved)?, &id, root, false)?
+                    .ok_or_else(unresolved)?;
+                if !matches!(field(&receipt, "state"), "submitted" | "rejected") {
+                    return Err(unresolved());
+                }
+            }
+        } else if pending(&self.dir.join("semantic/pending.json"))? {
+            codex_receipt::require_resolved(
+                &self.dir,
+                &id,
+                &self.token,
+                &self.semantic_thread()?,
+                &self.agent,
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn is_shared_hermes(&self) -> bool {
@@ -1692,7 +1838,7 @@ impl Session {
     ) -> io::Result<Option<Value>> {
         if self.hermes_native {
             let _authority = self.hermes_authority.lock().unwrap();
-            return self.hermes_semantic_status(operation, session, root);
+            return self.hermes_semantic_status(operation, session, root, true);
         }
         if self.agent == "opencode" {
             return self.opencode_operation_status(session, operation, "prompt", root);
@@ -2994,6 +3140,16 @@ fn process_gone(pid: u32, birth: Option<u64>) -> io::Result<bool> {
     }
 }
 
+fn live_leader(owner: &Value, pid: &str, birth: &str) -> io::Result<bool> {
+    let Some(pid) = owner[pid]
+        .as_u64()
+        .filter(|p| (2..=i32::MAX as u64).contains(p))
+    else {
+        return Ok(false);
+    };
+    Ok(owner[birth].as_u64().filter(|n| *n > 0) == Some(runtime::birth(pid as u32)?))
+}
+
 /// A recorded group leader and every process left in its group are gone. A wrapper can
 /// exit while the real CLI it started keeps writing in the same group.
 fn leader_gone(owner: &Value, pid: &str, birth: &str) -> io::Result<bool> {
@@ -3177,6 +3333,20 @@ mod writer_hold_tests {
         child.kill().unwrap();
         child.wait().unwrap();
         identity
+    }
+
+    #[test]
+    fn unresolved_input_blocks_adoption_without_consuming_the_fence() -> io::Result<()> {
+        let (session, dir) = crashed(me(), me());
+        let plan = runtime::read_json(&dir.join("session.json"))?;
+        session.verify_adoption_input(&plan)?;
+        runtime::private_dir(&dir.join("semantic"))?;
+        let path = dir.join("semantic/pending.json");
+        let op = json!(codex_receipt::operation()?);
+        runtime::write_json(&path, &op)?;
+        assert!(session.verify_adoption_input(&plan).is_err());
+        assert_eq!(runtime::read_json(&path)?, op);
+        fs::remove_dir_all(dir)
     }
 
     #[test]

@@ -19,7 +19,7 @@ fn refused() -> io::Error {
     io::Error::other("late mailbox process or supervisor custody is unproved")
 }
 
-fn socket_identity(socket: &Path) -> io::Result<[u64; 2]> {
+pub(super) fn socket_identity(socket: &Path) -> io::Result<[u64; 2]> {
     let meta = fs::symlink_metadata(socket)?;
     if !socket.is_absolute()
         || !meta.file_type().is_socket()

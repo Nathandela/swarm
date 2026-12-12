@@ -1,5 +1,5 @@
 //! Lifecycle diagnostics are read-only, including when a machine has never run Swarm.
-mod storage;
+pub(crate) mod storage;
 
 use crate::{
     environment,

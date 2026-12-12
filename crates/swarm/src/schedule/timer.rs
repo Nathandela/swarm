@@ -105,7 +105,7 @@ struct BoardInstall<'a> {
 }
 
 fn install(manager: &Manager<'_>, socket: &Path, board: Option<BoardInstall<'_>>) -> Result<()> {
-    let exe = stable_executable()?;
+    let exe = stable_executable(crate::upgrade::managed_launcher()?)?;
     let state = crate::ipc::state_path()?;
     let bindings = [
         ("SWARM_DAEMON_STATE", state.clone()),
@@ -622,12 +622,20 @@ fn versioned(path: &str) -> Option<&str> {
         .find_map(|marker| path.split_once(marker).map(|(prefix, _)| prefix))
 }
 
-fn stable_executable() -> Result<String> {
-    let exe = crate::upgrade::launcher()?;
+fn stable_executable(managed: Option<PathBuf>) -> Result<String> {
+    let pinned = managed.is_some();
+    let exe = match managed {
+        Some(launcher) => launcher,
+        None => env::current_exe()?,
+    };
     let exe_str = safe_path(&exe)?;
     let info = fs::metadata(&exe)?;
     if !info.is_file() || info.mode() & 0o111 == 0 {
         return Err(format!("{exe:?} is not executable").into());
+    }
+    // PATH and argv[0] can both refer to the outgoing generation.
+    if pinned {
+        return Ok(exe_str.into());
     }
     let mut candidates = Vec::new();
     if let Some(prefix) = versioned(exe_str) {
@@ -707,6 +715,17 @@ mod tests {
             stdout: stdout.into_bytes(),
             stderr: Vec::new(),
         })
+    }
+
+    #[test]
+    fn managed_timer_keeps_the_launcher_instead_of_its_current_target() {
+        let dir = Temp::new();
+        let launcher = dir.0.join("swarm");
+        std::os::unix::fs::symlink(env::current_exe().unwrap(), &launcher).unwrap();
+        assert_eq!(
+            stable_executable(Some(launcher.clone())).unwrap(),
+            launcher.to_str().unwrap()
+        );
     }
 
     #[test]

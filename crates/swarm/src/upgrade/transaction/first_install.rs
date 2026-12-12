@@ -94,8 +94,6 @@ fn install(dist: &Path, key: &Path, prefix: &Path, media: bool) -> io::Result<Va
     let key = read(key, 4096)?;
     let feed = Feed::Local(dist.to_owned());
     let asset = SignedAsset::verify(&feed, &feed.get("checksums.txt", 32 * 1024)?, &key)?;
-    let (mut files, card) = asset.contents(&feed)?;
-    asset.add_installer(&feed, &mut files)?;
 
     let stage_name = format!(".swarm-install-{}", runtime::random_id()?);
     let stage = parent_path.join(&stage_name);
@@ -113,7 +111,7 @@ fn install(dist: &Path, key: &Path, prefix: &Path, media: bool) -> io::Result<Va
         ] {
             durable(&stage.join(name), content, 0o600)?;
         }
-        let active = write_slot(&stage, files, &card, media)?;
+        let active = write_slot(&stage, &asset, &feed, None, media)?;
         symlink("current/swarm", stage.join("swarm"))?;
         point(
             &stage,
@@ -156,7 +154,7 @@ fn install(dist: &Path, key: &Path, prefix: &Path, media: bool) -> io::Result<Va
     result
 }
 
-fn publish(parent: &File, stage: &CStr, target: &CStr) -> io::Result<()> {
+pub(in crate::upgrade) fn publish(parent: &File, stage: &CStr, target: &CStr) -> io::Result<()> {
     let fd = parent.as_raw_fd();
     // SAFETY: both names and the directory descriptor remain valid during the syscall.
     #[cfg(target_os = "macos")]

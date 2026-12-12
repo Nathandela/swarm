@@ -52,7 +52,7 @@ pub(crate) fn version(output: &str) -> io::Result<&str> {
 }
 
 pub(crate) fn argv(label: &str, request: &Value) -> io::Result<Vec<String>> {
-    let current = std::env::current_exe()?;
+    let current = crate::upgrade::launcher()?;
     let current = current
         .to_str()
         .ok_or_else(|| io::Error::other("Swarm path is not representable as UTF-8"))?;

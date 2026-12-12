@@ -204,6 +204,7 @@ pub(super) fn run(state: Arc<State>, wake: Receiver<()>) {
             return;
         }
         pending = false;
+        let _transaction = state.transactions.read().unwrap();
         let sessions = state.sessions.read().unwrap().clone();
         records.retain(|id, _| sessions.contains_key(id));
         for child in sessions

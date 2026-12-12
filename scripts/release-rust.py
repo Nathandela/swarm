@@ -45,6 +45,7 @@ VERSION = r"\d+\.\d+\.\d+(?:-[a-z0-9.]+)?"
 ASSET = re.compile(rf"swarm-rust_({VERSION})_({'|'.join(GROUPS)})\.tar\.gz")
 MAX_ARCHIVE = 512 * 1024 * 1024
 MAX_CONTENT = 700 * 1024 * 1024
+MAX_METADATA = 8 * 1024 * 1024
 NATIVE_CHANNEL = "rust-native-preview.json"
 RELEASE_SIGNERS = "release-signers.json"
 SIGNERS_CONTEXT = b"swarm-release-signers-v1\n"
@@ -303,6 +304,7 @@ def build(args):
         run("codesign", "--force", "--timestamp=none", "--sign", "-", bins["darwin_all"])
         check_source(source)
         compat = json.loads(output(bins["darwin_all"], "release-info"))
+        validate_adoption(compat)
         require(compat["source"] == source and compat["version"] == version
                 and compat["media_pins_sha256"] == file_hash(pins_file), "built CLI freeze differs")
         args.output.mkdir()
@@ -419,18 +421,24 @@ def authorize_signers(args):
                                  "signature": base64.b64encode(signature).decode("ascii")}))
 
 
+def check_metadata(data):
+    require(len(data) <= MAX_METADATA and sum(data.count(c) for c in b":,[{") <= 16384 * 8,
+            "release metadata exceeds native limits")
+
+
 def strict_json(data):
+    check_metadata(data)
     def object_pairs(pairs):
         result = {}
         for name, value in pairs:
-            require(name not in result, "duplicate JSON member in release signer authorization")
+            require(name not in result, "duplicate JSON member in release metadata")
             result[name] = value
         return result
 
     try:
         return json.loads(data.decode("utf-8"), object_pairs_hook=object_pairs)
     except RecursionError as exc:
-        raise ValueError("release signer authorization JSON is too deeply nested") from exc
+        raise ValueError("release metadata JSON is too deeply nested") from exc
 
 
 def authorization_base64(value):
@@ -454,7 +462,8 @@ def openssl_verifies(public_key, data, signature):
 
 def authorized_signers(dist, public_key, scratch):
     try:
-        envelope = strict_json(read_bounded(dist / RELEASE_SIGNERS, MAX_AUTHORIZATION))
+        raw = read_bounded(dist / RELEASE_SIGNERS, MAX_AUTHORIZATION)
+        envelope = strict_json(raw)
     except FileNotFoundError as exc:
         raise ValueError("unrecognized release signer: no release-signers.json authorization") from exc
     require(isinstance(envelope, dict) and envelope.keys() == {"authorization", "signature"},
@@ -479,12 +488,14 @@ def authorized_signers(dist, public_key, scratch):
     decoded = [authorization_base64(key) for key in keys]
     require(all(len(key) == 32 for key in decoded), "invalid authorized Ed25519 public key length")
     require(len(set(decoded)) == len(decoded), "duplicate authorized release signer")
-    return decoded
+    return decoded, raw
 
 
 def verify_release_signature(dist, checksums, public_pem):
     root_der = ed25519_public_der(public_pem)
-    sig = base64.b64decode(read_bounded(dist / "checksums.txt.sig", 4096).strip(), validate=True)
+    encoded = read_bounded(dist / "checksums.txt.sig", 4096)
+    sig = base64.b64decode(encoded.strip(), validate=True)
+    proof = {"checksums.txt": checksums, "checksums.txt.sig": encoded}
     require(len(sig) == 64, "invalid Ed25519 signature length")
     with tempfile.TemporaryDirectory(prefix="swarm-verify-") as tmp:
         scratch = Path(tmp)
@@ -494,14 +505,37 @@ def verify_release_signature(dist, checksums, public_pem):
         data.write_bytes(checksums)
         signature.write_bytes(sig)
         if openssl_verifies(public_key, data, signature):
-            return
+            return proof
 
         delegate = scratch / "delegate.der"
-        for key in authorized_signers(dist, public_key, scratch):
+        accepted = int(time.time())
+        keys, authorization = authorized_signers(dist, public_key, scratch)
+        for key in keys:
             delegate.write_bytes(ED25519_SPKI + key)
             if openssl_verifies(delegate, data, signature):
-                return
+                return proof | {RELEASE_SIGNERS: authorization, "accepted-at": str(accepted).encode()}
         raise ValueError("unrecognized release signer: checksums signature does not match an authorized key")
+
+
+def validate_adoption(card):
+    if not {"generation_pins", "live_adoption", "forward_sources"}.intersection(card):
+        return
+    require(card.get("channel") == "rust-native-preview"
+            and type(card.get("managed_format")) is int and card["managed_format"] == 1
+            and type(card.get("upgrade_runtime")) is int and card["upgrade_runtime"] == 2
+            and type(card.get("state_abi")) is int and card["state_abi"] > 0
+            and type(card.get("generation_pins")) is int and card["generation_pins"] == 1,
+            "unsupported generation pin capability")
+    if "live_adoption" not in card and "forward_sources" not in card:
+        return
+    require(type(card.get("live_adoption")) is int and card["live_adoption"] == 1
+            and all(type(card.get(key)) is int and card[key] > 0 for key in (
+                "protocol", "shimwire", "media_protocol", "state_abi")), "unsupported live adoption capability")
+    sources = card.get("forward_sources")
+    require(isinstance(sources, list)
+            and all(isinstance(source, str) and re.fullmatch(r"[0-9a-f]{40}", source)
+                    and source != card["source"] for source in sources)
+            and len(sources) == len(set(sources)), "invalid forward source list")
 
 
 def inspect_archive(data, match):
@@ -520,16 +554,25 @@ def inspect_archive(data, match):
                     and 0 <= member.size and total <= MAX_CONTENT and len(files) < 16384,
                     f"invalid archive member metadata for {name}")
             files[name] = tar.extractfile(member).read()
-    manifest = json.loads(files.pop("files.json"))
+    manifest_bytes = files.pop("files.json")
+    manifest = strict_json(manifest_bytes)
     require(manifest == {name: digest(content) for name, content in files.items()}, "archive member digest mismatch")
-    compat = json.loads(files["compat.json"])
+    compat = strict_json(files["compat.json"])
     require(compat["format"] == 1 and (
                     compat["channel"] == "rust-preview" and "upgrade_runtime" not in compat
                     or compat["channel"] == "rust-native-preview" and compat.get("upgrade_runtime") == 2
                 ) and compat["version"] == version
             and re.fullmatch(r"[0-9a-f]{40}", compat["source"])
             and compat["media_pins_sha256"] == digest(files["media-pins.json"]), "invalid compatibility card")
-    pins = json.loads(files["media-pins.json"])
+    validate_adoption(compat)
+    if "generation_pins" in compat:
+        require(len(files) + 3 <= 16384
+                and sum(len(name.encode()) for name in files) + len("files.json") <= MAX_METADATA
+                and all(len(name.encode()) < 4096 and len(name.split("/")) <= 33 and len(data) <= MAX_ARCHIVE
+                        and not any(str(parent) in files for parent in PurePosixPath(name).parents)
+                        for name, data in files.items()), "installed release exceeds native limits")
+        require(DAVE_NOTICE_NAMES <= files.keys(), "missing pinned DAVE notices")
+    pins = strict_json(files["media-pins.json"])
     require(pins.keys() == TARGETS.keys(), "media target set differs")
     expected = {"swarm", "compat.json", "media-pins.json", "LICENSE"}
     for platform in GROUPS[group]:
@@ -547,7 +590,7 @@ def inspect_archive(data, match):
     if notices:
         require({"notices/cargo.json", "notices/toolchain/COPYRIGHT-library.html"} <= notices,
                 "incomplete third-party notices")
-        inventory = json.loads(files["notices/cargo.json"])
+        inventory = strict_json(files["notices/cargo.json"])
         listed = {name for package in inventory.values() for name in package["notice_files"]}
         toolchain = {name for name in notices if re.fullmatch(
             r"notices/toolchain/(COPYRIGHT-library\.html|[a-zA-Z0-9_.-]+\.txt)", name)}
@@ -574,7 +617,7 @@ def install_members(prefix, files):
 
 def verified_archive(dist, archive_name, public_pem):
     checksums, entries = artifact_set(dist)
-    verify_release_signature(dist, checksums, public_pem)
+    proof = verify_release_signature(dist, checksums, public_pem)
     match = ASSET.fullmatch(archive_name)
     require(match and archive_name in entries, "archive is not signed for this preview")
     with (dist / archive_name).open("rb") as handle:
@@ -582,30 +625,32 @@ def verified_archive(dist, archive_name, public_pem):
     require(len(data) <= MAX_ARCHIVE and digest(data) == entries[archive_name], "archive checksum differs")
     admin = {}
     for name in ("swarm-rust-install.py", "swarm-rust-install.md"):
-        admin[name] = (dist / name).read_bytes()
+        admin[name] = read_bounded(dist / name, MAX_METADATA)
         require(digest(admin[name]) == entries[name], f"installer content differs for {name}")
     files, compat = inspect_archive(data, match)
     if compat["channel"] == "rust-native-preview":
         with (dist / NATIVE_CHANNEL).open("rb") as handle:
             channel = handle.read(4097)
         require(len(channel) <= 4096 and digest(channel) == entries[NATIVE_CHANNEL]
-                and json.loads(channel) == {key: compat[key] for key in ("channel", "version", "source")},
+                and strict_json(channel) == {key: compat[key] for key in ("channel", "version", "source")},
                 "native channel metadata differs from the signed archive")
+        if "generation_pins" in compat:
+            proof.update({archive_name: data, NATIVE_CHANNEL: channel, **admin})
     else:
         require(NATIVE_CHANNEL not in entries, "legacy preview cannot advertise the native channel")
-    return files, compat, admin, entries[archive_name]
+    return files, compat, admin, entries[archive_name], proof
 
 
 def verify(args):
     public = read_bounded(args.public_key, 4096)
-    files, compat, admin, expected = verified_archive(args.dist, args.archive, public)
+    files, compat, admin, expected, proof = verified_archive(args.dist, args.archive, public)
     if args.prefix:
         require(host_platform() in GROUPS[ASSET.fullmatch(args.archive)[2]], "archive architecture does not match this host")
         require(args.prefix.parent.is_dir(), "create the install destination's parent first")
         args.prefix.mkdir(mode=0o700)
         try:
             if args.managed:
-                managed_install(args.prefix, public, files | admin, compat, args.check_media)
+                managed_install(args.prefix, public, files | admin, compat, args.check_media, proof)
             else:
                 install_members(args.prefix, files)
                 check_executable(args.prefix, compat, args.check_media)
@@ -657,7 +702,9 @@ def populate(root, files, compat, media):
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".swarm-stage-") as tmp:
         slot = Path(tmp)
         install_members(slot, files)
-        private_write(slot / ".members.json", json_bytes({name: digest(data) for name, data in files.items()}))
+        members = json_bytes({name: digest(data) for name, data in files.items()})
+        check_metadata(members)
+        private_write(slot / ".members.json", members)
         check_executable(slot, compat, media)
         for name in files:
             fsync_path(slot / name)
@@ -681,12 +728,25 @@ def point(root, active, previous, held=None):
         fsync_path(root)
 
 
-def managed_install(root, public, files, compat, media):
+def managed_install(root, public, files, compat, media, proof=None):
     for name in ("releases", "routes", "effects", "inflight"):
         (root / name).mkdir(mode=0o700)
     for name, data in (("admin.lock", b""), ("writers.lock", b""), ("public.pem", public)):
         private_write(root / name, data)
     active = populate(root, files, compat, media)
+    if "generation_pins" in compat:
+        require(proof and NATIVE_CHANNEL in proof, "missing signed generation proof")
+        pins = root / "pins"
+        pins.mkdir(mode=0o700)
+        private_write(pins / active, b"")
+        fsync_path(pins)
+        slot_proof = root / "proofs" / active
+        slot_proof.parent.mkdir(mode=0o700)
+        slot_proof.mkdir(mode=0o700)
+        for name, data in proof.items():
+            private_write(slot_proof / name, data)
+        fsync_path(slot_proof)
+        fsync_path(slot_proof.parent)
     private_write(root / ".swarm-managed", b"2\n" if compat.get("upgrade_runtime") == 2 else b"1\n")
     fsync_path(root)
     (root / "swarm").symlink_to(Path("current") / "swarm")

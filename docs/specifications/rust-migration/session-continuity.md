@@ -28,7 +28,9 @@ Transcript reviews of Claude and Codex sessions found the same manual remedies a
 
 ## Upgrade carry
 
-`swarm upgrade --activate` and `--rollback` carry running sessions when a daemon answers. They first record a manifest, `carry.json` in the installation root, with each session's agent, name, tag, directory, environment, size, conversation, manager flag and whether it started the upgrade. A detached worker, `swarm upgrade carry`, then does the rest. It runs in its own session and, under a systemd user manager, its own `systemd-run --user --scope`, so the end of the calling shell, session or unit does not stop it or the daemon it starts.
+The outgoing executable selects the contract. On 1.0.15, `swarm upgrade --activate` and `--rollback` carry running sessions when a daemon answers. On a [participating bridge](../production/continuity.md#command-contract), plain activation must preserve live workers or defer, and rollback requires exclusive custody. Use `swarm upgrade --activate --carry` only to explicitly request a disruptive restart. A provider may refuse to resume and reopen fresh.
+
+A carry first records a manifest, `carry.json` in the installation root, with each session's agent, name, tag, directory, environment, size, conversation, manager flag and whether it started the upgrade. A detached worker, `swarm upgrade carry`, then does the rest. It runs in its own session and, under a systemd user manager, its own `systemd-run --user --scope`, so the end of the calling shell, session or unit does not stop it or the daemon it starts.
 
 Before anything stops, a `pilot` or `watch` client holding the installation lease refuses the carry, as do a board or the connector on macOS, where the carry cannot close them. Inside a systemd unit the worker must get its own scope. The worker records and stops this installation's Discord connector unit, waits up to five minutes for every non-idle turn (not for sessions that never ran one), adds sessions launched meanwhile and stops them all, the caller last. It closes open boards, stops the daemon and switches the release. Writer markers whose process is gone, or whose PID names a newer process, are removed under the exclusive lease. The worker starts the daemon from the installation launcher with the saved daemon environment and restarts the connector. Each session reopens with `resume_from`, which keeps name, tag and lineage. A refused Claude or Codex resume falls back to external resume by conversation id, then to a fresh launch, each in the recorded directory with the recorded name and tag. A conversation without a transcript reopens fresh directly. The carry never relocates: if the recorded directory is gone the agent fails with `directory missing: <path>` and can be restored once the directory is back. Dispatcher sessions are left to the connector. Sessions stopped mid-turn, and the caller, receive a short note. A failed switch still reopens every session on the active release.
 
@@ -38,7 +40,7 @@ Each step is saved in the manifest. The command prints one line per session (`re
 
 After a crash or reboot the killed successors have no exit record. Rule 2 releases their conversations, so restore resumes them.
 
-`swarm upgrade --unattended` stages and activates only when no writer runs. It carries sessions only with `--carry`, for example `ExecStart=.../swarm upgrade --unattended --carry` in the nightly unit. Without it, run `swarm upgrade --activate` after a nightly stage.
+`swarm upgrade --unattended` stages and activates only when no writer runs. It carries sessions only with `--carry`, for example `ExecStart=.../swarm upgrade --unattended --carry` in the nightly unit. After a nightly stage on a bridge, use `swarm upgrade --activate` for a compatible attempt or `swarm upgrade --activate --carry` to allow a restart.
 
 ## Accepted limits
 

@@ -99,8 +99,9 @@ pub(super) fn verify_checksums(
     pem: &str,
     bytes: &[u8],
     signature: &str,
+    accepted_at: Option<u64>,
     authorization: impl FnOnce() -> io::Result<Vec<u8>>,
-) -> io::Result<()> {
+) -> io::Result<Option<u64>> {
     let root = root_key(pem)?;
     let signature = STANDARD
         .decode(signature.trim())
@@ -109,7 +110,7 @@ pub(super) fn verify_checksums(
         return Err(invalid("invalid Ed25519 release checksum signature"));
     }
     if verifies(&root, bytes, &signature) {
-        return Ok(());
+        return Ok(None);
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -120,11 +121,16 @@ pub(super) fn verify_checksums(
             "release signature does not match the pinned key and signer authorization is unavailable: {error}"
         ))
     })?;
-    if authorized_keys(&root, &document, now)?
+    // A cold switch rechecks an already accepted signature at the recorded admission time.
+    let at = accepted_at.unwrap_or(now);
+    if at == 0 || at > now {
+        return Err(invalid("invalid release acceptance time"));
+    }
+    if authorized_keys(&root, &document, at)?
         .iter()
         .any(|key| verifies(key, bytes, &signature))
     {
-        return Ok(());
+        return Ok(Some(at));
     }
     Err(invalid(
         "release checksum signature is from an unauthorized signer",
@@ -166,9 +172,11 @@ mod tests {
         let root = pair();
         let manifest = b"original checksums";
         let signature = STANDARD.encode(root.sign(manifest).as_ref());
-        assert!(verify_checksums(&pem(&root), manifest, &signature, || unreachable!()).is_ok());
         assert!(
-            verify_checksums(&pem(&root), b"changed", &signature, || {
+            verify_checksums(&pem(&root), manifest, &signature, None, || unreachable!()).is_ok()
+        );
+        assert!(
+            verify_checksums(&pem(&root), b"changed", &signature, None, || {
                 Err(io::ErrorKind::NotFound.into())
             })
             .is_err()
@@ -190,22 +198,43 @@ mod tests {
         for signer in [&first, &second] {
             let signature = STANDARD.encode(signer.sign(manifest).as_ref());
             assert!(
-                verify_checksums(&pem(&root), manifest, &signature, || Ok(
+                verify_checksums(&pem(&root), manifest, &signature, None, || Ok(
                     authorization.clone()
                 ))
                 .is_ok()
             );
             assert!(
-                verify_checksums(&pem(&root), b"changed", &signature, || Ok(
+                verify_checksums(&pem(&root), b"changed", &signature, None, || Ok(
                     authorization.clone()
                 ))
                 .is_err()
             );
         }
         let signature = STANDARD.encode(pair().sign(manifest).as_ref());
-        let error =
-            verify_checksums(&pem(&root), manifest, &signature, || Ok(authorization)).unwrap_err();
+        let error = verify_checksums(&pem(&root), manifest, &signature, None, || {
+            Ok(authorization)
+        })
+        .unwrap_err();
         assert!(error.to_string().contains("unauthorized signer"));
+    }
+
+    #[test]
+    fn authorization_expiry_allows_only_previously_accepted_cold_use() {
+        let root = pair();
+        let delegate = pair();
+        let key = pem(&root);
+        let bytes = b"checksums";
+        let signature = STANDARD.encode(delegate.sign(bytes).as_ref());
+        let policy =
+            json!({"format":1,"expires":100,"keys":[STANDARD.encode(delegate.public_key())]});
+        let auth = envelope(&root, &serde_json::to_vec(&policy).unwrap());
+        let check =
+            |body: &[u8], at| verify_checksums(&key, body, &signature, at, || Ok(auth.clone()));
+        assert_eq!(check(bytes, Some(99)).unwrap(), Some(99));
+        assert!(check(b"other bytes", Some(99)).is_err());
+        for at in [None, Some(0), Some(100), Some(u64::MAX)] {
+            assert!(check(bytes, at).is_err());
+        }
     }
 
     #[test]

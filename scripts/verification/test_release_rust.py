@@ -38,6 +38,13 @@ def archive_files():
     return files
 
 
+def include_notices(files):
+    files["notices/cargo.json"] = b"{}"
+    files["notices/toolchain/COPYRIGHT-library.html"] = b"fixture"
+    for name in release.DAVE_NOTICE_NAMES:
+        files[name] = b"fixture"
+
+
 class ArchiveTest(unittest.TestCase):
     def setUp(self):
         self.files = archive_files()
@@ -87,6 +94,33 @@ class ArchiveTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "member digest mismatch"):
             self.inspect(manifest)
         with self.assertRaisesRegex(ValueError, "invalid compatibility card"):
+            self.inspect()
+
+    def test_forward_authority_is_explicit_unique_and_versioned(self):
+        card = json.loads(self.files["compat.json"]) | {
+            "channel": "rust-native-preview", "upgrade_runtime": 2, "managed_format": 1,
+            "generation_pins": 1, "live_adoption": 1, "forward_sources": ["b" * 40],
+            "state_abi": 1, "protocol": 1, "shimwire": 1, "media_protocol": 1,
+        }
+        self.files["compat.json"] = release.json_bytes(card)
+        with self.assertRaisesRegex(ValueError, "missing pinned DAVE notices"):
+            self.inspect()
+        include_notices(self.files)
+        self.assertEqual(self.inspect()[1], card)
+        with patch.object(release, "MAX_METADATA", 512):
+            with self.assertRaisesRegex(ValueError, "native limits"):
+                self.inspect()
+        with self.assertRaisesRegex(ValueError, "native limits"):
+            release.strict_json(b'{"name":"' + b":" * 131072 + b'"}')
+        for key, value in (("generation_pins", False), ("live_adoption", True),
+                           ("live_adoption", 2), ("protocol", 0), ("forward_sources", None),
+                           ("forward_sources", ["A" * 40]), ("forward_sources", ["a" * 40]),
+                           ("forward_sources", ["b" * 40] * 2), ("forward_sources", ["short"])):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                self.files["compat.json"] = release.json_bytes(card | {key: value})
+                self.inspect()
+        self.files["compat.json"] = release.json_bytes(card).replace(b"{", b'{"live_adoption":1,', 1)
+        with self.assertRaisesRegex(ValueError, "duplicate JSON member"):
             self.inspect()
 
 class ManagedBootstrapTest(unittest.TestCase):
@@ -240,8 +274,12 @@ class SignerAuthorizationTest(unittest.TestCase):
         issued = self.issue(self.delegate_public)
         self.assertEqual(issued.returncode, 0, issued.stderr)
         files = archive_files()
+        include_notices(files)
         card = json.loads(files["compat.json"]) | {"channel": "rust-native-preview", "managed_format": 1,
-                                                   "upgrade_runtime": 2, "state_abi": 1}
+                                                   "upgrade_runtime": 2, "state_abi": 1,
+                                                   "generation_pins": 1, "live_adoption": 1,
+                                                   "forward_sources": [], "protocol": 1, "shimwire": 1,
+                                                   "media_protocol": 1}
         files["compat.json"] = release.json_bytes(card)
         files["swarm"] = b"#!/bin/sh\ncat <<'EOF'\n" + files["compat.json"] + b"EOF\n"
         files["files.json"] = release.json_bytes({name: release.digest(data) for name, data in files.items()})
@@ -263,6 +301,19 @@ class SignerAuthorizationTest(unittest.TestCase):
             release.verify(args)
         self.assertEqual((prefix / "public.pem").read_bytes(), self.root_public.read_bytes())
         self.assertNotEqual((prefix / "public.pem").read_bytes(), self.delegate_public.read_bytes())
+        proof = prefix / "proofs" / release.release_id(card)
+        self.assertEqual((prefix / "pins" / release.release_id(card)).stat().st_mode & 0o777, 0o600)
+        expected = {NAME, release.NATIVE_CHANNEL, "swarm-rust-install.py", "swarm-rust-install.md",
+                    "checksums.txt", "checksums.txt.sig", release.RELEASE_SIGNERS}
+        self.assertEqual({path.name for path in proof.iterdir()}, expected | {"accepted-at"})
+        self.assertGreater(int((proof / "accepted-at").read_text()), 0)
+        for name in expected:
+            self.assertEqual((proof / name).read_bytes(), (self.dist / name).read_bytes())
+            self.assertEqual((proof / name).stat().st_mode & 0o777, 0o600)
+        release.verified_archive(proof, NAME, (prefix / "public.pem").read_bytes())
+        (proof / NAME).write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "archive checksum"):
+            release.verified_archive(proof, NAME, (prefix / "public.pem").read_bytes())
 
 
 if __name__ == "__main__":

@@ -50,12 +50,6 @@ fn guide(args: &[String]) -> u8 {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.first().is_some_and(|s| s == "upgrade") {
-        return ExitCode::from(upgrade::run(&args[1..]));
-    }
-    if args.first().is_some_and(|s| s == "restore") {
-        return ExitCode::from(upgrade::run(&args));
-    }
     let read_only = args.first().is_some_and(|arg| {
         [
             "--help",
@@ -67,6 +61,8 @@ fn main() -> ExitCode {
             "release-info",
             "release-check-media",
             "dispatcher-guide",
+            "upgrade",
+            "restore",
         ]
         .iter()
         .any(|name| arg == *name)
@@ -80,17 +76,24 @@ fn main() -> ExitCode {
         args.first().and_then(|arg| arg.to_str()),
         Some("refresh" | "relogin")
     );
-    let _installation = if read_only || inventory || maintenance || stopped_go_inspection {
-        None
+    let custody = if read_only || inventory || maintenance || stopped_go_inspection {
+        upgrade::pins::reader().map(|pin| (None, pin))
     } else {
-        match upgrade::writer(&args) {
-            Ok(lock) => lock,
-            Err(error) => {
-                eprintln!("swarm: {error}");
-                return ExitCode::FAILURE;
-            }
+        upgrade::writer(&args).map(|lease| (lease, None))
+    };
+    let (mut installation, _reader) = match custody {
+        Ok(locks) => locks,
+        Err(error) => {
+            eprintln!("swarm: {error}");
+            return ExitCode::FAILURE;
         }
     };
+    if args.first().is_some_and(|s| s == "upgrade") {
+        return ExitCode::from(upgrade::run(&args[1..]));
+    }
+    if args.first().is_some_and(|s| s == "restore") {
+        return ExitCode::from(upgrade::run(&args));
+    }
     if args.first().is_some_and(|s| s == "setup-trust") {
         return ExitCode::from(setup_trust::run(&args[1..]));
     }
@@ -112,11 +115,11 @@ fn main() -> ExitCode {
         }
         Some("--pilot") => ipc::pilot::run(&args[1..], true),
         Some("pilot") => ipc::pilot::run(&args[1..], false),
-        Some("daemon") => supervisor::run(&args[1..]),
+        Some("daemon") => supervisor::run(&args[1..], installation.as_mut()),
         Some(verb @ ("refresh" | "relogin")) => refresh::run(verb, &args[1..]),
         Some("hook") => hook::run(&args[1..]),
         Some("native-input") => providers::agy_input::cli(&args[1..]),
-        Some("shim") => shim::run(&args[1..]),
+        Some("shim") => shim::run(&args[1..], installation.as_mut()),
         Some("checkout") => checkout::run(&args[1..]),
         Some("clean") => clean::run(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
@@ -141,7 +144,7 @@ fn main() -> ExitCode {
             eprintln!("swarm: not a terminal; the TUI needs an interactive terminal");
             1
         }
-        None => board::run(),
+        None => board::run(installation.as_mut()),
         _ => {
             eprint!("{USAGE}");
             2

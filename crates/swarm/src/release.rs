@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(crate) const MEDIA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/release-media.json"));
+pub(crate) const LIVE_ADOPTION: u64 = 1;
 
 pub(crate) fn info() -> Value {
     json!({
@@ -9,6 +10,10 @@ pub(crate) fn info() -> Value {
         "managed_format": 1,
         "upgrade_runtime": 2,
         "state_abi": 1,
+        "generation_pins": 1,
+        "live_adoption": LIVE_ADOPTION,
+        // A bridge accepts no predecessor until an exact pair is qualified.
+        "forward_sources": [],
         "rollback_sources": serde_json::from_str::<Vec<String>>(include_str!(
             "../assets/qualified-rollback-sources.json"
         )).expect("qualified rollback sources"),

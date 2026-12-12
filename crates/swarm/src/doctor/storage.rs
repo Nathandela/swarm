@@ -44,7 +44,17 @@ impl Usage {
         kind == FileType::Directory
     }
 
-    fn walk(&mut self, fd: OwnedFd, top: &[u8], deadline: Instant) -> rustix::io::Result<()> {
+    fn walk(
+        &mut self,
+        fd: OwnedFd,
+        top: &[u8],
+        deadline: Instant,
+        depth: usize,
+    ) -> rustix::io::Result<()> {
+        if depth > 64 {
+            self.partial = true;
+            return Ok(());
+        }
         let mut entries = Dir::read_from(&fd)?;
         for entry in &mut entries {
             if self.count >= 100_000 || Instant::now() >= deadline {
@@ -109,7 +119,7 @@ impl Usage {
                 };
                 let current = fstat(&child)?;
                 if (current.st_dev, current.st_ino) != (st.st_dev, st.st_ino)
-                    || self.walk(child, first, deadline).is_err()
+                    || self.walk(child, first, deadline, depth + 1).is_err()
                 {
                     self.partial = true;
                 }
@@ -117,6 +127,18 @@ impl Usage {
         }
         Ok(())
     }
+}
+
+pub(crate) fn allocated(path: &Path, deadline: Instant) -> (u64, bool) {
+    let mut usage = Usage::default();
+    let result = open(path, FLAGS, Mode::empty()).and_then(|dir| {
+        usage.add(&fstat(&dir)?, 0);
+        usage.walk(dir, b"", deadline, 0)
+    });
+    (
+        usage.buckets.into_iter().fold(0u64, u64::saturating_add),
+        usage.partial || result.is_err(),
+    )
 }
 
 pub(super) fn check(path: &Path) -> Finding {
@@ -142,7 +164,7 @@ pub(super) fn check(path: &Path) -> Finding {
                 usage.partial = true;
             }
             if usage
-                .walk(root, b"", Instant::now() + Duration::from_secs(2))
+                .walk(root, b"", Instant::now() + Duration::from_secs(2), 0)
                 .is_err()
             {
                 usage.partial = true;

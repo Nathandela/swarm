@@ -84,11 +84,11 @@ fn prove_codex_relogin(
     Ok(())
 }
 
-pub(crate) fn run(args: &[String]) -> u8 {
+pub(crate) fn run(args: &[String], installation: Option<&mut crate::upgrade::WriterLease>) -> u8 {
     if let [flag, path] = args
         && flag == "--rust-session"
     {
-        return match serve(Path::new(path)) {
+        return match serve(Path::new(path), installation) {
             Ok(()) => 0,
             Err(err) => {
                 eprintln!("shim: {err}");
@@ -160,7 +160,7 @@ struct Subscriber {
     replies: Arc<Mutex<terminal_reply::Debt>>,
 }
 
-fn serve(dir: &Path) -> io::Result<()> {
+fn serve(dir: &Path, installation: Option<&mut crate::upgrade::WriterLease>) -> io::Result<()> {
     runtime::private_dir(dir)?;
     let session_dir = OpenOptions::new()
         .read(true)
@@ -409,7 +409,7 @@ fn serve(dir: &Path) -> io::Result<()> {
     let agy_args = if !agy_acp && provider["name"] == "agy" && provider["agy_status_line"] == true {
         agy::status_line_args(
             std::env::var_os("HOME").as_deref().map(Path::new),
-            &std::env::current_exe()?,
+            &crate::upgrade::launcher()?,
         )
     } else {
         Vec::new()
@@ -772,6 +772,23 @@ fn serve(dir: &Path) -> io::Result<()> {
         let _ = child.wait();
         let _ = fs::remove_file(&socket);
         return Err(err);
+    }
+    if let Some(lease) = installation
+        && let Some(state) = dir.parent()
+        && let Some(root) = state.parent()
+        && dir
+            .file_name()
+            .is_some_and(|name| name == field(&config, "id"))
+        && schedule.is_none()
+        && scope.is_null()
+        && !rollback
+    {
+        lease.register(
+            "shim",
+            state,
+            &crate::supervisor::endpoint(root),
+            Some(field(&config, "id")),
+        );
     }
     drop(hermes_transfer);
     let (action_sink, action_receiver) = mpsc::sync_channel(1);

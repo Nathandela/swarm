@@ -1,11 +1,14 @@
 """Carry Claude and Codex sessions through a managed activation with loopback models.
 
 A private managed installation holds two stamped builds. A Claude and a Codex session
-ran a turn and a Claude session never did. `swarm upgrade --activate` must stop them,
+ran a turn and a Claude session never did. Explicit carry must stop them,
 reap a dead writer marker, switch the release, restart the daemon on the new build and
 reopen all three with the same name and tag, the first two on their conversations.
 After the owner stops one successor and every Swarm process is killed, as in a crash,
 `swarm restore` must resume the other two conversations and leave the stopped one alone.
+
+For an outgoing bridge, place signed distributions dist/ and dist-next/ and their
+trusted public.pem beside the old fixture binary. Keep signing keys outside the fixture.
 """
 import hashlib
 import http.server
@@ -60,8 +63,7 @@ def slot(install, binary):
     return name
 
 
-def managed(root, old, new):
-    install = root / "install"
+def legacy_slots(install, old, new):
     for name in ("", "releases", "routes", "inflight", "effects"):
         private(install / name)
     first, second = slot(install, old), slot(install, new)
@@ -76,9 +78,31 @@ def managed(root, old, new):
     (install / "swarm").symlink_to("current/swarm")
     private(install / "staged.json", json.dumps(dict(
         route="routes/route-fixture", **{"from": first}, to=second, downgrade=False)).encode())
+    return first, second
+
+
+def managed(root, old, new):
+    install = root / "install"
+    source = json.loads(subprocess.check_output([old, "release-info"], env={}))
+    carry = []
+    if "live_adoption" in source:
+        assert source["live_adoption"] == 1
+        fixture = Path(old).parent
+        subprocess.run([old, "upgrade", "install", "--dist", fixture / "dist",
+                        "--public-key", fixture / "public.pem", "--prefix", install],
+                       env={}, check=True, timeout=300)
+        subprocess.run([install / "swarm", "upgrade", "--stage", "--dist", fixture / "dist-next"],
+                       env={}, check=True, timeout=300)
+        stage = json.loads((install / "staged.json").read_bytes())
+        first, second = stage["from"], stage["to"]
+        for name, binary in ((first, old), (second, new)):
+            assert (install / "releases" / name / "swarm").read_bytes() == Path(binary).read_bytes()
+        carry = ["--carry"]
+    else:
+        first, second = legacy_slots(install, old, new)
     # A writer killed without cleanup; its PID cannot exist.
     private(install / "inflight" / "2147483647-1", first.encode())
-    return install, second
+    return install, second, carry
 
 
 def verify(old, new, installed, codex, root, server):
@@ -90,7 +114,8 @@ def verify(old, new, installed, codex, root, server):
         (tools / name).chmod(0o700)
     codex_model, _ = model_fixture(root, False)
     ports = [server.server_port, codex_model.server_port]
-    install, target = managed(root, old, new)
+    check_guards(root, ports)
+    install, target, carry_args = managed(root, old, new)
     swarm = install / "swarm"
     sock = str(root / "d")
     env = dict(PATH=f"{tools}:/usr/bin:/bin", HOME=str(home), TMPDIR=str(root), TERM="xterm-256color",
@@ -106,7 +131,6 @@ def verify(old, new, installed, codex, root, server):
         ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
         CLAUDE_CODE_TMPDIR=str(root), CLAUDE_CODE_MAX_RETRIES="0")))
-    check_guards(root, ports)
 
     def cli(*args, timeout=15):
         run = subprocess.run(guard([swarm, *args]), env=env, cwd=work, capture_output=True, timeout=timeout)
@@ -198,7 +222,7 @@ def verify(old, new, installed, codex, root, server):
     before = {"carry claude": claude, "carry codex": codex}
 
     start = time.monotonic()
-    run = subprocess.run(guard([swarm, "upgrade", "--activate"]), env=env, cwd=work,
+    run = subprocess.run(guard([swarm, "upgrade", "--activate", *carry_args]), env=env, cwd=work,
                          capture_output=True, timeout=900)
     print(run.stdout.decode(errors="replace"))
     assert run.returncode == 0, run.stderr.decode(errors="replace")

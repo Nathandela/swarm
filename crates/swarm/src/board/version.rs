@@ -70,7 +70,7 @@ fn compare_preview(left: &str, right: &str) -> Ordering {
 
 pub(super) fn notice(daemon: &str) -> Option<String> {
     (compare(daemon, CLIENT) == Some(Ordering::Greater))
-        .then(|| format!("daemon {daemon} differs from swarm {CLIENT} - run: swarm daemon restart"))
+        .then(|| format!("daemon {daemon} differs from swarm {CLIENT} - reopen the board with the current launcher"))
 }
 
 pub(super) struct Upgrade {
@@ -101,6 +101,11 @@ impl Drop for Upgrade {
 
 pub(super) fn start(path: &Path, client: &Client) -> io::Result<Option<Upgrade>> {
     if compare(client.build_version(), CLIENT) != Some(Ordering::Less) {
+        return Ok(None);
+    }
+    if let Some((root, _)) = crate::upgrade::identify()?
+        && crate::upgrade::transaction::handoff::pending(&root)?
+    {
         return Ok(None);
     }
     let socket = std::fs::metadata(path)?;

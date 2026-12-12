@@ -53,10 +53,10 @@ const ROSTER_CAPS: &[&str] = &[
     "schedule-native",
 ];
 
-pub(crate) fn run() -> u8 {
+pub(crate) fn run(installation: Option<&mut crate::upgrade::WriterLease>) -> u8 {
     match crate::bootstrap::ensure_daemon()
         .and_then(|()| ipc::socket_path())
-        .and_then(|path| board(&path))
+        .and_then(|path| board(&path, installation))
     {
         Ok(()) => 0,
         Err(error) => {
@@ -66,9 +66,14 @@ pub(crate) fn run() -> u8 {
     }
 }
 
-fn board(path: &Path) -> io::Result<()> {
+fn board(path: &Path, installation: Option<&mut crate::upgrade::WriterLease>) -> io::Result<()> {
     let mut client = Client::dial(path, ROSTER_CAPS)?;
     let mut board = Board::load(path, &mut client)?;
+    if let Some(lease) = installation
+        && let Ok(state) = ipc::state_path()
+    {
+        lease.register("board", &state.join("rust-v1"), client.endpoint(), None);
+    }
     board.availability.refresh();
     let mut upgrade;
     let _terminal = term::Terminal::raw()?;

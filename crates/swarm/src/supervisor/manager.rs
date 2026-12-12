@@ -181,7 +181,7 @@ pub(crate) fn mcp_args(scope: &Value, session: &str) -> io::Result<Vec<String>> 
         manager["conversation_id"],
         session
     ]);
-    let binary = std::env::current_exe()?;
+    let binary = crate::upgrade::launcher()?;
     let native_cli = manager["native_cli"] == true;
     let late_mail = scope["late_mail"] == super::late_mail_peer::CAP;
     let mut transport = vec![

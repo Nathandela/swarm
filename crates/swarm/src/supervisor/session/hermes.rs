@@ -275,7 +275,7 @@ impl Session {
         let dir = self.dir.join("hermes-semantic");
         runtime::private_dir(&dir)?;
         fs::File::open(&self.dir)?.sync_all()?;
-        if let Some(receipt) = self.hermes_semantic_status(operation, session, &state.root)? {
+        if let Some(receipt) = self.hermes_semantic_status(operation, session, &state.root, true)? {
             codex_receipt::verify_binding(
                 &state.root,
                 operation,
@@ -290,7 +290,7 @@ impl Session {
                 .as_str()
                 .ok_or_else(|| io::Error::other("damaged Hermes pending operation"))?;
             if !self
-                .hermes_semantic_status(prior, session, &state.root)?
+                .hermes_semantic_status(prior, session, &state.root, true)?
                 .is_some_and(|r| matches!(field(&r, "state"), "rejected" | "submitted"))
             {
                 return Err(io::Error::other(
@@ -368,6 +368,7 @@ impl Session {
         operation: &str,
         session: &str,
         root: &Path,
+        recover: bool,
     ) -> io::Result<Option<Value>> {
         let path = semantic_path(&self.dir.join("hermes-semantic"), operation);
         let mut record = match runtime::read_json(&path) {
@@ -418,7 +419,8 @@ impl Session {
             descriptor.instance(),
             field(&record, "intent"),
         )?;
-        if record["receipt"]["state"] == "uncertain"
+        if recover
+            && record["receipt"]["state"] == "uncertain"
             && self.dial().is_ok()
             && let Ok(Some(admission)) = descriptor.binding.pending(operation)
         {

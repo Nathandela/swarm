@@ -173,14 +173,53 @@ pub(crate) struct Client {
     late_route: Value,
 }
 
+#[cfg(target_os = "linux")]
+fn connect_before(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    use rustix::io::Errno;
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    };
+
+    let addr = SocketAddrUnix::new(path)?;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let socket = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )?;
+        match connect(&socket, &addr) {
+            Ok(()) => {
+                let stream = UnixStream::from(socket);
+                stream.set_nonblocking(false)?;
+                return Ok(stream);
+            }
+            // A full Linux Unix socket backlog returns EAGAIN without queuing this connection.
+            Err(Errno::WOULDBLOCK) => std::thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10)),
+            ),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 impl Client {
     pub(crate) fn dial(path: &Path, caps: &[&str]) -> io::Result<Self> {
         Self::dial_before(path, caps, Instant::now() + REQUEST_TIMEOUT)
     }
 
     pub(crate) fn dial_before(path: &Path, caps: &[&str], deadline: Instant) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let stream = connect_before(path, deadline);
+        #[cfg(not(target_os = "linux"))]
+        let stream = UnixStream::connect(path);
         let mut client = Self {
-            stream: UnixStream::connect(path).map_err(|err| {
+            stream: stream.map_err(|err| {
                 let reason = match err.kind() {
                     io::ErrorKind::NotFound => "no such file or directory",
                     io::ErrorKind::ConnectionRefused => "connection refused",
@@ -726,4 +765,32 @@ fn flag_error(verb: &str, status: i32, error: String) -> (i32, String) {
         }
     );
     (status, String::new())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_owner_backlog_respects_the_deadline_and_recovers() -> io::Result<()> {
+    use crate::supervisor::runtime;
+    use std::os::unix::net::UnixListener;
+
+    let root = crate::test_temp::root().join(runtime::random_id()?);
+    runtime::private_dir(&root)?;
+    let path = root.join("owner");
+    let listener = UnixListener::bind(&path)?;
+    rustix::net::listen(&listener, 0)?;
+    let _queued = UnixStream::connect(&path)?;
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let drain = std::thread::spawn(move || {
+        // Even a regression to a blocking connect must not hang the suite.
+        std::thread::sleep(Duration::from_millis(100));
+        drop(listener.accept().unwrap());
+        listener
+    });
+    assert_eq!(
+        connect_before(&path, deadline).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    let _client = connect_before(&path, Instant::now() + Duration::from_secs(2))?;
+    drop(drain.join().unwrap());
+    std::fs::remove_dir_all(root)
 }

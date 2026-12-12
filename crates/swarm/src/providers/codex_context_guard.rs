@@ -1,4 +1,5 @@
 //! Context Guard policy and native notification contract from the pinned Go oracle.
+pub(crate) use crate::json_fields::unique_keys;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -356,56 +357,6 @@ impl Machine {
         }
         true
     }
-}
-
-/// serde_json::Value alone would overwrite duplicate fields before checking the contract.
-pub(crate) fn unique_keys(raw: &str) -> bool {
-    use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
-    struct Unique;
-    impl<'de> Deserialize<'de> for Unique {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            struct Scan;
-            impl<'de> Visitor<'de> for Scan {
-                type Value = Unique;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("a unique-key JSON value")
-                }
-                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Unique, E> {
-                    Ok(Unique)
-                }
-                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Unique, E> {
-                    Ok(Unique)
-                }
-                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Unique, E> {
-                    Ok(Unique)
-                }
-                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Unique, E> {
-                    Ok(Unique)
-                }
-                fn visit_str<E: de::Error>(self, _: &str) -> Result<Unique, E> {
-                    Ok(Unique)
-                }
-                fn visit_unit<E: de::Error>(self) -> Result<Unique, E> {
-                    Ok(Unique)
-                }
-                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Unique, A::Error> {
-                    while seq.next_element::<Unique>()?.is_some() {}
-                    Ok(Unique)
-                }
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
-                    let mut keys = std::collections::BTreeSet::new();
-                    while let Some((key, _)) = map.next_entry::<String, Unique>()? {
-                        if !keys.insert(key) {
-                            return Err(de::Error::custom("duplicate field"));
-                        }
-                    }
-                    Ok(Unique)
-                }
-            }
-            d.deserialize_any(Scan)
-        }
-    }
-    serde_json::from_str::<Unique>(raw).is_ok()
 }
 
 #[cfg(test)]

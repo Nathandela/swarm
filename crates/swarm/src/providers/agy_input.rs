@@ -189,7 +189,7 @@ impl Broker {
         let session = field(config, "id");
         let registration_token = runtime::random_id()?;
         let descriptor = dir.join(DESCRIPTOR);
-        let shim = env::current_exe()?;
+        let shim = crate::upgrade::launcher()?;
         let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
         let command = format!(
             "{} native-input register-agy {}",
