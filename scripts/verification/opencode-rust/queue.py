@@ -159,10 +159,13 @@ def main():
                 raise RuntimeError(f'{name} exited {child.returncode} without result.json; see {name}.log')
             result = json.loads((stage / 'result.json').read_text())
             assert not stop, 'queue stopped by signal'
+            if child.returncode or result.get('state') != 'passed' or result.get('cleanup') != 'passed':
+                reason = (result.get('error') or result.get('cleanup_error') or result.get('resource_error')
+                          or 'invalid terminal status')
+                raise RuntimeError(f'{name} failed (exit {child.returncode}, cleanup {result.get("cleanup")}): {reason}')
             check_host(root)
             assert duration <= time.time() - wall <= duration + 180, 'stage wall time out of bounds'
             assert duration <= time.monotonic() - start <= duration + 180, 'stage elapsed time out of bounds'
-            assert child.returncode == 0 and result['state'] == result['cleanup'] == 'passed', result
             assert result['duration_seconds'] == duration <= result['live_elapsed_seconds']
             assert ('mixed' in result) == args.mixed and result['source_sha'] == args.source
             assert result['resource_samples'] >= duration // 5

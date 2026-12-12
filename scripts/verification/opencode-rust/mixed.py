@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import socket
 import socketserver
+import subprocess
 import threading
 import time
 
@@ -29,6 +30,32 @@ def fixture_call(path, route, method='GET'):
             header, body = response.read(65537).split(b'\r\n\r\n', 1)
     assert b'200 OK' in header and len(body) < 65536, header
     return body
+
+
+def scheduled_failure(stage, run, runs, probe):
+    """Collect read-only evidence for the exact attempt without exposing prompts or tokens."""
+    attempt = run['attempts'][0]
+    evidence = {'turnStarts': probe.get('turnStarts'), 'receipt': probe.get('receipt')}
+    try:
+        current = next(r for r in runs() if r['id'] == run['id'])
+        evidence.update(run_state=current['state'], completion=bool(current.get('completion')))
+        worker = next(a for a in current['attempts'] if a['id'] == attempt['id'])
+        evidence.update(attempt_state=worker['state'], prompt_started=worker.get('prompt_started', False),
+                        prompt_delivered=worker.get('prompt_delivered', False))
+    except (AssertionError, OSError, subprocess.SubprocessError, StopIteration, KeyError, TypeError, ValueError) as exc:
+        evidence['history_error'] = type(exc).__name__
+    try:
+        prompt = json.loads((stage / 'schedule-prompt.json').read_text())
+        if prompt['attempt'] != attempt['id'] or prompt['session'] != attempt['session_id']:
+            raise ValueError('unrelated scheduled prompt')
+        digest = hashlib.sha256(prompt['operation'].encode()).hexdigest()
+        receipt = json.loads((stage / 'semantic' / f'{digest}.json').read_text())['receipt']
+        if receipt['operation_id'] != prompt['operation'] or receipt['session'] != prompt['session']:
+            raise ValueError('unrelated semantic receipt')
+        evidence['semantic_state'] = receipt['state']
+    except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+        evidence['semantic_error'] = type(exc).__name__
+    return evidence
 
 
 class DiscordReceiver(socketserver.StreamRequestHandler):
@@ -203,8 +230,21 @@ class Mixed:
 
         self.wait(native_ready, 12)
         self.cli('schedule', 'tick')
-        turn = self.wait(lambda: (p if (p := json.loads(fixture_call(app, '/probe')))['receipt'] else None), 12)
-        assert turn['turnStarts'] == 1 and SCHEDULE_PROMPT in turn['lastText']
+        probe = {}
+
+        def receipted():
+            nonlocal probe
+            probe = json.loads(fixture_call(app, '/probe'))
+            assert probe['turnStarts'] <= 1, 'duplicate scheduled turn'
+            return probe if probe['receipt'] else None
+
+        try:
+            turn = self.wait(receipted, 12)
+            assert turn['turnStarts'] == 1 and SCHEDULE_PROMPT in turn['lastText']
+        except AssertionError as exc:
+            failure = scheduled_failure(stage, run, runs, probe)
+            self.stats['scheduled_failure'] = failure
+            raise AssertionError('scheduled turn verification failed', failure) from exc
         assert turn['scheduleProof'] and not turn['scheduleOwner'] and not turn['openai'] and not turn['anthropic']
         attempt = run['attempts'][0]['id']
         prompt = json.loads((stage / 'schedule-prompt.json').read_text())

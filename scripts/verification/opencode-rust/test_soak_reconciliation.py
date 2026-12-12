@@ -8,7 +8,7 @@ from pathlib import Path
 import time
 from subprocess import CompletedProcess, TimeoutExpired
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from mixed import Mixed
 from soak import OUTCOME_UNKNOWN, Resources, atomic_json, disk_usage, dispatch_prompt, file_sha, rss_segments
@@ -99,6 +99,52 @@ def verify_pause():
     case.interaction.assert_called_once_with(1)
 
 
+def verify_scheduled_failure(root):
+    stage = root / 'state/rust-v1/worker'
+    (stage / 'semantic').mkdir(parents=True)
+    atomic_json(stage / 'observation.json', {'schedule_ready': True})
+    operation = 'private-operation'
+    atomic_json(stage / 'schedule-prompt.json', {'attempt': 'a', 'session': 'ep/worker', 'operation': operation})
+    path = stage / 'semantic' / (hashlib.sha256(operation.encode()).hexdigest() + '.json')
+    attempt = {'id': 'a', 'session_id': 'ep/worker', 'state': 'unknown', 'prompt_started': True}
+    run = {'id': 'r', 'manual': False, 'state': 'attention', 'attempts': [attempt]}
+
+    def wait(read, timeout):
+        value = read()
+        assert value, 'condition timed out'
+        return value
+
+    for starts in (0, 1, 2):
+        state = 'native_accepted' if starts else 'outcome_unknown'
+        atomic_json(path, {'receipt': {'session': 'ep/worker', 'state': state,
+                                       'operation_id': 'other' if starts == 2 else operation}})
+        history = Mock(side_effect=[[{**run, 'state': 'working'}], TimeoutExpired('history', 1) if starts == 2 else [run]])
+        case = Mixed(root, {}, Mock(), history, wait, {}, None, None)
+        case.last_minute = 0
+        probe = {'turnStarts': starts, 'receipt': False, 'lastText': 'private-prompt'}
+        expected = {'turnStarts': starts, 'receipt': False}
+        if starts == 2:
+            expected.update(history_error='TimeoutExpired', semantic_error='ValueError')
+        else:
+            expected.update(run_state='attention', attempt_state='unknown', completion=False,
+                            prompt_started=True, prompt_delivered=False, semantic_state=state)
+        with (
+            patch('mixed.time.time', return_value=60),
+            patch('mixed.fixture_call', return_value=json.dumps(probe)) as read,
+        ):
+            try:
+                case.tick()
+            except AssertionError as error:
+                assert error.args == ('scheduled turn verification failed', expected)
+                assert str(error.__cause__) == ('duplicate scheduled turn' if starts == 2 else 'condition timed out')
+                assert case.stats['scheduled_failure'] == expected
+            else:
+                raise AssertionError('unverified scheduled turn accepted')
+            read.assert_called_once_with(stage / 'b', '/probe')
+        assert case.cli.call_args_list == [call('schedule', 'tick')] * 2
+        assert history.call_args_list == [call('schedule', 'history', case.job)] * 2
+
+
 def verify_resources(root):
     state = root / 'state'
     state.mkdir()
@@ -162,5 +208,7 @@ if __name__ == '__main__':
     with TemporaryDirectory(prefix='oc-receipt-') as tmp:
         verify_resources(Path(tmp))
         verify(Path(tmp))
+        verify_scheduled_failure(Path(tmp))
+    print('Passed scheduled failure diagnostics and no replay')
     print('Passed store accounting, PID reuse, lifecycle and missing telemetry checks')
     print('Passed exact durable reconciliation, no-effect refusal, remaining budget, and no repost')

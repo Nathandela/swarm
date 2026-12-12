@@ -49,7 +49,7 @@ def verify_ancestry():
         assert observed == {(10, 110): '/private/swarm', (20, 120): '/shared/native'}
 
 
-def verify(root, pressure=False):
+def verify(root, pressure=False, early=None):
     app = root / "swarm"
     native = root / ".local/bin/opencode"
     native.parent.mkdir(parents=True)
@@ -59,11 +59,18 @@ def verify(root, pressure=False):
         (root / fixture).touch()
     runner = root / ("run-macos-loopback.sh" if sys.platform == "darwin" else "run-linux.sh")
     runner.write_text("#!/bin/sh\nexec /bin/sleep 60\n")
+    if early:
+        stage = root / '1h'
+        stage.mkdir()
+        (stage / 'result.json').write_text(json.dumps({
+            'state': 'failed', early: 'fixture failure', 'cleanup': 'passed',
+        }))
+        runner.write_text("#!/bin/sh\nexit 1\n")
     runner.chmod(0o700)
     atomic = queue.atomic_json
 
     def full_at_registration(path, status):
-        if not pressure and status.get("stage_pid") and status["state"] == "running":
+        if not (pressure or early) and status.get("stage_pid") and status["state"] == "running":
             assert (root / "failure-report.reserve").stat().st_size >= 4096
             raise OSError(errno.ENOSPC, "injected storage exhaustion")
         if status["state"] == "failed":
@@ -73,7 +80,7 @@ def verify(root, pressure=False):
     with (
         patch.object(queue, "__file__", str(root / "queue.py")),
         patch.object(queue, "BUDGETS", {"whole_run_disk_bytes": 1}),
-        patch.object(queue, "check_host", side_effect=[{}, {}, RuntimeError('host memory pressure')]),
+        patch.object(queue, "check_host", side_effect=None if early else [{}, {}, RuntimeError('host memory pressure')], return_value={}),
         patch.object(queue, "atomic_json", side_effect=full_at_registration),
         patch.object(sys, "argv", ["queue.py", str(root), str(app), "a"*40,
                                    "--stage", "1h", "--opencode", str(native)]),
@@ -83,12 +90,17 @@ def verify(root, pressure=False):
         except OSError as error:
             assert not pressure and error.errno == errno.ENOSPC
         except RuntimeError as error:
-            assert pressure and str(error) == 'host memory pressure'
+            if early:
+                assert 'fixture failure' in str(error), error
+            else:
+                assert pressure and str(error) == 'host memory pressure'
         else:
             raise AssertionError("stage registration unexpectedly succeeded")
 
     status = json.loads((root / "status.json").read_text())
     assert status["state"] == "failed" and status["completed"] == []
+    if early:
+        assert 'fixture failure' in status['error']
     assert status["manifest"][str(native)] == queue.file_sha(native)
     assert not alive(status["stage_pid"], status["stage_birth"])
 
@@ -100,4 +112,7 @@ if __name__ == "__main__":
     for pressure in (False, True):
         with tempfile.TemporaryDirectory(prefix="oc.", dir=parent) as tmp:
             verify(Path(tmp), pressure)
+    for reason in ('error', 'resource_error'):
+        with tempfile.TemporaryDirectory(prefix="oc.", dir=parent) as tmp:
+            verify(Path(tmp), early=reason)
     print("Passed mixed cadence, ancestry, ENOSPC, host pressure, terminal status and child cleanup")
