@@ -2020,11 +2020,11 @@ impl Session {
             self.semantic_target()?;
         }
         let mut shim = self.dial()?;
-        shim.set_read_timeout(Some(Duration::from_secs(if self.agent == "agy" {
-            12
+        shim.set_read_timeout(Some(if self.agent == "agy" {
+            Duration::from_secs(12)
         } else {
-            7
-        })))?;
+            worker::codex_send_timeout(scheduled.is_some()) + Duration::from_secs(1)
+        }))?;
         runtime::write_control(
             &mut shim,
             &json!({

@@ -927,7 +927,8 @@ fn submit(
         &observation.thread,
     )?;
     codex_receipt::save(target.dir, &action.operation, &hash, &receipt)?;
-    if Instant::now() >= action.not_after {
+    // Keep the original queue deadline. Only an already admitted scheduled turn gets sync time.
+    if Instant::now() >= action.not_after + worker::codex_journal_budget(launch.is_some()) {
         return Ok(receipt);
     }
     if manager_nonce.is_some() {

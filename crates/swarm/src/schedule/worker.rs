@@ -6,6 +6,7 @@ use std::{
     io::{self, BufRead, Read, Write},
     os::unix::net::UnixStream,
     path::Path,
+    time::Duration,
 };
 
 pub(crate) const RUN: &str = "SWARM_SCHEDULE_RUN";
@@ -14,6 +15,17 @@ pub(crate) const PROOF: &str = "SWARM_SCHEDULE_PROOF";
 pub(crate) const SOCKET: &str = "SWARM_SCHEDULE_SOCKET";
 pub(crate) const BIN: &str = "SWARM_SCHEDULE_BIN";
 pub(crate) const SESSION: &str = "SWARM_SESSION_ID";
+
+// A bound opening turn journals its intent and receipt under the shim's input lock.
+pub(crate) fn codex_journal_budget(scheduled: bool) -> Duration {
+    Duration::from_secs(if scheduled { 7 } else { 0 })
+}
+
+pub(crate) fn codex_send_timeout(scheduled: bool) -> Duration {
+    // The scheduled path also needs time to persist the native reply.
+    Duration::from_secs(if scheduled { 7 } else { 6 }) + codex_journal_budget(scheduled)
+}
+
 pub(crate) fn prompt_fits(text: &str, scheduled: bool) -> bool {
     if scheduled {
         // Leave room for the control and native RPC envelopes after JSON escaping.
@@ -327,6 +339,17 @@ fn serve_bridge(
 mod tests {
     use super::*;
     use std::{cell::Cell, thread};
+
+    #[test]
+    fn only_admitted_scheduled_codex_turns_get_slow_journal_time() {
+        let admission = Duration::from_secs(2);
+        let after_sync = Duration::from_millis(2500);
+        assert!(after_sync > admission + codex_journal_budget(false));
+        let dispatch = admission + codex_journal_budget(true);
+        assert!(after_sync < dispatch && dispatch <= Duration::from_secs(9));
+        assert!(dispatch + Duration::from_secs(4) < codex_send_timeout(true));
+        assert_eq!(codex_send_timeout(false), Duration::from_secs(6));
+    }
 
     #[test]
     fn restricted_codex_sets_native_authority_and_scoped_tool_only() {

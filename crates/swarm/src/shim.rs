@@ -1402,6 +1402,31 @@ fn claude_manager_has_empty_composer(state: &State) -> bool {
         && providers::claude::empty_composer(state.screen.lock().unwrap().parser.screen())
 }
 
+// A competing input must not wait behind a scheduled journal sync and fire after its caller left.
+fn input_control(
+    control: &Mutex<u64>,
+    reject_busy: bool,
+) -> io::Result<std::sync::MutexGuard<'_, u64>> {
+    if reject_busy {
+        return control.try_lock().map_err(|_| {
+            io::Error::new(io::ErrorKind::WouldBlock, "scheduled Codex input is busy")
+        });
+    }
+    Ok(control.lock().unwrap())
+}
+
+#[test]
+fn competing_scheduled_codex_input_cannot_queue_behind_the_opener() {
+    let control = Mutex::new(0);
+    let opener = input_control(&control, false).unwrap();
+    assert_eq!(
+        input_control(&control, true).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(opener);
+    assert_eq!(*input_control(&control, true).unwrap(), 0);
+}
+
 fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
     stream.set_read_timeout(Some(runtime::IO_TIMEOUT))?;
     stream.set_write_timeout(Some(runtime::IO_TIMEOUT))?;
@@ -1433,6 +1458,7 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
         }),
     )?;
     let request = runtime::read_control(&mut stream)?;
+    let scheduled_codex = state.schedule.is_some() && state.provider == "codex";
     match field(&request, "type") {
         "snapshot_req" => {
             let terminal = {
@@ -1793,7 +1819,9 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                 {
                     return Err(io::Error::other("invalid or stale Codex semantic request"));
                 }
-                let _authority = state.control.lock().unwrap();
+                let queued = Instant::now();
+                let _authority =
+                    input_control(&state.control, scheduled_codex && scheduled.is_none())?;
                 schedule_reap::require_open(state)?;
                 if state.manager && state.dir.join("manager-retire.json").try_exists()? {
                     return Err(io::Error::other("manager retirement is in progress"));
@@ -1814,6 +1842,17 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                     .semantic
                     .as_ref()
                     .ok_or_else(|| io::Error::other("Codex app-server is unavailable"))?;
+                let enrolled = !request["enrolled_worker_send"].is_null();
+                let not_after = if enrolled {
+                    Instant::now() + Duration::from_secs(9)
+                } else {
+                    let start = if scheduled.is_some() {
+                        queued
+                    } else {
+                        Instant::now()
+                    };
+                    start + Duration::from_secs(2)
+                };
                 let (answer, response) = mpsc::sync_channel(1);
                 sender
                     .try_send(codex_backend::Action::Send(codex_backend::SemanticAction {
@@ -1824,22 +1863,16 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                         composer: request["composer_send"].clone(),
                         enrolled: request["enrolled_worker_send"].clone(),
                         answer,
-                        not_after: Instant::now()
-                            + if request["enrolled_worker_send"].is_null() {
-                                Duration::from_secs(2)
-                            } else {
-                                Duration::from_secs(9)
-                            },
+                        not_after,
                     }))
                     .map_err(|_| io::Error::other("Codex native input lane is unavailable"))?;
+                let timeout = if enrolled {
+                    Duration::from_secs(14)
+                } else {
+                    worker::codex_send_timeout(scheduled.is_some())
+                };
                 response
-                    .recv_timeout(Duration::from_secs(
-                        if request["enrolled_worker_send"].is_null() {
-                            6
-                        } else {
-                            14
-                        },
-                    ))
+                    .recv_timeout(timeout)
                     .map_err(|_| io::Error::other("Codex semantic submission outcome is unknown"))?
             })();
             let response = match body {
@@ -1859,7 +1892,15 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
             if text.is_empty() || text.len() > 4096 {
                 return Err(io::Error::other("invalid shim input payload"));
             }
-            let _guard = state.control.lock().unwrap();
+            let _guard = match input_control(&state.control, scheduled_codex) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    return runtime::write_control(
+                        &mut stream,
+                        &json!({"type":"error","error":error.to_string()}),
+                    );
+                }
+            };
             if let Err(error) = schedule_reap::require_open(state) {
                 return runtime::write_control(
                     &mut stream,
