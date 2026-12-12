@@ -6,7 +6,7 @@ use super::{
     session_form::{CONFIRM_HINT, RENAME_HINT, TAG_HINT},
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use unicode_width::UnicodeWidthStr;
 
@@ -143,6 +143,7 @@ pub(super) fn fixed_icon(row: &Value) -> Option<&'static str> {
 
 fn session(
     board: &Board,
+    parents: &Parents,
     row: &Value,
     selected: bool,
     cols: u16,
@@ -243,7 +244,7 @@ fn session(
         };
         let padding = " ".repeat(usize::from(widths.name).saturating_sub(label.width()));
         spans.extend([(BOLD, label), (PLAIN, padding)]);
-        let summary = summary(board, row, widths.summary);
+        let summary = summary(parents, row, widths.summary);
         spans.extend([
             (DIM, clipped(field(row, "agent"), 9)),
             (DIM, clipped(cwd, widths.cwd)),
@@ -282,56 +283,90 @@ fn compact_layout(row: &Value, cols: u16, prefix_width: u16) -> (String, u16) {
     (state, width)
 }
 
-fn local_attempt(row: &Value, endpoint: &str, attempt: &str) -> bool {
-    if endpoint != field(row, "endpoint_id") {
-        return false;
-    }
-    let namespaced = |id: &str| id.split_once('/') == Some((endpoint, attempt));
-    namespaced(field(row, "id"))
-        || row["supersedes"]
-            .as_array()
-            .is_some_and(|ids| ids.iter().filter_map(Value::as_str).any(namespaced))
+#[derive(Default)]
+struct Parent<'a> {
+    name: Option<&'a str>,
+    children: usize,
+    running: bool,
 }
 
-pub(super) fn supervision(board: &Board, row: &Value) -> &'static str {
+type Parents<'a> = HashMap<(&'a str, &'a str), Parent<'a>>;
+
+fn attempts(row: &Value) -> impl Iterator<Item = (&str, &str)> {
     let endpoint = field(row, "endpoint_id");
-    let parent = field(row, "spawned_from");
-    if !parent.is_empty()
-        && board.rows.iter().any(|candidate| {
-            field(candidate, "id").split_once('/') == Some((endpoint, parent))
-                && super::running(candidate)
-        })
-    {
+    std::iter::once(field(row, "id"))
+        .chain(
+            row["supersedes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        )
+        .filter_map(|id| id.split_once('/'))
+        .filter(move |&(owner, _)| owner == endpoint)
+}
+
+fn parents(rows: &[Value]) -> Parents<'_> {
+    let mut parents = Parents::new();
+    for row in rows {
+        let parent = field(row, "spawned_from");
+        if !parent.is_empty() {
+            parents
+                .entry((field(row, "endpoint_id"), parent))
+                .or_default()
+                .children += 1;
+        }
+    }
+    if parents.is_empty() {
+        return parents;
+    }
+    for row in rows {
+        // Earlier attempts carry the label, but only a live exact ID can supervise.
+        if let Some(id) = field(row, "id").split_once('/')
+            && let Some(parent) = parents.get_mut(&id)
+        {
+            parent.running |= super::running(row);
+        }
+        let name = field(row, "name");
+        if !name.is_empty() {
+            for id in attempts(row) {
+                if let Some(parent) = parents.get_mut(&id) {
+                    parent.name.get_or_insert(name);
+                }
+            }
+        }
+    }
+    parents
+}
+
+fn supervision_label(parent: Option<&Parent>) -> &'static str {
+    if parent.is_some_and(|parent| parent.running) {
         "supervisor pending"
     } else {
         "supervisor gone"
     }
 }
 
-fn summary(board: &Board, row: &Value, width: u16) -> (String, String) {
-    let endpoint = field(row, "endpoint_id");
+pub(super) fn supervision(board: &Board, row: &Value) -> &'static str {
+    supervision_label(
+        parents(&board.rows).get(&(field(row, "endpoint_id"), field(row, "spawned_from"))),
+    )
+}
+
+fn summary(parents: &Parents, row: &Value, width: u16) -> (String, String) {
     let mut text = field(row, "summary").to_owned();
-    let parent = field(row, "spawned_from");
-    if !parent.is_empty() {
-        let label = board
-            .rows
-            .iter()
-            .find(|candidate| {
-                local_attempt(candidate, endpoint, parent) && !field(candidate, "name").is_empty()
-            })
-            .map_or(parent, |candidate| field(candidate, "name"));
+    let attempt = field(row, "spawned_from");
+    let parent = parents.get(&(field(row, "endpoint_id"), attempt));
+    if !attempt.is_empty() {
+        let label = parent.and_then(|p| p.name).unwrap_or(attempt);
         text.push_str(&format!(" from {label}"));
     }
-    let children = board
-        .rows
-        .iter()
-        .filter(|child| {
-            let parent = field(child, "spawned_from");
-            field(child, "endpoint_id") == endpoint
-                && !parent.is_empty()
-                && local_attempt(row, endpoint, parent)
-        })
-        .count();
+    let mut seen = HashSet::new();
+    let children: usize = attempts(row)
+        .filter_map(|id| parents.get(&id).map(|p| (id, p)))
+        .filter(|(id, _)| seen.insert(*id))
+        .map(|(_, p)| p.children)
+        .sum();
     if children > 0 {
         text.push_str(&format!(" spawned {children}"));
     }
@@ -340,7 +375,7 @@ fn summary(board: &Board, row: &Value, width: u16) -> (String, String) {
         markers.push("[manager]".to_owned());
     }
     if row["supervision_pending"] == true {
-        markers.push(supervision(board, row).to_owned());
+        markers.push(supervision_label(parent).to_owned());
     }
     if !field(row, "backend_plan_error").is_empty() {
         markers.push("no backend".to_owned());
@@ -454,6 +489,11 @@ pub(super) fn view(board: &Board, screen: &mut String, cols: u16, height: u16) {
         let text = truncation(&format!("● {message}"), cols.saturating_sub(2));
         spans(screen, 2, cols, &[(PLAIN, "  ".into()), (TITLE, text)]);
     }
+    let parents = if compact(cols) {
+        Parents::new()
+    } else {
+        parents(&board.rows)
+    };
     let focus = board.current_focus();
     for (index, row) in board
         .display_rows()
@@ -465,7 +505,12 @@ pub(super) fn view(board: &Board, screen: &mut String, cols: u16, height: u16) {
         let selected = focus.is_some() && row.focus() == focus;
         let y = board.body_first(height) + index as u16;
         match row {
-            Row::Session(row) => spans(screen, y, cols, &session(board, row, selected, cols, y)),
+            Row::Session(row) => spans(
+                screen,
+                y,
+                cols,
+                &session(board, &parents, row, selected, cols, y),
+            ),
             Row::Section { id, count, folded } => {
                 let (input, review) = counts(
                     board
@@ -561,13 +606,28 @@ mod tests {
             ..Board::default()
         };
         assert_eq!(
-            summary(&board, &parent, 48),
+            summary(&parents(&board.rows), &parent, 48),
             (" spawned 1".into(), " [manager]".into())
         );
         assert_eq!(
-            summary(&board, &child, 48),
+            summary(&parents(&board.rows), &child, 48),
             (" from Dispatch".into(), " supervisor gone".into())
         );
+    }
+
+    #[test]
+    fn lineage_counts_each_child_once_and_requires_exact_live_supervision() {
+        let rows = [
+            json!({"endpoint_id":"a","id":"a/current","name":"P","supersedes":["a/current","a/old","a/old","b/other"],"status":{"Process":"running"}}),
+            json!({"endpoint_id":"a","id":"a/one","spawned_from":"current","supervision_pending":true}),
+            json!({"endpoint_id":"a","id":"a/two","spawned_from":"old","supervision_pending":true}),
+            json!({"endpoint_id":"b","id":"b/three","spawned_from":"old"}),
+        ];
+        let parents = parents(&rows);
+        assert_eq!(summary(&parents, &rows[0], 48).0, " spawned 2");
+        assert_eq!(summary(&parents, &rows[1], 48).1, " supervisor pending");
+        assert_eq!(summary(&parents, &rows[2], 48).1, " supervisor gone");
+        assert_eq!(summary(&parents, &rows[3], 48).0, " from old");
     }
 
     #[test]

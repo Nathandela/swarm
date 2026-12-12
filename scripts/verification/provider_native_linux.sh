@@ -94,6 +94,7 @@ test -f "$fixture_dir/$witness"
 test -x "$fixture_dir/swarm"
 test -x "$native_exe"
 netns=$(stat -Lc %i /proc/self/ns/net)
+pidns=$(stat -Lc %i /proc/self/ns/pid)
 set -- --remount-ro / /bin/sh -ec 'ip link set lo up; exec setpriv --bounding-set=-all -- "$@"' sh \
   /usr/bin/python3 -B "/fixture/$witness" "$@"
 if [ -n "$extra_provider" ]; then
@@ -109,4 +110,5 @@ exec bwrap --unshare-user --uid 0 --gid 0 --unshare-net --unshare-pid --unshare-
   --clearenv --setenv PATH /usr/sbin:/usr/bin:/bin --setenv HOME /tmp \
   --setenv SWARM_NATIVE_FIXTURE_OS_ISOLATED 1 --setenv SWARM_NATIVE_FIXTURE_WRITABLE_ROOT /tmp \
   --setenv SWARM_NATIVE_FIXTURE_HOST_NETNS "$netns" --setenv PYTHONDONTWRITEBYTECODE 1 \
+  --setenv SWARM_NATIVE_FIXTURE_HOST_PIDNS "$pidns" \
   "$@"

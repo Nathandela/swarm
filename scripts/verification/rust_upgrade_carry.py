@@ -29,6 +29,14 @@ from parity_codex import model_fixture
 TASK = "Reply with a short synthetic test answer."
 
 
+def require_private_pids():
+    host = os.environ.get("SWARM_NATIVE_FIXTURE_HOST_PIDNS", "")
+    if (sys.platform != "linux" or not host.isdecimal()
+            or os.stat("/proc/self/ns/pid").st_ino == int(host)
+            or not os.path.samefile("/proc/1/ns/pid", "/proc/self/ns/pid")):
+        raise SystemExit("carry crash test requires provider_native_linux.sh with a private PID namespace")
+
+
 def private(path, data=None, mode=0o600):
     if data is None:
         path.mkdir(mode=0o700)
@@ -157,6 +165,7 @@ def verify(old, new, installed, codex, root, server):
 
     def crash():
         """Kill every process in this sandbox except this witness and its ancestors."""
+        require_private_pids()
         keep, pid = {os.getpid()}, os.getpid()
         while pid > 1:
             pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[1])
@@ -240,6 +249,7 @@ def verify(old, new, installed, codex, root, server):
 
 
 if __name__ == "__main__":
+    require_private_pids()
     old, new, provider, codex = sys.argv[1:5]
     root = Path(tempfile.mkdtemp(prefix="uc-", dir=Path("/tmp").resolve()))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
