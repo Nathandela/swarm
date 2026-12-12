@@ -1111,6 +1111,7 @@ fi
                                 {"op": "delete", "session_id": identity})
         assert deleted["op"] != "error", deleted
         (root / "effects/touch-native").unlink()
+        (root / "effects/size").unlink()
         launched = cli("spawn", "--cli", "claude", "--name", "touch-plain",
                        "--dir", cwd, "--prompt", "offline fixture")
         assert launched.returncode == 0, launched.stderr
@@ -1120,6 +1121,8 @@ fi
             board.wait_bytes(b"touch-plain")
             board.send(b"\r")
             board.wait_bytes(b"[swarm (ctrl+q)]")
+            # The fixture sets raw mode with TCSAFLUSH before reporting its first size.
+            p.wait_for(lambda: (root / "effects/size").exists(), "plain worker raw terminal")
             before = logged.read_bytes()
             marker(native_press + b"plain", before + b"plain\r")
             offset = len(board.capture)

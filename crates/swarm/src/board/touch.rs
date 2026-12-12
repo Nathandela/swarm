@@ -75,11 +75,17 @@ impl Touch {
             self.cancel_press();
             return (self.discard || (self.owned && self.tracking == 0), false);
         };
+        let target = self.owned && x <= LABEL.len() as u16 && y == self.row;
+        let code = button & 3;
+        // A release still ends a cancelled gesture while the footer is hidden.
+        if let Some((owned, pressed)) = self.gesture {
+            let matching = release && code == owned;
+            self.gesture = (!matching).then_some((owned, false));
+            return (true, matching && button == 0 && target && pressed);
+        }
         if self.discard {
             return (true, false);
         }
-        let target = self.owned && x <= LABEL.len() as u16 && y == self.row;
-        let code = button & 3;
         let stationary = code < 3 && button & 96 == 0;
         if self.native_buttons != 0 {
             if stationary {
@@ -90,11 +96,6 @@ impl Touch {
                 }
             }
             return (self.tracking == 1000 && button & 32 != 0, false);
-        }
-        if let Some((owned, pressed)) = self.gesture {
-            let matching = release && code == owned;
-            self.gesture = (!matching).then_some((owned, false));
-            return (true, matching && button == 0 && target && pressed);
         }
         if !self.owned {
             return (false, false);
@@ -193,6 +194,21 @@ fn decode(frame: &[u8]) -> Option<(u16, u16, u16, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_while_footer_is_hidden_does_not_swallow_the_next_click() {
+        let mut touch = Touch::from_snapshot(br#"{"inputModes":{"known":true}}"#);
+        let mut paint = String::new();
+        let press = b"\x1b[<0;3;24M";
+        let release = b"\x1b[<0;3;24m";
+        assert!(touch.paint((80, 24), &mut paint));
+        assert_eq!(touch.mouse(press), (true, false));
+        assert!(!touch.paint((30, 2), &mut paint));
+        assert_eq!(touch.mouse(release), (true, false));
+        assert!(touch.paint((80, 24), &mut paint));
+        assert_eq!(touch.mouse(press), (true, false));
+        assert_eq!(touch.mouse(release), (true, true));
+    }
 
     #[test]
     fn preserves_native_release_and_invalidates_owned_click_on_resize() {
