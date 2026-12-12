@@ -1,4 +1,6 @@
 //! Immutable, private snapshots of exact Discord CDN attachments.
+pub(super) mod retirement;
+
 use super::{
     config::{invalid, snowflake},
     receipt::hash,
@@ -469,7 +471,9 @@ fn check_stage(store: &File, name: &str, stage: &File) -> io::Result<()> {
 
 fn account_or_reclaim(store: &File, name: &str, bundle: &File) -> io::Result<Option<u64>> {
     let staging = name.strip_prefix(".stage-").is_some_and(runtime::valid_id);
-    if !(staging || name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())) {
+    let quarantine = name.strip_prefix(".retiring-");
+    let key = quarantine.unwrap_or(name);
+    if !(staging || key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err(io::Error::other("unknown received attachment directory"));
     }
     check_stage(store, name, bundle)?;
@@ -515,6 +519,10 @@ fn account_or_reclaim(store: &File, name: &str, bundle: &File) -> io::Result<Opt
         if staging {
             abandoned.push((label.to_owned(), st.st_ino));
         }
+    }
+    // A crash during retirement can leave a partial bundle. Count it until recovery.
+    if quarantine.is_some() {
+        return Ok(Some(bytes + index.unwrap_or_default()));
     }
     if !staging {
         let metadata = index

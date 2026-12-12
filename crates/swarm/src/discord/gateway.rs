@@ -221,16 +221,34 @@ impl Cursor {
 }
 
 #[cfg(test)]
+struct LedgerDir(PathBuf);
+
+#[cfg(test)]
+impl LedgerDir {
+    fn new() -> io::Result<Self> {
+        let path =
+            crate::test_temp::root().join(format!("swarm-identify-{}", runtime::random_id()?));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+#[cfg(test)]
+impl Drop for LedgerDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
 pub(super) fn ready(
     socket: &mut WebSocket<impl Read + Write>,
     config: &Config,
     token: &str,
 ) -> io::Result<Cursor> {
     let team = team_calls(config);
-    let ledger = std::env::temp_dir().join(format!(
-        "swarm-identify-ready-{}.json",
-        runtime::random_id()?
-    ));
+    let dir = LedgerDir::new()?;
+    let ledger = dir.0.join("bot.identify.json");
     ready_with(socket, config, token, intents(config, team), team, &ledger)
 }
 
@@ -363,18 +381,15 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
 
-    fn identify_ledger(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "swarm-identify-{name}-{}",
-            crate::supervisor::runtime::random_id().unwrap()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("bot.identify.json")
+    fn identify_ledger() -> (LedgerDir, PathBuf) {
+        let dir = LedgerDir::new().unwrap();
+        let ledger = dir.0.join("bot.identify.json");
+        (dir, ledger)
     }
 
     #[test]
     fn identify_budget_refuses_a_restart_loop_before_discord_resets_the_token() {
-        let ledger = identify_ledger("loop");
+        let (_dir, ledger) = identify_ledger();
         let start = 1_800_000_000;
         for restart in 0..IDENTIFY_PER_HOUR as u64 {
             admit_identify(&ledger, start + restart * 10).unwrap();
@@ -387,7 +402,7 @@ mod tests {
 
     #[test]
     fn identify_budget_recovers_once_the_hour_has_passed() {
-        let ledger = identify_ledger("recover");
+        let (_dir, ledger) = identify_ledger();
         let start = 1_800_000_000;
         for restart in 0..IDENTIFY_PER_HOUR as u64 {
             admit_identify(&ledger, start + restart).unwrap();
@@ -398,7 +413,7 @@ mod tests {
 
     #[test]
     fn identify_entries_from_a_clock_that_ran_ahead_are_dropped() {
-        let ledger = identify_ledger("future");
+        let (_dir, ledger) = identify_ledger();
         let start = 1_800_000_000;
         let ahead = start + 86_400;
         for restart in 0..IDENTIFY_PER_HOUR as u64 {
@@ -410,7 +425,7 @@ mod tests {
 
     #[test]
     fn identify_budget_refusal_carries_retry_at_for_callers_and_doctor() {
-        let ledger = identify_ledger("typed");
+        let (_dir, ledger) = identify_ledger();
         let start = 1_800_000_000;
         for restart in 0..IDENTIFY_PER_HOUR as u64 {
             admit_identify(&ledger, start + restart).unwrap();
@@ -427,7 +442,7 @@ mod tests {
 
     #[test]
     fn concurrent_identify_admissions_never_exceed_the_hourly_cap() {
-        let ledger = identify_ledger("concurrent");
+        let (_dir, ledger) = identify_ledger();
         let admitted: usize = (0..2)
             .map(|_| {
                 let ledger = ledger.clone();
@@ -447,7 +462,7 @@ mod tests {
     #[test]
     fn corrupt_identify_ledger_refuses_instead_of_resetting_the_budget() {
         use std::os::unix::fs::PermissionsExt;
-        let ledger = identify_ledger("corrupt");
+        let (_dir, ledger) = identify_ledger();
         std::fs::write(&ledger, b"not json").unwrap();
         std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
         let refused = admit_identify(&ledger, 1_800_000_000).unwrap_err();
@@ -457,7 +472,7 @@ mod tests {
 
     #[test]
     fn gateway_failure_before_hello_costs_no_identify() {
-        let ledger = identify_ledger("pre-hello");
+        let (_dir, ledger) = identify_ledger();
         let (client, server) = UnixStream::pair().unwrap();
         let server = std::thread::spawn(move || {
             let mut ws = tungstenite::accept(server).unwrap();
@@ -474,10 +489,8 @@ mod tests {
     #[test]
     fn identify_ledger_lives_in_state_so_a_read_only_token_directory_connects() {
         use std::os::unix::fs::PermissionsExt;
-        let root = crate::test_temp::root().join(format!(
-            "swarm-identify-ro-{}",
-            crate::supervisor::runtime::random_id().unwrap()
-        ));
+        let dir = LedgerDir::new().unwrap();
+        let root = &dir.0;
         let (state, tokens) = (root.join("state"), root.join("tokens"));
         crate::supervisor::runtime::private_dir(&state).unwrap();
         crate::supervisor::runtime::private_dir(&tokens).unwrap();

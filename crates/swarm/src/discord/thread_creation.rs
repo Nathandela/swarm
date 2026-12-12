@@ -16,6 +16,37 @@ pub(super) fn recover(cfg: &Config, inbox: &Inbox, api: &Discord) -> io::Result<
     readback(cfg, plan, |path| strict_lookup(api, path)).map(Readback::route)
 }
 
+pub(super) fn pending_event(inbox: &Inbox, event: &Value) -> bool {
+    let Some(plan) = inbox.thread_creation() else {
+        return false;
+    };
+    let hint = &event["d"];
+    hint["guild_id"] == plan["guild_id"]
+        && (hint["channel_id"].is_null() || hint["channel_id"] == plan["parent_id"])
+        && (hint["parent_id"].is_null() || hint["parent_id"] == plan["parent_id"])
+        && (hint["id"] == plan["message_id"]
+            || event["t"] == "MESSAGE_DELETE_BULK"
+                && hint["ids"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&plan["message_id"])))
+}
+
+pub(super) fn opener<'a>(cfg: &Config, event: &'a Value) -> Option<(&'a str, &'a str, &'a str)> {
+    let message = &event["d"];
+    if cfg.text("mode") != "teammate"
+        || event["t"] != "MESSAGE_CREATE"
+        || !team_thread::explicit(cfg, message)
+        || guild::address(cfg, message).is_some()
+        || team_thread::linked_values(cfg).count() >= 17
+    {
+        return None;
+    }
+    let guild = id(&message["guild_id"])?;
+    let parent = id(&message["channel_id"])?;
+    let message = id(&message["id"])?;
+    in_scope(cfg, guild, parent, message).then_some((guild, parent, message))
+}
+
 pub(super) fn ingest(
     cfg: &Config,
     inbox: &mut Inbox,
@@ -25,34 +56,23 @@ pub(super) fn ingest(
     if cfg.text("mode") != "teammate" {
         return Ok(None);
     }
-    if let Some(plan) = inbox.thread_creation() {
-        return if event["d"]["id"] == plan["message_id"] {
+    if inbox.thread_creation().is_some() {
+        return if pending_event(inbox, event) {
             recover(cfg, inbox, api)
         } else {
             Ok(None)
         };
     }
-    if super::team_thread::linked_values(cfg).count() >= 17 {
-        return Ok(None);
-    }
-    let message = &event["d"];
-    if event["t"] != "MESSAGE_CREATE"
-        || !team_thread::explicit(cfg, message)
-        || guild::address(cfg, message).is_some()
-    {
-        return Ok(None);
-    }
-    let (Some(guild), Some(parent), Some(id)) = (
-        id(&message["guild_id"]),
-        id(&message["channel_id"]),
-        id(&message["id"]),
-    ) else {
+    let Some((guild, parent, id)) = opener(cfg, event) else {
         return Ok(None);
     };
     let lookup = |path: &str| guild::lookup(api, path);
     let Some(source) = authorize(cfg, guild, parent, id, lookup)? else {
         return Ok(None);
     };
+    if event["d"]["author"]["id"] != source.plan["actor_id"] {
+        return Ok(None);
+    }
     match readback(cfg, &source.plan, |path| strict_lookup(api, path))? {
         Readback::Present(Some(route)) => {
             inbox.reserve_thread(source.plan)?;
@@ -102,6 +122,36 @@ struct Authorized {
     can_create: bool,
 }
 
+fn in_scope(cfg: &Config, guild: &str, parent: &str, id: &str) -> bool {
+    guild::allowed(cfg, "guild_ids", guild)
+        && (!cfg.0["channel_ids"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+            || guild::allowed(cfg, "channel_ids", parent))
+        && !team_thread::linked_values(cfg)
+            .any(|route| route["guild_id"] == guild && route["thread_id"] == id)
+}
+
+fn opener_actor<'a>(
+    cfg: &Config,
+    source: &'a Value,
+    guild: &str,
+    parent: &str,
+    message: &str,
+) -> Option<(&'a str, bool)> {
+    let webhook = team_thread::trusted_webhook(cfg, source);
+    if source["id"] != message
+        || source["channel_id"] != parent
+        || !source["guild_id"].is_null() && source["guild_id"] != guild
+        || !webhook && !team_thread::human(cfg, source, true)
+        || !team_thread::explicit(cfg, source)
+        || guild::address(cfg, source).is_some()
+    {
+        return None;
+    }
+    Some((id(&source["author"]["id"])?, webhook))
+}
+
 fn authorize(
     cfg: &Config,
     guild: &str,
@@ -109,16 +159,7 @@ fn authorize(
     id: &str,
     lookup: impl Fn(&str) -> io::Result<Option<Value>>,
 ) -> io::Result<Option<Authorized>> {
-    if super::team_thread::linked_values(cfg)
-        .any(|route| route["guild_id"] == guild && route["thread_id"] == id)
-    {
-        return Ok(None);
-    }
-    if !allowed(cfg, "guild_ids", guild)
-        || cfg.0["channel_ids"]
-            .as_array()
-            .is_some_and(|ids| !ids.is_empty() && !allowed(cfg, "channel_ids", parent))
-    {
+    if !in_scope(cfg, guild, parent, id) {
         return Ok(None);
     }
     let Some(channel) = lookup(&format!("/channels/{parent}"))? else {
@@ -136,20 +177,9 @@ fn authorize(
     let Some(source) = lookup(&format!("/channels/{parent}/messages/{id}"))? else {
         return Ok(None);
     };
-    let Some(actor) =
-        super::thread_creation::id(&source["author"]["id"]).filter(|actor| *actor != bot)
-    else {
+    let Some((actor, webhook)) = opener_actor(cfg, &source, guild, parent, id) else {
         return Ok(None);
     };
-    let webhook = team_thread::trusted_webhook(cfg, &source);
-    if source["id"] != id
-        || source["channel_id"] != parent
-        || !source["guild_id"].is_null() && source["guild_id"] != guild
-        || !webhook && !team_thread::human(cfg, &source, true)
-        || !team_thread::explicit(cfg, &source)
-    {
-        return Ok(None);
-    }
     const ACTOR: u64 = (1 << 10) | (1 << 11) | (1 << 16);
     if !webhook {
         let actor_rights = guild::member_permissions(&lookup, parent, actor)?;
@@ -362,25 +392,22 @@ fn readback(
         thread: message.into(),
         starter: None,
     };
-    let actors = [actor];
-    let members = if plan["webhook"] == true {
-        let Some(source) = lookup(&format!("/channels/{parent}/messages/{message}"))? else {
-            return Ok(Readback::Present(None));
-        };
-        if source["id"] != message
-            || source["channel_id"] != parent
-            || !source["guild_id"].is_null() && source["guild_id"] != guild
-            || source["author"]["id"] != actor
-            || !team_thread::trusted_webhook(cfg, &source)
-            || !team_thread::explicit(cfg, &source)
-            || !revision(&source).is_ok_and(|rev| plan["revision"] == rev)
-        {
+    let source = match lookup(&format!("/channels/{parent}/messages/{message}")) {
+        Ok(Some(source)) => source,
+        Ok(None) => return Ok(Readback::Present(None)),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             return Ok(Readback::Present(None));
         }
-        &[][..]
-    } else {
-        &actors[..]
+        Err(err) => return Err(err),
     };
+    let webhook = plan["webhook"] == true;
+    if opener_actor(cfg, &source, guild, parent, message) != Some((actor, webhook))
+        || !revision(&source).is_ok_and(|rev| plan["revision"] == rev)
+    {
+        return Ok(Readback::Present(None));
+    }
+    let actors = [actor];
+    let members = if webhook { &[][..] } else { &actors[..] };
     let verified = match route.verify(
         cfg,
         |path| {
@@ -444,14 +471,25 @@ pub(super) fn revision(source: &Value) -> io::Result<String> {
 fn id(value: &Value) -> Option<&str> {
     value.as_str().filter(|id| snowflake(id))
 }
-fn allowed(cfg: &Config, key: &str, id: &str) -> bool {
-    cfg.0[key]
-        .as_array()
-        .is_some_and(|rows| rows.iter().any(|entry| entry == id))
-}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mention_edited_into_a_worker_command_cannot_open_a_thread() {
+        let cfg = Config(
+            json!({"mode":"teammate","application_id":"3","owner_id":"4","guild_ids":["1"]}),
+        );
+        let mut source = json!({"id":"9","guild_id":"1","channel_id":"2","type":0,
+            "author":{"id":"4"},"content":"<@3> inspect","mentions":[{"id":"3"}]});
+        assert_eq!(
+            opener_actor(&cfg, &source, "1", "2", "9"),
+            Some(("4", false))
+        );
+        source["content"] = json!("<@3> ep-1234abcd/1234567890abcdef12345678 inspect");
+        assert!(opener_actor(&cfg, &source, "1", "2", "9").is_none());
+    }
 
     #[test]
     fn trusted_webhook_opening_requires_opt_in_and_an_ordinary_message() {
@@ -562,6 +600,9 @@ mod tests {
             DeletedDuring404,
             MentionLostDuring404,
             RevokedDuring404,
+            EditedAfterPost,
+            DeletedAfterPost,
+            DeniedAfterPost,
             CorruptFallbackType,
             CorruptFallbackTitle,
         }
@@ -595,6 +636,9 @@ mod tests {
             (DeletedDuring404, vec![], false),
             (MentionLostDuring404, vec![], false),
             (RevokedDuring404, vec![], false),
+            (EditedAfterPost, vec![title], false),
+            (DeletedAfterPost, vec![title], false),
+            (DeniedAfterPost, vec![title], false),
             (CorruptFallbackType, vec![], false),
             (CorruptFallbackTitle, vec![], false),
         ] {
@@ -673,13 +717,19 @@ mod tests {
                                 Named | Webhook => (200, exact.clone()),
                                 Fallback | BlankDefault if first_attempted => (200, exact.clone()),
                                 Forbidden => (403, json!({})),
-                                NoResponse | LostAck => continue,
+                                NoResponse | LostAck | EditedAfterPost | DeletedAfterPost
+                                | DeniedAfterPost => {
+                                    continue;
+                                }
                                 _ => (400, json!({})),
                             }
                         }
                         "GET /api/v10/channels/9" => match scenario {
                             AlreadyExists => (200, exact.clone()),
-                            Named | Webhook | FoundAfter400 | LostAck if first_attempted => {
+                            Named | Webhook | FoundAfter400 | LostAck | EditedAfterPost
+                            | DeletedAfterPost | DeniedAfterPost
+                                if first_attempted =>
+                            {
                                 (200, exact.clone())
                             }
                             Fallback | BlankDefault if posts.len() == 2 => (200, exact.clone()),
@@ -701,13 +751,18 @@ mod tests {
                             (200, json!({"id":"2","guild_id":"1","type":0}))
                         }
                         "GET /api/v10/channels/2/messages/9" => {
-                            if scenario == Deleted && first_attempted
+                            if scenario == DeniedAfterPost && first_attempted {
+                                (403, json!({}))
+                            } else if matches!(scenario, Deleted | DeletedAfterPost)
+                                && first_attempted
                                 || scenario == DeletedDuring404 && delayed
                             {
                                 (404, json!({}))
                             } else {
                                 let content = match scenario {
-                                    Edited if first_attempted => "<@!3> edited opener",
+                                    Edited | EditedAfterPost if first_attempted => {
+                                        "<@!3> edited opener"
+                                    }
                                     EditedDuring404 if delayed => "<@!3> edited opener",
                                     BlankDefault => "<@!3> <#20>",
                                     _ => SOURCE,
@@ -794,7 +849,15 @@ mod tests {
                 } else {
                     drop(inbox);
                     inbox = Inbox::open(&dir, &cfg).unwrap();
-                    Some(ingest(&cfg, &mut inbox, &api, &gateway))
+                    let mut replay = gateway.clone();
+                    if matches!(
+                        scenario,
+                        LostAck | EditedAfterPost | DeletedAfterPost | DeniedAfterPost
+                    ) {
+                        replay["t"] = json!("MESSAGE_UPDATE");
+                        replay["d"]["content"] = json!("");
+                    }
+                    Some(ingest(&cfg, &mut inbox, &api, &replay))
                 };
                 (first, replay, true)
             };
@@ -1088,7 +1151,9 @@ mod tests {
             json!({"mode":"teammate","installation_id":"place","application_id":"3","owner_id":"4","guild_ids":["1"]}),
         );
         let mut inbox = Inbox::open(&dir, &cfg).unwrap();
-        let plan = json!({"guild_id":"1","parent_id":"2","message_id":"9","actor_id":"4","revision":"a".repeat(64)});
+        let opener = json!({"id":"9","guild_id":"1","channel_id":"2","type":0,
+            "author":{"id":"4"},"content":"<@3> inspect","mentions":[{"id":"3"}]});
+        let plan = json!({"guild_id":"1","parent_id":"2","message_id":"9","actor_id":"4","revision":revision(&opener).unwrap()});
         let create_calls = Cell::new(0);
         let result = provision(
             &mut inbox,
@@ -1115,6 +1180,7 @@ mod tests {
                 let value=match path {
                     "/channels/9"=>json!({"type":11,"id":"9","guild_id":"1","parent_id":"2","thread_metadata":{"archived":false,"locked":false}}),
                     "/channels/2"=>json!({"type":0,"id":"2","guild_id":"1"}),
+                    "/channels/2/messages/9"=>opener.clone(),
                     "/guilds/1/members/3"=>json!({"user":{"id":"3","bot":true}}),
                     "/guilds/1/members/4"=>json!({"user":{"id":"4"}}),
                     _ if path.starts_with("/channels/2/permissions/member/")=>json!({"permissions":"8"}),

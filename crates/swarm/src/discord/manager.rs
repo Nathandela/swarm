@@ -244,7 +244,7 @@ impl Manager {
         let mut client = self.dial()?;
         let endpoint = client.endpoint().to_owned();
         let rows = client.sessions()?;
-        let Some(row) = rows.into_iter().find(|row| row["id"] == id) else {
+        let Some(row) = manager_row(rows, &endpoint, &self.conversation, id)? else {
             // A bound dispatcher absent from a live roster was deleted; its supervisor
             // still has to prove that before any successor starts.
             if !binding.is_null() && binding["session"] == id {
@@ -266,24 +266,19 @@ impl Manager {
                 "session does not prove the enrolled manager incarnation",
             ));
         }
-        let exact_endpoint = id
-            .split_once('/')
-            .is_some_and(|(owner, _)| owner == endpoint);
         let instance = field(&row["capabilities"], "session_instance");
+        if !binding.is_null()
+            && (binding["session"] != id
+                || binding["session_instance"] != instance
+                || binding["conversation_id"] != self.conversation
+                || binding["provider"] != row["agent"])
+        {
+            return Err(invalid("manager roster no longer matches its binding"));
+        }
         match field(&row["status"], "Process") {
             "running" => Ok(ManagerSession::Running(row)),
-            "exited" if exact_endpoint && binding.is_null() => {
-                Ok(ManagerSession::StartupExited(instance.to_owned()))
-            }
-            "exited"
-                if exact_endpoint
-                    && binding["session"] == id
-                    && binding["session_instance"] == instance
-                    && binding["conversation_id"] == self.conversation
-                    && binding["provider"] == row["agent"] =>
-            {
-                Ok(ManagerSession::BoundExited)
-            }
+            "exited" if binding.is_null() => Ok(ManagerSession::StartupExited(instance.to_owned())),
+            "exited" => Ok(ManagerSession::BoundExited),
             _ => Err(invalid(
                 "session does not prove the enrolled manager incarnation",
             )),
@@ -811,6 +806,34 @@ impl Manager {
     }
 }
 
+fn manager_row(
+    rows: Vec<Value>,
+    endpoint: &str,
+    conversation: &str,
+    id: &str,
+) -> io::Result<Option<Value>> {
+    if !id
+        .split_once('/')
+        .is_some_and(|(owner, local)| owner == endpoint && valid(local))
+    {
+        return Err(invalid("manager session belongs to a different supervisor"));
+    }
+    let mut found = None;
+    for row in rows {
+        if row["id"] == id {
+            if found.replace(row).is_some() {
+                return Err(invalid("duplicate manager session in supervisor roster"));
+            }
+        } else if row["role"] == "manager"
+            && row["manager_conversation_id"] == conversation
+            && row["status"]["Process"] != "exited"
+        {
+            return Err(invalid("another dispatcher claims this discussion"));
+        }
+    }
+    Ok(found)
+}
+
 fn valid(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
@@ -827,6 +850,21 @@ mod tests {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn manager_recovery_rejects_ambiguous_or_foreign_roster_evidence() {
+        let row = json!({"id":"ep/live","role":"manager","manager_conversation_id":"a",
+            "status":{"Process":"running"}});
+        let lookup = |rows| manager_row(rows, "ep", "a", "ep/live");
+        assert!(manager_row(vec![], "ep", "a", "other/live").is_err());
+        assert!(lookup(vec![row.clone(), row.clone()]).is_err());
+        let mut old = row.clone();
+        old["id"] = json!("ep/old");
+        assert!(lookup(vec![old.clone()]).is_err());
+        assert!(lookup(vec![row.clone(), old.clone()]).is_err());
+        old["status"]["Process"] = json!("exited");
+        assert_eq!(lookup(vec![old, row.clone()]).unwrap(), Some(row));
+    }
 
     struct OwnedFixture {
         child: Child,

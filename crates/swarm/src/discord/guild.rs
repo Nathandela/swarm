@@ -16,7 +16,7 @@ pub(super) fn enabled(cfg: &Config) -> bool {
             .is_some_and(|ids| !ids.is_empty())
 }
 
-fn allowed(cfg: &Config, key: &str, id: &str) -> bool {
+pub(super) fn allowed(cfg: &Config, key: &str, id: &str) -> bool {
     cfg.0[key]
         .as_array()
         .is_some_and(|values| values.iter().any(|value| value == id))
@@ -256,16 +256,47 @@ pub(super) fn lookup(api: &Discord, path: &str) -> io::Result<Option<Value>> {
     }
 }
 
-pub(super) fn needs_ingest(cfg: &Config, inbox: &Inbox, event: &Value) -> bool {
+pub(super) fn needs_ingest(
+    cfg: &Config,
+    inbox: &Inbox,
+    event: &Value,
+    queued: &std::collections::VecDeque<Value>,
+) -> bool {
     let hint = &event["d"];
     let guild = hint["guild_id"].as_str().unwrap_or_default();
     let channel = hint["channel_id"].as_str().unwrap_or_default();
-    if !allowed(cfg, "guild_ids", guild) || !snowflake(channel) {
+    if !allowed(cfg, "guild_ids", guild) {
         return false;
     }
-    let known = |id| inbox.has_guild_source(guild, channel, id);
+    if super::thread_creation::pending_event(inbox, event) {
+        return true;
+    }
+    // A queued create has no receipt yet. Keep its later edits and readback hints.
+    let buffered = |parent: &str, id: &str| {
+        queued.iter().any(|prior| {
+            prior["t"] == "MESSAGE_CREATE"
+                && prior["d"]["guild_id"] == guild
+                && prior["d"]["channel_id"] == parent
+                && prior["d"]["id"] == id
+        })
+    };
+    let known = |id: &str| inbox.has_guild_source(guild, channel, id) || buffered(channel, id);
+    if matches!(
+        event["t"].as_str(),
+        Some("THREAD_CREATE" | "THREAD_UPDATE" | "THREAD_DELETE")
+    ) {
+        return hint["parent_id"]
+            .as_str()
+            .zip(hint["id"].as_str())
+            .is_some_and(|(parent, id)| buffered(parent, id));
+    }
+    if !snowflake(channel) {
+        return false;
+    }
     match event["t"].as_str() {
-        Some("MESSAGE_CREATE") => address(cfg, hint).is_some(),
+        Some("MESSAGE_CREATE") => {
+            address(cfg, hint).is_some() || super::thread_creation::opener(cfg, event).is_some()
+        }
         Some("MESSAGE_UPDATE" | "MESSAGE_DELETE") => hint["id"].as_str().is_some_and(known),
         Some("MESSAGE_DELETE_BULK") => hint["ids"]
             .as_array()
@@ -357,6 +388,62 @@ mod tests {
         let id = ((now - 1_420_070_400_000) << 22).to_string();
         json!({"id":id,"guild_id":"101","channel_id":channel,"content":format!("<@200> {TARGET} inspect the diff"),
             "mentions":[{"id":"200"}],"author":{"id":"300"},"attachments":[],"type":0})
+    }
+
+    #[test]
+    fn deferred_parent_mentions_keep_edits_deletes_and_pending_readbacks() {
+        let root = crate::test_temp::root().join(runtime::random_id().unwrap());
+        runtime::private_dir(&root).unwrap();
+        let cfg = config();
+        let mut inbox = Inbox::open(&root, &cfg).unwrap();
+        let mut queued = std::collections::VecDeque::new();
+        let mut opening = json!({"t":"MESSAGE_CREATE","d":{
+            "id":"9","guild_id":"101","channel_id":"111","author":{"id":"333"},
+            "content":"<@200> inspect","mentions":[{"id":"200"}],"type":0,"attachments":[]
+        }});
+        assert!(needs_ingest(&cfg, &inbox, &opening, &queued));
+        opening["d"]["content"] = json!("<@200>");
+        assert!(!needs_ingest(&cfg, &inbox, &opening, &queued));
+        opening["d"]["attachments"] = json!([{"id":"12","filename":"example.txt","size":5}]);
+        assert!(needs_ingest(&cfg, &inbox, &opening, &queued));
+        let mut bare = opening.clone();
+        bare["d"]["content"] = json!("");
+        assert!(!needs_ingest(&cfg, &inbox, &bare, &queued));
+        let worker = json!({"t":"MESSAGE_CREATE","d":source(spawn::now_ms(), "111")});
+        assert!(needs_ingest(&cfg, &inbox, &worker, &queued));
+        assert!(super::super::thread_creation::opener(&cfg, &worker).is_none());
+
+        let mut update =
+            json!({"t":"MESSAGE_UPDATE","d":{"guild_id":"101","channel_id":"111","id":"9"}});
+        let mut delete = update.clone();
+        delete["t"] = json!("MESSAGE_DELETE");
+        let bulk = json!({"t":"MESSAGE_DELETE_BULK","d":{"guild_id":"101","channel_id":"111","ids":["8","9"]}});
+        let thread = json!({"t":"THREAD_CREATE","d":{"guild_id":"101","parent_id":"111","id":"9"}});
+        let events = [&update, &delete, &bulk, &thread];
+        assert!(
+            events
+                .iter()
+                .all(|e| !needs_ingest(&cfg, &inbox, e, &queued))
+        );
+        queued.push_back(opening);
+        assert!(
+            events
+                .iter()
+                .all(|e| needs_ingest(&cfg, &inbox, e, &queued))
+        );
+        queued.clear();
+        inbox
+            .reserve_thread(json!({"guild_id":"101","parent_id":"111","message_id":"9",
+            "actor_id":"333","revision":"a".repeat(64)}))
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|e| needs_ingest(&cfg, &inbox, e, &queued))
+        );
+        update["d"]["channel_id"] = json!("222");
+        assert!(!needs_ingest(&cfg, &inbox, &update, &queued));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
