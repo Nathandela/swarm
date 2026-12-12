@@ -216,12 +216,13 @@ fn prune<'tx>(tx: &mut impl TxRwRefApi<'tx>, now: u64) -> io::Result<()> {
             .is_some_and(|time| now.saturating_sub(time) >= RETENTION)
     };
     let notes = rows(tx, NOTES)?;
+    let held: std::collections::HashSet<_> = notes
+        .iter()
+        .filter(|note| !note["WakeOperation"].is_null())
+        .map(|note| field(note, "Attempt"))
+        .collect();
     for grant in rows(tx, GRANTS)? {
-        if old(&grant["terminal_at"])
-            && !notes
-                .iter()
-                .any(|note| note["Attempt"] == grant["attempt"] && !note["WakeOperation"].is_null())
-        {
+        if old(&grant["terminal_at"]) && !held.contains(field(&grant, "attempt")) {
             remove(tx, GRANTS, field(&grant, "attempt").as_bytes())?;
         }
     }
@@ -572,6 +573,31 @@ mod tests {
         assert_eq!(pending["caller"], json!({"proved":true}));
         assert_eq!(transition(root, offered, "accepted").unwrap(), pending);
         transition(root, &pending, "accepted").unwrap()
+    }
+
+    #[test]
+    fn pruning_preserves_only_grants_with_outstanding_wakes_after_retention() -> io::Result<()> {
+        let root = crate::test_temp::root().join(format!(
+            "late-prune-{}",
+            crate::supervisor::runtime::random_id()?
+        ));
+        crate::supervisor::runtime::private_dir(&root)?;
+        let a = proposed('a');
+        let b = proposed('b');
+        update(&root, |tx| {
+            for grant in [&a, &b] {
+                let mut retired = grant.clone();
+                retired["terminal_at"] = json!(1);
+                put(tx, GRANTS, field(grant, "attempt").as_bytes(), &retired)?;
+            }
+            let note = json!({"Attempt":a["attempt"],"WakeOperation":"held", "ID":"note",
+                "Discussion":"discussion", "Session":"ep/worker", "Instance":"worker-birth"});
+            put(tx, NOTES, &key(&note, "note")?, &note)?;
+            prune(tx, RETENTION + 1)
+        })?;
+        assert!(!grant(&root, field(&a, "attempt"))?.is_null());
+        assert!(grant(&root, field(&b, "attempt"))?.is_null());
+        std::fs::remove_dir_all(root)
     }
 
     #[test]

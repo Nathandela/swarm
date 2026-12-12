@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -295,15 +295,18 @@ impl Backend {
             return;
         }
         let Ok(created) = launched else { return };
-        let epoch = AtomicU64::new(0);
+        let epoch = Mutex::new(0);
         thread::scope(|scope| {
             let (updates, pending) = std::sync::mpsc::sync_channel(1);
             let epoch = &epoch;
             scope.spawn(move || {
                 loop {
                     let outcome = self.observe(created, epoch, &updates);
-                    if epoch.load(Ordering::Acquire) % 2 == 1 {
-                        epoch.fetch_add(1, Ordering::AcqRel);
+                    {
+                        let mut current = epoch.lock().unwrap();
+                        if *current % 2 == 1 {
+                            *current += 1;
+                        }
                     }
                     let _ = updates.try_send(());
                     if let Err(error) = outcome {
@@ -314,18 +317,7 @@ impl Backend {
             });
             let mut next_checkpoint = Instant::now();
             loop {
-                let current = epoch.load(Ordering::Acquire);
-                if current % 2 == 1 {
-                    match self.snapshot(created, 1, "") {
-                        Ok(snapshot) if epoch.load(Ordering::Acquire) == current => {
-                            let _ = self.publish(Some(&snapshot), None);
-                        }
-                        Err(error) => {
-                            let _ = self.publish(None, Some(&error));
-                        }
-                        Ok(_) => {}
-                    }
-                }
+                let _ = self.refresh_observation(epoch, || self.snapshot(created, 1, ""));
                 // Completion events are hints. Reconcile the durable prompt
                 // independently when a notification is lost or contended.
                 if Instant::now() >= next_checkpoint {
@@ -338,10 +330,31 @@ impl Backend {
         });
     }
 
+    fn refresh_observation(
+        &self,
+        epoch: &Mutex<u64>,
+        read: impl FnOnce() -> io::Result<Value>,
+    ) -> io::Result<()> {
+        let current = *epoch.lock().unwrap();
+        if current.is_multiple_of(2) {
+            return Ok(());
+        }
+        let snapshot = read();
+        // Keep disconnects from publishing a gap between validation and the file rename.
+        let active = epoch.lock().unwrap();
+        if *active != current {
+            return Ok(());
+        }
+        match snapshot {
+            Ok(snapshot) => self.publish(Some(&snapshot), None),
+            Err(error) => self.publish(None, Some(&error)),
+        }
+    }
+
     fn observe(
         &self,
         created: u64,
-        epoch: &AtomicU64,
+        epoch: &Mutex<u64>,
         updates: &std::sync::mpsc::SyncSender<()>,
     ) -> io::Result<()> {
         let agent = self.socket.agent(90);
@@ -368,7 +381,7 @@ impl Backend {
         {
             return Err(io::Error::other("OpenCode event stream identity mismatch"));
         }
-        epoch.fetch_add(1, Ordering::AcqRel);
+        *epoch.lock().unwrap() += 1;
         let _ = updates.try_send(());
         loop {
             let update = event(&mut reader)?;
@@ -491,7 +504,7 @@ fn status(snapshot: &Value, root: &str) -> Value {
         .as_object()
         .unwrap()
         .iter()
-        .any(|(id, status)| related(id) && matches!(field(status, "type"), "busy" | "retry"));
+        .any(|(id, status)| matches!(field(status, "type"), "busy" | "retry") && related(id));
     let any = |name: &str| {
         snapshot[name]
             .as_array()
@@ -558,6 +571,27 @@ impl Backend {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn stale_snapshot_error_preserves_the_stream_gap_on_reconnect() {
+        let dir = crate::test_temp::root().join(runtime::random_id().unwrap());
+        runtime::private_dir(&dir).unwrap();
+        let backend =
+            Backend::new(json!({}), "1.19.3", std::process::id(), &dir, "fixture").unwrap();
+        let epoch = Mutex::new(1);
+        backend
+            .refresh_observation(&epoch, || {
+                *epoch.try_lock().unwrap() = 2;
+                backend.publish(None, Some(&io::Error::other("stream gap")))?;
+                *epoch.try_lock().unwrap() = 3;
+                Err(io::Error::other("old snapshot failure"))
+            })
+            .unwrap();
+        let observed = runtime::read_json(&dir.join("observation.json")).unwrap();
+        assert_eq!(observed["reason"], "stream gap");
+        assert_eq!(observed["status"]["ObservationGap"], true);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn snapshot_reports_only_a_bounded_correlated_bridge_reason() {

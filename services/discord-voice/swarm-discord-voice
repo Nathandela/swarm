@@ -246,7 +246,8 @@ const deadline = setTimeout(() => stop('voice_timeout'), 15000);
 function scheduleTick() {
   if (ticker) return;
   const now = performance.now();
-  if (nextFrameAt < now - frameMS) nextFrameAt = now + frameMS;
+  // A missed deadline must not compress two speech frames into a 1 ms burst.
+  if (nextFrameAt <= now) nextFrameAt = now + frameMS;
   ticker = setTimeout(tick, Math.max(1, nextFrameAt - now));
 }
 

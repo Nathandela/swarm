@@ -120,13 +120,12 @@ fn id_prefix(text: &str) -> Option<&str> {
 
 pub(crate) fn classic_observation(tail: &[u8], grid: &[String]) -> Option<String> {
     let raw = String::from_utf8_lossy(tail);
-    let lines: Vec<_> = raw.lines().collect();
-    let exit = exit_identity(&lines);
-    if exit.is_some() {
-        return exit.map(str::to_owned);
+    // Keep the delimiter as proof that a trailing session ID is complete.
+    let lines: Vec<_> = raw.split_inclusive('\n').collect();
+    if let Some(id) = exit_identity(&lines) {
+        return Some(id.to_owned());
     }
-    let raw_rows: Vec<_> = raw.split_inclusive('\n').map(str::to_owned).collect();
-    match banner(&raw_rows) {
+    match banner(&lines) {
         Ok(Some(id)) => Some(id.into()),
         Ok(None) => banner(grid).ok().flatten().map(str::to_owned),
         Err(()) => None,
@@ -139,11 +138,7 @@ fn exit_identity<'a>(lines: &[&'a str]) -> Option<&'a str> {
             return None;
         }
         let command = block[1].trim_start().strip_prefix("hermes --resume ")?;
-        let id = if i + 2 < lines.len() && classic_id(command) {
-            command
-        } else {
-            id_prefix(command)?
-        };
+        let id = id_prefix(command)?;
         let summary = &lines[i + 2..lines.len().min(i + 10)];
         let start = summary.iter().position(|row| row.starts_with("Session:"))?;
         if summary[start].strip_prefix("Session:")?.trim() != id {
@@ -193,10 +188,11 @@ fn valid_duration(duration: &str) -> bool {
     }
 }
 
-fn banner(rows: &[String]) -> Result<Option<&str>, ()> {
+fn banner(rows: &[impl AsRef<str>]) -> Result<Option<&str>, ()> {
     let mut found = None;
     for (index, row) in rows.iter().enumerate() {
         let Some(candidate) = row
+            .as_ref()
             .trim_start()
             .strip_prefix('│')
             .and_then(|row| row.trim_start().strip_prefix("Session:"))
@@ -208,7 +204,7 @@ fn banner(rows: &[String]) -> Result<Option<&str>, ()> {
             .iter()
             .rev()
             .take(4)
-            .map_while(|row| row.trim_start().strip_prefix('│'))
+            .map_while(|row| row.as_ref().trim_start().strip_prefix('│'))
             .any(|row| row.contains("Nous Research") || row.contains("no model configured"));
         if branded {
             if found.is_some_and(|prior| prior != candidate) {
@@ -403,6 +399,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let id = "20240229_000000_abcdef";
+        let banner = format!("│ Nous Research │\n│ Session: {id}");
+        assert!(classic_observation(banner.as_bytes(), &[]).is_none());
+        assert_eq!(
+            classic_observation(format!("{banner}\n").as_bytes(), &[]).as_deref(),
+            Some(id)
+        );
         assert_eq!(
             classic_observation(
                 &[],
@@ -423,6 +425,10 @@ mod tests {
         );
         assert_eq!(
             classic_observation(exit.as_bytes(), &[]).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            classic_observation(exit.replace('\n', "\r\n").as_bytes(), &[]).as_deref(),
             Some(id)
         );
         assert!(

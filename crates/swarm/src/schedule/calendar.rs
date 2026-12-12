@@ -127,15 +127,29 @@ impl Rule {
 
     pub fn find(&self, bound: Timestamp, previous: bool) -> Option<Timestamp> {
         if let Some(date) = self.once {
-            return self.on_day(date, bound, previous);
+            return self.on_day(date, bound, previous, None);
         }
-        let mut date = bound.to_zoned(self.zone.tz.clone()).date();
+        let tz = &self.zone.tz;
+        let local = bound.to_zoned(tz.clone());
+        let mut date = local.date();
+        let mut limit = (self.fields[1].count_ones() > 1).then(|| local.time());
+        // During a fold a later wall minute may already have fired on the first pass.
+        if previous
+            && limit.is_some()
+            && matches!(
+                tz.to_ambiguous_timestamp(local.datetime()).offset(),
+                AmbiguousOffset::Fold { .. }
+            )
+        {
+            limit = None;
+        }
         for _ in 0..=8 * 366 {
             if self.matches_day(date)
-                && let Some(at) = self.on_day(date, bound, previous)
+                && let Some(at) = self.on_day(date, bound, previous, limit)
             {
                 return Some(at);
             }
+            limit = None;
             date = if previous {
                 date.yesterday()
             } else {
@@ -153,10 +167,30 @@ impl Rule {
         month && if self.day_or { dom || dow } else { dom && dow }
     }
 
-    fn on_day(&self, date: Date, bound: Timestamp, previous: bool) -> Option<Timestamp> {
+    fn on_day(
+        &self,
+        date: Date,
+        bound: Timestamp,
+        previous: bool,
+        limit: Option<Time>,
+    ) -> Option<Timestamp> {
         let mut hours = self.fields[1];
+        if let Some(time) = limit {
+            let hour = time.hour() as u8;
+            hours &= if previous {
+                mask(0, hour)
+            } else {
+                mask(hour, 23)
+            };
+        }
         while let Some(hour) = take_bit(&mut hours, previous) {
             let mut minutes = self.fields[0];
+            if let Some(time) = limit
+                && hour == time.hour()
+            {
+                let through = mask(0, time.minute() as u8);
+                minutes &= if previous { through } else { !through };
+            }
             while let Some(minute) = take_bit(&mut minutes, previous) {
                 let wall = date.at(hour, minute, 0, 0);
                 let ambiguous = self.zone.tz.to_ambiguous_timestamp(wall);
@@ -250,7 +284,7 @@ fn cron_value(value: &str, index: usize) -> Option<u8> {
 mod tests {
     use super::*;
 
-    fn next(zone: &str, pattern: &str, bound: &str) -> String {
+    fn cron(zone: &str, pattern: &str) -> Rule {
         Rule::compile(
             &Calendar {
                 kind: "cron".into(),
@@ -261,9 +295,37 @@ mod tests {
             Path::new("/dev/null"),
         )
         .unwrap()
-        .find(bound.parse().unwrap(), false)
-        .unwrap()
-        .to_string()
+    }
+
+    fn next(zone: &str, pattern: &str, bound: &str) -> String {
+        cron(zone, pattern)
+            .find(bound.parse().unwrap(), false)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn dense_cron_matches_full_day_search_across_clock_changes() {
+        for (zone, at) in [
+            ("UTC", "2026-01-01T12:00:00Z"),
+            ("America/New_York", "2026-03-08T06:59:59Z"),
+            ("America/New_York", "2026-11-01T06:10:00Z"),
+            ("Australia/Lord_Howe", "2026-04-04T15:03:00Z"),
+        ] {
+            let rule = cron(zone, "* * * * *");
+            let bound: Timestamp = at.parse().unwrap();
+            let date = bound.to_zoned(rule.zone.tz.clone()).date();
+            for previous in [true, false] {
+                assert_eq!(
+                    rule.find(bound, previous),
+                    rule.on_day(date, bound, previous, None)
+                );
+            }
+        }
+        assert_eq!(
+            next("UTC", "* * * * *", "2026-01-01T23:59:00Z"),
+            "2026-01-02T00:00:00Z"
+        );
     }
 
     #[test]

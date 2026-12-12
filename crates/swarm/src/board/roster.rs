@@ -6,6 +6,7 @@ use super::{
     session_form::{CONFIRM_HINT, RENAME_HINT, TAG_HINT},
 };
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use unicode_width::UnicodeWidthStr;
 
@@ -125,6 +126,21 @@ fn elapsed(row: &Value) -> String {
     }
 }
 
+pub(super) fn fixed_icon(row: &Value) -> Option<&'static str> {
+    if field(row, "role") == "manager" {
+        Some("◈")
+    } else if super::scheduled_review(row) {
+        Some("◆")
+    } else {
+        match field(row, "group") {
+            "needs_input" => Some("●"),
+            "working" => None,
+            "ready_for_review" => Some("✓"),
+            _ => Some("─"),
+        }
+    }
+}
+
 fn session(
     board: &Board,
     row: &Value,
@@ -173,18 +189,7 @@ fn session(
         (PLAIN, " ".into())
     };
     let prefix_width = prefix.1.width() as u16 + 1;
-    let icon = if field(row, "role") == "manager" {
-        "◈"
-    } else if super::scheduled_review(row) {
-        "◆"
-    } else {
-        match group {
-            "needs_input" => "●",
-            "working" => SPINNER[board.spinner],
-            "ready_for_review" => "✓",
-            _ => "─",
-        }
-    };
+    let icon = fixed_icon(row).unwrap_or(SPINNER[board.spinner]);
     let mut label = name(row).to_owned();
     if compact(cols) && field(row, "role") == "manager" {
         label = format!("[manager] {label}");
@@ -358,16 +363,18 @@ pub(super) fn attention_change(previous: &[Value], rows: &[Value]) -> Option<Str
     if previous.is_empty() {
         return None;
     }
-    rows.iter()
+    let mut attention = rows
+        .iter()
+        .filter(|row| matches!(field(row, "group"), "needs_input" | "ready_for_review"))
+        .peekable();
+    attention.peek()?;
+    let by_id: HashMap<_, _> = previous.iter().map(|old| (field(old, "id"), old)).collect();
+    attention
         .filter(|row| {
-            matches!(field(row, "group"), "needs_input" | "ready_for_review")
-                && previous
-                    .iter()
-                    .find(|old| field(old, "id") == field(row, "id"))
-                    .is_none_or(|old| {
-                        field(old, "group") != field(row, "group")
-                            || status(old, false) != status(row, false)
-                    })
+            by_id.get(field(row, "id")).is_none_or(|old| {
+                field(old, "group") != field(row, "group")
+                    || status(old, false) != status(row, false)
+            })
         })
         .max_by_key(|row| (field(row, "group_entered_at"), field(row, "id")))
         .map(|row| {
@@ -560,6 +567,21 @@ mod tests {
         assert_eq!(
             summary(&board, &child, 48),
             (" from Dispatch".into(), " supervisor gone".into())
+        );
+    }
+
+    #[test]
+    fn attention_matches_reordered_rows_by_qualified_id() {
+        let a = json!({"id":"a/one","name":"A","group":"needs_input","group_entered_at":"3"});
+        let b = json!({"id":"b/one","name":"B","group":"ready_for_review","group_entered_at":"2"});
+        let c = json!({"id":"c/one","name":"C","group":"needs_input","group_entered_at":"1"});
+        assert_eq!(
+            attention_change(
+                &[a.clone(), json!({"id":"b/one","group":"working"})],
+                &[c, b, a]
+            )
+            .as_deref(),
+            Some("B ready for review")
         );
     }
 

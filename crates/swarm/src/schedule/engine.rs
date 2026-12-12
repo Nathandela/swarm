@@ -801,6 +801,10 @@ impl<B: Backend> Engine<B> {
         detail: &str,
         now: Timestamp,
     ) -> Result<()> {
+        // Repeated polls must not turn an unchanged input request into a new outcome.
+        if state == "needs-input" && run.state == state && run.detail == detail {
+            return Ok(());
+        }
         self.change(run, |current, a| {
             a.state = attempt_state.into();
             a.detail = detail.into();
@@ -1392,9 +1396,16 @@ mod tests {
             let run = engine.run(&ids.job, &ids.invocation, now).unwrap();
             backend.launches.borrow_mut()[0].state = worker;
 
+            let waiting_since = now.checked_add(jiff::Span::new().minutes(2)).unwrap();
+            engine.tick(waiting_since).unwrap();
+            assert_eq!(engine.store.occurrence(&run).unwrap().state, "needs-input");
             engine
                 .tick(now.checked_add(jiff::Span::new().seconds(599)).unwrap())
                 .unwrap();
+            assert_eq!(
+                engine.store.occurrence(&run).unwrap().outcome_at().unwrap(),
+                waiting_since
+            );
             assert_eq!(backend.stops.get(), 0);
             engine
                 .tick(now.checked_add(jiff::Span::new().minutes(10)).unwrap())

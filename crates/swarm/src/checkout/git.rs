@@ -337,6 +337,12 @@ pub(super) fn inspect(
                 continue;
             }
         };
+        // Looking up a missing worktree through its nearest ancestor loses its registration.
+        if items.get(&path).is_some_and(|known| {
+            known.worktree == path && (!known.unverified || known.path_state != "directory")
+        }) {
+            continue;
+        }
         let mut item = Checkout::new(path.clone());
         let Some(dir) = path.ancestors().find(|p| p.is_dir()) else {
             item.unknowns
@@ -392,7 +398,11 @@ pub(super) fn inspect(
                     );
                 }
                 if let Some(prev) = items.remove(&row.path) {
-                    linked.unknowns.extend(prev.unknowns);
+                    for reason in prev.unknowns {
+                        if !linked.unknowns.contains(&reason) {
+                            linked.unknowns.push(reason);
+                        }
+                    }
                     if !prev.git_common_dir.as_os_str().is_empty() && prev.git_common_dir != common
                     {
                         linked.unverified = true;
@@ -425,4 +435,52 @@ pub(super) fn inspect(
         items.insert(path, item);
     }
     items.into_values().collect()
+}
+
+#[test]
+fn explicit_missing_worktree_preserves_registration_in_either_order() {
+    let base = crate::test_temp::root()
+        .canonicalize()
+        .unwrap()
+        .join(crate::supervisor::runtime::random_id().unwrap());
+    let repo = base.join("repo");
+    let missing = base.join("missing");
+    fs::create_dir_all(&repo).unwrap();
+    let end = Instant::now() + Duration::from_secs(15);
+    git(&repo, &["init"], end).unwrap();
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=f@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+        end,
+    )
+    .unwrap();
+    git(&repo, &["worktree", "add", "--detach", "../missing"], end).unwrap();
+    fs::rename(&missing, base.join("moved")).unwrap();
+    for inputs in [
+        vec![repo.clone(), missing.clone()],
+        vec![missing.clone(), repo.clone()],
+    ] {
+        let mut errors = Vec::new();
+        let items = inspect(inputs, end, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let row = items.iter().find(|row| row.path == missing).unwrap();
+        assert_eq!(row.git_kind, "linked");
+        assert!(row.unverified && row.prunable);
+        assert_eq!(
+            row.unknowns,
+            ["path is missing", "Git marks this registration prunable"]
+        );
+    }
+    fs::remove_dir_all(base).unwrap();
 }

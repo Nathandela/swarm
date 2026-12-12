@@ -168,9 +168,11 @@ impl Ledger {
         if params["threadId"] != thread {
             return Ok(());
         }
-        let mut next = self.data.clone();
+        // Streaming deltas carry the thread ID too. Copy the ledger only for evidence events.
+        let mut next;
         match field(message, "method") {
             "thread/status/changed" => {
+                next = self.data.clone();
                 let status = field(&params["status"], "type");
                 next["thread_state"] = json!(status);
                 if status == "systemError" {
@@ -185,6 +187,7 @@ impl Ledger {
                 if !parent.is_null() && parent.as_str() != Some(turn) {
                     return Ok(());
                 }
+                next = self.data.clone();
                 next["observed_turn"] = json!(true);
                 if !valid(turn)
                     || next["turns"][turn]["closed"] == true
@@ -205,6 +208,7 @@ impl Ledger {
                 if !parent.is_null() && parent.as_str() != Some(turn) {
                     return Ok(());
                 }
+                next = self.data.clone();
                 if valid(turn) {
                     next["observed_turn"] = json!(true);
                 }
@@ -232,7 +236,10 @@ impl Ledger {
                 let turn = field(params, "turnId");
                 let id = field(item, "id");
                 match field(item, "type") {
-                    "userMessage" if valid(id) => observe_user(&mut next, turn, id, item),
+                    "userMessage" if valid(id) => {
+                        next = self.data.clone();
+                        observe_user(&mut next, turn, id, item);
+                    }
                     "mcpToolCall"
                         if item["server"] == "swarm_voice"
                             && matches!(
@@ -250,6 +257,7 @@ impl Ledger {
                             )
                             && valid(id) =>
                     {
+                        next = self.data.clone();
                         if message["method"] == "item/completed" {
                             if !next["calls"][id].is_null() {
                                 next["calls"][id]["closed"] = json!(true);
@@ -293,14 +301,14 @@ impl Ledger {
 }
 
 fn read_evidence(file: &Path) -> io::Result<Value> {
-    let durable = runtime::read_json(file)?;
+    let mut durable = runtime::read_json(file)?;
     let evidence = &durable["evidence"];
     if durable["digest"] != canonical_hash(evidence)? || !evidence.is_object() {
         return Err(refusal(
             "native manager evidence failed its integrity check",
         ));
     }
-    Ok(evidence.clone())
+    Ok(durable["evidence"].take())
 }
 
 fn save_evidence(file: &Path, evidence: &Value) -> io::Result<()> {
@@ -609,6 +617,19 @@ mod tests {
         let steered = Ledger::runtime_snapshot(&root, &binding).unwrap();
         assert_eq!(input_status(&steered, "")["externally_steered"], true);
         assert!(!steered_quiescent(&steered));
+        for frame in [
+            event(
+                "item/agentMessage/delta",
+                json!({"turnId":"typed","delta":"ok"}),
+            ),
+            event(
+                "item/completed",
+                json!({"turnId":"typed","item":{"type":"agentMessage","id":"c1"}}),
+            ),
+        ] {
+            ledger.observe(&frame).unwrap();
+        }
+        assert_eq!(ledger.data, steered);
         ledger.observe(&call("item/completed")).unwrap();
         ledger
             .observe(&event(

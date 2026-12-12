@@ -315,9 +315,12 @@ impl Observation {
         let child = crate::ipc::field(payload, "agent_id");
         match event {
             "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => {
-                self.parent_active = true;
+                // Background tools can run after the parent's Stop.
+                if event == "UserPromptSubmit" || !self.children.contains(child) {
+                    self.parent_active = true;
+                    self.failure = None;
+                }
                 self.interaction = "none";
-                self.failure = None;
             }
             "SubagentStart" if !child.is_empty() && self.children.len() < 256 => {
                 self.children.insert(child.to_owned());
@@ -433,6 +436,20 @@ mod observation_tests {
         // Owner text over the placeholder, cursor parked back at the prompt column.
         parser.process(b"\x1b[7;3H\x1b[0mhello\x1b[7;3H");
         assert!(!empty_composer(parser.screen()));
+    }
+
+    #[test]
+    fn background_tools_do_not_restart_a_finished_parent_turn() {
+        let mut observation = Observation::default();
+        let child = json!({"agent_id":"child"});
+        observation.apply("UserPromptSubmit", &json!({}));
+        observation.apply("SubagentStart", &child);
+        observation.apply("Stop", &json!({}));
+        observation.apply("PreToolUse", &child);
+        observation.apply("PostToolUse", &child);
+        assert_eq!(observation.status()["Turn"], "active");
+        observation.apply("SubagentStop", &child);
+        assert_eq!(observation.status()["Turn"], "idle");
     }
 
     #[test]

@@ -3009,22 +3009,21 @@ fn leader_gone(owner: &Value, pid: &str, birth: &str) -> io::Result<bool> {
 }
 
 /// Only absence or a refused connection proves the app-server socket is quiet.
-fn socket_answers(path: PathBuf) -> bool {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        let quiet = matches!(path.try_exists(), Ok(false))
-            || UnixStream::connect(path).is_err_and(|err| {
-                matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                )
-            });
-        let _ = sender.send(!quiet);
-    });
-    // A connect that does not finish counts as an answer: the hold stays.
-    receiver
-        .recv_timeout(Duration::from_millis(500))
-        .unwrap_or(true)
+fn socket_quiet(path: &Path) -> io::Result<bool> {
+    use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect, socket};
+
+    if !path.try_exists()? {
+        return Ok(true);
+    }
+    // A full accept queue must keep the hold without stranding a probe thread.
+    let probe = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    fcntl_setfd(&probe, FdFlags::CLOEXEC)?;
+    ioctl_fionbio(&probe, true)?;
+    Ok(matches!(
+        connect(&probe, &SocketAddrUnix::new(path)?),
+        Err(Errno::NOENT | Errno::CONNREFUSED)
+    ))
 }
 
 /// A writer without an exit report releases its conversation only when its shim, its
@@ -3041,7 +3040,7 @@ fn writer_released(dir: &Path, token: &str) -> io::Result<bool> {
         || leader_gone(&owner, "app_server_pid", "app_server_birth")?;
     Ok(leader_gone(&owner, "worker_pid", "worker_birth")?
         && app_server_gone
-        && !socket_answers(dir.join("b")))
+        && socket_quiet(&dir.join("b"))?)
 }
 
 /// A dead writer permits retiring its roster entry, never removing a checkout
@@ -3237,9 +3236,11 @@ mod writer_hold_tests {
     #[test]
     fn an_app_server_still_listening_keeps_the_conversation() {
         let (session, dir) = crashed(killed(), killed());
-        let _server = UnixListener::bind(dir.join("b")).unwrap();
+        let server = UnixListener::bind(dir.join("b")).unwrap();
         assert!(session.owns_codex_thread("thread-1"));
         assert!(session.confirm_exit().is_err());
+        drop(server);
+        assert!(!session.owns_codex_thread("thread-1"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3248,6 +3249,21 @@ mod writer_hold_tests {
         let (session, dir) = crashed(killed(), killed());
         std::os::unix::fs::symlink("b", dir.join("b")).unwrap();
         assert!(session.confirm_exit().is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_app_server_queue_holds_without_waiting_for_accept() {
+        let (session, dir) = crashed(killed(), killed());
+        let server = UnixListener::bind(dir.join("b")).unwrap();
+        rustix::net::listen(&server, 0).unwrap();
+        let _queued = UnixStream::connect(dir.join("b")).unwrap();
+        let start = Instant::now();
+        for _ in 0..4 {
+            assert!(session.owns_codex_thread("thread-1"));
+        }
+        assert!(start.elapsed() < Duration::from_secs(1));
         fs::remove_dir_all(dir).unwrap();
     }
 

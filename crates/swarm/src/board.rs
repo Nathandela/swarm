@@ -94,6 +94,8 @@ fn board(path: &Path) -> io::Result<()> {
     let mut raw_input = [0; 4096];
     let mut needs_paint = true;
     let mut painted = false;
+    let mut shows_spinner = false;
+    let mut shows_elapsed = false;
     let mut mouse_enabled = true;
     let mut previous_menu = None;
     let mut previous_editor = None;
@@ -197,28 +199,29 @@ fn board(path: &Path) -> io::Result<()> {
         }
         let spinner = (clock.elapsed().as_millis() / 90) as usize % 10;
         let second = clock.elapsed().as_secs();
-        if !board.rows.is_empty()
-            && (board.modal.is_none()
-                || matches!(&board.modal, Some(Modal::Edit { id, .. } | Modal::Confirm { id, .. })
-                    if board.inline_session_form(id, geometry)))
-        {
-            needs_paint |= board.second != second
-                || board.spinner != spinner
-                    && board
-                        .rows
-                        .iter()
-                        .any(|row| field(row, "group") == "working");
+        if dimensions != geometry {
+            board.reflow_more(geometry.0, dimensions);
+            geometry = dimensions;
+            board.columns = geometry.0;
+            board.press = None;
+            board.reveal_focus(geometry.1);
+            needs_paint = true;
+        }
+        if needs_paint {
+            let roster_visible = !board.rows.is_empty()
+                && usable(geometry)
+                && (board.modal.is_none()
+                    || matches!(&board.modal, Some(Modal::Edit { id, .. } | Modal::Confirm { id, .. })
+                        if board.inline_session_form(id, geometry)));
+            shows_elapsed = roster_visible && !roster::compact(geometry.0);
+            shows_spinner = roster_visible && board.visible_spinner(geometry.1);
+        } else {
+            needs_paint = shows_elapsed && board.second != second
+                || shows_spinner && board.spinner != spinner;
         }
         board.spinner = spinner;
         board.second = second;
-        if dimensions != geometry || needs_paint {
-            if dimensions != geometry {
-                board.reflow_more(geometry.0, dimensions);
-                geometry = dimensions;
-                board.columns = geometry.0;
-                board.press = None;
-                board.reveal_focus(geometry.1);
-            }
+        if needs_paint {
             let wants_mouse = board.wants_mouse(connection.is_some());
             if mouse_enabled != wants_mouse {
                 let mode = if wants_mouse {
@@ -231,7 +234,7 @@ fn board(path: &Path) -> io::Result<()> {
                 mouse_enabled = wants_mouse;
             }
             let menu = board.menu_frame(geometry);
-            let editor = board.editor_frame(geometry);
+            let editor = board.editor_frame(geometry, shows_spinner);
             let options = board.options_frame(geometry);
             let mut display = String::new();
             if let Some(frame) = &menu {
@@ -1697,6 +1700,14 @@ impl Board {
         ))
     }
 
+    fn visible_spinner(&self, rows: u16) -> bool {
+        self.display_rows()
+            .into_iter()
+            .skip(self.top)
+            .take(self.body_capacity(rows))
+            .any(|row| matches!(row, Row::Session(row) if roster::fixed_icon(row).is_none()))
+    }
+
     fn inline_session_row(&self, target: &str, (cols, rows): (u16, u16)) -> Option<(u16, &Value)> {
         if cols < 64 || rows < 10 {
             return None;
@@ -1733,7 +1744,11 @@ impl Board {
             .then(|| form.frame(self.form_viewport(geometry)))
     }
 
-    fn editor_frame(&self, geometry: (u16, u16)) -> Option<session_form::EditorFrame> {
+    fn editor_frame(
+        &self,
+        geometry: (u16, u16),
+        shows_spinner: bool,
+    ) -> Option<session_form::EditorFrame> {
         let Some(Modal::Edit {
             id,
             tag,
@@ -1765,9 +1780,7 @@ impl Board {
             tag: *tag,
             top: *top,
             revision: self.roster_revision,
-            tick: (inline.is_some()
-                && self.rows.iter().any(|row| field(row, "group") == "working"))
-            .then_some(self.spinner),
+            tick: shows_spinner.then_some(self.spinner),
             second: (inline.is_some() && !roster::compact(cols)).then_some(self.second),
         };
         Some(session_form::EditorFrame {
@@ -2350,6 +2363,26 @@ mod tests {
         board.update(Key::Mouse(event), geometry, true);
         assert!(matches!(board.update(Key::Mouse(release), geometry, true),
             Action::Attach { id, .. } if id == "b"));
+    }
+
+    #[test]
+    fn spinner_redraws_only_when_visible() {
+        let mut board = Board {
+            columns: 80,
+            rows: vec![
+                json!({"id":"a","group":"needs_input"}),
+                json!({"id":"b","group":"working"}),
+            ],
+            ..Board::default()
+        };
+        board.rebuild_sections();
+        assert!(!board.visible_spinner(4));
+        assert!(board.visible_spinner(24));
+        board.fold(Some("working".into()), true, 24);
+        assert!(!board.visible_spinner(24));
+        board.fold(Some("working".into()), false, 24);
+        board.rows[1]["role"] = json!("manager");
+        assert!(!board.visible_spinner(24));
     }
 
     #[test]

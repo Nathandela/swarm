@@ -359,3 +359,27 @@ test('receive overflow faults before exporting a partial burst', () => {
   assert.deepEqual(result.events.map((event) => event.type), ['gateway', 'ready', 'fault']);
   assert.equal(result.events.at(-1).code, 'receive_backlog');
 });
+
+test('a missed frame deadline does not burst buffered audio', () => {
+  const result = mockConnection(`
+    let now = 1000;
+    Object.defineProperty(performance, 'now', {value: () => now});
+    let pending;
+    const setTimer = globalThis.setTimeout;
+    globalThis.setTimeout = (callback, delay, ...args) => {
+      if (callback.name !== 'tick') return setTimer(callback, delay, ...args);
+      return pending = {callback, delay};
+    };
+    const codec = new OpusScript(24000, 1, OpusScript.Application.VOIP);
+    const stream = this.receiver.subscriptions.get('4');
+    for (let i = 0; i < 2; i++) stream.emit('data', {payload: codec.encode(Buffer.alloc(960), 480)});
+    codec.delete();
+    now += 55;
+    pending.callback();
+    if (pending.delay !== 20) throw new Error('missed tick');
+    now += pending.delay;
+    pending.callback();
+  `, state, server);
+  assert.deepEqual(result.events.map((event) => event.type), ['gateway', 'ready', 'audio', 'audio']);
+  assert.equal(result.status, 0);
+});

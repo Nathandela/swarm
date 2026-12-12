@@ -105,10 +105,11 @@ pub(super) fn run_client(
             }),
         )
     };
-    let mut filter = AttachKeys {
+    let new_filter = || AttachKeys {
         no_cycle: !cycle,
         ..AttachKeys::default()
     };
+    let mut filter = new_filter();
     let mut repaint_pending = false;
     let mut seen = Vec::new();
     let mut input = [0; 4096];
@@ -171,7 +172,7 @@ pub(super) fn run_client(
                                 ));
                             }
                             permission = None;
-                            filter = AttachKeys::default();
+                            filter = new_filter();
                             if let Some(menu) = PermissionInput::offer(&message) {
                                 output.flush()?;
                                 if unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) } == 0
@@ -532,14 +533,12 @@ impl AttachKeys {
                 continue;
             }
             self.utf8_left = utf8_continuations(byte);
-            if self.escape && matches!(byte, b']' | b'P' | b'_' | b'^' | b'X') {
+            if self.pending == b"\x1b" && matches!(byte, b']' | b'P' | b'_' | b'^' | b'X') {
                 self.string_payload = true;
                 out.append(&mut self.pending);
                 out.push(byte);
-                self.escape = false;
                 continue;
             }
-            self.escape = byte == 27;
             if let Some(exit) = match byte {
                 0x11 => Some(Exit::Board),
                 0x0e if !self.no_cycle => Some(Exit::Next),
@@ -641,6 +640,19 @@ fn kitty_command(frame: &[u8]) -> Option<Exit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_escape_cannot_hide_the_next_detach() {
+        let mut keys = AttachKeys::default();
+        assert_eq!(keys.feed(b"\x1b"), (vec![], None));
+        let mut sent = Vec::new();
+        keys.flush_pending(&mut sent, None);
+        assert_eq!(sent, b"\x1b");
+        assert_eq!(
+            keys.feed(b"Prompt\x11"),
+            (b"Prompt".to_vec(), Some(Exit::Board))
+        );
+    }
 
     #[test]
     fn linked_attach_forwards_cycle_keys_to_its_worker() {

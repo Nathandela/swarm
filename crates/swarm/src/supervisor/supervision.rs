@@ -22,6 +22,8 @@ struct Record {
     child: String,
     source: String,
     last_group: String,
+    #[serde(default)]
+    last_interaction: String,
     seen_working: bool,
     seq: u64,
     pending: Option<Event>,
@@ -52,6 +54,7 @@ impl Record {
                 child: child.id.clone(),
                 source: source.into(),
                 last_group: "working".into(),
+                last_interaction: String::new(),
                 seen_working: false,
                 seq: 0,
                 pending: None,
@@ -68,15 +71,22 @@ impl Record {
     fn observe(&mut self, child: &Session, view: &Value) -> io::Result<()> {
         let group = field(view, "group");
         let active = view["status"]["Turn"] == "active";
-        let changed_attention = group == "needs_input"
-            && self
-                .pending
-                .as_ref()
-                .is_some_and(|e| e.interaction != field(&view["status"], "Interaction"));
-        if self.last_group == group && !changed_attention && (!active || self.seen_working) {
+        let interaction = field(&view["status"], "Interaction");
+        // Older records retained the interaction only until delivery.
+        let previous = self
+            .pending
+            .as_ref()
+            .map_or(self.last_interaction.as_str(), |e| &e.interaction);
+        let changed_attention =
+            group == "needs_input" && !previous.is_empty() && previous != interaction;
+        if self.last_group == group
+            && (group != "needs_input" || self.last_interaction == interaction)
+            && (!active || self.seen_working)
+        {
             return Ok(());
         }
         let mut next = self.clone();
+        next.last_interaction = interaction.into();
         next.seen_working |= active;
         if self.last_group != group || changed_attention {
             next.last_group = group.into();
@@ -91,7 +101,7 @@ impl Record {
                 Some(Event {
                     seq: next.seq,
                     group: group.into(),
-                    interaction: field(&view["status"], "Interaction").into(),
+                    interaction: interaction.into(),
                     operation: String::new(),
                 })
             } else {
@@ -245,4 +255,35 @@ pub(super) fn run(state: Arc<State>, wake: Receiver<()>) {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_permission_after_a_delivered_prompt_wakes_the_parent_once() {
+    let id = runtime::random_id().unwrap();
+    let dir = crate::test_temp::root().join(&id);
+    runtime::private_dir(&dir).unwrap();
+    runtime::write_json(
+        &dir.join("session.json"),
+        &json!({"schema":1,"id":id,"token":runtime::random_id().unwrap(),
+                "created_at":runtime::timestamp_now(),"name":"child","cwd":dir,
+                "lineage":{"spawned_from":"parent","supervision":"passive"}}),
+    )
+    .unwrap();
+    let child = Session::load(dir.clone()).unwrap();
+    let mut record = Record::load(&child).unwrap();
+    let mut view = json!({"group":"needs_input","status":{"Interaction":"prompt"}});
+    record.observe(&child, &view).unwrap();
+    assert_eq!(record.pending.take().unwrap().seq, 1);
+    record.save(&child).unwrap();
+    let mut record = Record::load(&child).unwrap();
+    record.observe(&child, &view).unwrap();
+    assert!(record.pending.is_none());
+    view["status"]["Interaction"] = json!("permission");
+    record.observe(&child, &view).unwrap();
+    record.observe(&child, &view).unwrap();
+    let event = record.pending.unwrap();
+    assert_eq!(event.seq, 2);
+    assert_eq!(event.interaction, "permission");
+    std::fs::remove_dir_all(dir).unwrap();
 }

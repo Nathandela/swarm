@@ -831,7 +831,15 @@ pub(crate) fn manager_note(
         let tx = db.begin().map_err(io_error)?;
         let notes = tx.bucket(b"notes").ok_or_else(absent)?;
         let mut cursor = notes.cursor();
-        let prefix = format!("{discussion}\0");
+        // The first three key fields are ordered. Keep scanning all matching attempts.
+        let mut prefix = format!("{discussion}\0");
+        for field in ["session", "session_instance"] {
+            let Some(value) = args[field].as_str() else {
+                break;
+            };
+            prefix.push_str(value);
+            prefix.push('\0');
+        }
         let mut row = cursor.seek(&prefix);
         let mut chosen = None;
         while let Some((key, data)) = row {
@@ -986,6 +994,33 @@ mod tests {
         assert_eq!(next.len(), 1);
         assert_eq!(next[0]["ID"], "note-12");
         std::fs::remove_dir_all(&root)
+    }
+
+    #[test]
+    fn manager_selection_skips_other_sessions_but_checks_all_attempts() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "mail-select-{}",
+            super::super::runtime::random_id()?
+        ));
+        super::super::runtime::private_dir(&root)?;
+        let mut binding = json!({"Discussion":"discussion","Parent":"manager","Session":"ep/worker",
+            "Instance":"birth","Attempt":"one","Agent":"codex","Project":"/project","ParentInputHash":"input"});
+        let select =
+            |args: Value| manager_note(&root, "discussion", "manager", "input", &args, false);
+        let exact = json!({"session":"ep/worker","session_instance":"birth","id":"question"});
+        let ask = |worker: &Value, text: &str| {
+            submit(&root, worker, "question", "needs-input", text, true, &[])
+        };
+        ask(&binding, "Which?")?;
+        binding["Session"] = json!("ep/worker2");
+        ask(&binding, "Where?")?;
+        assert!(select(json!({"session_instance":"birth","id":"question"})).is_err());
+        assert_eq!(select(exact.clone())?["text"], "Which?");
+        binding["Session"] = json!("ep/worker");
+        binding["Attempt"] = json!("two");
+        ask(&binding, "When?")?;
+        assert!(select(exact).is_err());
+        std::fs::remove_dir_all(root)
     }
 
     #[test]

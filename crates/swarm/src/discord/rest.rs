@@ -140,7 +140,7 @@ impl Discord {
         use NoticeResponse::*;
         let endpoint = self.endpoint(path);
         let mut delay = Duration::ZERO;
-        for attempt in 0..8 {
+        for _ in 0..8 {
             if delay >= deadline.saturating_duration_since(Instant::now()) || stopped(delay) {
                 return Unconfirmed;
             }
@@ -174,6 +174,13 @@ impl Discord {
                 return Unconfirmed;
             };
             let status = response.status().as_u16();
+            if status == 429 {
+                let Some(ms) = retry_after_ms(&mut response).filter(|ms| *ms <= 60_000) else {
+                    return RateLimited;
+                };
+                delay = Duration::from_millis(ms);
+                continue;
+            }
             let Ok(bytes) = response
                 .body_mut()
                 .with_config()
@@ -182,26 +189,14 @@ impl Discord {
             else {
                 return Unconfirmed;
             };
-            match status {
-                200..=299 => {
-                    return serde_json::from_slice::<Value>(&bytes)
-                        .ok()
-                        .filter(|value| !value.is_null())
-                        .map_or(Unconfirmed, Accepted);
-                }
-                429 => {
-                    let delay_seconds = serde_json::from_slice::<Value>(&bytes)
-                        .ok()
-                        .and_then(|rate| rate["retry_after"].as_f64())
-                        .filter(|seconds| *seconds > 0.0 && *seconds <= 60.0);
-                    let Some(seconds) = delay_seconds.filter(|_| attempt < 7) else {
-                        return RateLimited;
-                    };
-                    delay = Duration::from_secs_f64(seconds);
-                }
-                400..=499 => return Refused(status),
-                _ => return Unconfirmed,
-            }
+            return match status {
+                200..=299 => serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .filter(|value| !value.is_null())
+                    .map_or(Unconfirmed, Accepted),
+                400..=499 => Refused(status),
+                _ => Unconfirmed,
+            };
         }
         RateLimited
     }
@@ -486,35 +481,34 @@ fn file_multipart(
     Ok((boundary, body))
 }
 
+fn retry_after_ms(response: &mut ureq::http::Response<ureq::Body>) -> Option<u64> {
+    let header = response
+        .headers()
+        .get("retry-after")
+        .and_then(|header| header.to_str().ok())
+        .and_then(|value| value.parse::<f64>().ok());
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RESPONSE)
+        .read_json::<Value>()
+        .ok()
+        .and_then(|body| body["retry_after"].as_f64());
+    header
+        .into_iter()
+        .chain(body)
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .map(|seconds| (seconds * 1000.0).ceil() as u64)
+        .max()
+}
+
 fn post_outcome(response: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Post {
     let mut response = match response {
         Ok(response) => response,
         Err(_) => return Post::Unconfirmed,
     };
     if response.status().as_u16() == 429 {
-        let header = response
-            .headers()
-            .get("retry-after")
-            .and_then(|header| header.to_str().ok())
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|secs| secs.is_finite() && *secs > 0.0)
-            .map(|secs| (secs * 1000.0).ceil() as u64)
-            .unwrap_or_default();
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_RESPONSE)
-            .read_json::<Value>()
-            .ok()
-            .and_then(|body| body["retry_after"].as_f64())
-            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-            .map(|seconds| (seconds * 1000.0).ceil() as u64)
-            .unwrap_or_default();
-        return Post::RateLimited(if header.max(body) > 0 {
-            header.max(body)
-        } else {
-            60_000
-        });
+        return Post::RateLimited(retry_after_ms(&mut response).unwrap_or(60_000));
     }
     if !response.status().is_success() {
         return Post::Unconfirmed;
@@ -550,6 +544,43 @@ fn personal_channel<'a>(dm: &'a Value, owner: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_notice_observes_the_longer_retry_header() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = Discord {
+            authorization: "Bot fixture".into(),
+            fixture_origin: Some(format!("http://{}", listener.local_addr().unwrap())),
+            agent: ureq::Agent::config_builder()
+                .proxy(None)
+                .build()
+                .new_agent(),
+        };
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let body = r#"{"retry_after":0.001}"#;
+            write!(stream, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let observed = std::cell::Cell::new(Duration::ZERO);
+        let response = api.notice_request(
+            "/channels/555",
+            None,
+            Instant::now() + Duration::from_secs(8),
+            &|delay| {
+                observed.set(delay);
+                !delay.is_zero()
+            },
+        );
+        assert!(matches!(response, NoticeResponse::Unconfirmed));
+        assert_eq!(observed.get(), Duration::from_secs(2));
+        server.join().unwrap();
+    }
 
     #[test]
     fn directed_post_allows_only_the_verified_user_mention() {

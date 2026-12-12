@@ -6,14 +6,16 @@ pub(super) fn terminal(screen: &Screen) -> Value {
     let (rows, cols) = screen.size();
     let lines: Vec<_> = (0..rows.get())
         .map(|row| {
-            let mut text = String::new();
+            let mut text = String::with_capacity(cols.get().into());
             for (_, cell) in cells(screen, row, cols.get()) {
                 append_text(&mut text, cell);
             }
-            text
+            Value::String(text)
         })
         .collect();
-    json!({"cols": cols.get(), "rows": rows.get(), "lines": lines})
+    let mut terminal = json!({"cols": cols.get(), "rows": rows.get()});
+    terminal["lines"] = Value::Array(lines);
+    terminal
 }
 
 pub(super) fn snapshot(
@@ -46,17 +48,21 @@ pub(super) fn snapshot(
             if width != 0 {
                 runs.push(style.run(&text, width));
             }
-            json!({"runs": runs})
+            let mut line = json!({});
+            line["runs"] = Value::Array(runs);
+            line
         })
         .collect();
     let mut input_modes = input_modes(screen);
     mouse.extend_input_modes(&mut input_modes);
-    Ok(serde_json::to_vec(&json!({
+    let mut snapshot = json!({
         "version": 1, "cols": cols.get(), "rows": rows.get(),
         "altScreen": screen.alternate_screen(), "cursorX": cursor_x,
-        "cursorY": cursor_y, "cursorVisible": !screen.hide_cursor(), "lines": lines,
+        "cursorY": cursor_y, "cursorVisible": !screen.hide_cursor(), "lines": null,
         "inputModes": input_modes, "mouse": mouse.snapshot(),
-    }))?)
+    });
+    snapshot["lines"] = Value::Array(lines);
+    Ok(serde_json::to_vec(&snapshot)?)
 }
 
 fn input_modes(screen: &Screen) -> Value {
@@ -89,26 +95,22 @@ fn append_text(text: &mut String, cell: &Cell) {
     if cell.contents().is_empty() {
         text.push(' ');
     } else {
-        text.push_str(&sanitize(cell.contents()));
+        text.extend(cell.contents().chars().map(sanitize));
     }
 }
 
-fn sanitize(text: &str) -> String {
+fn sanitize(ch: char) -> char {
     // Match the protected renderer's treatment of terminal control and bidi marks.
-    text.chars()
-        .map(|ch| {
-            if ch.is_control()
-                || matches!(ch,
+    if ch.is_control()
+        || matches!(ch,
             '\u{00a0}' | '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{2000}'..='\u{200f}'
             | '\u{2028}'..='\u{202f}' | '\u{205f}'..='\u{206f}' | '\u{3000}' | '\u{feff}'
             | '\u{fff9}'..='\u{fffb}' | '\u{e0001}'..='\u{e007f}')
-            {
-                ' '
-            } else {
-                ch
-            }
-        })
-        .collect()
+    {
+        ' '
+    } else {
+        ch
+    }
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -199,6 +201,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn styled_rows_preserve_plain_snapshot_text() {
+        let mut parser = vt100::Parser::new(2.try_into().unwrap(), 6.try_into().unwrap(), 0);
+        parser.process("A\x1b[1m年\x1b[0mB\r\ne\u{301}\u{202e}X".as_bytes());
+        let screen = parser.screen();
+        let snap: Value =
+            serde_json::from_slice(&snapshot(screen, &Default::default()).unwrap()).unwrap();
+        assert_eq!(
+            snap["lines"][0]["runs"],
+            json!([
+                {"text":"A","width":1},
+                {"text":"年","width":2,"bold":true},
+                {"text":"B  ","width":3}
+            ])
+        );
+        assert_eq!(
+            snap["lines"][1]["runs"][0]["text"],
+            terminal(screen)["lines"][1]
+        );
+        assert_eq!(snap["lines"][1]["runs"][0]["text"], "e\u{301} X    ");
+    }
+
+    #[test]
     fn split_input_and_sanitized_snapshot() {
         let mut parser = vt100::Parser::new(3.try_into().unwrap(), 8.try_into().unwrap(), 0);
         parser.process(b"\x1b[");
@@ -209,7 +233,10 @@ mod tests {
         assert_eq!(snap["lines"][0]["runs"][0]["width"], 3);
         assert_eq!(snap["lines"][0]["runs"][0]["fg"], "#800000");
         assert_eq!(snap["lines"][0]["runs"][0]["text"], "年X ");
-        assert_eq!(sanitize("a\u{202e}b\x1b"), "a b ");
+        assert_eq!(
+            "a\u{202e}b\x1b".chars().map(sanitize).collect::<String>(),
+            "a b "
+        );
         assert_eq!(
             terminal(screen)["lines"],
             json!(["年X      ", "        ", "        "])

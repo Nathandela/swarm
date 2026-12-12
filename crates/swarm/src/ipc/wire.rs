@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 
 pub(crate) const MAX_FRAME: usize = 1 << 20;
 pub const CONTROL: u8 = 1;
@@ -33,14 +33,35 @@ pub fn write_frame(writer: &mut impl Write, tag: u8, payload: &[u8]) -> io::Resu
             "wire: invalid frame",
         ));
     }
-    writer.write_all(&((payload.len() + 1) as u32).to_be_bytes())?;
-    writer.write_all(&[tag])?;
-    writer.write_all(payload)
+    let [a, b, c, d] = ((payload.len() + 1) as u32).to_be_bytes();
+    let header = [a, b, c, d, tag];
+    let mut parts = &mut [IoSlice::new(&header), IoSlice::new(payload)][..];
+    while !parts.is_empty() {
+        match writer.write_vectored(parts) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut parts, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handles_partial_frames_and_empty_payloads() {
+        let mut short = [0; 6];
+        let err = write_frame(&mut short.as_mut_slice(), CONTROL, b"{}").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(&short, b"\0\0\0\x03\x01{");
+
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, CONTROL, b"").unwrap();
+        assert_eq!(bytes, b"\0\0\0\x01\x01");
+    }
 
     #[test]
     fn frozen_envelope_and_limits() {
