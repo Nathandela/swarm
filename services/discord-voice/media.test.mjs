@@ -360,26 +360,28 @@ test('receive overflow faults before exporting a partial burst', () => {
   assert.equal(result.events.at(-1).code, 'receive_backlog');
 });
 
-test('a missed frame deadline does not burst buffered audio', () => {
+test('sustained audio catches up after two stalls without bursting or overflowing', () => {
   const result = mockConnection(`
-    let now = 1000;
+    let now = 0;
     Object.defineProperty(performance, 'now', {value: () => now});
     let pending;
     const setTimer = globalThis.setTimeout;
     globalThis.setTimeout = (callback, delay, ...args) => {
       if (callback.name !== 'tick') return setTimer(callback, delay, ...args);
-      return pending = {callback, delay};
+      if (delay < 10) throw new Error('audio burst');
+      return pending = {callback, at: now + delay};
     };
     const codec = new OpusScript(24000, 1, OpusScript.Application.VOIP);
     const stream = this.receiver.subscriptions.get('4');
-    for (let i = 0; i < 2; i++) stream.emit('data', {payload: codec.encode(Buffer.alloc(960), 480)});
+    for (; now <= 300; now++) {
+      if (now < 300 && now % 20 === 0) stream.emit('data', {payload: codec.encode(Buffer.alloc(960), 480)});
+      if (now < 55 || (now > 155 && now < 185) || !pending || pending.at > now) continue;
+      const tick = pending.callback;
+      pending = undefined;
+      tick();
+    }
     codec.delete();
-    now += 55;
-    pending.callback();
-    if (pending.delay !== 20) throw new Error('missed tick');
-    now += pending.delay;
-    pending.callback();
   `, state, server);
-  assert.deepEqual(result.events.map((event) => event.type), ['gateway', 'ready', 'audio', 'audio']);
+  assert.deepEqual(result.events.map((event) => event.type), ['gateway', 'ready', ...Array(15).fill('audio')]);
   assert.equal(result.status, 0);
 });

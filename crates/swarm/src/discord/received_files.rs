@@ -926,8 +926,8 @@ mod tests {
 
     #[test]
     fn replay_uses_pinned_bytes_and_refuses_changed_permissions_or_other_cdn_paths() {
-        let place =
-            std::env::temp_dir().join(format!("swarm-received-{}", runtime::random_id().unwrap()));
+        let place = crate::test_temp::root()
+            .join(format!("swarm-received-{}", runtime::random_id().unwrap()));
         runtime::private_dir(&place).unwrap();
         let mut source = json!({"id":"11","author":{"id":"15"},"attachments":[{"id":"22",
             "filename":"report one.csv","size":4,"url":"https://cdn.discordapp.com/attachments/33/22/report%20one.csv?sig=first"}]});

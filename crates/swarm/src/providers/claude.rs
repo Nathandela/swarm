@@ -337,20 +337,18 @@ impl Observation {
                 self.failure = (event == "StopFailure" && !error.is_empty() && error.len() <= 64)
                     .then(|| error.to_owned());
             }
-            "PermissionRequest" => {
-                self.parent_active = false;
-                self.idle_known = true;
-                self.interaction = "permission";
-            }
-            "Notification" => {
+            "PermissionRequest" | "Notification" => {
                 let subtype = crate::ipc::field(payload, "notification_type");
                 let interaction = match subtype {
+                    _ if event == "PermissionRequest" => "permission",
                     "permission" | "permission_prompt" => "permission",
                     "idle" | "idle_prompt" => "none",
                     "prompt" => "prompt",
                     _ => return,
                 };
-                self.parent_active = false;
+                if !self.children.contains(child) {
+                    self.parent_active = false;
+                }
                 self.idle_known = true;
                 self.interaction = interaction;
             }
@@ -436,6 +434,22 @@ mod observation_tests {
         // Owner text over the placeholder, cursor parked back at the prompt column.
         parser.process(b"\x1b[7;3H\x1b[0mhello\x1b[7;3H");
         assert!(!empty_composer(parser.screen()));
+    }
+
+    #[test]
+    fn child_permission_does_not_finish_a_working_parent() {
+        for event in ["PermissionRequest", "Notification"] {
+            let mut observation = Observation::default();
+            let child = json!({"agent_id":"child","notification_type":"permission_prompt"});
+            observation.apply("UserPromptSubmit", &json!({}));
+            observation.apply("SubagentStart", &child);
+            observation.apply(event, &child);
+            assert_eq!(observation.status()["Attention"], true);
+            observation.apply("PostToolUse", &child);
+            observation.apply("SubagentStop", &child);
+            assert_eq!(observation.status()["Turn"], "active");
+            assert_eq!(observation.status()["Interaction"], "none");
+        }
     }
 
     #[test]

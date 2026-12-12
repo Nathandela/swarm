@@ -966,8 +966,7 @@ mod tests {
 
     #[test]
     fn two_team_participants_use_one_media_child_and_one_linked_discussion() {
-        let dir =
-            std::env::temp_dir().join(format!("swarm-team-call-{}", runtime::random_id().unwrap()));
+        let dir = crate::test_temp::root().join(format!("team-{}", runtime::random_id().unwrap()));
         runtime::private_dir(&dir).unwrap();
         let helper = dir.join("helper");
         let key = dir.join("openai.key");

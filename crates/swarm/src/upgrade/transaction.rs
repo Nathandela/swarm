@@ -1260,7 +1260,7 @@ mod tests {
 
     #[test]
     fn route_switch_records_previous_generation_and_excludes_another_holder() {
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::test_temp::root().join(format!(
             "swarm-native-upgrade-{}",
             runtime::random_id().unwrap()
         ));

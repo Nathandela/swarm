@@ -191,7 +191,7 @@ fn launchd_install_rechecks_full_loaded_job_at_bootout() {
 
 #[test]
 fn systemd_process_must_match_the_previous_command_and_user() {
-    let root = std::env::temp_dir().join(format!("swarm-proc-{}", std::process::id()));
+    let root = crate::test_temp::root().join(format!("swarm-proc-{}", std::process::id()));
     let proc = root.join("42");
     fs::create_dir_all(&proc).unwrap();
     let binary = root.join("swarm");
