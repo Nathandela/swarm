@@ -4,6 +4,8 @@
 
 ## Implementation and release evidence
 
+[1.0.15 maintenance checks](verification/rust-1.0.15-maintenance.md) cover dashboard latency, provider state, recovery, scheduling, signed packages and upgrade trials.
+
 | Work | Reference |
 |---|---|
 | Active scope, exclusions and milestone definitions | [Migration plan](specifications/rust-migration/README.md) |
