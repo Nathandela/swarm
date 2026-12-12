@@ -4,6 +4,8 @@
 
 ## Implementation and release evidence
 
+[Production program](specifications/production/README.md) · [Implementation and qualification evidence](verification/production.md)
+
 [1.0.15 maintenance checks](verification/rust-1.0.15-maintenance.md) cover dashboard latency, provider state, recovery, scheduling, signed packages and upgrade trials.
 
 | Work | Reference |
