@@ -676,12 +676,19 @@ impl Place {
         Ok(updated)
     }
 
-    pub(super) fn probe_gateway(&self, cfg: &Config) -> io::Result<&'static str> {
+    pub(super) fn probe_gateway(&self, cfg: &Config) -> io::Result<(&'static str, Option<Value>)> {
         if let Ok(status) = super::local::call(&self.dir, "status", "", None)
-            && status["connected"] == true
             && status["installation_id"] == cfg.text("installation_id")
         {
-            return Ok("installed connector reports an active Gateway");
+            if status["connected"] != true {
+                return Err(io::Error::other(
+                    "installed connector reports no active Gateway, wait for reconnect",
+                ));
+            }
+            return Ok((
+                "installed connector reports an active Gateway",
+                Some(status),
+            ));
         }
         let _locks = self.lock()?;
         self.verify_selection()?;
@@ -696,7 +703,7 @@ impl Place {
         // The Go service acquires the same bridge lease before opening Gateway.
         let _lease = runtime::lock(&self.dir.join("bridge.lock"))?;
         self.ensure_offline(Some(cfg))?;
-        super::gateway::probe(cfg)
+        super::gateway::probe(cfg).map(|detail| (detail, None))
     }
 
     pub(super) fn disconnect(&self) -> io::Result<()> {

@@ -17,6 +17,31 @@ Use `--install` on `connect` to register the per-user service and `swarm discord
 
 When a DM is delayed, inspect the connector status. Use `prepared_admissions` to count queued messages and `sending_admissions` to count admissions awaiting confirmation. `manager_input` distinguishes waiting for native admission from waiting for the current turn and its publications to settle. A progress reply can reach Discord while the manager is still working. When a newer DM is queued, the next authenticated Discord tool result can ask the manager to finish at a safe point. For linked workers, return after delegating and let their mailbox notes wake the manager. If the bound manager exits, `manager_exit_held` reports that the connector is preserving the current admission and queued messages for reconciliation. `manager_startup_exit_held` identifies a confirmed exit before Swarm bound the manager.
 
+## Diagnose a delayed discussion
+
+Run `swarm discord status --state-dir "$place"`. The private `connector.routes` list shows the owner DM or primary thread first, then up to 16 linked threads. Match `channel_id` to the affected discussion. The original top-level counters still describe only the primary inbox. A missing count means the connector cannot inspect that inbox. An older connector may omit the route list entirely.
+
+A thread waiting for confirmation might show this entry, with example IDs.
+
+```json
+{
+  "channel_id": "22", "guild_id": "11", "provider": "claude",
+  "state": "publication_unconfirmed", "last_failure": "send_unconfirmed", "history_ready": true,
+  "prepared_admissions": 1, "sending_admissions": 0, "held_publications": 1,
+  "next_action": "Check this discussion for the original post before replacing it."
+}
+```
+
+The provider follows the selected dispatcher or the last recorded launch when unavailable. `held_publications` counts sends still awaiting proof. A positive count warrants checking the original thread even while a higher priority problem is displayed. Avoid sending a second copy while the first is uncertain.
+
+| State | What to do |
+| --- | --- |
+| `unavailable` | Check the supervisor and provider with `swarm discord doctor --state-dir "$place"`, then wait for the connector to recheck. |
+| `history_incomplete` | Verify bot access and history permissions with `--channel "$thread"` on the doctor command. |
+| `reconciling` | Keep the existing session and inspect its terminal. Wait for evidence of the manager's state before replacing it. |
+| `intervention` | Finish or clear the local draft. |
+| `starting`, `waiting_for_turn`, `parked`, `ready` | These are normal phases. A parked manager waits for new work. |
+
 ## Link a running Antigravity worker
 
 A personal Codex dispatcher enrolled with `--project-access vm` can link a standalone Antigravity PTY worker on the same supervisor. Start the worker on the same link-capable installed generation before making the offer. A managed 1.0.7 shim must stop before activation of the next generation and cannot gain this capability in place.
@@ -48,6 +73,18 @@ Use the connector's exact `dm_channel_id` as `discussion_id`. The private speech
 
 Use `swarm discord stop-call` with the same state-dir selection as the connector to close media and suspend calls until restart. Hangup leaves accepted native work in the existing discussion. Remove the `calls` object before restarting to disable calls. Release status and remaining trial gates are recorded separately. [Personal call verification](../verification/rust-discord-personal-calls.md)
 
+
+### Reconnects, team calls and readouts
+
+A Gateway reconnect cannot undo `stop-call`. Restart the connector deliberately to enable calls again. For a personal call, leave the room and re-enter if Swarm has lost evidence of your entry. Calls end after 120 seconds idle or 30 minutes total. Accepted work can continue in the written discussion after hangup.
+
+For a [linked team discussion](../verification/rust-discord-team-calls.md), use `mode` set to `team`, the exact linked thread ID as `discussion_id`, and an explicit `user_ids` allowlist in the call configuration. Each participant in the voice room must send `@Bot voice consent` in the linked thread using a real bot mention. One must also send `@Bot voice join`. Any participant can send `@Bot voice leave`. After a membership change, check permissions and renew consent. Everyone who consents should expect isolated transcription for address detection. Address work to “Dispatcher” or “Hey Dispatcher”.
+
+“Request accepted.” confirms admission only. For a spoken result, lead the verified final reply with one self-contained sentence on its own line, up to 240 characters. Put essential qualifications in that sentence and keep code, identifiers, attachments and technical detail in writing. The connector can withhold speech for unsuitable content or an expired room. Its wording filters cannot recognize every private value. Never include secrets in voice work. Check the original discussion before repeating a request after an interruption.
+
+The [voice acceptance matrix](../specifications/production/voice.md) separates offline qualification from the hosted personal and team trials.
+
+## Other connector modes
 
 Each connection belongs to one local Swarm place and uses its own Discord app identity. Choose personal mode for an owner-only direct message or teammate mode for a bot that joins server discussions on demand. Existing configurations can still use legacy directory mode.
 

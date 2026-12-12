@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setImmediate } from 'node:timers/promises';
+import { Networking, VoiceReceiver } from '@discordjs/voice';
 import { DAVESession, MediaType, ProposalsOperationType, VERSION } from '@snazzah/davey';
 import OpusScript from 'opusscript';
-import { frameBytes, frameSamples } from '../media.mjs';
+import { frameBytes, frameSamples, guardReceiver } from '../media.mjs';
 
 const signer = process.argv[2];
 assert.ok(signer, 'pass the path to the offline MLS proposal signer');
 assert.equal(VERSION, '0.2.0');
+await import('@noble/ciphers/chacha.js');
+await setImmediate();
 
 const scratch = mkdtempSync(path.join(os.tmpdir(), 'swarm-dave-'));
 const key = path.join(scratch, 'external-signer');
@@ -70,14 +75,34 @@ function packet() {
 }
 
 function exchange(sender, receiver, removed) {
-  const opus = packet();
-  const encrypted = sender.encryptOpus(opus);
-  assert.notDeepEqual(encrypted, opus);
-  if (removed) assert.throws(() => removed.decrypt(sender.userId, MediaType.AUDIO, encrypted));
-  assert.throws(() => receiver.decrypt(sender.userId, MediaType.AUDIO, opus));
-  const decoded = receiver.decrypt(sender.userId, MediaType.AUDIO, encrypted);
-  assert.deepEqual(decoded, opus);
-  assert.equal(codec.decode(decoded).length, frameBytes);
+  for (const [encryptionMode, bytes] of [['aead_aes256_gcm_rtpsize', 12], ['aead_xchacha20_poly1305_rtpsize', 24]]) {
+    const secretKey = randomBytes(32);
+    const transport = {encryptionMode, secretKey, nonceBuffer: Buffer.alloc(bytes), nonce: 0};
+    const inbound = {
+      parsePacket(rtp, mode, nonce, key, userId) {
+        const encrypted = VoiceReceiver.prototype.decrypt(rtp, mode, nonce, key, 12);
+        if (removed) assert.throws(() => removed.decrypt(userId, MediaType.AUDIO, encrypted));
+        return {payload: receiver.decrypt(userId, MediaType.AUDIO, encrypted)};
+      },
+    };
+    guardReceiver(inbound, () => ({session: receiver}), new Set([sender.userId]), assert.fail);
+    for (const sequence of [65535, 0, 1]) {
+      const opus = packet();
+      assert.throws(() => receiver.decrypt(sender.userId, MediaType.AUDIO, opus));
+      const encrypted = sender.encryptOpus(opus);
+      assert.notDeepEqual(encrypted, opus);
+      const header = Buffer.alloc(12);
+      header[0] = 0x80;
+      header.writeUInt16BE(sequence, 2);
+      header.writeUInt32BE(2, 8);
+      const rtp = Buffer.concat([header, ...Networking.prototype.encryptOpusPacket(encrypted, transport, header)]);
+      const receive = () => inbound.parsePacket(rtp, encryptionMode, Buffer.alloc(bytes), secretKey, sender.userId, 2);
+      const {payload} = receive();
+      assert.deepEqual(payload, opus);
+      assert.equal(codec.decode(payload).length, frameBytes);
+      assert.equal(receive(), null);
+    }
+  }
 }
 
 let externalSender;
@@ -112,7 +137,7 @@ try {
   }
   exchange(bot, owner, guest);
 
-  process.stdout.write('Native DAVE join, bidirectional Opus, rekey and removal passed.\n');
+  process.stdout.write('Native DAVE join, bidirectional Opus over both RTP modes, sequence wrap, replay, rekey and removal passed.\n');
 } finally {
   codec.delete();
   rmSync(scratch, {recursive: true, force: true});

@@ -4,10 +4,43 @@ use super::config::{invalid, snowflake};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 use std::time::{Duration, Instant};
 
 const IDLE: Duration = Duration::from_secs(120);
 const MAX_CALL: Duration = Duration::from_secs(30 * 60);
+
+// The connector outlives individual Gateway readers and their call sockets.
+#[derive(Clone, Default)]
+pub(super) struct Continuity(Arc<AtomicU8>);
+
+const CONNECTED: u8 = 1;
+const SUSPENDED: u8 = 2;
+
+pub(super) struct Admission {
+    continuity: Continuity,
+    initial_snapshot: bool,
+}
+
+impl Continuity {
+    pub(super) fn connect(&self) -> Admission {
+        Admission {
+            continuity: self.clone(),
+            initial_snapshot: self.0.fetch_or(CONNECTED, Ordering::AcqRel) == 0,
+        }
+    }
+
+    pub(super) fn suspended(&self) -> bool {
+        self.0.load(Ordering::Acquire) & SUSPENDED != 0
+    }
+
+    fn suspend(&self) {
+        self.0.fetch_or(SUSPENDED, Ordering::Release);
+    }
+}
 
 pub(super) struct Room {
     guild: String,
@@ -24,7 +57,7 @@ pub(super) struct Room {
     attempted: bool,
     awaiting_leave: bool,
     leave_sent: bool,
-    suspended: bool,
+    admission: Admission,
     team: Option<(Scope, Consent)>,
     roster_version: u64,
     retry: Option<(Instant, Instant)>,
@@ -53,7 +86,13 @@ pub(super) enum Change {
 }
 
 impl Room {
-    pub(super) fn new(guild: &str, room: &str, owner: &str, bot: &str) -> io::Result<Self> {
+    pub(super) fn new(
+        guild: &str,
+        room: &str,
+        owner: &str,
+        bot: &str,
+        admission: Admission,
+    ) -> io::Result<Self> {
         if ![guild, room, owner, bot].into_iter().all(snowflake) || owner == bot {
             return Err(invalid("invalid personal voice room and owner scope"));
         }
@@ -72,7 +111,7 @@ impl Room {
             attempted: false,
             awaiting_leave: false,
             leave_sent: false,
-            suspended: false,
+            admission,
             team: None,
             roster_version: 0,
             retry: None,
@@ -92,16 +131,26 @@ impl Room {
         self.team.as_ref().map(|(scope, _)| scope)
     }
 
+    pub(super) fn hold_for_repair(&mut self) {
+        self.retry = None;
+        if let Some((_, consent)) = &mut self.team {
+            // Consent and pending permission probes cannot cross an unverified history gap.
+            consent.close(crate::ipc::spawn::now_ms());
+            self.roster_version += 1;
+        }
+    }
+
     pub(super) fn team_control(&mut self, event: &Value, now: u64) -> (bool, Change) {
         let Some((scope, consent)) = &mut self.team else {
             return (false, Change::Ignore);
         };
-        if event["d"]["guild_id"] == scope.guild
+        if (event["d"]["guild_id"].is_null() || event["d"]["guild_id"] == scope.guild)
             && event["d"]["channel_id"] == scope.thread
             && consent.revoked(event)
         {
             consent.close(now);
             self.retry = None;
+            self.roster_version += 1;
             return (true, self.end());
         }
         let (handled, command) = scope.control(event, now);
@@ -115,6 +164,7 @@ impl Room {
         });
         if ended {
             self.retry = None;
+            self.roster_version += 1;
         }
         (handled, if ended { self.end() } else { Change::Ignore })
     }
@@ -122,7 +172,7 @@ impl Room {
     pub(super) fn team_candidate(&self, now: u64) -> Option<(u64, Vec<String>, u64)> {
         let (scope, consent) = self.team.as_ref()?;
         if !self.anchor
-            || self.suspended
+            || self.admission.continuity.suspended()
             || self.occupants.is_empty()
             || self
                 .occupants
@@ -157,7 +207,7 @@ impl Room {
         approved: Option<u64>,
     ) -> Option<(u64, Vec<String>)> {
         if !self.anchor
-            || self.suspended
+            || self.admission.continuity.suspended()
             || self.awaiting_leave
             || self.active.is_some()
             || self.bot_room.is_some()
@@ -250,6 +300,9 @@ impl Room {
     }
 
     fn current(&mut self, generation: u64, now: Instant) -> Option<&mut Epoch> {
+        if self.admission.continuity.suspended() {
+            return None;
+        }
         self.active.as_mut().filter(|active| {
             active.generation == generation
                 && now < active.deadline
@@ -299,6 +352,7 @@ impl Room {
             self.awaiting_leave |= epoch.joined_after.is_some();
             if let Some((_, consent)) = &mut self.team {
                 consent.close(crate::ipc::spawn::now_ms());
+                self.roster_version += 1;
             }
             return Change::End;
         }
@@ -315,7 +369,7 @@ impl Room {
     }
 
     pub(super) fn suspend(&mut self) {
-        self.suspended = true;
+        self.admission.continuity.suspend();
         self.invalidate_retry();
         self.end();
     }
@@ -384,9 +438,11 @@ impl Room {
                     self.awaiting_leave = false;
                     self.leave_sent = false;
                 }
-                // Snapshot refresh never restores consent for an owner who has already called.
-                if self.anchor && !self.occupants.contains_key(&self.owner) {
-                    self.attempted = false;
+                // After reconnect, a present owner is not a fresh entry, even with a new session.
+                if self.anchor {
+                    self.attempted = !self.admission.initial_snapshot
+                        && self.occupants.contains_key(&self.owner);
+                    self.admission.initial_snapshot = false;
                 }
                 ended
             }
@@ -492,7 +548,13 @@ impl Room {
                 || !unmuted(data)
                 || session.is_none()
                 || previous.is_some() && self.bot_session.as_deref() != session
+                || self
+                    .active
+                    .as_ref()
+                    .is_some_and(|epoch| epoch.joined_after.is_none())
+                || self.retry.is_some() && !self.awaiting_leave
             {
+                self.invalidate_retry();
                 return self.end();
             }
             self.bot_session = session.map(str::to_owned);
@@ -513,7 +575,7 @@ impl Room {
                 self.invalidate_retry();
                 self.roster_version += 1;
                 if let Some((_, consent)) = &mut self.team {
-                    consent.remove(user);
+                    consent.remove(user, crate::ipc::spawn::now_ms());
                 }
             }
             if user == self.owner && removed {
@@ -532,7 +594,7 @@ impl Room {
         self.invalidate_retry();
         self.roster_version += 1;
         if let Some((_, consent)) = &mut self.team {
-            consent.remove(user);
+            consent.remove(user, crate::ipc::spawn::now_ms());
         }
         self.occupants.insert(user.into(), next);
         self.end()
@@ -569,6 +631,10 @@ fn presence(data: &Value, fallback: Option<&Value>) -> Option<Presence> {
 mod tests {
     use super::*;
 
+    fn new_room(continuity: &Continuity) -> Room {
+        Room::new("1", "2", "4", "3", continuity.connect()).unwrap()
+    }
+
     fn voice(sequence: u64, user: &str, room: Value, mute: bool) -> Value {
         json!({
             "t":"VOICE_STATE_UPDATE", "s":sequence,
@@ -590,9 +656,111 @@ mod tests {
     }
 
     #[test]
+    fn personal_reconnect_requires_absence_then_live_entry() {
+        let now = Instant::now();
+        let continuity = Continuity::default();
+        let mut first = new_room(&continuity);
+        first.event(&snapshot(1, 2));
+        assert!(first.begin(now).is_some());
+        drop(first);
+        for session in ["session-4", "replacement"] {
+            let mut room = new_room(&continuity);
+            let mut roster = snapshot(1, 2);
+            roster["d"]["voice_states"][0]["session_id"] = json!(session);
+            room.event(&roster);
+            assert!(room.begin(now).is_none());
+            room.event(&voice(2, "4", json!("2"), false));
+            assert!(room.begin(now).is_none());
+            room.event(&voice(3, "4", Value::Null, false));
+            room.event(&snapshot(4, 2));
+            assert!(room.begin(now).is_none());
+            room.event(&voice(5, "4", Value::Null, false));
+            room.event(&voice(6, "4", json!("2"), false));
+            assert!(room.begin(now).is_some());
+        }
+    }
+
+    #[test]
+    fn stop_wins_during_and_after_driver_replacement_until_connector_restart() {
+        let now = Instant::now();
+        let continuity = Continuity::default();
+        let mut first = new_room(&continuity);
+        let replacing = new_room(&continuity);
+        first.suspend();
+        first.suspend();
+        drop(first);
+        for mut room in [replacing, new_room(&continuity)] {
+            room.event(&snapshot(1, 2));
+            room.event(&voice(2, "4", Value::Null, false));
+            room.event(&voice(3, "4", json!("2"), false));
+            assert!(room.begin(now).is_none());
+            assert!(continuity.suspended());
+        }
+        let mut restarted = new_room(&Continuity::default());
+        restarted.event(&snapshot(1, 2));
+        assert!(restarted.begin(now).is_some());
+    }
+
+    #[test]
+    fn consent_deletion_and_repair_fence_inflight_permission_even_after_regrant() {
+        let scope = Scope::from_config(&crate::discord::config::Config(json!({
+            "mode":"teammate", "application_id":"3", "guild_ids":["1"],
+            "calls":{"mode":"team","guild_id":"1","room_id":"2","discussion_id":"6","user_ids":["4"]}
+        }))).unwrap().unwrap();
+        let mut room = new_room(&Continuity::default()).team(scope);
+        room.event(&snapshot(1, 2));
+        let at = crate::ipc::spawn::now_ms() + 1;
+        let grant = |ms: u64| {
+            let stamp = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+                .unwrap()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap();
+            json!({"t":"MESSAGE_CREATE","d":{"guild_id":"1","channel_id":"6",
+                "author":{"id":"4"},"mentions":[{"id":"3"}],"type":0,
+                "id":((ms-1_420_070_400_000)<<22).to_string(),"timestamp":stamp,
+                "content":"<@3> voice join"}})
+        };
+        let original = grant(at);
+        assert!(room.team_control(&original, at).0);
+        let version = room.team_candidate(at).unwrap().0;
+        let deletion =
+            json!({"t":"MESSAGE_DELETE","d":{"channel_id":"6","id":original["d"]["id"]}});
+        assert!(room.team_control(&deletion, at + 1).0);
+        assert!(room.team_candidate(at + 1).is_none());
+        assert!(room.team_control(&grant(at + 2), at + 2).0);
+        let next = room.team_candidate(at + 2).unwrap().0;
+        assert_ne!(version, next);
+        let now = Instant::now();
+        assert!(room.begin_verified(now, at + 2, Some(version)).is_none());
+        room.hold_for_repair();
+        let repaired = crate::ipc::spawn::now_ms().max(at + 2) + 1;
+        assert!(room.team_candidate(repaired).is_none());
+        assert!(room.team_control(&grant(repaired), repaired).0);
+        let current = room.team_candidate(repaired).unwrap().0;
+        assert!(room.begin_verified(now, repaired, Some(next)).is_none());
+        assert!(room.begin_verified(now, repaired, Some(current)).is_some());
+    }
+
+    #[test]
+    fn unsolicited_bot_entry_cannot_acknowledge_a_later_join() {
+        let now = Instant::now();
+        let mut room = new_room(&Continuity::default());
+        room.event(&snapshot(1, 2));
+        let generation = room.begin(now).unwrap();
+        assert!(matches!(
+            room.event(&voice(2, "3", json!("2"), false)),
+            Change::End
+        ));
+        assert!(room.join(generation, now).is_none());
+        assert!(!room.ready(generation, now));
+        room.event(&voice(3, "3", Value::Null, false));
+        assert!(room.begin(now).is_none());
+    }
+
+    #[test]
     fn one_dave_rekey_waits_for_bot_leave_and_keeps_the_previous_idle_cutoff() {
         let now = Instant::now();
-        let mut room = Room::new("1", "2", "4", "3").unwrap();
+        let mut room = new_room(&Continuity::default());
         room.event(&snapshot(1, 2));
         let generation = room.begin(now).unwrap();
         room.join(generation, now).unwrap();
@@ -617,7 +785,7 @@ mod tests {
     #[test]
     fn expired_consent_survives_a_fresh_snapshot_with_the_same_owner() {
         let now = Instant::now();
-        let mut room = Room::new("1", "2", "4", "3").unwrap();
+        let mut room = new_room(&Continuity::default());
         room.event(&snapshot(1, 2));
         let id = room.begin(now).unwrap();
         room.join(id, now).unwrap();
@@ -636,7 +804,7 @@ mod tests {
     #[test]
     fn requires_fresh_ordinary_room_and_fences_old_generations() {
         let now = Instant::now();
-        let mut room = Room::new("1", "2", "4", "3").unwrap();
+        let mut room = new_room(&Continuity::default());
         room.event(&voice(1, "4", json!("2"), false));
         room.event(&snapshot(2, 13));
         assert_eq!(room.begin(now), None);
@@ -688,7 +856,7 @@ mod tests {
     #[test]
     fn mute_and_exact_inactivity_cutoff_revoke_media() {
         let now = Instant::now();
-        let mut room = Room::new("1", "2", "4", "3").unwrap();
+        let mut room = new_room(&Continuity::default());
         room.event(&snapshot(1, 2));
         room.event(&voice(2, "4", json!("2"), true));
         assert_eq!(room.begin(now), None);

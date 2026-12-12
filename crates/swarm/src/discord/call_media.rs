@@ -1,4 +1,5 @@
 //! Private transport for the pinned DAVE helper. No media or credentials leave this module's pipes.
+use super::call_floor::MAX_FRAME_AGE;
 use super::call_helper::Helper;
 use super::config::{invalid, snowflake};
 use serde_json::{Value, json};
@@ -7,7 +8,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_LINE: usize = 8192;
 const PCM_ENCODED: usize = 1280;
@@ -16,6 +17,7 @@ pub(super) struct Media {
     child: Child,
     pipe: UnixStream,
     buffered: Vec<u8>,
+    buffered_at: Instant,
     guild: String,
     room: String,
     speakers: Vec<String>,
@@ -65,6 +67,7 @@ impl Media {
             child,
             pipe,
             buffered: Vec::new(),
+            buffered_at: Instant::now(),
             guild: guild.into(),
             room: room.into(),
             speakers,
@@ -177,6 +180,8 @@ impl Media {
     }
 
     fn read_event(&mut self, exited: bool) -> io::Result<Option<Value>> {
+        let previous = self.buffered.len();
+        let now = Instant::now();
         if !self.buffered.contains(&b'\n') {
             let mut chunk = [0_u8; MAX_LINE + 1];
             // MSG_DONTWAIT leaves the separate bounded write behavior intact.
@@ -206,6 +211,9 @@ impl Media {
                     "call helper pipe closed"
                 }));
             }
+            if previous == 0 {
+                self.buffered_at = now;
+            }
             self.buffered.extend_from_slice(&chunk[..n as usize]);
         }
         let split = self.buffered.iter().position(|&b| b == b'\n');
@@ -215,9 +223,16 @@ impl Media {
         let Some(split) = split else {
             return Ok(None);
         };
-        let event = serde_json::from_slice(&self.buffered[..split])
+        let event: Value = serde_json::from_slice(&self.buffered[..split])
             .map_err(|_| invalid("invalid call helper event"))?;
+        if !exited && event["type"] == "audio" && self.buffered_at.elapsed() > MAX_FRAME_AGE {
+            return Err(invalid("stale call helper audio"));
+        }
         self.buffered.drain(..=split);
+        // A split line keeps its first byte's age. Its suffix belongs to the newer read.
+        if split >= previous {
+            self.buffered_at = now;
+        }
         Ok(Some(event))
     }
 
@@ -292,7 +307,6 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Instant;
 
     fn wait(media: &mut Media) -> io::Result<Event> {
         let limit = Instant::now() + Duration::from_secs(2);
@@ -303,6 +317,25 @@ mod tests {
             assert!(Instant::now() < limit, "helper did not emit an event");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn stale_buffered_audio_cannot_become_a_fresh_turn() {
+        let root = std::env::temp_dir().join(crate::supervisor::runtime::random_id().unwrap());
+        crate::supervisor::runtime::private_dir(&root).unwrap();
+        let helper = root.join("helper");
+        fs::write(&helper, "read -r start\nread -r stop\n").unwrap();
+        let mut media =
+            Media::start(&Helper::Fixture(helper), "1", "2", "3", vec!["4".into()]).unwrap();
+        media.ready = true;
+        media.buffered =
+            serde_json::to_vec(&json!({"type":"audio","userId":"4","pcm":"A".repeat(PCM_ENCODED)}))
+                .unwrap();
+        media.buffered.push(b'\n');
+        media.buffered_at = Instant::now() - Duration::from_millis(140);
+        assert!(matches!(media.poll(), Err(e) if e.to_string() == "stale call helper audio"));
+        drop(media);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

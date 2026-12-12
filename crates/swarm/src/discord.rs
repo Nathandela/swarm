@@ -916,7 +916,15 @@ fn doctor(place: &Place, cfg: &Config, channel: Option<&str>) -> io::Result<bool
             Err(err) => findings.push(doctor::finding("Discord app", Err(err))),
             Ok(username) => {
                 findings.push(doctor::finding("Discord app", Ok(&username)));
-                findings.push(doctor::finding("Gateway", place.probe_gateway(cfg)));
+                match place.probe_gateway(cfg) {
+                    Ok((detail, status)) => {
+                        findings.push(doctor::finding("Gateway", Ok(detail)));
+                        if let Some(status) = status {
+                            findings.extend(doctor::route_findings(&status, channel));
+                        }
+                    }
+                    Err(err) => findings.push(doctor::finding("Gateway", Err(err))),
+                }
                 if cfg.text("mode") == "personal" {
                     findings.push(doctor::finding("owner DM", discord.verify_dm(cfg, channel)));
                 } else {

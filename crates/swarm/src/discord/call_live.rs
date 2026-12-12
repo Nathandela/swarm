@@ -1,5 +1,6 @@
 //! GPT-Live commentary sidecar. It cannot admit work or supply room playback.
 use super::{
+    call_runtime::Permit,
     call_speech::{RenderCancel, speech_socket},
     config::invalid,
 };
@@ -9,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
@@ -39,40 +40,56 @@ impl Live {
         let (send, receive) = mpsc::sync_channel(4);
         let cancel = Arc::new(RenderCancel::default());
         let failed = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
-        let worker_failed = failed.clone();
-        std::thread::spawn(move || {
-            let result = (|| {
-                let deadline = Instant::now() + Duration::from_secs(15);
-                let mut socket = speech_socket(ENDPOINT, &key, &worker_cancel, deadline)?;
-                const POLL: Duration = Duration::from_millis(100);
-                match socket.get_mut() {
-                    MaybeTlsStream::Rustls(stream) => stream.sock.set_read_timeout(Some(POLL))?,
-                    MaybeTlsStream::Plain(stream) => stream.set_read_timeout(Some(POLL))?,
-                    _ => return Err(invalid("unsupported GPT-Live socket")),
-                }
-                startup(&mut socket, deadline, &worker_cancel)?;
-                pump(&mut socket, receive, &worker_cancel)
-            })();
-            if result.is_err() && !worker_cancel.canceled() {
-                worker_failed.store(true, Ordering::Release);
-            }
-        });
-        Self {
+        let live = Self {
             send,
             cancel,
             failed,
+        };
+        static WORKERS: AtomicU8 = AtomicU8::new(0);
+        let Some(permit) = Permit::take(&WORKERS) else {
+            live.failed.store(true, Ordering::Release);
+            return live;
+        };
+        let worker_cancel = live.cancel.clone();
+        let worker_failed = live.failed.clone();
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let _permit = permit;
+                let result = (|| {
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    let mut socket = speech_socket(ENDPOINT, &key, &worker_cancel, deadline)?;
+                    const POLL: Duration = Duration::from_millis(100);
+                    match socket.get_mut() {
+                        MaybeTlsStream::Rustls(stream) => {
+                            stream.sock.inner.set_read_timeout(Some(POLL))?
+                        }
+                        MaybeTlsStream::Plain(stream) => {
+                            stream.inner.set_read_timeout(Some(POLL))?
+                        }
+                        _ => return Err(invalid("unsupported GPT-Live socket")),
+                    }
+                    startup(&mut socket, deadline, &worker_cancel)?;
+                    pump(&mut socket, receive, &worker_cancel)
+                })();
+                if result.is_err() && !worker_cancel.canceled() {
+                    worker_failed.store(true, Ordering::Release);
+                }
+            })
+            .is_err()
+        {
+            live.failed.store(true, Ordering::Release);
         }
+        live
     }
 
     pub(super) fn turn(&self, id: u64, pcm: Vec<u8>) -> bool {
-        self.send.try_send(Command::Turn(id, pcm)).is_ok()
+        !self.cancel.canceled() && self.send.try_send(Command::Turn(id, pcm)).is_ok()
     }
 
     pub(super) fn commentary(&self, id: u64, text: &str) {
         let text = text.trim();
         let text = &text[..text.floor_char_boundary(text.len().min(MAX_COMMENTARY))];
-        if !text.is_empty() {
+        if !text.is_empty() && !self.cancel.canceled() {
             let _ = self.send.try_send(Command::Commentary(id, text.into()));
         }
     }
@@ -80,11 +97,15 @@ impl Live {
     pub(super) fn failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
+
+    pub(super) fn cancel(&self) {
+        self.cancel.cancel();
+    }
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.cancel();
     }
 }
 

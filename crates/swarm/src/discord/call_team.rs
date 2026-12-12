@@ -335,7 +335,9 @@ impl Consent {
         }
     }
 
-    pub(super) fn remove(&mut self, user: &str) {
+    pub(super) fn remove(&mut self, user: &str, at: u64) {
+        // A delayed command issued before the roster change cannot bind a new voice session.
+        self.rearm_after = self.rearm_after.max(at);
         self.by_user.remove(user);
         if self
             .invitation
@@ -445,6 +447,27 @@ mod tests {
         assert_eq!(consent.deadline(users("second"), NOW + 4), None);
         assert!(scope.configured("8"));
         assert!(!scope.configured("4"));
+    }
+
+    #[test]
+    fn delayed_invitation_cannot_authorize_a_replacement_voice_session() {
+        let scope = scope();
+        let mut consent = Consent::default();
+        let grant = |at| scope.control(&command("8", "join", at, 1), at).1.unwrap();
+        consent.remove("8", NOW);
+        for at in [NOW - 1, NOW] {
+            consent.apply(grant(at), Some("replacement"), NOW + 1);
+            assert_eq!(
+                consent.deadline([("8", "replacement")].into_iter(), NOW + 1),
+                None
+            );
+        }
+        consent.apply(grant(NOW + 1), Some("replacement"), NOW + 1);
+        assert!(
+            consent
+                .deadline([("8", "replacement")].into_iter(), NOW + 1)
+                .is_some()
+        );
     }
 
     #[test]
