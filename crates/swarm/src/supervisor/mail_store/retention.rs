@@ -423,6 +423,17 @@ mod tests {
     #[test]
     #[ignore = "writes a full 256 MiB worker mailbox on a disposable volume"]
     fn file_capacity_after_settlement() {
+        pressure_trial(None);
+    }
+
+    #[test]
+    #[ignore = "requires the pinned Go mailbox oracle and a disposable 256 MiB fixture"]
+    fn compacted_fixture_recovers_file_capacity_without_replacing_mailbox() {
+        let oracle = std::env::var_os("SWARM_GO_WORKER_MAIL_FIXTURE").unwrap();
+        pressure_trial(Some(Path::new(&oracle)));
+    }
+
+    fn pressure_trial(oracle: Option<&Path>) {
         let (root, binding) = fixture();
         let files = capture(&root, &vec![b'A'; MAX_BYTES]);
         let admit = |id: &str| submit(&root, &binding, id, "complete", "Done", true, &files);
@@ -434,7 +445,7 @@ mod tests {
             }
             count += 1;
         }
-        assert!((1..=32).contains(&count));
+        assert!((2..=32).contains(&count));
         let path = open_path(&root, false).unwrap();
         let report = |phase| {
             let meta = path.metadata().unwrap();
@@ -456,27 +467,124 @@ mod tests {
                     .delete(order(&note).unwrap())
                     .unwrap();
                 let manifest = json!({"Files":[files[0].file],"Settled":note["Settled"]});
-                tx.bucket_mut(b"note-files")
-                    .unwrap()
-                    .bucket_mut(&key)
-                    .unwrap()
-                    .put(b"manifest", serde_json::to_vec(&manifest).unwrap())
-                    .unwrap();
+                {
+                    let mut stored = tx.bucket_mut(b"note-files").unwrap();
+                    let mut bucket = stored.bucket_mut(&key).unwrap();
+                    if oracle.is_some() && seq == 1 {
+                        // Make loss of a nested sequence observable during verification.
+                        bucket.set_sequence(91).unwrap();
+                    }
+                    bucket
+                        .put(b"manifest", serde_json::to_vec(&manifest).unwrap())
+                        .unwrap();
+                }
                 tx.commit().unwrap();
             }
         }
         report("settled");
+        let source = json!({"binding":binding,"id":"n00001","files":[files[0].file]});
+        if oracle.is_some() {
+            assert!(pin_publication(&root, &source, "fixture").unwrap().1);
+        }
         submit(&root, &binding, "plain", "complete", "Done", true, &[]).unwrap();
-        assert!(lookup(&root, &binding, "n00001").is_err());
+        assert!(lookup(&root, &binding, "n00002").is_err());
+        assert_eq!(lookup(&root, &binding, "n00001").is_ok(), oracle.is_some());
         report("pruned");
         match admit("new") {
-            Ok(_) => report("reused"),
+            Ok(_) => {
+                assert!(oracle.is_none(), "expected to reproduce file pressure");
+                report("reused");
+            }
             Err(err) => {
                 assert_eq!(err.to_string(), "worker file storage full");
                 assert!(lookup(&root, &binding, "new").is_err());
                 report("held by file guard");
             }
         }
+        if let Some(oracle) = oracle {
+            verify_compacted_copy(oracle, &root, &source, &files, count);
+        }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn verify_compacted_copy(
+        oracle: &Path,
+        root: &Path,
+        source: &Value,
+        files: &[Captured],
+        count: u64,
+    ) {
+        use base64::Engine;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let run = |action: &str, dir: &Path, input: Value| {
+            let mut child = Command::new(oracle)
+                .env("TMPDIR", root)
+                .arg(action)
+                .arg(dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            write!(child.stdin.take().unwrap(), "{input}").unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let call = |action, dir: &Path, input| {
+            let out = run(action, dir, input);
+            assert!(
+                out.status.success(),
+                "{action}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        let metadata = |dir: &Path| open_path(dir, false).unwrap().metadata().unwrap();
+        let original = metadata(root);
+        let binding = &source["binding"];
+        let copy = root.join("compacted");
+        call("compact-fixture", root, json!({}));
+        assert!(!run("compact-fixture", root, json!({})).status.success());
+        let compacted = metadata(&copy);
+        eprintln!(
+            "compacted: logical={}, allocated={}",
+            compacted.len(),
+            compacted.blocks() * 512
+        );
+        assert!(compacted.len() < original.len());
+        assert!(compacted.blocks() < original.blocks());
+        // A logically equivalent copy cannot satisfy an intent bound to the old inode.
+        let identity = (original.dev(), original.ino());
+        let copy_identity = (compacted.dev(), compacted.ino());
+        assert_ne!(copy_identity, identity);
+        assert!(open_original_writer(&copy, identity).is_err());
+        drop(open_original_writer(&copy, copy_identity).unwrap());
+        assert!(!pin_publication(&copy, source, "fixture").unwrap().1);
+        let new = submit(&copy, binding, "new", "complete", "Done", true, files).unwrap();
+        assert_eq!(new["Sequence"], count + 2);
+        let queue = call("pending", &copy, json!({"Binding":binding}));
+        assert_eq!(queue.as_array().unwrap().len(), 2);
+        assert_eq!(queue[0]["ID"], "plain");
+        assert_eq!(queue[0]["Sequence"], count + 1);
+        assert_eq!(queue[1]["ID"], "new");
+        assert_eq!(queue[1]["Sequence"], count + 2);
+        assert!(read_publication_files(&copy, source).unwrap()[0].data == files[0].data);
+        let encoded = call(
+            "read-file",
+            &copy,
+            json!({"Binding":binding,"ID":"n00001","FileID":files[0].file.id}),
+        );
+        assert!(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded.as_str().unwrap())
+                .unwrap()
+                == files[0].data
+        );
+        let current = metadata(root);
+        assert_eq!((current.dev(), current.ino()), identity);
+        assert_eq!(current.len(), original.len());
+        assert!(lookup(root, binding, "new").is_err());
+        assert!(!pin_publication(root, source, "fixture").unwrap().1);
     }
 }
