@@ -62,3 +62,11 @@ Both Mac voice bundles exchanged 920 encrypted UDP packets in a two-party local 
 Strict ad hoc signature validation passed. Gatekeeper rejected a quarantined copy with exit code 3. The Ed25519 release signature authenticates the distribution independently of Apple notarization.
 
 A disposable managed Mac install staged 1.0.15 over 1.0.14, switched to it, then rolled back before admitting application writes. The isolated Homebrew Cask upgrade verified 3,570 members and both Mac media runtimes. All nine GitHub draft assets matched the local distribution byte for byte. The downloaded Darwin archive passed another managed PTY recovery and media check.
+
+## Distribution
+
+[GitHub release](https://github.com/Nathandela/swarm/releases/tag/rust/v1.0.15) · [Rust Cask update](https://github.com/Nathandela/homebrew-swarm/commit/f88a29a)
+
+All nine public files and the matching managed-feed files compared equal to the signed local set. The managed updater on 1.0.14 reported 1.0.15. The Cask URL returned the same universal archive. The disposable Homebrew trial interrupted an unrelated core index clone after the package switch, so the overall upgrade command exited nonzero. Independent checks verified the new installation. Reinstalling 1.0.14 restored the launcher, verified 3,570 members and both media runtimes, and removed the 1.0.15 artifacts from that test prefix. Homebrew reported a deprecation warning for the existing preflight hook.
+
+The extra Python installation of the public download exceeded the harness's 90-second deadline under load. The installed 1.0.14 Rust bootstrap then installed the public package into a new isolated prefix and passed the managed media and PTY recovery checks.
