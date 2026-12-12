@@ -1,11 +1,16 @@
 use super::{
     Job, Result, Spec, Template,
-    store::{Occurrence, Store},
+    store::{ByteCount, Occurrence, Store},
 };
 use crate::ipc::{Client, field};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{io, path::Path};
+use std::{
+    io,
+    os::unix::net::UnixStream,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 mod upload;
 pub(crate) use upload::{UPLOAD_CAP, serve_upload};
@@ -36,13 +41,24 @@ impl Read {
                 "selected supervisor does not support the automation catalog",
             ));
         }
-        let reply = client.request_body(json!({"op": OP, "query": self}), OP)?;
+        let mut request = json!({"op": OP, "query": self});
+        if matches!(self, Self::History { .. }) {
+            request["stream"] = json!(true);
+        }
+        let mut reply = client.request_body(request, OP)?;
         if field(&reply, "endpoint_id") != client.endpoint() {
             return Err(io::Error::other(
                 "automation catalog reply came from another supervisor",
             ));
         }
-        let records: Records = serde_json::from_value(reply["catalog"].clone())?;
+        let records: Records = if reply["stream"] == true {
+            if !matches!(self, Self::History { .. }) || !reply["catalog"].is_null() {
+                return Err(io::Error::other("unexpected automation catalog stream"));
+            }
+            Records::History(read_stream(client, HISTORY_CHUNK, HISTORY_BYTES)?)
+        } else {
+            serde_json::from_value(reply["catalog"].take())?
+        };
         match (&self, &records) {
             (Self::List, Records::List(_)) => Ok(records),
             (Self::Get { id }, Records::Get(job)) if id == &job.id => Ok(records),
@@ -58,7 +74,7 @@ impl Read {
     }
 }
 
-pub(super) fn project(root: &Path, read: Read) -> Result<Records> {
+pub(super) fn project(root: &Path, read: Read, history_budget: Option<usize>) -> Result<Records> {
     if matches!(&read, Read::Get { id } | Read::History { id } if !super::valid_id(id)) {
         return Err("invalid schedule job ID".into());
     }
@@ -68,13 +84,18 @@ pub(super) fn project(root: &Path, read: Read) -> Result<Records> {
             (None, _) => return Err("schedule record not found".into()),
             (Some(store), Read::List) => Records::List(store.jobs()?),
             (Some(store), Read::Get { id }) => Records::Get(Box::new(store.job(&id)?)),
-            (Some(store), Read::History { id }) => Records::History(store.history(&id)?),
+            (Some(store), Read::History { id }) => {
+                Records::History(store.history(&id, history_budget)?)
+            }
         },
     )
 }
 
 const TEMPLATES: &str = "schedule_templates";
 const TEMPLATE_CHUNK: &str = "schedule_template_chunk";
+const HISTORY_CHUNK: &str = "schedule_history_chunk";
+const HISTORY_BYTES: usize = 16 << 20;
+const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const CHUNK_BYTES: usize = 64 << 10;
 
 pub(crate) struct TemplateRead;
@@ -95,26 +116,38 @@ impl TemplateRead {
         if reply["stream"] != true {
             return serde_json::from_value(reply["templates"].clone()).map_err(Into::into);
         }
-        serde_json::from_reader(io::BufReader::new(TemplateStream {
-            owner: client,
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
-            chunk: io::Cursor::new(Vec::new()),
-            sequence: 0,
-            done: false,
-        }))
-        .map_err(Into::into)
+        read_stream(client, TEMPLATE_CHUNK, usize::MAX)
     }
 }
 
-struct TemplateStream<'a> {
+fn read_stream<T: serde::de::DeserializeOwned>(
+    owner: &mut Client,
+    op: &'static str,
+    remaining: usize,
+) -> io::Result<Vec<T>> {
+    serde_json::from_reader(io::BufReader::new(CatalogStream {
+        owner,
+        op,
+        remaining,
+        deadline: Instant::now() + STREAM_TIMEOUT,
+        chunk: io::Cursor::new(Vec::new()),
+        sequence: 0,
+        done: false,
+    }))
+    .map_err(Into::into)
+}
+
+struct CatalogStream<'a> {
     owner: &'a mut Client,
-    deadline: std::time::Instant,
+    op: &'static str,
+    remaining: usize,
+    deadline: Instant,
     chunk: io::Cursor<Vec<u8>>,
     sequence: u64,
     done: bool,
 }
 
-impl io::Read for TemplateStream<'_> {
+impl io::Read for CatalogStream<'_> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         if output.is_empty() || self.done {
@@ -125,12 +158,12 @@ impl io::Read for TemplateStream<'_> {
             return Ok(ready);
         }
         let next = self.owner.receive(self.deadline)?;
-        if next["op"] != TEMPLATE_CHUNK
+        if next["op"] != self.op
             || next["endpoint_id"] != self.owner.endpoint()
             || next["sequence"] != self.sequence
         {
             return Err(io::Error::other(
-                "personal template stream changed identity or order",
+                "automation stream changed identity or order",
             ));
         }
         if next["complete"] == true && next["data"].is_null() {
@@ -140,34 +173,39 @@ impl io::Read for TemplateStream<'_> {
         let data = next["data"]
             .as_str()
             .filter(|data| !data.is_empty() && data.len() <= CHUNK_BYTES.div_ceil(3) * 4)
-            .ok_or_else(|| io::Error::other("invalid personal template stream chunk"))?;
+            .ok_or_else(|| io::Error::other("invalid automation stream chunk"))?;
         let decoded = STANDARD.decode(data).map_err(io::Error::other)?;
         if decoded.is_empty() || decoded.len() > CHUNK_BYTES || !next["complete"].is_null() {
-            return Err(io::Error::other("invalid personal template stream chunk"));
+            return Err(io::Error::other("invalid automation stream chunk"));
         }
+        self.remaining = self
+            .remaining
+            .checked_sub(decoded.len())
+            .ok_or_else(|| io::Error::other("automation history exceeds the stream limit"))?;
         self.sequence += 1;
         self.chunk = io::Cursor::new(decoded);
         io::Read::read(&mut self.chunk, output)
     }
 }
 
-struct TemplateChunks<'a, W> {
+struct CatalogChunks<'a, W> {
     output: &'a mut W,
     endpoint: &'a str,
+    op: &'static str,
     sequence: u64,
 }
 
-impl<W: io::Write> TemplateChunks<'_, W> {
+impl<W: io::Write> CatalogChunks<'_, W> {
     fn finish(self) -> io::Result<()> {
         crate::supervisor::runtime::write_control(
             self.output,
-            &json!({"op":TEMPLATE_CHUNK,"endpoint_id":self.endpoint,
+            &json!({"op":self.op,"endpoint_id":self.endpoint,
                 "sequence":self.sequence,"complete":true}),
         )
     }
 }
 
-impl<W: io::Write> io::Write for TemplateChunks<'_, W> {
+impl<W: io::Write> io::Write for CatalogChunks<'_, W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let size = data.len().min(CHUNK_BYTES);
@@ -176,7 +214,7 @@ impl<W: io::Write> io::Write for TemplateChunks<'_, W> {
         }
         crate::supervisor::runtime::write_control(
             self.output,
-            &json!({"op":TEMPLATE_CHUNK,
+            &json!({"op":self.op,
             "endpoint_id":self.endpoint,"sequence":self.sequence,"data":STANDARD.encode(&data[..size])}),
         )?;
         self.sequence += 1;
@@ -193,19 +231,43 @@ pub(crate) fn stream_templates(
     endpoint: &str,
     templates: &[Template],
 ) -> io::Result<()> {
+    stream_catalog(output, endpoint, TEMPLATES, TEMPLATE_CHUNK, templates)
+}
+
+pub(crate) fn stream_history(
+    socket: &UnixStream,
+    endpoint: &str,
+    history: &[Occurrence],
+) -> io::Result<()> {
+    // A caller can reuse this connection for subsequent commands.
+    let previous = socket.write_timeout()?;
+    let mut output = crate::socket::DeadlineWriter(socket, Instant::now() + STREAM_TIMEOUT);
+    let result = stream_catalog(&mut output, endpoint, OP, HISTORY_CHUNK, history);
+    socket.set_write_timeout(previous)?;
+    result
+}
+
+fn stream_catalog<T: Serialize>(
+    output: &mut impl io::Write,
+    endpoint: &str,
+    op: &str,
+    chunk: &'static str,
+    rows: &[T],
+) -> io::Result<()> {
     use crate::supervisor::runtime::write_control;
     use io::Write as _;
     write_control(
         output,
-        &json!({"op":TEMPLATES,"endpoint_id":endpoint,"stream":true}),
+        &json!({"op":op,"endpoint_id":endpoint,"stream":true}),
     )?;
-    let mut chunks = TemplateChunks {
+    let mut chunks = CatalogChunks {
         output,
         endpoint,
+        op: chunk,
         sequence: 0,
     };
     let mut buffered = io::BufWriter::with_capacity(CHUNK_BYTES, &mut chunks);
-    serde_json::to_writer(&mut buffered, templates)?;
+    serde_json::to_writer(&mut buffered, rows)?;
     buffered.flush()?;
     drop(buffered);
     chunks.finish()
@@ -227,14 +289,36 @@ pub(crate) fn serve_templates(root: &Path) -> Result<Value> {
     Ok(reply)
 }
 
-pub(crate) fn serve(root: &Path, request: &Value) -> Result<Value> {
-    let read = serde_json::from_value(request["query"].clone())?;
-    let records = project(root, read)?;
-    let reply = json!({"op":OP, "catalog":records});
-    if serde_json::to_vec(&reply)?.len() > (1 << 20) - 1024 {
-        return Err("automation catalog result exceeds the owner socket frame limit".into());
+pub(crate) enum CatalogReply {
+    Inline(Value),
+    History(Vec<Occurrence>),
+}
+
+pub(crate) fn serve(root: &Path, request: &Value) -> Result<CatalogReply> {
+    #[derive(Serialize)]
+    struct Envelope {
+        op: &'static str,
+        catalog: Records,
     }
-    Ok(reply)
+    let read = serde_json::from_value(request["query"].clone())?;
+    let reply = Envelope {
+        op: OP,
+        catalog: project(root, read, Some(HISTORY_BYTES))?,
+    };
+    let mut bytes = ByteCount::default();
+    serde_json::to_writer(&mut bytes, &reply)?;
+    if bytes.0 <= crate::ipc::wire::MAX_FRAME - 1024 {
+        return Ok(CatalogReply::Inline(serde_json::to_value(reply)?));
+    }
+    if request["stream"] == true
+        && let Records::History(runs) = reply.catalog
+    {
+        if bytes.0 > HISTORY_BYTES {
+            return Err("automation history exceeds the stream limit".into());
+        }
+        return Ok(CatalogReply::History(runs));
+    }
+    Err("automation catalog result exceeds the owner socket frame limit".into())
 }
 
 pub(crate) const CONTROL: &str = "schedule-catalog-control-v1";
@@ -584,8 +668,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn template_stream_refuses_a_valid_document_without_a_completed_transfer() {
+    fn catalog_peer(
+        respond: impl FnOnce(&mut UnixStream, Value) + Send + 'static,
+    ) -> (Client, std::thread::JoinHandle<()>) {
         use crate::supervisor::runtime::{read_control, write_control};
         let temp = crate::test_temp::root().join(format!(
             "ts-{}",
@@ -595,6 +680,7 @@ mod tests {
         let socket = temp.join("p");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let server = std::thread::spawn(move || {
+            let _cleanup = Temp(temp);
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(2)))
@@ -608,24 +694,121 @@ mod tests {
             .unwrap();
             let request = read_control(&mut stream).unwrap();
             assert_eq!(request["stream"], true);
+            respond(&mut stream, request);
+        });
+        (Client::dial(&socket, &[CAP]).unwrap(), server)
+    }
+
+    #[test]
+    fn template_stream_refuses_a_valid_document_without_a_completed_transfer() {
+        use crate::supervisor::runtime::write_control;
+        let (mut owner, server) = catalog_peer(|stream, _| {
             write_control(
-                &mut stream,
+                stream,
                 &json!({"op":TEMPLATES,"endpoint_id":"fixture","stream":true}),
             )
             .unwrap();
             // This is a complete JSON array, but the owner closes before acknowledging the transfer.
             write_control(
-                &mut stream,
+                stream,
                 &json!({"op":TEMPLATE_CHUNK,"endpoint_id":"fixture",
                 "sequence":0,"data":"W10="}),
             )
             .unwrap();
         });
-        let mut owner = Client::dial(&socket, &[CAP]).unwrap();
         let received = TemplateRead::remote(&mut owner);
         server.join().unwrap();
-        std::fs::remove_dir_all(temp).unwrap();
         assert!(received.is_err());
+    }
+
+    #[test]
+    fn only_oversized_opted_in_history_streams_and_retains_the_exact_snapshot() {
+        let temp = Temp::with_go_catalog();
+        let store = Store::open(&temp.0, Path::new("/etc/localtime")).unwrap();
+        let job = store.jobs().unwrap().pop().unwrap();
+        let query = Read::History { id: job.id.clone() };
+        let request = json!({"op":OP, "query":query});
+        assert!(matches!(
+            serve(&temp.0, &json!({"query":query,"stream":true})),
+            Ok(CatalogReply::Inline(_))
+        ));
+        let next = store
+            .claim_due("2026-11-01T05:30:10Z".parse().unwrap())
+            .unwrap()
+            .pop()
+            .unwrap();
+        store
+            .update(&next.id, |run| {
+                run.detail = "🙂\n".repeat(200_000);
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            store
+                .history(&job.id, Some(crate::ipc::wire::MAX_FRAME))
+                .is_err()
+        );
+        let expected = serde_json::to_vec(&store.history(&job.id, None).unwrap()).unwrap();
+        assert!(expected.len() > crate::ipc::wire::MAX_FRAME);
+        assert!(serve(&temp.0, &request).is_err());
+        let (mut owner, server) = catalog_peer(move |stream, request| {
+            let CatalogReply::History(runs) = serve(&temp.0, &request).unwrap() else {
+                panic!("expected a streamed reply");
+            };
+            let timeout = stream.write_timeout().unwrap();
+            stream_history(stream, "fixture", &runs).unwrap();
+            assert_eq!(stream.write_timeout().unwrap(), timeout);
+        });
+        let received = query.remote(&mut owner);
+        server.join().unwrap();
+        let Records::History(history) = received.unwrap() else {
+            panic!("expected history");
+        };
+        assert!(serde_json::to_vec(&history).unwrap() == expected);
+    }
+
+    #[test]
+    fn history_accepts_legacy_replies_but_rejects_crossed_or_reordered_chunks() {
+        use crate::supervisor::runtime::write_control;
+        let query = || Read::History {
+            id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+        };
+        let (mut owner, server) = catalog_peer(|stream, _| {
+            write_control(
+                stream,
+                &json!({"op":OP,"endpoint_id":"fixture",
+                "catalog":{"kind":"history","records":[]}}),
+            )
+            .unwrap();
+        });
+        assert!(
+            matches!(query().remote(&mut owner), Ok(Records::History(rows)) if rows.is_empty())
+        );
+        server.join().unwrap();
+        for (op, endpoint, sequence) in [
+            (TEMPLATE_CHUNK, "fixture", 0),
+            (HISTORY_CHUNK, "other", 0),
+            (HISTORY_CHUNK, "fixture", 1),
+        ] {
+            let (mut owner, server) = catalog_peer(move |stream, _| {
+                write_control(
+                    stream,
+                    &json!({"op":OP,"endpoint_id":"fixture","stream":true}),
+                )
+                .unwrap();
+                write_control(
+                    stream,
+                    &json!({"op":op,"endpoint_id":endpoint,
+                    "sequence":sequence,"data":"W10="}),
+                )
+                .unwrap();
+            });
+            let Err(error) = query().remote(&mut owner) else {
+                panic!("accepted a crossed stream");
+            };
+            server.join().unwrap();
+            assert!(error.to_string().contains("identity or order"));
+        }
     }
 
     #[test]

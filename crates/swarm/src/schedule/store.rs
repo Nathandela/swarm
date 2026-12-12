@@ -815,12 +815,21 @@ impl Store {
         })
     }
 
-    pub fn history(&self, job: &str) -> Result<Vec<Occurrence>> {
+    pub fn history(&self, job: &str, mut budget: Option<usize>) -> Result<Vec<Occurrence>> {
         let mut list: Vec<(Timestamp, Occurrence)> = self.view(|tx| {
             require::<Job>(tx, JOBS, job)?;
             let mut runs = Vec::new();
             tx.walk(HISTORY, Some(&format!("{job}/")), &mut |_, id| {
-                let run: Occurrence = require(tx, RUNS, std::str::from_utf8(id)?)?;
+                let raw = tx
+                    .get_raw(RUNS, std::str::from_utf8(id)?)?
+                    .ok_or(NOT_FOUND)?;
+                // Bound the remote snapshot before it accumulates in memory for sorting.
+                if let Some(remaining) = &mut budget {
+                    *remaining = remaining
+                        .checked_sub(raw.len())
+                        .ok_or("automation history exceeds the stream limit")?;
+                }
+                let run: Occurrence = serde_json::from_slice(&raw)?;
                 runs.push((run.due_at.parse()?, run));
                 Ok(())
             })?;
@@ -1810,7 +1819,7 @@ mod tests {
                 .claim_board_run(&job.id, Some(&first.id), now)
                 .is_err()
         );
-        assert_eq!(reopened.history(&job.id).unwrap().len(), 1);
+        assert_eq!(reopened.history(&job.id, None).unwrap().len(), 1);
     }
 
     #[test]
@@ -1937,7 +1946,7 @@ mod tests {
                 .len(),
             1
         );
-        let runs = reopened.history(&job.id).unwrap();
+        let runs = reopened.history(&job.id, None).unwrap();
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].due_at, "2026-01-01T10:58:00Z");
         assert_eq!(runs[1].due_at, "2026-01-01T10:01:00Z");
@@ -2008,7 +2017,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(store.history(&job.id).unwrap().len(), 1);
+        assert_eq!(store.history(&job.id, None).unwrap().len(), 1);
         assert_eq!(
             store.claim_due(ts("2026-01-02T12:00:00Z")).unwrap().len(),
             1
@@ -2051,7 +2060,7 @@ mod tests {
 
         let store = Store::open(&dir.0, Path::new("/etc/localtime")).unwrap();
         let job = store.jobs().unwrap().pop().unwrap();
-        let before = store.history(&job.id).unwrap().pop().unwrap();
+        let before = store.history(&job.id, None).unwrap().pop().unwrap();
         assert_eq!(before.request_hash, before.hash().unwrap());
         assert_eq!(before.state, "ready");
         assert_eq!(
@@ -2071,7 +2080,7 @@ mod tests {
         let now = ts("2026-11-01T05:30:10.000000001Z");
         store.claim_due(now).unwrap();
         let reopened = Store::open(&dir.0, Path::new("/etc/localtime")).unwrap();
-        let history = reopened.history(&job.id).unwrap();
+        let history = reopened.history(&job.id, None).unwrap();
         assert_eq!(history[0].due_at, "2026-11-01T05:30:00Z");
         assert_eq!(history[0].claimed_at, now);
         assert_eq!(history[1].request_hash, before.request_hash);
@@ -2143,7 +2152,7 @@ mod tests {
             })
             .unwrap();
         store.set_state(&job.id, "archived", now).unwrap();
-        assert_eq!(store.history(&job.id).unwrap().len(), 1200);
+        assert_eq!(store.history(&job.id, None).unwrap().len(), 1200);
         let started = std::time::Instant::now();
         for _ in 0..20 {
             assert!(store.active().unwrap().is_empty());

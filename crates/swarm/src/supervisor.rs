@@ -1415,9 +1415,18 @@ fn connection(mut stream: UnixStream, state: &State, adopting: bool) -> io::Resu
                 reply(&writer, state, json!({"op": "ok"}))
             }
             "schedule_catalog" => {
+                use crate::schedule::catalog::{self, CatalogReply};
                 let message = if caps.contains(&crate::schedule::catalog::CAP) {
-                    crate::schedule::catalog::serve(state.root.parent().ok_or_else(|| io::Error::other("missing owner state root"))?, &request)
-                        .unwrap_or_else(|error| json!({"op":"error","error_code":"invalid_field","error":error.to_string()}))
+                    let root = state.root.parent().ok_or_else(|| io::Error::other("missing owner state root"))?;
+                    match catalog::serve(root, &request) {
+                        Ok(CatalogReply::Inline(message)) => message,
+                        Ok(CatalogReply::History(runs)) => {
+                            drop(_transaction);
+                            catalog::stream_history(&writer.lock().unwrap(), &state.endpoint, &runs)?;
+                            continue;
+                        }
+                        Err(error) => json!({"op":"error","error_code":"invalid_field","error":error.to_string()}),
+                    }
                 } else {
                     json!({"op":"error","error_code":"capability_refused","error":"schedule catalog requires the owner catalog capability"})
                 };

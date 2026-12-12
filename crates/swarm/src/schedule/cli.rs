@@ -127,7 +127,7 @@ pub(crate) fn run(args: &[String]) -> u8 {
             _ => None,
         };
         if let Some(read) = read {
-            let records = super::catalog::project(&crate::ipc::state_path()?, read)?;
+            let records = super::catalog::project(&crate::ipc::state_path()?, read, None)?;
             return read_catalog(records, args == ["list"], now, &mut out);
         }
         let store = Store::open(&crate::ipc::state_path()?, Path::new("/etc/localtime"))?;

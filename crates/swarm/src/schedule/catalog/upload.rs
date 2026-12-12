@@ -1,6 +1,6 @@
 //! An owner-only connection for saving one template that outgrows a control frame.
 use super::{
-    CHUNK_BYTES, TEMPLATE_CHANGE, TEMPLATE_CHUNK, TemplateChange, TemplateChunks, template_target,
+    CHUNK_BYTES, CatalogChunks, TEMPLATE_CHANGE, TEMPLATE_CHUNK, TemplateChange, template_target,
 };
 use crate::{
     ipc::{Client, wire},
@@ -172,9 +172,10 @@ pub(super) fn remote(
     }
     let deadline = Instant::now() + transfer_time(encoded_bytes);
     let mut output = DeadlineWriter(owner.stream(), deadline);
-    let mut chunks = TemplateChunks {
+    let mut chunks = CatalogChunks {
         output: &mut output,
         endpoint,
+        op: TEMPLATE_CHUNK,
         sequence: 0,
     };
     chunks.write_all(name.as_bytes())?;
@@ -371,9 +372,10 @@ mod tests {
         let prompt = "a".repeat(CHUNK_BYTES - name.len() - 1) + "é and a last line\n";
         let words = format!("{name}{prompt}");
         let mut frames = Vec::new();
-        let mut chunks = TemplateChunks {
+        let mut chunks = CatalogChunks {
             output: &mut frames,
             endpoint: "owner",
+            op: TEMPLATE_CHUNK,
             sequence: 0,
         };
         chunks.write_all(words.as_bytes()).unwrap();

@@ -181,6 +181,7 @@ fn board(path: &Path, installation: Option<&mut crate::upgrade::WriterLease>) ->
                 .is_some_and(|client| client.endpoint() == endpoint)
             {
                 automation_read(
+                    path,
                     view,
                     CatalogRead::List,
                     connection.as_mut(),
@@ -453,7 +454,7 @@ fn board(path: &Path, installation: Option<&mut crate::upgrade::WriterLease>) ->
                 }
                 Action::Catalog(query) => {
                     if let Some(Modal::Automation(view)) = &mut board.modal {
-                        automation_read(view, query, connection.as_mut(), &mut timer_status);
+                        automation_read(path, view, query, connection.as_mut(), &mut timer_status);
                     }
                 }
                 Action::ReadTemplates => {
@@ -1930,21 +1931,28 @@ fn form_header(output: &mut String, cols: u16, title: &str) {
     line(output, 1, cols, "\x1b[38;2;142;180;230;1m", title);
 }
 
+// A partial stream must never leave chunks on the board's subscribed command socket.
+fn catalog_reader(path: &Path, client: &Client) -> io::Result<Client> {
+    let reader = Client::dial(path, &[CATALOG_CAP])?;
+    if reader.endpoint() != client.endpoint() {
+        return Err(io::Error::other("automation owner changed before reading"));
+    }
+    Ok(reader)
+}
+
 fn read_templates(
     path: &Path,
     client: Option<&Client>,
 ) -> io::Result<(String, Vec<crate::schedule::Template>)> {
     let client =
         client.ok_or_else(|| io::Error::other("daemon disconnected before reading templates"))?;
-    let mut reader = Client::dial(path, &[CATALOG_CAP])?;
-    if reader.endpoint() != client.endpoint() {
-        return Err(io::Error::other("template owner changed before reading"));
-    }
+    let mut reader = catalog_reader(path, client)?;
     let items = crate::schedule::catalog::TemplateRead::remote(&mut reader)?;
     Ok((client.endpoint().to_owned(), items))
 }
 
 fn automation_read(
+    path: &Path,
     view: &mut Automation,
     query: CatalogRead,
     mut connection: Option<&mut Client>,
@@ -1956,7 +1964,13 @@ fn automation_read(
                 "daemon disconnected; reconnect and refresh",
             ))
         },
-        |client| query.remote(client),
+        |client| {
+            if matches!(query, CatalogRead::History { .. }) {
+                query.remote(&mut catalog_reader(path, client)?)
+            } else {
+                query.remote(client)
+            }
+        },
     );
     let state = automation_status(&result, connection.as_deref_mut());
     if result.is_ok()
