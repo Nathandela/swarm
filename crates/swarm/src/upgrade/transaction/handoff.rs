@@ -365,8 +365,8 @@ fn adopt(root: &Path, record: &mut Journal) -> io::Result<()> {
     record.controller = Process::current()?;
     record.phase = Phase::Adopting;
     record.write(root)?;
-    startup::start(root, &record.transaction, &record.workers)?;
-    record.ready(root, &mut dial()?)
+    let mut client = startup::start(root, &record.transaction, &record.workers)?;
+    record.ready(root, &mut client)
 }
 
 // A failed journal sync may follow a successful route rename. Never infer the route from phase.

@@ -313,7 +313,16 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["_inside"]:
         root = Path(__file__).resolve().parent.parent
         assert Path.cwd() == root / "work" and os.environ["HOME"] == str(root / "home")
-        fixtures.write_json(root / "receipt.json", witness(root, bool(int(sys.argv[2]))), replace=False)
+        try:
+            receipt = witness(root, bool(int(sys.argv[2])))
+        except Exception:
+            journal = root / "install/handoff.json"
+            if journal.exists():
+                route = root / "install/current/record.json"
+                print("Failure", json.loads(journal.read_bytes())["phase"],
+                      json.loads(route.read_bytes())["active"], flush=True)
+            raise
+        fixtures.write_json(root / "receipt.json", receipt, replace=False)
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         for name in ("bootstrap", "old-dist", "new-dist", "public-key", "evidence"):

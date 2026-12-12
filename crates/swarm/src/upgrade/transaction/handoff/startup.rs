@@ -3,7 +3,7 @@ use super::super::{release_path, route};
 use crate::{
     bootstrap, environment, ipc,
     socket::{DeadlineReader, DeadlineWriter},
-    supervisor::{endpoint, runtime},
+    supervisor::{adoption, endpoint, runtime},
 };
 use serde_json::{Value, json};
 use std::{
@@ -87,7 +87,28 @@ pub(super) fn preflight(root: &Path) -> io::Result<()> {
     prepare(root).map(drop)
 }
 
-pub(super) fn start(root: &Path, txid: &str, expected: &Value) -> io::Result<()> {
+fn status_client(
+    socket: &Path,
+    deadline: Instant,
+    owner: &str,
+    version: &str,
+    pid: u32,
+) -> io::Result<Option<ipc::Client>> {
+    // A plain hello closes before Darwin can attest the peer. Keep the status socket.
+    let Ok(client) = ipc::Client::dial_before(socket, &[adoption::CAP], deadline) else {
+        return Ok(None);
+    };
+    if !client.supports(adoption::CAP)
+        || client.endpoint() != owner
+        || client.build_version() != version
+        || runtime::peer_pid(client.stream())? != pid
+    {
+        return Err(io::Error::other("unexpected owner during daemon adoption"));
+    }
+    Ok(Some(client))
+}
+
+pub(super) fn start(root: &Path, txid: &str, expected: &Value) -> io::Result<ipc::Client> {
     let socket = ipc::socket_path()?;
     let owner = endpoint(&ipc::state_path()?.canonicalize()?);
     let active = route(root)?.active;
@@ -108,14 +129,8 @@ pub(super) fn start(root: &Path, txid: &str, expected: &Value) -> io::Result<()>
             if let Some(status) = child.try_wait()? {
                 return Err(io::Error::other(format!("adopting daemon exited {status}")));
             }
-            if let Ok(client) = ipc::Client::dial_before(&socket, &[], deadline) {
-                if client.endpoint() != owner
-                    || client.build_version() != version
-                    || runtime::peer_pid(client.stream())? != pid
-                {
-                    return Err(io::Error::other("unexpected owner during daemon adoption"));
-                }
-                return Ok(());
+            if let Some(client) = status_client(&socket, deadline, &owner, version, pid)? {
+                return Ok(client);
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
@@ -136,6 +151,39 @@ pub(super) fn start(root: &Path, txid: &str, expected: &Value) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adopting_owner_keeps_the_verified_connection_for_status() -> io::Result<()> {
+        let root = crate::test_temp::root().join(runtime::random_id()?);
+        runtime::private_dir(&root)?;
+        let path = root.join("owner");
+        let listener = runtime::bind(&path)?;
+        let server = thread::spawn(move || -> io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let hello = runtime::read_control(&mut stream)?;
+            assert_eq!(hello["capabilities"], json!([adoption::CAP]));
+            runtime::write_control(
+                &mut stream,
+                &json!({
+                    "op":"hello", "endpoint_id":"owner", "protocol_version":ipc::VERSION,
+                    "build_version":"test", "capabilities":[adoption::CAP]
+                }),
+            )?;
+            let status = runtime::read_control(&mut stream)?;
+            assert_eq!(status["op"], "adoption_status");
+            runtime::write_control(
+                &mut stream,
+                &json!({"op":"adoption_status","endpoint_id":"owner"}),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut client =
+            status_client(&path, deadline, "owner", "test", std::process::id())?.unwrap();
+        client.request("adoption_status", None, "adoption_status")?;
+        server.join().unwrap()?;
+        std::fs::remove_dir_all(root)
+    }
 
     #[test]
     fn adoption_is_bound_to_peer_and_child_and_consumed_once() {

@@ -3410,6 +3410,15 @@ mod writer_hold_tests {
         assert!(session.owns_codex_thread("thread-1"));
         assert!(session.confirm_exit().is_err());
         drop(server);
+        // A concurrent fork may still hold the listener until exec closes its copy.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !socket_quiet(&dir.join("b")).unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "listener still accepts connections"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(!session.owns_codex_thread("thread-1"));
         fs::remove_dir_all(dir).unwrap();
     }

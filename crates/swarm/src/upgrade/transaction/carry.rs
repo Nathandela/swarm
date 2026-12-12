@@ -573,6 +573,14 @@ mod tests {
         ended: Vec<(String, String)>,
     }
 
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            if let Some(dir) = self.manifest.parent() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
     impl Host for Fake {
         fn connector(&mut self) -> io::Result<bool> {
             Ok(!self.no_connector)
@@ -669,13 +677,11 @@ mod tests {
             "swarm-carry-{}",
             crate::supervisor::runtime::random_id().unwrap()
         ));
-        fs::create_dir_all(&dir).unwrap();
-        let manifest = dir.join(MANIFEST);
-        record(&manifest, "activate", "old-release", sessions).unwrap();
-        Fake {
-            manifest,
-            ..Fake::default()
-        }
+        fs::create_dir(&dir).unwrap();
+        let mut fake = Fake::default();
+        fake.manifest.push(dir.join(MANIFEST));
+        record(&fake.manifest, "activate", "old-release", sessions).unwrap();
+        fake
     }
 
     fn run(fake: &mut Fake) -> Manifest {
@@ -706,7 +712,7 @@ mod tests {
         assert!(check_claim(root, &child).is_err());
         drop(new);
         assert!(check_claim(root, &owner_file(&path, false)?).is_err());
-        fs::remove_dir_all(root)
+        Ok(())
     }
 
     #[test]
@@ -754,7 +760,7 @@ mod tests {
         drop(service);
         let _claim = services(root)?;
         assert!(crate::upgrade::pins::shared(&root.join("service.lock"), false).is_err());
-        fs::remove_dir_all(root)
+        Ok(())
     }
 
     #[test]
