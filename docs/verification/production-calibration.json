@@ -466,5 +466,90 @@
       "removed_sockets": 2,
       "remaining": []
     }
+  },
+  "darwin_scheduled_journal": {
+    "notes": "Development builds only. Delayed trials inject a 2500 ms sleep immediately after the scheduled receipt is saved in submit. Runtime revisions identify the uninstrumented code. The initial trial did not retain a native start count.",
+    "samples": [
+      {
+        "trial": "initial_failure",
+        "runtime_revision": "64ae122890c5961b724a01253e77ab1a5726c6a0",
+        "after_initial_receipt_delay_ms": 0,
+        "swarm_sha256": "a325bc67ab62e5d9151e9a98bd994eb2af6f206f860fa1e25105d75676ba74cb",
+        "opencode_version": "1.19.3",
+        "opencode_sha256": "6d3e6458fce4b649edf974c19959d5dbfe1e7f255a503dcfc01215b24ad3ea5b",
+        "duration_seconds": 86400,
+        "inputs": 21,
+        "cards": 10,
+        "restarts": 2,
+        "state": "failed",
+        "cleanup": "passed",
+        "resources_sha256": "91b756633f4307e15e988c9a6965967b20e5387ef32fd86bc473af715851dc5e",
+        "resource_samples": 273,
+        "mixed": {
+          "discord_publications": 21,
+          "operator_attaches": 21,
+          "schedule_ticks": 18,
+          "scheduled_completions": 17,
+          "subscriber_pauses": 1
+        }
+      },
+      {
+        "trial": "delayed_baseline",
+        "runtime_revision": "99ebade2a3dd77d1454c2129870baea2c1ad7e9b",
+        "after_initial_receipt_delay_ms": 2500,
+        "swarm_sha256": "fbe970832606f2c70b3645141283e31a9337917d39d83a00220e6c57181d41b5",
+        "opencode_version": "1.19.3",
+        "opencode_sha256": "6d3e6458fce4b649edf974c19959d5dbfe1e7f255a503dcfc01215b24ad3ea5b",
+        "duration_seconds": 90,
+        "inputs": 5,
+        "cards": 2,
+        "restarts": 1,
+        "state": "failed",
+        "cleanup": "passed",
+        "resources_sha256": "6572337ca4f22dbb17d7a6bcaa6b843deca340620eb94489bab5c10e4efe5a51",
+        "resource_samples": 24,
+        "mixed": {
+          "discord_publications": 5,
+          "operator_attaches": 5,
+          "schedule_ticks": 1,
+          "scheduled_completions": 0,
+          "scheduled_failure": {
+            "attempt_state": "unknown",
+            "completion": false,
+            "prompt_delivered": false,
+            "prompt_started": true,
+            "receipt": false,
+            "run_state": "attention",
+            "semantic_state": "outcome_unknown",
+            "turnStarts": 0
+          },
+          "subscriber_pauses": 0
+        }
+      },
+      {
+        "trial": "delayed_fix",
+        "runtime_revision": "3b86601e1dc59f898b7a5c48f9bdfc76bae1ae03",
+        "after_initial_receipt_delay_ms": 2500,
+        "swarm_sha256": "0e3cb7414b92d5684d4528524a409a8adc99c512f4316b5e9240cf4bb0591d82",
+        "opencode_version": "1.19.3",
+        "opencode_sha256": "6d3e6458fce4b649edf974c19959d5dbfe1e7f255a503dcfc01215b24ad3ea5b",
+        "duration_seconds": 90,
+        "live_elapsed_seconds": 93.473,
+        "inputs": 10,
+        "cards": 4,
+        "restarts": 2,
+        "state": "passed",
+        "cleanup": "passed",
+        "resources_sha256": "25955589826473f1ab2dbe1e08d53ba08d5738ce34aa8118c694bd5f21b3f8fd",
+        "resource_samples": 57,
+        "mixed": {
+          "discord_publications": 10,
+          "operator_attaches": 10,
+          "schedule_ticks": 2,
+          "scheduled_completions": 2,
+          "subscriber_pauses": 0
+        }
+      }
+    ]
   }
 }

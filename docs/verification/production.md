@@ -50,10 +50,42 @@ python3 -B scripts/verification/pressure.py --candidate "$CANDIDATE" \
 
 This exercises two warm cycles. It cannot establish the full 100-cycle gate or safety at 100 or 250 aggregate workers. The Mac preflight initially refused to create the workload under heavy system load. The successful run used the unchanged guard when load subsided.
 
+### Scheduled work under slow storage
+
+The first Darwin arm64 trial of `64ae1228` stopped on schedule tick 18 after 21 exact inputs, 17 completed occurrences and two daemon replacements. The worker had recorded `outcome_unknown`, the probe timed out waiting for a receipt and cleanup passed. The old harness had no retained native start count. It cannot establish whether that occurrence started. No recovery step replayed it. The watchdog had also obscured the failure behind a duration assertion. At `8ff38fc5` a failed stage reports its primary cause first and retains filtered probe and receipt fields for the exact attempt.
+
+Two disposable builds delayed the scheduled path by 2.5 seconds immediately after persisting its initial receipt. Both used OpenCode 1.19.3 with offline inference, the same synthetic Codex and Claude workers, a three-second interval and a restart every four inputs. This injects a known delay at the observed failure boundary. It cannot prove what consumed the time in the original run.
+
+| Mac trial | Observations |
+| --- | --- |
+| Original runtime at `99ebade2` with delay | First tick reached prepared intent, zero native starts, no delivery and an unknown receipt. The run stopped, retained its diagnosis and cleaned up. |
+| Runtime changes from `3b86601e` with delay | 93.473 seconds of workload, two scheduled completions with one native start each, ten exact inputs, ten PTY interactions, ten fixture publications, four decisions, two daemon replacements and 57 resource samples. Cleanup passed. In a separate overlap trial, a concurrent Enter received a busy error in 2 ms. The scheduled turn and recovery after a supervisor crash completed with no surviving fixture process. |
+| Unmodified `3b86601e` | The generated cold timer, one and two failed version probes, and crash recovery between stop intent and worker exit passed in three isolated trials. The cold test reaped one fixture process. No survivors. |
+
+Admission still expires at two seconds. Only a scheduled opening with the exact attempt and a confirmed idle native session can use seven additional seconds for its journal. A stalled operation remains uncertain. Manual input on that worker now refuses contention instead of waiting behind the journal until the caller has timed out.
+
+### Large automation histories
+
+The local CLI read all 4,320 synthetic occurrences. A compact catalog reply for the original sample crossed the one-frame limit at 696 rows. A second 4,320-row fixture reproduced the refusal on a real supervisor socket at `3b86601e`. The supervisor at `12da866b` returned all 6,285,601 bytes in 96 ordered chunks. Every row matched local history. The next query succeeded on the same connection. The ordinary one-frame client still received a bounded error. Both fixtures ended without survivors.
+
+The board uses a separate reader tied to the same endpoint for history. The owner checks the total stored row bytes during collection and the serialized response before transfer, each with a 16 MiB limit. The receiver checks the decoded byte budget, sequence, endpoint and completion. The original 1 MiB frame limit remains. These limits do not bound total process RSS. The local CLI still loads and sorts the whole history. The dedicated board PTY and CLI catalog tests passed, including recovery after a blocked timer read.
+
+### Mailbox copy proof
+
+In a two-key disposable database, the locked `bbolt-rs` 1.3.10 compaction helper returned success with a missing bucket at transaction limits 0 and 8,192. At 8 the reopened destination held only the first key. No production path uses that helper for reclamation.
+
+At `43782076`, five [pinned Go oracle checks](../../scripts/verification/worker_mail_oracle/README.md) passed twice on macOS. With 31 files of 8 MiB and one retained publication pin, pruning left 269,123,584 allocated bytes. A separately created, verified Go bbolt copy occupied 16,842,752 bytes before admission. Both readers recovered the pinned bytes. The copy rejected the original inode identity and accepted a new attachment at sequence 33. Go saw sequence 32 before 33. The original remained unchanged. Safe replacement under legacy readers and existing Discord intents remains open under `agents-tracker-xq9q.7`. The 256 MiB guard stays in force.
+
+### Integrated checks at `12da866b`
+
+On 12 December 2026 the Mac arm64 workspace passed formatting, locked build, warnings-denied Clippy, 550 unit and 19 integration tests. All 13 Python release verification tests and the local queue, process and reconciliation checks passed. The Mac executable SHA-256 was `cdb48e702741ba221f24aa77136f729346911058ab438a0e5aafb958727d7154`.
+
+The Linux x86-64 test executables were cross-compiled from an independently checked source snapshot and ran on the native Linux host in isolated namespaces. All 551 unit and 19 integration tests passed. Both platforms excluded 32 opt-ins from the default count. An earlier build that included a partial history patch was excluded from the evidence. The final Linux executable SHA-256 was `d495e80ca6fdc494c2a263928b110f14c401635be0a4bad2c8fee3dfc9bd0f70`.
+
 ## Release disposition
 
 **Hold promotion.** The production allowlist is empty. The bridge admission and rollback changes, including explicit restart-and-resume, are available on the implementation branch only. Runtime 1.0.15 has its original activation behavior. No new release version, signed production pair, public archive or update-feed change has been authorized by this evidence.
 
-Two isolated 24-hour mixed development trials started on 12 December 2026 against `64ae1228`, on Darwin arm64 and Linux x86-64. Both first heartbeats showed native OpenCode 1.19.3 with offline inference. Run the [bounded queue](../../scripts/verification/opencode-rust/README.md) with `--mixed --stage 24h`. Inspect final status, actual elapsed time, stage result, sampler hash, missed samples, receipt counts, growth and cleanup. A running queue or a host suspension never counts as a pass.
+The Linux x86-64 development trial started on 12 December 2026 at `64ae1228` and reached 36 completed ticks while running. Darwin restarted on a fresh root at `12da866b` after the first failure. These are different revisions. Neither running trial qualifies a release. Run the [bounded queue](../../scripts/verification/opencode-rust/README.md) with `--mixed --stage 24h`. Inspect final status, actual elapsed time, stage result, sampler hash, missed samples, receipt counts, growth and cleanup. A running queue or a host suspension never counts as a pass.
 
 Remaining gates include the native soak results, 72-hour mixed stage on a fresh root, full pressure and lifecycle seed matrices, quiet-host timing, current signed candidate staging and crash windows, all five provider families during handoff, enrolled Discord recovery on an isolated application, real hosted personal and team conversations with consenting listeners, and target-specific signing, rollback and canary checks. See the [release contract](../specifications/production/README.md) and the separate Beads workstreams for the required evidence. No live voice trial is permitted to reuse a production audience as a fixture.
