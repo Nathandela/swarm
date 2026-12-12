@@ -14,8 +14,9 @@ pub(super) fn run(client: &mut Client, args: &[String]) -> CliResult {
             "take-over",
             "dry-run",
             "app-server",
+            "restore-zstd",
         ],
-        &["all", "take-over", "dry-run", "app-server"],
+        &["all", "take-over", "dry-run", "app-server", "restore-zstd"],
         |key, value| {
             flags.insert(key.to_owned(), value);
             Ok(())
@@ -41,7 +42,7 @@ pub(super) fn run(client: &mut Client, args: &[String]) -> CliResult {
     {
         return Err((
             2,
-            "use swarm reattach --cli claude|codex [--session ID] [--app-server] [--all] [--take-over] [--dry-run]"
+            "use swarm reattach --cli claude|codex [--session ID] [--app-server] [--restore-zstd] [--all] [--take-over] [--dry-run]"
                 .into(),
         ));
     }
@@ -57,6 +58,10 @@ pub(super) fn run(client: &mut Client, args: &[String]) -> CliResult {
     let all = flag("all")?;
     let dry = flag("dry-run")?;
     let takeover = flag("take-over")?;
+    let restore = flag("restore-zstd")?;
+    if restore && (selected.is_empty() || all || !(dry || takeover)) {
+        return Err((2, "--restore-zstd requires --cli codex --session ID and --dry-run or --take-over without --all".into()));
+    }
     if get("cli") == "claude" {
         return claude_reattach(client, all, takeover, dry);
     }
@@ -71,6 +76,17 @@ pub(super) fn run(client: &mut Client, args: &[String]) -> CliResult {
         .unwrap_or_else(|| home.join(".codex"));
     if !dry && native != home.join(".codex") {
         return Err((1,"external Codex resume requires the default ~/.codex home; custom homes can be inspected with --dry-run".into()));
+    }
+    if restore {
+        let cwd = codex_continuity::restore_compressed(&native, selected, app_server, dry)
+            .map_err(report)?;
+        if dry {
+            println!(
+                "would restore and reattach codex {selected} (cwd {cwd:?}); stop the original CLI before --take-over"
+            );
+            return Ok(());
+        }
+        println!("restored codex {selected}; compressed backup retained");
     }
     let sessions =
         codex_continuity::discover_external(&native, all, selected, app_server).map_err(report)?;

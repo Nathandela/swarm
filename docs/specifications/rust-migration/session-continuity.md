@@ -52,3 +52,11 @@ After a crash or reboot the killed successors have no exit record. Rule 2 releas
 - **Follow Claude conversation changes.** A session that ran `/clear`, `/resume` or a compacted continuation is refused as ambiguous. Resume the latest conversation its hooks reported.
 - **Keep the dispatcher account stable.** The Claude manager account fingerprint includes the `settings.json` digest, so a settings edit retires a running Claude dispatcher.
 - **Admit OpenCode updates.** OpenCode resume requires the exact executable and version.
+
+## Recovering after an unclean stop
+
+Starting with 1.0.14, Swarm records a macOS volume UUID alongside the device and inode when the filesystem supplies it. The shared checkout check and Codex continuity checks can then recognize the same file on the same volume after a reboot renumbers devices. Existing records without this evidence still require the original device number. A changed inode or volume fails verification.
+
+For a stopped Codex conversation that cannot resume from an old record, check the original working directory and use [targeted reattach](../../verification/rust-codex-reattach.md). The optional `--restore-zstd` flag handles a single compressed rollout. Confirm the successor has the intended conversation before deleting the old board entry.
+
+If the shim died before recording an exit, deletion checks that the original writer is gone. Swarm retains the entry if it cannot establish shutdown or if the missing exit report is needed to remove a managed checkout. Deleting an ordinary lost entry leaves the provider conversation on disk.

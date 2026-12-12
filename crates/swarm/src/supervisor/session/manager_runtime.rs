@@ -491,7 +491,9 @@ impl Session {
                 cwd,
                 &stored["options"],
             )?;
-            if profile["token"] != self.token || *stored != current {
+            if profile["token"] != self.token
+                || !crate::providers::codex_continuity::exact_profile(stored, current)
+            {
                 return Err(refuse("Codex enrolled worker profile changed"));
             }
             let thread = self.semantic_thread()?;

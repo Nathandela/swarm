@@ -292,12 +292,14 @@ pub(crate) fn guard(
         let pro = runtime::read_json(&directory.join("codex-profile.json"))?;
         let settings = &pro["profile"];
         if pro["token"] != token
-            || *settings
-                != crate::providers::codex_continuity::profile(
+            || !crate::providers::codex_continuity::exact_profile(
+                settings,
+                crate::providers::codex_continuity::profile(
                     &runtime::launch_env(&Value::Null),
                     cwd,
                     &settings["options"],
-                )?
+                )?,
+            )
         {
             return Err(invalid("enrolled worker Codex profile changed"));
         }

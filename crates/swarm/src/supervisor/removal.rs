@@ -56,7 +56,12 @@ fn resume(root: &Path, id: &str) -> io::Result<bool> {
         ));
     }
     if let Some(record) = record {
-        if record["device"] != info.dev() || record["inode"] != info.ino() {
+        if !crate::workspace::matches_path(
+            &json!([record["device"], record["inode"]]),
+            &record["volume"],
+            &path,
+            &info,
+        ) {
             return Err(io::Error::other("retired directory identity changed"));
         }
     } else {
@@ -67,17 +72,17 @@ fn resume(root: &Path, id: &str) -> io::Result<bool> {
             ));
         }
         let token = field(&meta, "token");
-        super::session::exit_report(&path, token)?;
         if meta["id"] != id
-            || !super::session::owner_gone(&path, token)?
-            || !runtime::valid_id(field(&meta, "token"))
+            || !runtime::valid_id(token)
+            || !super::session::deletion_stopped(&path, token)?
         {
             return Err(io::Error::other("unproven retired session"));
         }
         File::open(root)?.sync_all()?;
         runtime::write_json(
             &root.join("deleted").join(id),
-            &json!({"schema":1,"id":id,"device":info.dev(),"inode":info.ino()}),
+            &json!({"schema":1,"id":id,"device":info.dev(),"inode":info.ino(),
+                "volume":crate::workspace::volume(&path,&info)}),
         )?;
     }
     fs::remove_dir_all(&path)?;

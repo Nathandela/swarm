@@ -1270,7 +1270,7 @@ impl Session {
         if let Err(error) = runtime::write_json(
             &dir.join("session.json"),
             &json!({
-                "schema": if provider.hermes.is_null() { 1 } else { 2 }, "go_rollback":go_rollback, "id": id, "token": token, "cwd": cwd,"cwd_identity":[physical.dev(),physical.ino()], "name": label, "checkout":checkout,"manager":manager,"mailbox":mailbox,"lineage":lineage,
+                "schema": if provider.hermes.is_null() { 1 } else { 2 }, "go_rollback":go_rollback, "id": id, "token": token, "cwd": cwd,"cwd_identity":[physical.dev(),physical.ino()], "cwd_volume":crate::workspace::volume(&cwd,&physical), "name": label, "checkout":checkout,"manager":manager,"mailbox":mailbox,"lineage":lineage,
                 "maintenance_env":maintenance_env,"auth_stamp":auth_stamp,
                 "created_at": now(), "cols": cols, "rows": rows, "tag":tag, "agy_launch":agy_launch,"agy_source_home":agy_source_home,
                 "schedule":scheduled.as_ref().map(|(binding,_)| binding),
@@ -1557,10 +1557,15 @@ impl Session {
                 "Hermes native work completion is unproven; session and workspace retained",
             ));
         }
-        match self.exit() {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => self.kill()?,
-            Err(e) => return Err(e),
+        if deletion_stopped(&self.dir, &self.token)? {
+            return Ok(());
+        }
+        if let Err(error) = self.kill() {
+            // The shim can disappear between the liveness check and the signal.
+            if deletion_stopped(&self.dir, &self.token)? {
+                return Ok(());
+            }
+            return Err(error);
         }
         self.wait_verified_exit()
     }
@@ -2562,10 +2567,14 @@ impl Session {
         } else {
             let meta = runtime::read_json(&self.dir.join("session.json"))?;
             let actual = self.effective.metadata()?;
-            use std::os::unix::fs::MetadataExt;
             if self.effective.canonicalize()? != self.effective
                 || !actual.is_dir()
-                || meta["cwd_identity"] != json!([actual.dev(), actual.ino()])
+                || !crate::workspace::matches_path(
+                    &meta["cwd_identity"],
+                    &meta["cwd_volume"],
+                    &self.effective,
+                    &actual,
+                )
             {
                 return Err(io::Error::other(
                     "handoff: source checkout identity changed or cannot be proved",
@@ -2999,11 +3008,18 @@ fn leader_gone(owner: &Value, pid: &str, birth: &str) -> io::Result<bool> {
     Ok(process_gone(pid as u32, birth)? && group_empty)
 }
 
-/// Whether something accepts on the app-server socket within a short bound.
+/// Only absence or a refused connection proves the app-server socket is quiet.
 fn socket_answers(path: PathBuf) -> bool {
     let (sender, receiver) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        let _ = sender.send(std::os::unix::net::UnixStream::connect(path).is_ok());
+        let quiet = matches!(path.try_exists(), Ok(false))
+            || UnixStream::connect(path).is_err_and(|err| {
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                )
+            });
+        let _ = sender.send(!quiet);
     });
     // A connect that does not finish counts as an answer: the hold stays.
     receiver
@@ -3026,6 +3042,30 @@ fn writer_released(dir: &Path, token: &str) -> io::Result<bool> {
     Ok(leader_gone(&owner, "worker_pid", "worker_birth")?
         && app_server_gone
         && !socket_answers(dir.join("b")))
+}
+
+/// A dead writer permits retiring its roster entry, never removing a checkout
+/// without an exit report. Recheck the same proof after the retirement rename.
+pub(super) fn deletion_stopped(dir: &Path, token: &str) -> io::Result<bool> {
+    match exit_report(dir, token) {
+        Ok(_) => return owner_gone(dir, token),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if !owner_gone(dir, token)? {
+        return Ok(false);
+    }
+    if !runtime::read_json(&dir.join("session.json"))?["checkout"].is_null() {
+        return Err(io::Error::other(
+            "no exit report; session and checkout retained",
+        ));
+    }
+    if !writer_released(dir, token)? {
+        return Err(io::Error::other(
+            "provider shutdown unproven; session retained",
+        ));
+    }
+    Ok(true)
 }
 
 pub(crate) fn owner_gone(dir: &Path, token: &str) -> io::Result<bool> {
@@ -3148,12 +3188,41 @@ mod writer_hold_tests {
     }
 
     #[test]
+    fn a_lost_session_can_be_retired_without_an_exit_report() {
+        let (session, dir) = crashed(killed(), killed());
+        session.confirm_exit().unwrap();
+        assert!(session.workspace_unconfirmed());
+        let root = crate::test_temp::root().join(runtime::random_id().unwrap());
+        runtime::private_dir(&root).unwrap();
+        fs::rename(&dir, root.join(format!(".deleting-{}", session.id))).unwrap();
+        super::super::removal::recover(&root).unwrap();
+        assert!(super::super::removal::completed(&root, &session.id).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_checkout_exit_or_invalid_receipt_still_blocks_deletion() {
+        let (session, dir) = crashed(killed(), killed());
+        let path = dir.join("session.json");
+        let mut meta = runtime::read_json(&path).unwrap();
+        meta["checkout"] = json!({"path":dir});
+        runtime::write_json(&path, &meta).unwrap();
+        assert!(session.confirm_exit().is_err());
+        meta["checkout"] = Value::Null;
+        runtime::write_json(&path, &meta).unwrap();
+        runtime::write_json(&dir.join("exit.json"), &json!({"token":"other","code":0})).unwrap();
+        assert!(session.confirm_exit().is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_live_shim_or_worker_keeps_the_conversation() {
         let (session, dir) = crashed(me(), killed());
         assert!(session.owns_codex_thread("thread-1"));
         fs::remove_dir_all(dir).unwrap();
         let (session, dir) = crashed(killed(), me());
         assert!(session.owns_codex_thread("thread-1"));
+        assert!(session.confirm_exit().is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3170,6 +3239,15 @@ mod writer_hold_tests {
         let (session, dir) = crashed(killed(), killed());
         let _server = UnixListener::bind(dir.join("b")).unwrap();
         assert!(session.owns_codex_thread("thread-1"));
+        assert!(session.confirm_exit().is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unverifiable_socket_keeps_the_session() {
+        let (session, dir) = crashed(killed(), killed());
+        std::os::unix::fs::symlink("b", dir.join("b")).unwrap();
+        assert!(session.confirm_exit().is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

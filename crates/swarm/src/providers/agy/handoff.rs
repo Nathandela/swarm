@@ -203,7 +203,7 @@ pub(crate) fn reserve_home(env: &[(String, String)]) -> Option<Value> {
     }
     let metadata = daemon_home.symlink_metadata().ok()?;
     (metadata.is_dir() && safe(&metadata))
-        .then(|| json!({"path":daemon_home, "identity":inode(&metadata)}))
+        .then(|| json!({"path":daemon_home, "identity":inode(&metadata), "volume":crate::workspace::volume(&daemon_home,&metadata)}))
 }
 
 fn original_home(meta: &Value) -> io::Result<(&Path, [u64; 2])> {
@@ -229,7 +229,13 @@ fn original_home(meta: &Value) -> io::Result<(&Path, [u64; 2])> {
     let identity = inode(&metadata);
     if !metadata.is_dir()
         || !safe(&metadata)
-        || recorded.is_object() && recorded["identity"] != json!(identity)
+        || recorded.is_object()
+            && !crate::workspace::matches_path(
+                &recorded["identity"],
+                &recorded["volume"],
+                path,
+                &metadata,
+            )
     {
         return Err(invalid("original source home changed"));
     }
@@ -266,7 +272,12 @@ fn coordinates(dir: &Path) -> io::Result<Value> {
     if !repo.is_absolute()
         || repo.canonicalize()? != repo
         || !repo_info.is_dir()
-        || meta["cwd_identity"] != json!(inode(&repo_info))
+        || !crate::workspace::matches_path(
+            &meta["cwd_identity"],
+            &meta["cwd_volume"],
+            repo,
+            &repo_info,
+        )
     {
         return Err(invalid("source project changed"));
     }

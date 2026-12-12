@@ -158,8 +158,28 @@ fn no_forced_preferences() -> io::Result<()> {
 /// Reduces each config fingerprint to presence. Codex rewrites its own config files, so a new
 /// inode or content is accepted drift; a config that appears or disappears still changes
 /// authority (ADR-032 D1).
-fn presence(profile: &Value) -> Value {
+fn presence(profile: &Value, saved: &Value) -> Value {
     let mut profile = profile.clone();
+    // Only use volume IDs when the original profile supplied them.
+    if cfg!(target_os = "macos") {
+        let native = profile["native_volume"].clone();
+        if !saved["native_volume"].is_null()
+            && let Some(dev) = profile["native_home_id"].get_mut(0)
+        {
+            *dev = native;
+        }
+        let volumes = profile["project_volumes"].clone();
+        for entry in profile["project"].as_array_mut().into_iter().flatten() {
+            if let Some(path) = entry[0].as_str()
+                && !saved["project_volumes"][path].is_null()
+            {
+                let uuid = volumes[path].clone();
+                if let Some(dev) = entry.get_mut(1) {
+                    *dev = uuid;
+                }
+            }
+        }
+    }
     let mark = |config: &mut Value| {
         if !config.is_null() {
             *config = json!(true);
@@ -208,7 +228,7 @@ fn same_routing(old: &Value, current: &Value) -> bool {
 /// the checkout but must keep every applying project config and have no checkout config.
 pub(crate) fn origin_changes(old: &Value, current: &Value, relocation: bool) -> Vec<&'static str> {
     let routing = !same_routing(old, current);
-    let (old, current) = (&presence(old), &presence(current));
+    let (old, current) = (&presence(old, old), &presence(current, old));
     let project = if relocation {
         !old["project"]
             .as_array()
@@ -325,8 +345,13 @@ pub(crate) fn profile(env: &[(String, String)], cwd: &Path, options: &Value) -> 
     let config_file = config(&home.join("config.toml"), &mut routing)?;
     let cwd_config = config(&cwd.join("config.toml"), &mut routing)?;
     let mut project = Vec::new();
+    let mut volumes = json!({});
     for ancestor in cwd.ancestors() {
         let metadata = ancestor.metadata()?;
+        let volume = crate::workspace::volume(ancestor, &metadata);
+        if !volume.is_null() {
+            volumes[ancestor.to_string_lossy().as_ref()] = volume;
+        }
         project.push(json!([
             ancestor,
             metadata.dev(),
@@ -334,12 +359,27 @@ pub(crate) fn profile(env: &[(String, String)], cwd: &Path, options: &Value) -> 
             config(&ancestor.join(".codex/config.toml"), &mut routing)?
         ]));
     }
-    Ok(
-        json!({"home":root,"native_home":home,"native_home_id":[info.dev(),info.ino()],"path":value("PATH"),
+    let mut profile = json!({"home":root,"native_home":home,"native_home_id":[info.dev(),info.ino()],"path":value("PATH"),
         "config":config_file,"project":project,"account":account,
         "system_policy":"absent-v1", "cwd_config":cwd_config,"routing":routing_digest(&routing),
-        "options":options.as_object().cloned().unwrap_or_default()}),
-    )
+        "options":options.as_object().cloned().unwrap_or_default()});
+    if cfg!(target_os = "macos") {
+        profile["native_volume"] = crate::workspace::volume(&home, &info);
+        profile["project_volumes"] = volumes;
+    }
+    Ok(profile)
+}
+
+/// Extra evidence recorded since 1.0.14 does not invalidate a legacy exact match.
+pub(crate) fn exact_profile(saved: &Value, mut current: Value) -> bool {
+    if saved.get("native_volume").is_none()
+        && saved.get("project_volumes").is_none()
+        && let Some(fields) = current.as_object_mut()
+    {
+        fields.remove("native_volume");
+        fields.remove("project_volumes");
+    }
+    saved == &current
 }
 
 fn rollout_id(name: &str) -> Option<&str> {
@@ -359,17 +399,16 @@ fn rollout_id(name: &str) -> Option<&str> {
     }
 }
 
-pub(crate) fn discover_external(
-    home: &Path,
+mod restore_zstd;
+pub(crate) use restore_zstd::restore_compressed;
+
+struct ExternalFile {
+    path: std::path::PathBuf,
+    id: String,
     archived: bool,
-    selected: &str,
-    app_server: bool,
-) -> io::Result<Vec<Value>> {
-    if app_server && selected.is_empty() {
-        return Err(io::Error::other(
-            "Codex app-server recovery requires an exact conversation ID",
-        ));
-    }
+}
+
+fn external_files(home: &Path, archived: bool, selected: &str) -> io::Result<Vec<ExternalFile>> {
     if !selected.is_empty() && !codex_receipt::canonical_thread(selected) {
         return Err(io::Error::other("invalid Codex conversation ID"));
     }
@@ -385,10 +424,8 @@ pub(crate) fn discover_external(
             "Codex discovery requires a rooted native home",
         ));
     }
-    let mut items = std::collections::BTreeMap::new();
+    let mut files = Vec::new();
     let mut visited = 0;
-    let mut bytes = 0;
-    let source = if app_server { "vscode" } else { "cli" };
     for (root, is_archived) in [("sessions", false), ("archived_sessions", true)] {
         if is_archived && !archived {
             continue;
@@ -413,49 +450,102 @@ pub(crate) fn discover_external(
                     continue;
                 }
                 let name = child.file_name();
-                let Some(id) = name.to_str().and_then(rollout_id) else {
-                    continue;
+                let Some(name) = name.to_str() else { continue };
+                // Compressed backups are only relevant to an exact, owner-selected thread.
+                let plain = if selected.is_empty() {
+                    name
+                } else {
+                    name.strip_suffix(".zst").unwrap_or(name)
                 };
-                if !selected.is_empty() && id != selected {
-                    continue;
-                }
-                let path = child.path();
-                let file = owned(&path)?;
-                let meta = file.metadata()?;
-                let mut header = Vec::new();
-                BufReader::new(file.take(64 * 1024 + 1)).read_until(b'\n', &mut header)?;
-                bytes += header.len();
-                if header.len() > 64 * 1024 || header.last() != Some(&b'\n') || bytes > 16 << 20 {
-                    return Err(io::Error::other(
-                        "Codex external rollout metadata exceeds safe bounds",
-                    ));
-                }
-                let node: Value = serde_json::from_slice(&header)?;
-                let info = &node["payload"];
-                if node["type"] != "session_meta" || info["id"] != id || info["source"].is_null() {
-                    return Err(io::Error::other("invalid Codex external rollout metadata"));
-                }
-                if info["source"] != source {
-                    continue;
-                }
-                let cwd = Path::new(field(info, "cwd"));
-                if !cwd.is_absolute() || !cwd.is_dir() || cwd.canonicalize()? != cwd {
-                    return Err(io::Error::other(
-                        "Codex external rollout checkout is not physically rooted",
-                    ));
-                }
-                let mut proof = json!({"id":id,"cwd":cwd,"archived":is_archived,
-                    "version":info["cli_version"],"path":path,"identity":[meta.dev(),meta.ino()],
-                    "mtime":[meta.mtime(),meta.mtime_nsec()],"size":meta.len(),
-                    "header":format!("{:x}",Sha256::digest(&header))});
-                if app_server {
-                    proof["source"] = json!(source);
-                }
-                if items.insert(id.to_owned(), proof).is_some() {
-                    return Err(io::Error::other("ambiguous Codex external rollout"));
+                if let Some(id) = rollout_id(plain)
+                    && (selected.is_empty() || id == selected)
+                {
+                    files.push(ExternalFile {
+                        path: child.path(),
+                        id: id.into(),
+                        archived: is_archived,
+                    });
                 }
             }
         }
+    }
+    Ok(files)
+}
+
+fn external_info(header: &[u8], id: &str, source: &str) -> io::Result<Option<Value>> {
+    if header.len() > 64 * 1024 || header.last() != Some(&b'\n') {
+        return Err(io::Error::other(
+            "Codex external rollout metadata exceeds safe bounds",
+        ));
+    }
+    let mut node: Value = serde_json::from_slice(header)?;
+    let info = node.get_mut("payload").map(Value::take).unwrap_or_default();
+    if node["type"] != "session_meta" || info["id"] != id || info["source"].is_null() {
+        return Err(io::Error::other("invalid Codex external rollout metadata"));
+    }
+    if info["source"] != source {
+        return Ok(None);
+    }
+    let cwd = Path::new(field(&info, "cwd"));
+    if !cwd.is_absolute() || !cwd.is_dir() || cwd.canonicalize()? != cwd {
+        return Err(io::Error::other(
+            "Codex external rollout checkout is not physically rooted",
+        ));
+    }
+    Ok(Some(info))
+}
+
+pub(crate) fn discover_external(
+    home: &Path,
+    archived: bool,
+    selected: &str,
+    app_server: bool,
+) -> io::Result<Vec<Value>> {
+    if app_server && selected.is_empty() {
+        return Err(io::Error::other(
+            "Codex app-server recovery requires an exact conversation ID",
+        ));
+    }
+    let mut items = std::collections::BTreeMap::new();
+    let mut bytes = 0;
+    let source = if app_server { "vscode" } else { "cli" };
+    let mut compressed = false;
+    let mut plain = false;
+    for ExternalFile { path, id, archived } in external_files(home, archived, selected)? {
+        if path.extension().is_some_and(|ext| ext == "zst") {
+            compressed |= !archived;
+            continue;
+        }
+        plain = true;
+        let file = owned(&path)?;
+        let meta = file.metadata()?;
+        let mut header = Vec::new();
+        BufReader::new(file.take(64 * 1024 + 1)).read_until(b'\n', &mut header)?;
+        bytes += header.len();
+        if bytes > 16 << 20 {
+            return Err(io::Error::other(
+                "Codex external rollout metadata exceeds safe bounds",
+            ));
+        }
+        let Some(info) = external_info(&header, &id, source)? else {
+            continue;
+        };
+        let mut proof = json!({"id":id,"cwd":info["cwd"],"archived":archived,
+            "version":info["cli_version"],"path":path,"identity":[meta.dev(),meta.ino()],
+            "volume":crate::workspace::volume(&path,&meta),
+            "mtime":[meta.mtime(),meta.mtime_nsec()],"size":meta.len(),
+            "header":format!("{:x}",Sha256::digest(&header))});
+        if app_server {
+            proof["source"] = json!(source);
+        }
+        if items.insert(id, proof).is_some() {
+            return Err(io::Error::other("ambiguous Codex external rollout"));
+        }
+    }
+    if compressed && !plain {
+        return Err(io::Error::other(
+            "compressed Codex rollout found; inspect with swarm reattach --cli codex --session ID --restore-zstd --dry-run (add --app-server for a viewer)",
+        ));
     }
     Ok(items.into_values().collect())
 }
@@ -533,14 +623,21 @@ fn read_rollout(
     {
         return Err(io::Error::other("Codex rollout root or checkout differs"));
     }
-    Ok(json!({"path":path,"identity":[stat.dev(),stat.ino()],
-        "header":format!("{:x}",Sha256::digest(&line))}))
+    Ok(
+        json!({"path":path,"identity":[stat.dev(),stat.ino()],"volume":crate::workspace::volume(&path,&stat),
+        "header":format!("{:x}",Sha256::digest(&line))}),
+    )
 }
 
 pub(crate) fn matches_rollout(anchor: &Value, current: &Value) -> bool {
     anchor.is_object()
         && anchor["path"] == current["path"]
-        && anchor["identity"] == current["identity"]
+        && crate::workspace::matches_identity(
+            &anchor["identity"],
+            &anchor["volume"],
+            &current["identity"],
+            &current["volume"],
+        )
         && (anchor["header"].is_null() || anchor["header"] == current["header"])
 }
 
@@ -995,7 +1092,12 @@ pub(crate) fn relogin_proof(
     let identity = json!([folder.dev(), folder.ino()]);
     if reservation["token"] != token
         || reservation["cwd"].as_str().map(Path::new) != Some(cwd)
-        || reservation["cwd_identity"] != identity
+        || !crate::workspace::matches_path(
+            &reservation["cwd_identity"],
+            &reservation["cwd_volume"],
+            cwd,
+            &folder,
+        )
         || cwd.canonicalize()? != cwd
         || !reservation["checkout"].is_null()
         || !reservation["manager"].is_null()
@@ -1019,7 +1121,10 @@ pub(crate) fn relogin_proof(
     let current = profile(environment, cwd, &old["options"])?;
     let mut unchanged = old.clone();
     unchanged["account"] = current["account"].clone();
-    if origin["token"] != token || unchanged != current || old["account"] == current["account"] {
+    if origin["token"] != token
+        || !exact_profile(&unchanged, current.clone())
+        || old["account"] == current["account"]
+    {
         return Err(io::Error::other("Codex native origin or authority changed"));
     }
     let rollover = retained_rollout(
@@ -1045,6 +1150,35 @@ pub(crate) fn newer_or_same(current: &str, saved: &str) -> bool {
 mod tests {
     use super::*;
     use crate::supervisor::runtime;
+
+    #[test]
+    fn device_renumbering_keeps_codex_origin_and_rollout_only_with_volume_evidence() {
+        let uuid = json!(vec![1u8; 16]);
+        let mut old = json!({"native_home_id":[10,20],"native_volume":uuid,
+            "project":[["/work",10,30,null]], "project_volumes":{"/work":uuid},
+            "identity":[10,40],"volume":uuid,"path":"/rollout","header":"abc"});
+        let mut new = old.clone();
+        new["native_home_id"][0] = json!(11);
+        new["project"][0][1] = json!(11);
+        new["identity"][0] = json!(11);
+        assert_eq!(same_origin(&old, &new), cfg!(target_os = "macos"));
+        assert_eq!(matches_rollout(&old, &new), cfg!(target_os = "macos"));
+        for key in ["native_volume", "project_volumes"] {
+            let mut replaced = old.clone();
+            replaced[key] = Value::Null;
+            if cfg!(target_os = "macos") {
+                assert!(!same_origin(&old, &replaced));
+            }
+        }
+        new["identity"][1] = json!(41);
+        assert!(!matches_rollout(&old, &new));
+        let original = old.clone();
+        old.as_object_mut().unwrap().remove("native_volume");
+        old.as_object_mut().unwrap().remove("project_volumes");
+        assert!(exact_profile(&old, original));
+        assert!(!same_origin(&old, &new));
+        assert!(!exact_profile(&old, new));
+    }
 
     #[test]
     fn relocation_preserves_only_shared_project_configuration() {

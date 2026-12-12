@@ -1,4 +1,7 @@
 //! A session owns one Git registration, with the source repository and branch recorded before launch.
+mod volume;
+pub(crate) use volume::{matches as matches_identity, matches_path, volume};
+
 use crate::supervisor::runtime;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -116,6 +119,17 @@ fn directory_identity(path: &Path) -> io::Result<Value> {
     Ok(json!([info.dev(), info.ino()]))
 }
 
+fn common_matches(common: &Path, record: &Value) -> io::Result<bool> {
+    let current = common.symlink_metadata()?;
+    Ok(current.is_dir()
+        && matches_path(
+            &record["common_identity"],
+            &record["common_volume"],
+            common,
+            &current,
+        ))
+}
+
 fn contains_directory(parent: &Path, candidate: &Path) -> bool {
     candidate.starts_with(parent)
         || parent.metadata().is_ok_and(|expected| {
@@ -213,6 +227,7 @@ pub(crate) fn claim(
     };
     let common = git_common(repo)?;
     let common_identity = directory_identity(&common)?;
+    let common_volume = volume(&common, &common.symlink_metadata()?);
     let base = String::from_utf8(git(repo, ["rev-parse", "--verify", "HEAD^{commit}"])?)
         .map_err(io::Error::other)?;
     let mut path = parent.join(name);
@@ -252,7 +267,7 @@ pub(crate) fn claim(
     let info = path.symlink_metadata()?;
     let record = json!({"path":path,"root":parent,"claim":[info.dev(),info.ino()],
         "ref":format!("refs/heads/swarm/{branch}"),"common":common,
-        "common_identity":common_identity,"base":base});
+        "common_identity":common_identity,"base":base,"common_volume":common_volume,"claim_volume":volume(&path,&info)});
     if !claim_matches(&path, &record).unwrap_or(false) {
         release_claim(&record);
         return Err(io::Error::other(
@@ -265,7 +280,7 @@ pub(crate) fn claim(
 fn claim_matches(path: &Path, record: &Value) -> io::Result<bool> {
     let info = path.symlink_metadata()?;
     Ok(info.is_dir()
-        && record["claim"] == json!([info.dev(), info.ino()])
+        && matches_path(&record["claim"], &record["claim_volume"], path, &info)
         && path.canonicalize()? == path)
 }
 
@@ -313,7 +328,7 @@ fn coordinates<'a>(repo: &Path, id: &str, record: &'a Value) -> io::Result<(&'a 
             return Err(io::Error::other("worktree: recorded destination changed"));
         }
         let common = git_common(repo)?;
-        if directory_identity(&common)? != record["common_identity"] {
+        if !common_matches(&common, record)? {
             return Err(io::Error::other(
                 "worktree: source Git directory identity changed",
             ));
@@ -617,7 +632,7 @@ fn removed_from_intent(journal: &Path, path: &Path, id: &str, record: &Value) ->
             .is_none_or(|parts| parts.len() != 2 || parts.iter().any(|part| !part.is_u64()))
         || admin.parent() != Some(&common.join("worktrees"))
         || git_common(common)? != common
-        || directory_identity(common)? != record["common_identity"]
+        || !common_matches(common, record)?
     {
         return Err(io::Error::other(
             "worktree: removal intent identity changed",
@@ -714,7 +729,7 @@ pub(crate) fn remove(repo: &Path, id: &str, record: &Value, journal: &Path) -> i
             verify_claim_owner(path, id, record)?;
             if owner_marker(path)? != marker
                 || directory_identity(admin)? != admin_identity
-                || directory_identity(&git_common(path)?)? != record["common_identity"]
+                || !common_matches(&git_common(path)?, record)?
             {
                 return Err(io::Error::other(
                     "worktree: Git administrative identity changed",
