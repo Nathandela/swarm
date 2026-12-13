@@ -31,6 +31,12 @@ def stage_plan(mixed, names):
     return stages, budgets * BUDGETS['whole_run_disk_bytes']
 
 
+def check_heartbeat(age, elapsed, wall):
+    assert abs(wall - elapsed) < 180, (
+        f'possible host suspension or clock change (wall={wall:.1f}s, monotonic={elapsed:.1f}s)')
+    assert -1 <= age < 180, f'stale or future stage heartbeat (age={age:.1f}s)'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path, help='private root created by mktemp')
@@ -150,8 +156,9 @@ def main():
                         assert not stop, 'queue stopped by signal'
                         heartbeat = stage / 'heartbeat.json'
                         freshness = time.time() - heartbeat.stat().st_mtime if heartbeat.exists() else time.monotonic() - start
-                        assert -1 <= freshness < 180, 'stale or future stage heartbeat'
-                        assert max(time.monotonic() - start, time.time() - wall) <= duration + 180, 'stage deadline exceeded'
+                        elapsed, real = time.monotonic() - start, time.time() - wall
+                        check_heartbeat(freshness, elapsed, real)
+                        assert max(elapsed, real) <= duration + 180, 'stage deadline exceeded'
                         time.sleep(2)
                 finally:
                     reap(stage, child, witnessed)

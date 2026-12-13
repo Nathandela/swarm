@@ -17,6 +17,14 @@ spec.loader.exec_module(queue)
 
 
 def verify_plan():
+    queue.check_heartbeat(10, 60, 60)
+    for age, elapsed, wall, reason in ((601, 5, 601, 'suspension'), (180, 200, 200, 'stale')):
+        try:
+            queue.check_heartbeat(age, elapsed, wall)
+        except AssertionError as error:
+            assert reason in str(error)
+        else:
+            raise AssertionError('invalid clock or heartbeat accepted')
     cap = queue.BUDGETS['whole_run_disk_bytes']
     assert queue.stage_plan(False, None) == (list(queue.STAGES), 3 * cap)
     assert queue.stage_plan(True, None) == queue.stage_plan(True, ['24h']) == ([('24h', 86400, 45)], cap)

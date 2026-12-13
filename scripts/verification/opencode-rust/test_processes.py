@@ -26,7 +26,10 @@ def verify_budget():
             with patch.dict(counts, change):
                 try:
                     processes.check_host('/', required, extra)
-                except RuntimeError:
+                except RuntimeError as exc:
+                    if 'critical' in change or 'available_percent' in change:
+                        assert f"available={counts['available_percent']}%" in str(exc)
+                        assert f"critical={counts['critical']}" in str(exc)
                     continue
                 raise AssertionError('unsafe budget accepted')
 

@@ -175,7 +175,8 @@ def check_host(scratch, required=0, extra_processes=0):
     """Check host budgets outside the fixture's PID and mount namespaces."""
     state = host_counters()
     if state['critical'] or not 10 <= state['available_percent'] <= 100:
-        raise RuntimeError('host memory pressure')
+        raise RuntimeError(f"host memory pressure (available={state['available_percent']}%, "
+                           f"critical={state['critical']})")
     for metric, cap, extra in (
         ('tasks', 'task_limit', extra_processes), ('user_tasks', 'user_limit', extra_processes),
         ('files', 'file_limit', 0), ('fds', 'fd_limit', 0),
