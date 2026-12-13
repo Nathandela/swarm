@@ -708,8 +708,11 @@ impl Calls {
                         live: None,
                     })
                 }
-                Err(_) => {
-                    eprintln!("discord: call helper unavailable; continuing in text");
+                Err(error) => {
+                    eprintln!(
+                        "discord: call helper unavailable ({:?}); continuing in text",
+                        error.kind()
+                    );
                     self.end(socket)?;
                 }
             }
@@ -728,6 +731,7 @@ impl Calls {
                 Ok(Some(Event::Join)) => {
                     if let Some(join) = self.room.join(call.generation, now) {
                         gateway::send(socket, join)?;
+                        eprintln!("discord: voice join requested");
                     } else {
                         self.end(socket)?;
                         break;
@@ -742,6 +746,7 @@ impl Calls {
                         break;
                     }
                     publications.bind(Some((call.id.clone(), call.generation)));
+                    eprintln!("discord: encrypted voice media ready");
                     call.output.play = Some((cue(), 0, now));
                     call.output.started = Some(now);
                     if self.backends.live {
@@ -777,6 +782,11 @@ impl Calls {
                     }
                 }
                 Err(err) => {
+                    eprintln!(
+                        "discord: voice media stopped ({:?}, ready={})",
+                        err.kind(),
+                        call.ready
+                    );
                     if err.kind() == io::ErrorKind::ConnectionAborted && self.room.rekey(now) {
                         self.approved = None;
                         self.last_check = None;
@@ -1181,6 +1191,128 @@ mod tests {
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::os::unix::fs::PermissionsExt;
     use tungstenite::{Message, WebSocket, accept, client, stream::MaybeTlsStream};
+
+    #[test]
+    #[ignore = "live owner-only Discord room, billed speech and bundled media required"]
+    fn personal_live_media_marker() -> io::Result<()> {
+        use crate::discord::{
+            config::{Place, snowflake},
+            guild,
+            rest::Discord,
+        };
+        let setting = |key| std::env::var(key).map_err(|_| invalid("missing live voice setting"));
+        let guild = setting("SWARM_LIVE_GUILD_ID")?;
+        let room = setting("SWARM_LIVE_ROOM_ID")?;
+        let mut cfg = Place::resolve(None)?.load()?;
+        if cfg.text("mode") != "personal"
+            || !cfg.0["calls"].is_null()
+            || !snowflake(&guild)
+            || !snowflake(&room)
+        {
+            return Err(invalid(
+                "expected a text-only personal connector and explicit room",
+            ));
+        }
+        let api = Discord::connect(&cfg)?;
+        let owner = cfg.text("owner_id");
+        let bot = cfg.text("application_id");
+        let server = api.request(&format!("/guilds/{guild}"), None)?;
+        if api.verify_app(&cfg)? != setting("SWARM_LIVE_BOT_NAME")?
+            || server["id"] != guild
+            || server["name"] != setting("SWARM_LIVE_GUILD_NAME")?
+            || server["owner_id"] != owner
+        {
+            return Err(invalid(
+                "expected the enrolled owner's guild and application",
+            ));
+        }
+        let channel = api.request(&format!("/channels/{room}"), None)?;
+        let voice = (1 << 10) | (1 << 20) | (1 << 21);
+        if channel["id"] != room || channel["guild_id"] != guild || channel["type"] != 2 {
+            return Err(invalid("expected the selected ordinary voice room"));
+        }
+        for actor in [owner, bot] {
+            let rights = guild::member_permissions(|path| guild::lookup(&api, path), &room, actor)?;
+            if rights & 8 == 0 && rights & voice != voice {
+                return Err(invalid("missing voice permissions"));
+            }
+        }
+        // Only the marker sink consumes transcripts. Never open a dispatcher or touch its bridge.
+        let scope = json!({"installation_id":cfg.text("installation_id"),"owner_id":owner,
+            "application_id":bot,"channel_id":cfg.text("dm_channel_id"),
+            "supervisor_socket":cfg.text("daemon_socket"),
+            "launch":{"manager":{"conversation_id":"discord-teammate-personal-smoke"}}});
+        cfg.0["calls"] = json!({"mode":"personal","guild_id":guild,"room_id":room,
+            "discussion_id":cfg.text("dm_channel_id"),"speech_state_dir":setting("SWARM_LIVE_SPEECH_DIR")?});
+        let dir = crate::test_temp::root().join(format!("voice-{}", runtime::random_id()?));
+        runtime::private_dir(&dir)?;
+        let result = (|| {
+            let continuity = Continuity::default();
+            // Require a fresh unmuted entry even if the owner was present at startup.
+            let _previous = continuity.connect();
+            let (socket, cursor) = gateway::open(&cfg)?;
+            let driver = Driver::start_with(
+                socket,
+                cursor,
+                &cfg,
+                &dir,
+                Some(scope),
+                Backends {
+                    live: true,
+                    ..Backends::default()
+                },
+                &continuity,
+            );
+            if driver.status() != "waiting" {
+                return Err(invalid("live media initialization failed"));
+            }
+            driver.discussion_ready.store(true, Ordering::Release);
+            eprintln!("Listening for a fresh owner entry. After the cue say: Purple umbrella.");
+            let deadline = Instant::now() + Duration::from_secs(300);
+            let mut joined = false;
+            while Instant::now() < deadline {
+                if driver.status() == "active" {
+                    if !joined {
+                        eprintln!("Media ready.");
+                    }
+                    joined = true;
+                } else if joined {
+                    return Err(invalid("call ended before the marker"));
+                }
+                match driver.inbound.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Ok(Ingress::Discord(_))) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Ok(Ok(Ingress::Transcript(origin, text))) => {
+                        if !text
+                            .trim()
+                            .trim_end_matches(['.', '!', '?'])
+                            .eq_ignore_ascii_case("purple umbrella")
+                        {
+                            eprintln!("Marker not recognized.");
+                            continue;
+                        }
+                        verify_live(&dir, &origin)?;
+                        driver
+                            .readout
+                            .try_send(Readout::Publication(
+                                "marker".into(),
+                                origin,
+                                "Purple umbrella verified.".into(),
+                            ))
+                            .map_err(|_| invalid("marker revoked"))?;
+                        eprintln!("Marker verified. Synthetic readout queued.");
+                        thread::sleep(Duration::from_secs(10));
+                        stop(&dir, cfg.text("installation_id"))?;
+                        return Ok(());
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => return Err(invalid("live Gateway stopped")),
+                }
+            }
+            Err(invalid("timed out waiting for owner marker"))
+        })();
+        fs::remove_dir(&dir)?;
+        result
+    }
 
     #[test]
     fn pending_transcript_is_queued_once_and_expires_before_upload() {

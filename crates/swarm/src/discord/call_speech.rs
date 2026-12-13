@@ -408,6 +408,30 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "billed synthetic speech round trip, requires SWARM_LIVE_SPEECH_DIR"]
+    fn hosted_synthetic_speech_round_trip() -> io::Result<()> {
+        let dir = std::env::var_os("SWARM_LIVE_SPEECH_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| invalid("set an absolute SWARM_LIVE_SPEECH_DIR"))?;
+        let key = super::super::config::load_token(&dir.join("openai.key"))?;
+        let phrase = "purple umbrella";
+        let mut pcm = render(&RenderCancel::default(), &key, phrase)?;
+        if pcm.len() > 3 * 24_000 * 2 {
+            return Err(invalid("synthetic readout exceeds three seconds"));
+        }
+        pcm.resize(pcm.len().div_ceil(FRAME_BYTES) * FRAME_BYTES, 0);
+        let session = transcription_session();
+        let transcript = transcribe(&session, &key, &pcm);
+        session.shutdown();
+        assert!(
+            words(&transcript?) == phrase,
+            "synthetic transcript mismatch"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn revoked_transcription_does_not_dial_after_resolution() {
         use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
         #[derive(Debug)]
