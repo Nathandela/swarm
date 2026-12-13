@@ -82,10 +82,39 @@ On 12 December 2026 the Mac arm64 workspace passed formatting, locked build, war
 
 The Linux x86-64 test executables were cross-compiled from an independently checked source snapshot and ran on the native Linux host in isolated namespaces. All 551 unit and 19 integration tests passed. Both platforms excluded 32 opt-ins from the default count. An earlier build that included a partial history patch was excluded from the evidence. The final Linux executable SHA-256 was `d495e80ca6fdc494c2a263928b110f14c401635be0a4bad2c8fee3dfc9bd0f70`.
 
-## Release disposition
+## Field preview on 13 December 2026
 
-**Hold promotion.** The production allowlist is empty. The bridge admission and rollback changes, including explicit restart-and-resume, are available on the implementation branch only. Runtime 1.0.15 has its original activation behavior. No new release version, signed production pair, public archive or update-feed change has been authorized by this evidence.
+The operator selected a shorter integration run and requested a voice preview for personal testing. This changes the scope of the preview. The sustained runs remain incomplete.
 
-The Linux x86-64 development trial started on 12 December 2026 at `64ae1228` and reached 36 completed ticks while running. Darwin restarted on a fresh root at `12da866b` after the first failure. These are different revisions. Neither running trial qualifies a release. Run the [bounded queue](../../scripts/verification/opencode-rust/README.md) with `--mixed --stage 24h`. Inspect final status, actual elapsed time, stage result, sampler hash, missed samples, receipt counts, growth and cleanup. A running queue or a host suspension never counts as a pass.
+| Trial | Evidence |
+| --- | --- |
+| Mac mixed workload at `12da866b` | The earlier run completed 124 interactions, 96 scheduled turns and 12 daemon recoveries before clamshell sleep at 19:36:29 CET on 12 December. Across one sampler interval, wall time advanced 601.222 seconds while monotonic time advanced 5.012 seconds. The watchdog reported stale telemetry and the driver reported a missed minute. Cleanup passed. A later long run was stopped by request and drained. |
+| Linux mixed workload at `64ae1228` | Host pressure stopped the earlier run after 223 interactions, 171 scheduled turns and 22 daemon recoveries. The last readable sample showed 23.23 MiB for Swarm daemon and shims combined and 836.5 MiB for OpenCode. The failing pressure reading was unavailable. No terminal result was written. No verified process survived. |
+| Short mixed run on each platform | Runtime `12da866b`, watchdog `acfbff6c`, native OpenCode 1.19.3 with offline inference. Mac completed 18 inputs, 18 operator interactions, 18 fixture publications, four restarts, eight decisions and one scheduled completion. Linux completed 22 of each interaction, five restarts, ten decisions and two scheduled completions. Both passed 90 seconds and cleanup. No extrapolation to a full day. |
+| Darwin signed fixtures | An unauthorized pair retained 30 PTYs and 60 exact inputs. Explicit carry resumed a synthetic Claude session with a matching transcript and started a fresh worker for the missing transcript. Repeated restore preserved the successor identities. Disposable keys and versions only. |
+| Voice components | Native arm64 and Intel under Rosetta passed 47 Rust call and routing checks and 18 Node checks each. Two DAVE peers exchanged 200 synthetic frames across both encryption modes and architectures. Hosted speech rendered a two-word synthetic marker and transcribed the exact words in 3.85 seconds for the entire test. This measures no listener latency. |
+| Live Discord | Two private-thread messages and a CSV were verified on the enrolled owner's designated test guild. Archival and read-only recheck passed with an unchanged receipt. The bot lacked permission to create a private voice room. The owner selected the existing ordinary test room and confirmed that the bot never joined. Effective view, connect and speak checks passed. The separate Gateway listener timed out without media readiness or an accepted marker. The installed text service stayed in place. No successful personal or team voice call is claimed. |
+
+The opt-in tests are `discord::rest::live_transport::owner_voice_room_access`, `discord::call_speech::tests::hosted_synthetic_speech_round_trip` and `discord::call_runtime::tests::personal_live_media_marker`. The last one needs a test binary built with the exact media pins beside its verified media bundle. It accepts a fresh solo entry, sends no text or manager work and only queues the fixed marker reply. A queued reply still needs listener confirmation.
+
+### Signed 1.0.16 preview
+
+[Rust 1.0.16](https://github.com/Nathandela/swarm/releases/tag/rust/v1.0.16) was published as a prerelease on 13 December 2026 at 16:23 UTC from `a7ff4e8cb428e4575fb31ea877633e8f76e06cc4`. The frozen code passed formatting, locked build, warnings-denied Clippy, 550 unit and 19 integration tests on Darwin arm64. The default run excluded 35 opt-ins. All 13 release-verifier tests passed. The no-join attempt above used the integration test before the version bump and the additional media diagnostic messages.
+
+The clean detached build used the pinned Rust compiler, Zig 0.14.1 for Linux and all four checksum-verified Node 24.17.0 archives. The signer matched the pinned Ed25519 public key. The signed manifest SHA-256 is `29568ae05d09f6b13b94205355a36e95474e6c0867fdc540ef3bdc7e835afded`. Both the draft and the public release returned nine byte-identical files.
+
+| Signed package | SHA-256 |
+| --- | --- |
+| Darwin universal | `82731a4e3e3b39f0ddfd1fa73f243e176ce710da1e2675efb710b1d4ff190b66` |
+| Linux amd64 | `aa6150e5793e9d14fd6c9e28f054ec79d220ea61b6a05e93b74c9296a3f4fc13` |
+| Linux arm64 | `7b0454edf56c8cd2d0ed4a5ece37d571fe094d26075e5d70631265b0b757cce0` |
+
+The standalone Mac installation passed signature and packaged media checks on arm64 and x86-64 under Rosetta. A separate private managed installation staged and activated the signed update from 1.0.15, enrolled the active bridge proof and rolled back to 1.0.15 before new work. The Linux archives passed digest, manifest and member verification. Installed Linux behavior remains open for these exact packages.
+
+## General release disposition
+
+**Hold general promotion.** The production allowlist is empty. The 1.0.16 preview ships bridge admission and explicit restart-and-resume. Runtime 1.0.15 retains its original activation behavior and remains GitHub Latest. Neither the managed update feed nor the Cask changed.
+
+For sustained verification run the [bounded queue](../../scripts/verification/opencode-rust/README.md) with `--mixed --stage 24h`. Inspect final status, actual elapsed time, stage result, sampler hash, missed samples, receipt counts, growth and cleanup. A running queue or a host suspension never counts as a pass.
 
 Remaining gates include the native soak results, 72-hour mixed stage on a fresh root, full pressure and lifecycle seed matrices, quiet-host timing, current signed candidate staging and crash windows, all five provider families during handoff, enrolled Discord recovery on an isolated application, real hosted personal and team conversations with consenting listeners, and target-specific signing, rollback and canary checks. See the [release contract](../specifications/production/README.md) and the separate Beads workstreams for the required evidence. No live voice trial is permitted to reuse a production audience as a fixture.
