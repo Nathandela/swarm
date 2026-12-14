@@ -1,6 +1,6 @@
 use super::{
     Board, Modal, field,
-    launch::{ACCENT, DIM, PLAIN, TITLE, block_cursor, spans},
+    launch::{ACCENT, DIM, PLAIN, TITLE, block_cursor},
     name,
     navigation::{GROUPS, ORDERS, Row, truncation},
     session_form::{CONFIRM_HINT, RENAME_HINT, TAG_HINT},
@@ -461,128 +461,272 @@ pub(super) fn edit_label(row: &Value, draft: &super::Editor, tag: bool, cols: u1
     }
 }
 
-pub(super) fn view(board: &Board, screen: &mut String, cols: u16, height: u16) {
-    let (input, review) = counts(board.rows.iter());
-    let mut detail = format!("{input} input · {review} review");
-    let title = if detail.width() + 8 <= usize::from(cols) {
-        "swarm · "
-    } else {
-        ""
-    };
-    if cols >= 72 {
-        detail += &format!(
-            " · group: {} · order: {}",
-            GROUPS[board.layout.group], ORDERS[board.layout.order]
-        );
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Line {
+    content: String,
+    full_width: bool,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Frame {
+    geometry: (u16, u16),
+    lines: Vec<Line>,
+    cursor_edge: bool,
+}
+
+fn render_spans(cols: u16, pieces: &[(&str, String)]) -> Line {
+    let mut content = String::new();
+    let mut remaining = cols;
+    for (style, text) in pieces {
+        let visible = super::clip(text, remaining);
+        content.push_str(style);
+        content.push_str(&visible);
+        let used = visible.width();
+        if used < text.width() {
+            remaining = remaining.saturating_sub(used as u16);
+            break;
+        }
+        remaining = remaining.saturating_sub(used as u16);
+        if remaining == 0 {
+            break;
+        }
     }
-    spans(screen, 1, cols, &[(TITLE, title.into()), (DIM, detail)]);
-    if board.upgrading {
-        for (index, text) in board.upgrade_banner(height).into_iter().enumerate() {
-            spans(
-                screen,
-                index as u16 + 2,
-                cols,
-                &[(PLAIN, "  ".into()), (TITLE, text)],
+    content.push_str(PLAIN);
+    Line {
+        content,
+        full_width: remaining == 0 && cols > 0,
+    }
+}
+
+fn overlay_footer(cols: u16, hint: &str) -> (Line, bool) {
+    let hint = super::clip(hint, cols.saturating_sub(2));
+    let version = option_env!("SWARM_BUILD_VERSION").unwrap_or("dev");
+    let width = hint.width().saturating_add(2);
+    let edge_gap = usize::from(cols).saturating_sub(width + version.width());
+    let available = cols.saturating_sub(2);
+    let display_hint = if hint.width() > usize::from(available) && available > 0 {
+        format!("{}…", super::clip(&hint, available - 1))
+    } else {
+        hint
+    };
+    let gap = usize::from(available).saturating_sub(display_hint.width() + version.width());
+    let mut pieces = vec![(PLAIN, "  ".into()), (DIM, display_hint)];
+    if gap >= 3 && !version.is_empty() {
+        pieces.extend([(PLAIN, " ".repeat(gap)), (DIM, version.into())]);
+    }
+    let cursor_edge = width == usize::from(cols) || edge_gap >= 3 && !version.is_empty();
+    (render_spans(cols, &pieces), cursor_edge)
+}
+
+impl Frame {
+    pub(super) fn build(board: &Board, (cols, height): (u16, u16)) -> Self {
+        let mut lines = vec![Line::default(); usize::from(height)];
+        let set = |lines: &mut [Line], row: u16, line: Line| {
+            if let Some(slot) = row
+                .checked_sub(1)
+                .and_then(|i| lines.get_mut(usize::from(i)))
+            {
+                *slot = line;
+            }
+        };
+
+        let (input, review) = counts(board.rows.iter());
+        let mut detail = format!("{input} input · {review} review");
+        let title = if detail.width() + 8 <= usize::from(cols) {
+            "swarm · "
+        } else {
+            ""
+        };
+        if cols >= 72 {
+            detail += &format!(
+                " · group: {} · order: {}",
+                GROUPS[board.layout.group], ORDERS[board.layout.order]
             );
         }
-    } else if let Some((message, _)) = &board.banner {
-        let text = truncation(&format!("● {message}"), cols.saturating_sub(2));
-        spans(screen, 2, cols, &[(PLAIN, "  ".into()), (TITLE, text)]);
-    }
-    let parents = if compact(cols) {
-        Parents::new()
-    } else {
-        parents(&board.rows)
-    };
-    let focus = board.current_focus();
-    for (index, row) in board
-        .display_rows()
-        .iter()
-        .skip(board.top)
-        .take(board.body_capacity(height))
-        .enumerate()
-    {
-        let selected = focus.is_some() && row.focus() == focus;
-        let y = board.body_first(height) + index as u16;
-        match row {
-            Row::Session(row) => spans(
-                screen,
-                y,
-                cols,
-                &session(board, &parents, row, selected, cols, y),
-            ),
-            Row::Section { id, count, folded } => {
-                let (input, review) = counts(
-                    board
-                        .sections
-                        .iter()
-                        .filter(|(section, _)| section == id)
-                        .flat_map(|(_, indices)| indices.iter())
-                        .map(|&index| &board.rows[index]),
-                );
-                let marker = if selected {
-                    "▌"
-                } else if *folded {
-                    "▸"
-                } else {
-                    "▾"
-                };
-                let mut title = board.section_title(id).to_uppercase();
-                let mut totals = format!(" ({count} · {input} input · {review} review)");
-                if 2 + title.width() + totals.width() > usize::from(cols) {
-                    totals = format!(" ({count}) {input}i {review}r");
-                    title = truncation(&title, cols.saturating_sub(2 + totals.width() as u16));
-                }
-                let style = if board.layout.group == 0 && *id != super::discussions::SECTION {
-                    group_style(id, true)
-                } else {
-                    TITLE
-                };
-                spans(
-                    screen,
-                    y,
-                    cols,
-                    &[(style, format!("{marker} {title}{totals}"))],
+        set(
+            &mut lines,
+            1,
+            render_spans(cols, &[(TITLE, title.into()), (DIM, detail)]),
+        );
+        if board.upgrading {
+            for (index, text) in board.upgrade_banner(height).into_iter().enumerate() {
+                set(
+                    &mut lines,
+                    index as u16 + 2,
+                    render_spans(cols, &[(PLAIN, "  ".into()), (TITLE, text)]),
                 );
             }
-            Row::Spacer => {}
+        } else if let Some((message, _)) = &board.banner {
+            let text = truncation(&format!("● {message}"), cols.saturating_sub(2));
+            set(
+                &mut lines,
+                2,
+                render_spans(cols, &[(PLAIN, "  ".into()), (TITLE, text)]),
+            );
+        }
+        let parents = if compact(cols) {
+            Parents::new()
+        } else {
+            parents(&board.rows)
+        };
+        let focus = board.current_focus();
+        for (index, row) in board
+            .display_rows()
+            .iter()
+            .skip(board.top)
+            .take(board.body_capacity(height))
+            .enumerate()
+        {
+            let selected = focus.is_some() && row.focus() == focus;
+            let y = board.body_first(height) + index as u16;
+            match row {
+                Row::Session(row) => set(
+                    &mut lines,
+                    y,
+                    render_spans(cols, &session(board, &parents, row, selected, cols, y)),
+                ),
+                Row::Section { id, count, folded } => {
+                    let (input, review) = counts(
+                        board
+                            .sections
+                            .iter()
+                            .filter(|(section, _)| section == id)
+                            .flat_map(|(_, indices)| indices.iter())
+                            .map(|&index| &board.rows[index]),
+                    );
+                    let marker = if selected {
+                        "▌"
+                    } else if *folded {
+                        "▸"
+                    } else {
+                        "▾"
+                    };
+                    let mut title = board.section_title(id).to_uppercase();
+                    let mut totals = format!(" ({count} · {input} input · {review} review)");
+                    if 2 + title.width() + totals.width() > usize::from(cols) {
+                        totals = format!(" ({count}) {input}i {review}r");
+                        title = truncation(&title, cols.saturating_sub(2 + totals.width() as u16));
+                    }
+                    let style = if board.layout.group == 0 && *id != super::discussions::SECTION {
+                        group_style(id, true)
+                    } else {
+                        TITLE
+                    };
+                    set(
+                        &mut lines,
+                        y,
+                        render_spans(cols, &[(style, format!("{marker} {title}{totals}"))]),
+                    );
+                }
+                Row::Spacer => {}
+            }
+        }
+
+        if let Some(notice) = board.version_notice(height) {
+            set(
+                &mut lines,
+                height.saturating_sub(1),
+                render_spans(cols, &[(PLAIN, truncation(notice, cols))]),
+            );
+        }
+
+        let mut cursor_edge = false;
+        if !board.notice.is_empty() {
+            set(
+                &mut lines,
+                height,
+                render_spans(cols, &[("\x1b[33m", board.notice.clone())]),
+            );
+        } else {
+            let overlay_hint = match &board.modal {
+                Some(Modal::Edit { tag: true, .. }) => Some(TAG_HINT),
+                Some(Modal::Edit { .. }) => Some(RENAME_HINT),
+                Some(Modal::Confirm { .. }) => Some(CONFIRM_HINT),
+                _ => None,
+            };
+            if let Some(hint) = overlay_hint {
+                let (footer, edge) = overlay_footer(cols, hint);
+                set(&mut lines, height, footer);
+                cursor_edge = edge;
+            } else {
+                let mut footer = board
+                    .button_view(cols, height)
+                    .into_iter()
+                    .map(|(button, ..)| button)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let version = option_env!("SWARM_BUILD_VERSION").unwrap_or("dev");
+                let gap = usize::from(cols).saturating_sub(footer.width() + version.width());
+                if cols >= 72 && gap >= 3 && !version.is_empty() {
+                    footer += &" ".repeat(gap);
+                    footer += version;
+                }
+                cursor_edge = footer.width() == usize::from(cols);
+                set(&mut lines, height, render_spans(cols, &[(PLAIN, footer)]));
+            }
+        }
+
+        Self {
+            geometry: (cols, height),
+            lines,
+            cursor_edge,
         }
     }
 
-    if let Some(notice) = board.version_notice(height) {
-        spans(
-            screen,
-            height - 1,
-            cols,
-            &[(PLAIN, truncation(notice, cols))],
-        );
-    }
-    let overlay_hint = match &board.modal {
-        Some(Modal::Edit { tag: true, .. }) => Some(TAG_HINT),
-        Some(Modal::Edit { .. }) => Some(RENAME_HINT),
-        Some(Modal::Confirm { .. }) => Some(CONFIRM_HINT),
-        _ => None,
-    };
-    if let Some(hint) = overlay_hint {
-        super::session_form::footer(screen, height, cols, hint);
-        return;
+    pub(super) fn invalidate_row(&mut self, row: u16) {
+        if let Some(slot) = row
+            .checked_sub(1)
+            .and_then(|index| self.lines.get_mut(usize::from(index)))
+        {
+            slot.content.clear();
+            slot.full_width = true;
+        }
     }
 
-    let mut footer = board
-        .button_view(cols, height)
-        .into_iter()
-        .map(|(button, ..)| button)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let version = option_env!("SWARM_BUILD_VERSION").unwrap_or("dev");
-    let gap = usize::from(cols).saturating_sub(footer.width() + version.width());
-    if cols >= 72 && gap >= 3 && !version.is_empty() {
-        footer += &" ".repeat(gap);
-        footer += version;
+    pub(super) fn paint(&self, out: &mut String, previous: Option<&Self>) {
+        let (cols, rows) = self.geometry;
+        let previous = previous.filter(|prev| prev.geometry == self.geometry);
+        let mut wrote = false;
+        if previous.is_none() {
+            out.push_str("\x1b[?25l\x1b[0m\x1b[H\x1b[2J");
+            wrote = true;
+        }
+        for (index, line) in self.lines.iter().enumerate() {
+            let row = index as u16 + 1;
+            if let Some(prev) = previous {
+                if prev.lines[index] == *line {
+                    continue;
+                }
+                if !wrote {
+                    out.push_str("\x1b[?25l");
+                    wrote = true;
+                }
+                if line.content.is_empty() {
+                    let _ = write!(out, "\x1b[{row};1H\x1b[0m\x1b[K");
+                } else if line.full_width {
+                    let _ = write!(out, "\x1b[{row};1H\x1b[0m{}", line.content);
+                } else {
+                    let _ = write!(out, "\x1b[{row};1H\x1b[0m{}\x1b[K", line.content);
+                }
+            } else if !line.content.is_empty() {
+                let _ = write!(out, "\x1b[{row};1H{}", line.content);
+            }
+        }
+        if wrote && self.cursor_edge {
+            let _ = write!(out, "\x1b[{rows};{cols}H");
+        }
     }
-    let at_edge = footer.width() == usize::from(cols);
-    spans(screen, height, cols, &[(PLAIN, footer)]);
-    if at_edge {
+}
+
+pub(super) fn view(board: &Board, screen: &mut String, cols: u16, height: u16) {
+    let frame = Frame::build(board, (cols, height));
+    for (index, line) in frame.lines.iter().enumerate() {
+        if !line.content.is_empty() {
+            let row = index as u16 + 1;
+            let _ = write!(screen, "\x1b[{row};1H{}", line.content);
+        }
+    }
+    if frame.cursor_edge {
         let _ = write!(screen, "\x1b[{height};{cols}H");
     }
 }
@@ -657,5 +801,105 @@ mod tests {
             attention_change(std::slice::from_ref(&next), std::slice::from_ref(&next)),
             None
         );
+    }
+
+    #[test]
+    fn incremental_paint_updates_only_changed_rows_without_clearing_screen() {
+        let mut board = Board {
+            columns: 80,
+            rows: vec![
+                json!({
+                    "id":"a/work", "agent":"codex", "name":"Working",
+                    "group":"working", "group_entered_at":"2026-01-01T00:00:00Z",
+                    "status":{"Process":"running","Turn":"active","Interaction":"none"}
+                }),
+                json!({
+                    "id":"a/idle", "agent":"agy", "name":"Idle",
+                    "group":"ready_for_review", "group_entered_at":"2026-01-01T00:00:00Z",
+                    "status":{"Process":"running","Turn":"idle","Interaction":"none"}
+                }),
+            ],
+            ..Board::default()
+        };
+        board.rebuild_sections();
+        let geometry = (80, 12);
+
+        let first = Frame::build(&board, geometry);
+        let mut initial = String::new();
+        first.paint(&mut initial, None);
+        assert!(initial.contains("\x1b[H\x1b[2J"));
+        assert!(initial.contains("Working"));
+        assert!(initial.contains("Idle"));
+
+        let mut noop = String::new();
+        first.paint(&mut noop, Some(&first));
+        assert!(noop.is_empty());
+
+        board.spinner = 1;
+        let second = Frame::build(&board, geometry);
+        let mut tick = String::new();
+        second.paint(&mut tick, Some(&first));
+        assert!(!tick.contains("\x1b[2J"));
+        assert!(tick.contains("Working"));
+        assert!(!tick.contains("Idle"));
+        assert!(!tick.contains("swarm · "));
+    }
+
+    #[test]
+    fn incremental_paint_erases_vacated_rows_and_preserves_full_width_edge() {
+        let mut board = Board {
+            columns: 80,
+            rows: vec![
+                json!({
+                    "id":"a/one", "agent":"codex", "name":"Alpha",
+                    "group":"ready_for_review", "group_entered_at":"2026-01-01T00:00:00Z",
+                    "status":{"Process":"running","Turn":"idle","Interaction":"none"}
+                }),
+                json!({
+                    "id":"a/two", "agent":"codex", "name":"Beta",
+                    "group":"ready_for_review", "group_entered_at":"2026-01-01T00:00:00Z",
+                    "status":{"Process":"running","Turn":"idle","Interaction":"none"}
+                }),
+            ],
+            ..Board::default()
+        };
+        board.rebuild_sections();
+        let geometry = (80, 10);
+        let mut first = Frame::build(&board, geometry);
+
+        board.rows.pop();
+        board.rebuild_sections();
+        let second = Frame::build(&board, geometry);
+        let mut delta = String::new();
+        second.paint(&mut delta, Some(&first));
+        assert!(!delta.contains("\x1b[2J"));
+        assert!(!delta.contains("Beta"));
+        assert!(delta.contains("\x1b[0m\x1b[K"));
+
+        // Invalidating a single row forces only that row to repaint on an otherwise identical frame.
+        first.invalidate_row(1);
+        let unchanged = Frame::build(&board, geometry);
+        let mut repainted = String::new();
+        unchanged.paint(&mut repainted, Some(&first));
+        assert!(repainted.contains("\x1b[1;1H"));
+
+        // Full-width rows must not emit EL (\x1b[K) after writing column cols.
+        let prev = Frame {
+            geometry: (5, 2),
+            lines: vec![Line::default(), Line::default()],
+            cursor_edge: false,
+        };
+        let full = Frame {
+            geometry: (5, 2),
+            lines: vec![
+                render_spans(5, &[(PLAIN, "12345".into())]),
+                render_spans(5, &[(PLAIN, "12".into())]),
+            ],
+            cursor_edge: false,
+        };
+        let mut out = String::new();
+        full.paint(&mut out, Some(&prev));
+        assert!(out.contains("\x1b[1;1H\x1b[0m\x1b[0m12345\x1b[0m\x1b[2;1H"));
+        assert!(out.ends_with("\x1b[K"));
     }
 }
