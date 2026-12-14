@@ -594,6 +594,52 @@ fn composer(screen: &vt100::Screen, draft: &str, footer: &str) -> bool {
         }
 }
 
+// Select first and wait for a fresh draw before confirming. Newer releases default to exit.
+pub(crate) fn trust_key(grid: &str, workspace: &std::path::Path) -> Option<&'static [u8]> {
+    let lines: Vec<_> = grid
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let [
+        rule,
+        "Accessing workspace:",
+        path,
+        body @ ..,
+        "Security guide",
+        first,
+        second,
+        footer,
+    ] = lines.as_slice()
+    else {
+        return None;
+    };
+    if rule.len() < 12
+        || !rule.chars().all(|c| c == '─')
+        || *path != workspace.to_str()?
+        || !body.first()?.starts_with("Quick safety check:")
+        || body.iter().any(|l| l.contains('❯'))
+        || !footer.eq_ignore_ascii_case("enter to confirm · esc to cancel")
+    {
+        return None;
+    }
+    let option = |s: &str, number: &str| {
+        let label = s.strip_prefix("❯ ").unwrap_or(s);
+        let yes = match label.strip_prefix(number).unwrap_or(label) {
+            "Yes, I trust this folder" => true,
+            "No, exit" => false,
+            _ => return None,
+        };
+        Some((yes, s.starts_with("❯ ")))
+    };
+    match (option(first, "1. ")?, option(second, "2. ")?) {
+        ((true, true), (false, false)) | ((false, false), (true, true)) => Some(b"\r"),
+        ((true, false), (false, true)) => Some(b"\x1b[A"),
+        ((false, true), (true, false)) => Some(b"\x1b[B"),
+        _ => None,
+    }
+}
+
 pub(crate) fn startup_attention(screen: &vt100::Screen) -> bool {
     let grid = screen.contents();
     [
@@ -611,6 +657,36 @@ pub(crate) fn startup_attention(screen: &vt100::Screen) -> bool {
 #[cfg(test)]
 mod schedule_tests {
     use super::*;
+
+    #[test]
+    fn startup_folder_requires_an_exact_frame_and_selected_yes() {
+        let frame = |options: &str| {
+            format!(
+                "──────────────────\n Accessing workspace:\n\n /repo\n Quick safety check: Is this a project you trust?\n Security guide\n {options}\n Enter to confirm · Esc to cancel"
+            )
+        };
+        let cwd = std::path::Path::new("/repo");
+        let current = frame("❯ No, exit\n   Yes, I trust this folder");
+        assert_eq!(trust_key(&current, cwd), Some(&b"\x1b[B"[..]));
+        assert_eq!(
+            trust_key(&frame("No, exit\n ❯ Yes, I trust this folder"), cwd),
+            Some(&b"\r"[..])
+        );
+        assert_eq!(
+            trust_key(&frame("❯ 1. Yes, I trust this folder\n 2. No, exit"), cwd),
+            Some(&b"\r"[..])
+        );
+        assert!(trust_key(&current, std::path::Path::new("/repo/child")).is_none());
+        for grid in [
+            format!("transcript\n{current}"),
+            format!("{current}\n❯"),
+            frame("❯ No, exit\n ❯ Yes, I trust this folder"),
+            frame("No, exit\n Yes, I trust this folder"),
+            frame("❯ No, exit\n Yes, allow execution"),
+        ] {
+            assert!(trust_key(&grid, cwd).is_none());
+        }
+    }
 
     #[test]
     fn scheduled_composer_refuses_modal_or_owner_draft() {

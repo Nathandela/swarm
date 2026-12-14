@@ -14,7 +14,7 @@ const PRIVATE: &str = "setup trust: config directory must be private and owned b
 const IDENTITY: &str =
     "setup trust: workspace must be a directory on a filesystem that records its creation time";
 
-fn user_config() -> io::Result<PathBuf> {
+pub(crate) fn user_config() -> io::Result<PathBuf> {
     #[cfg(target_os = "linux")]
     if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
         let dir = PathBuf::from(xdg);
@@ -101,7 +101,45 @@ fn identity(workspace: &Path) -> io::Result<String> {
     ))
 }
 
-fn consent(workspace: &Path, dir: &Path, marker: &Path) -> Option<bool> {
+#[derive(PartialEq)]
+pub(crate) struct Consent {
+    pub workspace: PathBuf,
+    marker: PathBuf,
+    identity: String,
+    pub profile_hooks: bool,
+}
+
+fn paths(config: &Path, workspace: &Path) -> (PathBuf, PathBuf) {
+    let dir = config.join("swarm/setup-trust");
+    let marker = dir.join(format!(
+        "{:x}",
+        Sha256::digest(workspace.as_os_str().as_bytes())
+    ));
+    (dir, marker)
+}
+
+pub(crate) fn enrolled(config: &Path, cwd: &Path) -> Option<Consent> {
+    if !config.is_absolute() || !cwd.is_absolute() {
+        return None;
+    }
+    let workspace = cwd.canonicalize().ok()?;
+    let (dir, marker) = paths(config, &workspace);
+    consent(&workspace, &dir, &marker)
+}
+
+impl Consent {
+    pub(crate) fn valid(&self, cwd: &Path) -> bool {
+        cwd.canonicalize().is_ok_and(|p| p == self.workspace)
+            && self
+                .marker
+                .parent()
+                .and_then(|dir| consent(&self.workspace, dir, &self.marker))
+                .as_ref()
+                == Some(self)
+    }
+}
+
+fn consent(workspace: &Path, dir: &Path, marker: &Path) -> Option<Consent> {
     let identity = identity(workspace).ok()?;
     let meta = dir.symlink_metadata().ok()?;
     if !meta.is_dir() || !private(&meta) {
@@ -118,13 +156,16 @@ fn consent(workspace: &Path, dir: &Path, marker: &Path) -> Option<bool> {
     }
     let mut data = Vec::new();
     file.take(256).read_to_end(&mut data).ok()?;
-    if data == format!("{identity} workspace\n").as_bytes() {
-        Some(false)
-    } else if data == format!("{identity} profile\n").as_bytes() {
-        Some(true)
-    } else {
-        None
+    let profile_hooks = data == format!("{identity} profile\n").as_bytes();
+    if !profile_hooks && data != format!("{identity} workspace\n").as_bytes() {
+        return None;
     }
+    Some(Consent {
+        workspace: workspace.into(),
+        marker: marker.into(),
+        identity,
+        profile_hooks,
+    })
 }
 
 fn set(dir: &Path, marker: &Path, workspace: &Path, scope: Option<&str>) -> io::Result<()> {
@@ -195,11 +236,7 @@ fn report(path: &Path, state: &str, suffix: &str) -> io::Result<()> {
 
 fn execute(action: &OsStr, path: &Path, profile: bool) -> io::Result<()> {
     let workspace = physical(path)?;
-    let dir = user_config()?.join("swarm/setup-trust");
-    let marker = dir.join(format!(
-        "{:x}",
-        Sha256::digest(workspace.as_os_str().as_bytes())
-    ));
+    let (dir, marker) = paths(&user_config()?, &workspace);
     if action == "off" {
         set(&dir, &marker, &workspace, None)?;
         return report(
@@ -216,13 +253,13 @@ fn execute(action: &OsStr, path: &Path, profile: bool) -> io::Result<()> {
             Some(if profile { "profile" } else { "workspace" }),
         )?;
     }
-    if let Some(profile) = consent(&workspace, &dir, &marker) {
+    if let Some(consent) = consent(&workspace, &dir, &marker) {
         report(
             &workspace,
             "on",
             " Codex saves folder and project hook approvals in its profile.",
         )?;
-        if profile {
+        if consent.profile_hooks {
             println!(
                 "Codex also saves approvals for new or changed user and plugin hooks; they apply wherever that profile loads them."
             );
@@ -250,4 +287,33 @@ pub fn run(args: &[OsString]) -> u8 {
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_consent_expires_on_scope_change_revocation_or_path_replacement() {
+        let root = crate::test_temp::root().join(crate::supervisor::runtime::random_id().unwrap());
+        let work = root.join("workspace");
+        fs::create_dir_all(&work).unwrap();
+        let work = work.canonicalize().unwrap();
+        let (dir, marker) = paths(&root, &work);
+        set(&dir, &marker, &work, Some("profile")).unwrap();
+        let profile = enrolled(&root, &work).unwrap();
+        assert!(profile.profile_hooks && profile.valid(&work));
+        set(&dir, &marker, &work, Some("workspace")).unwrap();
+        assert!(!profile.valid(&work));
+        let local = enrolled(&root, &work).unwrap();
+        assert!(!local.profile_hooks && local.valid(&work));
+        set(&dir, &marker, &work, None).unwrap();
+        assert!(!local.valid(&work));
+        set(&dir, &marker, &work, Some("workspace")).unwrap();
+        fs::rename(&work, root.join("previous")).unwrap();
+        fs::create_dir(&work).unwrap();
+        assert!(!local.valid(&work));
+        assert!(enrolled(&root, &work).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

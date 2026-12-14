@@ -1,4 +1,5 @@
 mod context_guard;
+mod setup;
 use super::pty;
 use crate::ipc::field;
 use crate::providers::{codex_proof, codex_receipt};

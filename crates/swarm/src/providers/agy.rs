@@ -104,6 +104,19 @@ fn settings(home: &Path) -> Option<Value> {
     serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()
 }
 
+pub(crate) fn trust_workspace(args: &mut Vec<String>, workspace: &Path) -> io::Result<()> {
+    let mut settings = match args.as_slice() {
+        [] => json!({}),
+        [flag, text] if flag == "--settings" => serde_json::from_str(text)?,
+        _ => return Err(io::Error::other("unexpected Antigravity settings")),
+    };
+    settings["trustedWorkspaces"] = json!([workspace
+        .to_str()
+        .ok_or_else(|| io::Error::other("invalid workspace"))?]);
+    *args = vec!["--settings".into(), settings.to_string()];
+    Ok(())
+}
+
 pub(crate) fn status_line_args(home: Option<&Path>, binary: &Path) -> Vec<String> {
     let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
     let Some(binary) = binary.to_str().filter(|_| binary.is_absolute()) else {
@@ -229,6 +242,22 @@ pub(crate) fn exit_conversation(bytes: &[u8]) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trust_preserves_existing_status_line_and_does_not_enable_disabled_hooks() {
+        let cwd = Path::new("/repo with spaces");
+        for mut args in [Vec::new(), status_line_args(None, Path::new("/bin/swarm"))] {
+            let old = args
+                .get(1)
+                .map(|s| serde_json::from_str::<Value>(s).unwrap()["statusLine"].clone());
+            trust_workspace(&mut args, cwd).unwrap();
+            assert_eq!(args.len(), 2);
+            let settings: Value = serde_json::from_str(&args[1]).unwrap();
+            assert_eq!(settings["trustedWorkspaces"], json!([cwd]));
+            assert_eq!(settings.get("statusLine"), old.as_ref());
+            assert!(settings.get("permissions").is_none());
+        }
+    }
 
     #[test]
     fn version_and_conversation_fences() {

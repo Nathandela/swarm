@@ -244,6 +244,10 @@ fn serve(dir: &Path, installation: Option<&mut crate::upgrade::WriterLease>) -> 
         path
     };
     let agy_acp = provider["name"] == "agy" && provider["mode"] == "acp" && schedule.is_some();
+    let setup = crate::setup_trust::enrolled(
+        Path::new(field(&bootstrap, "setup_config")),
+        Path::new(working_dir),
+    );
     let mut command = if agy_acp {
         let mut relay = Command::new(std::env::current_exe()?);
         relay.arg("schedule-agy-worker").arg(dir);
@@ -406,14 +410,15 @@ fn serve(dir: &Path, installation: Option<&mut crate::upgrade::WriterLease>) -> 
     command
         .env_clear()
         .envs(environment.iter().map(|(key, value)| (key, value)));
-    let agy_args = if !agy_acp && provider["name"] == "agy" && provider["agy_status_line"] == true {
-        agy::status_line_args(
-            std::env::var_os("HOME").as_deref().map(Path::new),
-            &crate::upgrade::launcher()?,
-        )
-    } else {
-        Vec::new()
-    };
+    let mut agy_args =
+        if !agy_acp && provider["name"] == "agy" && provider["agy_status_line"] == true {
+            agy::status_line_args(
+                std::env::var_os("HOME").as_deref().map(Path::new),
+                &crate::upgrade::launcher()?,
+            )
+        } else {
+            Vec::new()
+        };
     let hook_socket = if agy_args.is_empty() {
         socket.clone()
     } else {
@@ -581,6 +586,11 @@ fn serve(dir: &Path, installation: Option<&mut crate::upgrade::WriterLease>) -> 
                 &app_args,
             )?;
             backend = Some(owner);
+            if let Some(trust) = &setup
+                && let Err(error) = connection.setup_trust(cwd,field(provider,"version"),trust)
+            {
+                eprintln!("shim: Codex startup trust incomplete ({error}). Open the session to finish setup.");
+            }
             if let Some(native) = crate::supervisor::manager::native_resume(scope)
                 .and_then(|resume| resume["binding"]["native_session_id"].as_str()) {
                 if !providers::codex_receipt::canonical_thread(native)
@@ -704,6 +714,11 @@ fn serve(dir: &Path, installation: Option<&mut crate::upgrade::WriterLease>) -> 
         }
         if rollback && provider["name"] == "claude" {
             rollback_claude_resumed = Some(providers::claude::has_resume_flag(&argv));
+        }
+        if provider["name"]=="agy" && !agy_acp && provider["agy_status_line"]==true
+            && providers::at_least(field(provider,"version"),(1,5,13))
+            && let Some(trust)=&setup && trust.valid(Path::new(working_dir)) {
+            agy::trust_workspace(&mut agy_args,&trust.workspace)?;
         }
         command.args(agy_args).args(&manager_args).args(argv).args(&viewer);
         pty::start(command, cols, rows)
@@ -905,8 +920,11 @@ fn serve(dir: &Path, installation: Option<&mut crate::upgrade::WriterLease>) -> 
         }
     });
     let (drained, drain_done) = mpsc::sync_channel(1);
+    let claude_setup = setup.filter(|_| {
+        state.provider == "claude" && providers::at_least(field(provider, "version"), (2, 1, 231))
+    });
     let output = thread::spawn(move || {
-        drain(reader, pending, replies);
+        drain(reader, pending, replies, claude_setup);
         let _ = drained.send(());
     });
     let shared = state.clone();
@@ -1257,7 +1275,50 @@ fn terminal_status_writer(state: &State, pending: &PendingStatus) {
     }
 }
 
-fn drain(state: Arc<State>, pending: Option<Arc<PendingStatus>>, replies: SyncSender<String>) {
+// Only consider a settled initial frame. A split redraw can temporarily show the wrong selection.
+fn claude_setup_pending(
+    state: &State,
+    trust: &crate::setup_trust::Consent,
+    moved: &mut bool,
+) -> bool {
+    let Ok(owner) = state.control.try_lock() else {
+        return true;
+    };
+    if *owner != 0
+        || state.generation.load(Ordering::Acquire) != 1
+        || state.terminal_input.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    let grid = state.screen.lock().unwrap().parser.screen().contents();
+    if grid.trim().is_empty() {
+        return !*moved;
+    }
+    let Some(key) = providers::claude::trust_key(&grid, &trust.workspace) else {
+        return false;
+    };
+    if *moved && key != b"\r" {
+        return true;
+    }
+    if manager_terminal::unresolved(state) || !trust.valid(&state.working_dir) {
+        return false;
+    }
+    if pty::input(&state.master, key).is_err() || key == b"\r" {
+        return false;
+    }
+    *moved = true;
+    true
+}
+
+fn drain(
+    state: Arc<State>,
+    pending: Option<Arc<PendingStatus>>,
+    replies: SyncSender<String>,
+    mut setup: Option<crate::setup_trust::Consent>,
+) {
+    let setup_end = Instant::now() + Duration::from_secs(15);
+    let mut last_draw = Instant::now();
+    let mut moved = false;
     let mut bytes = [0; 8192];
     let mut master = &state.master;
     let mut observed = None;
@@ -1269,12 +1330,24 @@ fn drain(state: Arc<State>, pending: Option<Arc<PendingStatus>>, replies: SyncSe
             Ok(0) => break,
             Ok(n) => n,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                let _ = pty::wait(master, libc::POLLIN, Duration::from_millis(100));
+                if matches!(
+                    pty::wait(master, libc::POLLIN, Duration::from_millis(100)),
+                    Ok(false)
+                ) && let Some(trust) = &setup
+                    && last_draw.elapsed() >= Duration::from_millis(500)
+                    && (Instant::now() >= setup_end
+                        || !claude_setup_pending(&state, trust, &mut moved))
+                {
+                    setup = None;
+                }
                 continue;
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
+        if setup.is_some() {
+            last_draw = Instant::now();
+        }
         if state.provider == "agy" && state.schedule.is_none() {
             const TAIL: usize = 16 * 1024;
             agy_tail.extend_from_slice(&bytes[..n]);

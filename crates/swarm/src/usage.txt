@@ -24,7 +24,9 @@ usage: swarm [--pilot|pilot|daemon|shim|hook|discord|setup-trust|dispatcher-guid
   swarm kill       terminate a session
   swarm send       type into a session <session>
                    (--text s [--no-submit] | --key enter|esc|ctrl-c|tab|up|down)
-  swarm setup-trust on|off|status /absolute/workspace   configure automatic native setup
+  swarm setup-trust on /absolute/workspace [--profile-hooks]
+                   trust this folder at startup, optionally including Codex user and plugin hooks
+  swarm setup-trust off|status /absolute/workspace
   swarm dispatcher-guide    read how to delegate and handle worker replies
   swarm teammate message --text s   send a note to your own Swarm manager
   swarm mailbox request --session FULL_SESSION [--operation-id ID]

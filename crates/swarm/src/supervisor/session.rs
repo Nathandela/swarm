@@ -1349,6 +1349,15 @@ impl Session {
             )?;
         }
         let mut shim = Command::new(env::current_exe()?);
+        // Resolve consent from the owner's config, never a client-supplied HOME.
+        let setup_config = crate::setup_trust::user_config().ok().filter(|_| {
+            provider
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "HOME")
+                .is_some_and(|(_, home)| env::var("HOME").as_ref() == Ok(home))
+        });
         shim.env_clear()
             .envs(provider.env)
             .env("SWARM_DAEMON_LOG", log_path);
@@ -1373,6 +1382,9 @@ impl Session {
         // Register before bootstrap can fail, even if the session is later removed.
         shims.lock().unwrap().push(child);
         let mut transient = json!({"argv":provider.argv,"schedule":scheduled,"native":provider.native,"hermes":provider.hermes});
+        if let Some(path) = setup_config.and_then(|p| p.into_os_string().into_string().ok()) {
+            transient["setup_config"] = json!(path);
+        }
         if self.owner_interactive || !self.manager.is_null() || !self.mailbox.is_null() {
             transient["owner_socket"] = json!(crate::ipc::socket_path()?);
         }

@@ -42,6 +42,23 @@ The provider follows the selected dispatcher or the last recorded launch when un
 | `intervention` | Finish or clear the local draft. |
 | `starting`, `waiting_for_turn`, `parked`, `ready` | These are normal phases. A parked manager waits for new work. |
 
+## Avoid a blocked dispatcher at startup
+
+On the machine that owns the dispatcher, use the exact working directory shown by `swarm ls --json`. This applies to new launches with the startup-trust patch. Older binaries through 1.0.16 can save the marker but do not apply it on launch.
+
+```sh
+swarm setup-trust status /absolute/workspace
+swarm setup-trust on /absolute/workspace
+swarm setup-trust on /absolute/workspace --profile-hooks
+swarm setup-trust off /absolute/workspace
+```
+
+Choose one of the two `on` commands. The first authorizes the physical workspace and its project hooks. **The second also authorizes new or modified Codex user and plugin hooks.** Their approvals persist wherever that Codex profile loads them. Review that scope before opting in. Running `off` removes Swarm's consent for future launches. Native approvals already saved by the provider remain. A replacement directory or separate worktree needs its own enrollment.
+
+Managed Codex uses the local app-server to save workspace trust and approve individual hook hashes. Claude Code can select and confirm the exact folder prompt before anyone attaches. Interactive agy receives session-only `trustedWorkspaces` alongside its existing settings. The scheduled agy ACP process has no such flag. Each provider retains its own authentication, tool permissions and other prompts.
+
+If a running dispatcher remains blocked after you handled setup manually, inspect `swarm discord status` and `swarm peek SESSION --lines 12`. A terminal keystroke can leave a draft hold. Only when the connector reports this hold and the idle composer is visibly empty, use `swarm send SESSION --key enter` once. Allow at least ten seconds for the hold to clear. Enter on a menu or draft can approve an action or submit text.
+
 ## Link a running Antigravity worker
 
 A personal Codex dispatcher enrolled with `--project-access vm` can link a standalone Antigravity PTY worker on the same supervisor. Start the worker on the same link-capable installed generation before making the offer. A managed 1.0.7 shim must stop before activation of the next generation and cannot gain this capability in place.
