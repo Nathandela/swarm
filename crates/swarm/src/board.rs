@@ -605,6 +605,7 @@ fn board(path: &Path) -> io::Result<()> {
                                     if actual.is_empty() { &label } else { actual },
                                     &mut output,
                                 )?;
+                                previous_roster = None;
                                 needs_paint = true;
                                 break;
                             }
