@@ -256,6 +256,13 @@ pub(crate) fn manager_dispatch(
             let outcome = saved
                 .as_object_mut()
                 .and_then(|object| object.shift_remove("state"));
+            if let Some(origin) = saved
+                .as_object_mut()
+                .and_then(|obj| obj.shift_remove("origin_hash"))
+                && origin != hash(&serde_json::to_string(&composer["origin"])?)
+            {
+                return Err(io::Error::other("dispatcher origin changed"));
+            }
             if saved != record {
                 return Err(io::Error::other(
                     "dispatcher operation has a different composer",
@@ -285,6 +292,7 @@ pub(crate) fn manager_dispatch(
             "earlier dispatcher input may have reached its provider",
         ));
     }
+    record["origin_hash"] = json!(hash(&serde_json::to_string(&composer["origin"])?));
     record["state"] = json!(if held { "rejected" } else { "dispatching" });
     durable_dir(path.parent().unwrap())?;
     runtime::write_json(&path, &record)?;
@@ -387,6 +395,45 @@ pub(crate) fn save(dir: &Path, operation: &str, hash: &str, receipt: &Value) -> 
     runtime::write_json(&path, &json!({"intent":hash,"receipt":receipt}))
 }
 
+// Dispatcher origins include team, voice and mailbox inputs that ordinary workers cannot accept.
+fn claude_origin(dir: &Path, record: &Value) -> io::Result<bool> {
+    use crate::ipc::field;
+    let receipt = &record["receipt"];
+    let op = field(receipt, "operation_id");
+    let origin = &receipt["origin"];
+    let dispatch = match runtime::read_json(&manager_dispatch_path(dir, op)?) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(super::agy_input::origin(origin).is_ok());
+        }
+        other => other?,
+    };
+    if dispatch["state"] != "dispatching"
+        || dispatch["operation_id"] != op
+        || dispatch["session"] != receipt["session"]
+        || dispatch["session_instance"] != receipt["session_instance"]
+        || dispatch["intent"] != record["intent"]
+    {
+        return Ok(false);
+    }
+    if let Some(digest) = dispatch.get("origin_hash") {
+        return Ok(*digest == hash(&serde_json::to_string(origin)?));
+    }
+    // Older dispatch records only stored the full composer hash.
+    if super::agy_input::origin(origin).is_ok() {
+        return Ok(true);
+    }
+    let mut team = origin.clone();
+    if team["kind"] != "team_participant"
+        || field(origin, "guild_id").is_empty()
+        || field(origin, "discussion_id").is_empty()
+        || origin["actor_id"] != origin["requester_id"]
+    {
+        return Ok(false);
+    }
+    team["kind"] = json!("external");
+    Ok(super::agy_input::origin(&team).is_ok())
+}
+
 fn valid(
     record: &Value,
     operation: &str,
@@ -406,7 +453,6 @@ fn valid(
         && record["intent"]
             .as_str()
             .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(hex))
-        && (agent == "codex" || super::agy_input::origin(&receipt["origin"]).is_ok())
         && (agent == "codex"
             || receipt["native_generation"].as_str().is_some_and(|id| {
                 if agent == "agy" {
@@ -449,7 +495,16 @@ pub(crate) fn load_for(
 ) -> io::Result<Option<Value>> {
     match runtime::read_json(&path(dir, operation)?) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Ok(record) if valid(&record, operation, session, token, thread, agent) => Ok(Some(record)),
+        Ok(record)
+            if valid(&record, operation, session, token, thread, agent)
+                && match agent {
+                    "claude" => claude_origin(dir, &record)?,
+                    "agy" => super::agy_input::origin(&record["receipt"]["origin"]).is_ok(),
+                    _ => true,
+                } =>
+        {
+            Ok(Some(record))
+        }
         Ok(_) => Err(io::Error::other("damaged semantic receipt")),
         Err(error) => Err(error),
     }
@@ -527,6 +582,54 @@ mod tests {
         );
         body["text"] = json!("different");
         assert!(reject_unadmitted(&root, &operation, session, "replacement", &body).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn submitted_claude_team_turn_allows_followup_only_with_matching_dispatch() {
+        let root = crate::test_temp::root().join(runtime::random_id().unwrap());
+        let dir = root.join("dispatcher");
+        runtime::private_dir(&root).unwrap();
+        runtime::private_dir(&dir).unwrap();
+        let session = "ep/dispatcher";
+        let instance = provider_instance("claude", "token");
+        let thread = "01997f00-face-7000-8000-00000000cde0";
+        let op = operation().unwrap();
+        let origin = json!({"kind":"team_participant","guild_id":"1","channel_id":"2",
+            "message_id":"3","actor_id":"4","requester_id":"4","request_id":"request",
+            "installation_id":"install","discussion_id":"discussion","revision":"rev"});
+        let composer =
+            json!({"session":session,"session_instance":instance,"text":"first","origin":origin});
+        let mut receipt = json!({"operation_id":op,"session":session,"session_instance":instance,
+            "native_session_id":thread,"agent":"claude","native_generation":"a".repeat(32),
+            "state":"submitted","origin":origin});
+        bind(&root, &op, session, &instance, "first").unwrap();
+        fence_for(&dir, &op, session, "token", thread, "claude").unwrap();
+        save(&dir, &op, &hash("first"), &receipt).unwrap();
+        let resolved = || require_resolved(&dir, session, "token", thread, "claude");
+        assert!(resolved().is_err());
+        assert!(!manager_dispatch(&dir, &op, &composer, false).unwrap());
+        resolved().unwrap();
+        receipt["origin"]["message_id"] = json!("5");
+        save(&dir, &op, &hash("first"), &receipt).unwrap();
+        assert!(resolved().is_err());
+        receipt["origin"]["kind"] = json!("external");
+        assert!(crate::providers::agy_input::origin(&receipt["origin"]).is_ok());
+        save(&dir, &op, &hash("first"), &receipt).unwrap();
+        assert!(resolved().is_err());
+        receipt["origin"] = origin;
+        save(&dir, &op, &hash("first"), &receipt).unwrap();
+        let path = manager_dispatch_path(&dir, &op).unwrap();
+        let mut dispatch = runtime::read_json(&path).unwrap();
+        dispatch
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("origin_hash");
+        runtime::write_json(&path, &dispatch).unwrap();
+        resolved().unwrap();
+        receipt["state"] = json!("outcome_unknown");
+        save(&dir, &op, &hash("first"), &receipt).unwrap();
+        assert!(resolved().is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

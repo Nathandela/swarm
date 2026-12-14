@@ -1,4 +1,4 @@
-//! A notice that a dispatcher outage, not silence, is holding an owner's direct message.
+//! Notices for dispatcher outages and permission holds.
 use super::*;
 use crate::ipc::field;
 
@@ -12,6 +12,9 @@ const DISABLED: (&str, &str) = (
 
 fn body(cause: &str) -> Option<&'static str> {
     match cause {
+        "permission" => Some(
+            "This request is waiting for a permission decision. The Swarm operator needs to review it before I can continue.",
+        ),
         "unavailable" => Some(MANAGER_UNAVAILABLE),
         "interrupted" => Some(MANAGER_INTERRUPTED),
         _ => None,
@@ -83,7 +86,7 @@ pub(super) fn verify(key: &str, entry: &Value) -> io::Result<()> {
 }
 
 impl Inbox {
-    /// Stage one notice per owner DM, cause and dispatcher generation.
+    /// Stage one notice per message, cause and dispatcher generation.
     pub(in crate::discord) fn stage_manager_notice(
         &mut self,
         source_id: &str,
@@ -108,12 +111,28 @@ impl Inbox {
         )
     }
 
+    fn permission_source(&self, id: &str) -> bool {
+        let input = &self.manager()["input"];
+        let origin = &input["composer"]["origin"];
+        input["source_id"] == id
+            && input["turn_id"].is_string()
+            && input["worker_wake"].is_null()
+            && origin["voice"].is_null()
+            && input["final_nonce"].is_null()
+            && origin["message_id"] == id
+            && self.matches_owner_admission(id, &origin["revision"], "accepted")
+    }
+
     fn stage_notice(&mut self, source_id: &str, cause: &str, body: &str) -> io::Result<()> {
         let source = &self.data["messages"][source_id];
         if !snowflake(source_id)
-            || source["authority"] != "owner_direct"
-            || !field(&source["route"], "guild_id").is_empty()
-            || !matches!(source["state"].as_str(), Some("prepared" | "sending"))
+            || if cause == "permission" {
+                !self.permission_source(source_id)
+            } else {
+                source["authority"] != "owner_direct"
+                    || !field(&source["route"], "guild_id").is_empty()
+                    || !matches!(source["state"].as_str(), Some("prepared" | "sending"))
+            }
         {
             return Ok(());
         }
@@ -137,7 +156,7 @@ impl Inbox {
         self.save(next)
     }
 
-    /// Prepared dispatcher notices, with whether their DM still awaits an answer.
+    /// Prepared dispatcher notices, with whether their message still awaits an answer.
     pub(in crate::discord) fn manager_notices(&self) -> Vec<(String, bool)> {
         self.data["outbox"]
             .as_object()
@@ -148,13 +167,18 @@ impl Inbox {
                 let proof = &entry["proof"];
                 let source = &self.data["messages"][field(proof, "source_id")];
                 let waiting = source["revision"] == proof["revision"]
-                    && matches!(source["state"].as_str(), Some("prepared" | "sending"));
+                    && if proof["cause"] == "permission" {
+                        proof["generation"] == self.manager()["generation"]
+                            && self.permission_source(field(proof, "source_id"))
+                    } else {
+                        matches!(source["state"].as_str(), Some("prepared" | "sending"))
+                    };
                 (key.clone(), waiting)
             })
             .collect()
     }
 
-    /// A notice whose DM was answered, edited or withdrawn before delivery is dropped unsent.
+    /// A notice whose source was answered, edited or withdrawn before delivery is dropped unsent.
     pub(in crate::discord) fn drop_manager_notice(&mut self, key: &str) -> io::Result<()> {
         let entry = &self.data["outbox"][key];
         if entry["proof"]["kind"] != KIND || entry["state"] != "prepared" {

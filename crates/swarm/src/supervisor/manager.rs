@@ -216,12 +216,15 @@ pub(crate) fn mcp_args(scope: &Value, session: &str) -> io::Result<Vec<String>> 
             "--strict-mcp-config".into(),
             "--mcp-config".into(),
             serde_json::to_string(&server)?,
-            "--permission-mode".into(),
-            "default".into(),
             format!("--allowedTools={allowed}"),
         ];
         if !native_cli {
-            flags.extend(["--tools".into(), String::new()]);
+            flags.extend([
+                "--permission-mode".into(),
+                "default".into(),
+                "--tools".into(),
+                String::new(),
+            ]);
         }
         return Ok(flags);
     }
@@ -309,6 +312,24 @@ mod tests {
                 .iter()
                 .any(|flag| flag.contains("memories"))
         );
+    }
+
+    #[test]
+    fn only_vm_claude_inherits_the_host_permission_mode() {
+        for native in [false, true] {
+            let scope = json!({"launch":{"agent":"claude","manager":{
+                "conversation_id":"discord-teammate-fixture","native_cli":native
+            }}});
+            let flags = mcp_args(&scope, "fixture").unwrap();
+            assert_eq!(flags[..2], ["--strict-mcp-config", "--mcp-config"]);
+            assert_eq!(flags[2].contains("SWARM_MANAGER_VM_CLI"), native);
+            assert!(flags[3].starts_with("--allowedTools=mcp__swarm_voice__publish,"));
+            if native {
+                assert_eq!(flags.len(), 4);
+            } else {
+                assert_eq!(flags[4..], ["--permission-mode", "default", "--tools", ""]);
+            }
+        }
     }
 
     #[test]
