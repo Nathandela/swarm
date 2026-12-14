@@ -274,9 +274,15 @@ impl Reprobe {
             }
         }
         let reason = bridge.disabled_reason.clone();
-        super::dispatcher::notice_stall(cfg, inbox, api, &mut self.stalled, true, |inbox, id| {
-            inbox.stage_disabled_notice(id, &reason)
-        })?;
+        super::dispatcher::notice_stall(
+            cfg,
+            inbox,
+            api,
+            &mut self.stalled,
+            true,
+            false,
+            |inbox, id| inbox.stage_disabled_notice(id, &reason),
+        )?;
         Ok(None)
     }
 }

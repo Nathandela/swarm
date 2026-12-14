@@ -627,6 +627,22 @@ mod tests {
                 .unwrap();
             crate::discord::verify_connector_input(&scope, "same-test-operation", &composer, None)
                 .unwrap();
+            let mut accepted = inbox.manager().clone();
+            accepted["input"]["turn_id"] = json!("native-turn");
+            inbox.settled_input(&id, accepted).unwrap();
+            inbox.stage_manager_notice(&id, "unavailable").unwrap();
+            assert!(inbox.manager_notices().is_empty());
+            inbox.stage_manager_notice(&id, "permission").unwrap();
+            let notices = inbox.manager_notices();
+            assert_eq!(notices.len(), 1);
+            let (nonce, waiting) = &notices[0];
+            assert!(*waiting);
+            assert_eq!(
+                inbox.publication(nonce)["proof"]["channel_id"],
+                route.thread
+            );
+            inbox.withdraw(&id).unwrap();
+            assert!(inbox.manager_notice_source(nonce).is_err());
             inputs.push((scope, composer));
         }
         assert_ne!(

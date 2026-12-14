@@ -176,7 +176,7 @@ pub(super) struct Dispatcher {
     pub(super) invalidate_late_before_effect: std::cell::Cell<bool>,
     idle_since: std::cell::Cell<Option<Instant>>,
     held_reason: std::cell::RefCell<String>,
-    /// The owner DM waiting behind a held dispatcher, and since when.
+    /// The message waiting on a dispatcher or permission, and since when.
     stalled: std::cell::RefCell<Option<(String, Instant)>>,
     released_pins: std::cell::RefCell<std::collections::HashSet<String>>,
     next_quiet_probe: std::cell::Cell<Option<Instant>>,
@@ -298,7 +298,9 @@ impl Dispatcher {
         api: &impl Audience,
         calls: Option<(&Path, &super::call_runtime::Driver)>,
     ) -> io::Result<()> {
-        let result = self.advance(cfg, inbox, api, calls);
+        let mut permission = false;
+        let result = self.advance(cfg, inbox, api, calls, &mut permission);
+        let permission = permission && result.is_ok();
         let held = result.is_err()
             || inbox.manager_exit_held()
             || !self.held_reason.borrow().is_empty()
@@ -309,7 +311,17 @@ impl Dispatcher {
             api,
             &mut self.stalled.borrow_mut(),
             held,
-            |inbox, id| inbox.stage_manager_notice(id, "unavailable"),
+            permission,
+            |inbox, id| {
+                inbox.stage_manager_notice(
+                    id,
+                    if permission {
+                        "permission"
+                    } else {
+                        "unavailable"
+                    },
+                )
+            },
         );
         result.and(noticed)
     }
@@ -320,6 +332,7 @@ impl Dispatcher {
         inbox: &mut Inbox,
         api: &impl Audience,
         calls: Option<(&Path, &super::call_runtime::Driver)>,
+        permission: &mut bool,
     ) -> io::Result<()> {
         self.serve_tool(cfg, inbox, api)?;
         if let Err(error) = self.late.borrow_mut().tick(cfg, inbox, api, self)
@@ -555,6 +568,12 @@ impl Dispatcher {
             }
             let observation = self.reconcile_input(inbox, &mut state)?;
             let phase = field(&observation, "state");
+            let input = &state["input"];
+            *permission = phase == "running"
+                && row["status"]["Interaction"] == "permission"
+                && input["worker_wake"].is_null()
+                && input["composer"]["origin"]["voice"].is_null()
+                && input["final_nonce"].is_null();
             let observed_at = millis()?;
             if let Some((_, driver)) = calls
                 && !had_turn
@@ -2653,19 +2672,23 @@ fn steered_replacement_ready(state: &Value, status: &Value, published: bool) -> 
         })
 }
 
-/// An owner DM left waiting behind a held dispatcher is answered with why, once.
+/// Explain a sustained dispatcher or permission hold once per source.
 pub(super) fn notice_stall(
     cfg: &Config,
     inbox: &mut Inbox,
     api: &impl Audience,
     stalled: &mut Option<(String, Instant)>,
     held: bool,
+    permission: bool,
     stage: impl FnOnce(&mut Inbox, &str) -> io::Result<()>,
 ) -> io::Result<()> {
-    let waiting = held
-        .then(|| inbox.next_prepared())
-        .flatten()
-        .map(|row| field(&row["route"], "message_id").to_owned());
+    let waiting = if permission {
+        Some(field(&inbox.manager()["input"], "source_id").to_owned())
+    } else {
+        held.then(|| inbox.next_prepared())
+            .flatten()
+            .map(|row| field(&row["route"], "message_id").to_owned())
+    };
     match (&waiting, stalled.as_ref()) {
         (None, _) => *stalled = None,
         (Some(id), Some((seen, _))) if seen == id => {}
@@ -2679,16 +2702,27 @@ pub(super) fn notice_stall(
     }
     let now = millis()?;
     for (key, waiting) in inbox.manager_notices() {
-        if !waiting {
+        let entry = inbox.publication(&key);
+        let proof = &entry["proof"];
+        if !waiting || proof["cause"] == "permission" && !permission {
             inbox.drop_manager_notice(&key)?;
             continue;
         }
-        let entry = inbox.publication(&key);
         if entry["retry_at"].as_u64().is_some_and(|retry| retry > now) {
             continue;
         }
         let manager = inbox.manager().clone();
         match inbox.claim_publication(&key, &manager, &entry, |inbox| {
+            if proof["cause"] == "permission" {
+                api.verify(cfg)?;
+                Dispatcher::publication_text_source(
+                    cfg,
+                    inbox,
+                    api,
+                    field(proof, "source_id"),
+                    &proof["revision"],
+                )?;
+            }
             inbox.manager_notice_source(&key)
         }) {
             Ok(()) => {
@@ -2863,7 +2897,7 @@ fn activation_direct_input(manager: &Value, runtime: &Value) -> Option<bool> {
 /// The quiet period before replacing a dispatcher that stopped soon after its own replacement.
 const REPLACEMENT_BACKOFF_MS: u64 = 5 * 60_000;
 
-/// How long an owner DM waits behind a held dispatcher before Discord hears why.
+/// How long a hold lasts before Discord hears why.
 pub(super) const STALL_NOTICE_AFTER: Duration = Duration::from_secs(120);
 
 fn millis() -> io::Result<u64> {
@@ -3684,6 +3718,11 @@ mod tests {
     }
 
     #[test]
+    fn sustained_permission_hold_notifies_the_accepted_source_once() {
+        owner_dm_after_draft(ReplyFixture::Permission);
+    }
+
+    #[test]
     fn held_dispatcher_tells_the_owner_once_that_a_waiting_dm_is_saved() {
         owner_dm_after_draft(ReplyFixture::StalledExit);
     }
@@ -4490,6 +4529,7 @@ mod tests {
     enum ReplyFixture {
         Final,
         BoundExit,
+        Permission,
         StalledExit,
         CustodyChanged,
         SupervisorGone,
@@ -5586,6 +5626,22 @@ mod tests {
             ReplyFixture::StartupExit => unreachable!("startup fixture ends before admission"),
             ReplyFixture::BoundExit => {
                 bound_exit_holds_receipts(&dispatcher, &cfg, inbox, &api, &state, &dir);
+            }
+            ReplyFixture::Permission => {
+                dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+                for interaction in ["permission", "none", "permission"] {
+                    state.lock().unwrap().row["status"]["Interaction"] = json!(interaction);
+                    dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+                    dispatcher.fixture_stall_elapsed();
+                }
+                assert!(api.posted.borrow().is_empty());
+                for _ in 0..3 {
+                    dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+                }
+                let posted = api.posted.borrow();
+                assert_eq!(posted.len(), 1);
+                assert!(posted[0].1.contains("permission"));
+                assert_eq!(inbox.manager()["input"]["turn_id"], "authorized-turn");
             }
             ReplyFixture::StalledExit => {
                 stalled_dm_is_noticed_once(&dispatcher, &cfg, inbox, &api, &state)

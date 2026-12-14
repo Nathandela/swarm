@@ -276,7 +276,7 @@ fn authorize(
     let Some(seen) = fetched else {
         return Ok(false);
     };
-    if seen["id"] != id
+    let changed = seen["id"] != id
         || seen["guild_id"] != guild
         || seen["channel_id"] != channel
         || seen["author"]["id"] != cfg.text("owner_id")
@@ -294,11 +294,8 @@ fn authorize(
         || seen["content"] != prior["text"]
         || seen["edited_timestamp"] != prior["edited_at"]
         || field(&seen, "verified_parent_id") != field(&prior["route"], "parent_id")
-        || guild::address(cfg, &seen).as_deref() != prior["addressed_text"].as_str()
-    {
-        return Ok(false);
-    }
-    Ok(true)
+        || guild::address(cfg, &seen).as_deref() != prior["addressed_text"].as_str();
+    Ok(!changed)
 }
 
 fn recheck_response(
