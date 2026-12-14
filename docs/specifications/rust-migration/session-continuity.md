@@ -10,7 +10,7 @@ Transcript reviews of Claude and Codex sessions found the same manual remedies a
 
 ## Rules
 
-1. **Configuration drift is accepted and logged.** A resume computes the current provider profile with the same admission checks as a fresh launch. Content or inode changes of provider-owned files (`config.toml`, `settings.json`) do not refuse. A different provider home, account, credential route or system policy still refuses, as does a change in which configuration files apply.
+1. **Configuration drift is accepted and logged.** A resume computes the current provider profile with the same admission checks as a fresh launch. Content or inode changes of provider-owned files (`config.toml`, `settings.json`) do not refuse. A changed subscription account is also accepted and logged (`resume accepted native account change`): another ChatGPT login for Codex, or another OAuth account or organization for Claude, in the same provider home is the owner's own login (beads swarm-nlwn, 2026-12-14). A changed API key, a move between subscription and API-key billing, a different provider home, credential route or system policy still refuses, as does a change in which configuration files apply.
 2. **Writer holds follow liveness.** A retained session holds its conversation while its shim or provider process is alive. A missing exit record does not hold a conversation whose recorded processes are gone. Removal keeps its positive proof.
 3. **Deadlines fit the work.** Native resume proofs allow for large threads and loaded hosts. Each deadline stays inside the waiting caller's deadline, so a timed-out caller never leaves an unknown successor running.
 4. **Identity carries over.** A resumed session keeps its predecessor's name, tag and lineage.

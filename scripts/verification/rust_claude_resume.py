@@ -38,7 +38,19 @@ class RelocationModel(Provider):
         finally:
             self.rfile = stream
 
-def verify(swarm, installed, root, server, *, worktree=False, through_board=False, external=False, go_owner=None, capacity=False, relocate=False):
+def subscription_login(home, account, organization):
+    """Offline Claude subscription login; the loopback model never checks it."""
+    config = home / ".claude.json"
+    data = json.loads(config.read_text())
+    data["oauthAccount"] = dict(accountUuid=account, organizationUuid=organization,
+                                emailAddress="fixture@example.invalid")
+    save(config, data)
+    save(home / ".claude/.credentials.json", {"claudeAiOauth": dict(
+        accessToken="offline-fixture", refreshToken="offline-fixture", expiresAt=32503680000000,
+        scopes=["user:inference", "user:profile"], subscriptionType="max")})
+
+
+def verify(swarm, installed, root, server, *, worktree=False, through_board=False, external=False, go_owner=None, capacity=False, relocate=False, subscription=False):
     home, work, state, tools = [root / name for name in ("home", "work", "s", "bin")]
     for directory in (home, work, state, tools, home / ".claude"):
         directory.mkdir(mode=0o700)
@@ -66,6 +78,9 @@ def verify(swarm, installed, root, server, *, worktree=False, through_board=Fals
         ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
         CLAUDE_CODE_TMPDIR=str(root), CLAUDE_CODE_MAX_RETRIES="0")))
+    if subscription:
+        del env["ANTHROPIC_API_KEY"]
+        subscription_login(home, "account-before", "organization-before")
     check_guards(root,[server.server_port])
     def cli(*args,expected=0,overrides=None,error_contains=None):
         run = subprocess.run(guard([owner if relocate and go_owner else staged,*args]), env={**env,**(overrides or {})}, cwd=root if relocate else work,
@@ -435,7 +450,14 @@ esac
                 finally:
                     board.close()
             else:
+                if subscription:
+                    subscription_login(home, "account-after", "organization-after")
                 resumed=wire(launch)
+                if subscription:
+                    accepted = "resume accepted native account change"
+                    logs = "".join(path.read_text(errors="replace") for path in (root / "owner.log", root / "daemon.log") if path.exists())
+                    assert accepted in logs, logs[-2000:]
+                    print("Claude resumed after a subscription account and organization change")
             assert resumed["op"]=="launch",resumed
             assert resumed["session"]["resumed_from"]==original
             assert resumed["session"]["cwd"]==str(effective)
@@ -526,11 +548,14 @@ if __name__=="__main__":
     parser.add_argument("--external",action="store_true")
     parser.add_argument("--go-owner",type=fixtures.binary_path)
     parser.add_argument("--capacity",action="store_true")
+    parser.add_argument("--subscription",action="store_true",help="log in by OAuth and change account before resuming")
     args=parser.parse_args()
     if args.capacity and not args.external or args.go_owner and not (args.external or args.relocate) or args.capacity and args.go_owner:
         parser.error("--capacity is an external case; --go-owner qualifies external or relocated acquisition")
     if args.relocate and (args.external or args.worktree or args.board):
         parser.error("--relocate runs a separate missing-directory case")
+    if args.subscription and (args.external or args.relocate or args.board or args.go_owner):
+        parser.error("--subscription runs with the direct resume")
     if args.external and (args.worktree or args.board):
         parser.error("--external uses its own native background session")
     root=Path(tempfile.mkdtemp(prefix="cr-",dir=Path("/tmp").resolve()))
@@ -544,7 +569,7 @@ if __name__=="__main__":
     success=False
     try:
         verify(args.candidate, args.provider, root, server, worktree=args.worktree,
-               through_board=args.board, external=args.external, go_owner=args.go_owner, capacity=args.capacity, relocate=args.relocate)
+               through_board=args.board, external=args.external, go_owner=args.go_owner, capacity=args.capacity, relocate=args.relocate, subscription=args.subscription)
         assert not server.sentinel.exists()
         success=True
     finally:

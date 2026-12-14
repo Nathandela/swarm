@@ -43,3 +43,23 @@ The board opened its relocation prompt, with `launch failed: <reason>` and a dir
 On 2026-12-10, after the upgrade from 1.0.11 to 1.0.12, `resume_from` refused nine stopped Codex sessions with `Codex native origin or authority changed`. Three sessions with the same checkouts (`/home/ubuntu/data/gaston` and `/home/ubuntu/data/fii`) resumed. The refused sessions had been created by the 1.0.11 upgrade on 2026-12-09 between 10:49 and 10:53. At that time `~/.codex/auth.json` held another ChatGPT account: a saved profile from 10:50 records account fingerprint `167ca27f…`. The owner logged back in to the original account (`f640088a…`, also recorded by a session saved on 2026-12-09 at 05:10) at 07:38 on 2026-12-10, rewriting `auth.json`. The three accepted sessions were created after that login. The home, native home identity, ancestor chain, config presence and routing (`default`) did not change. The refusal is correct: a stopped session resumes only under the account that ran it, and the relogin proof covers only running sessions recycled by `swarm relogin`. To continue such a conversation, log back in to the original account, or reattach it under the current account with `swarm reattach --cli codex --session <thread> --app-server`. The 1.0.12 upgrade script used that fallback for all nine.
 
 The refusal did not say which part changed. Resume, maintenance stop and handoff now name it, for example `Codex native origin or authority changed (account)` or `(routing, native_home_id, project, account)`. The message lists only the parts that caused the refusal: an account change accepted by a relogin proof is left out, and a maintenance token mismatch is named `token`. Red: the unit test `origin_refusal_names_only_what_changed` did not compile without `origin_changes` and `origin_refusal`. Green: it passes, and `same_origin` now derives from the same list of changed parts.
+
+### Subscription account change accepted on resume
+
+On 2026-12-14 the owner switched Codex to another ChatGPT account (fingerprint `167ca27f…`, rewriting `~/.codex/auth.json` at 20:42:39), interrupted the running "Dashboard refactor" session (`e9deba63…`, resumed from `a75d8971…`) and stopped it at 20:42:54. Every later resume of either session was refused with `Codex native origin or authority changed (account)`. The owner switches between accounts as a routine (three fingerprints in a week), so the 1.0.12 decision above is reversed at the owner's request (beads swarm-nlwn).
+
+Resume now accepts another subscription login in the same native home and logs `daemon: resume accepted native account change for <id> (codex|claude)`. That means another ChatGPT account for Codex (account kind `native`), or another OAuth account or organization for Claude (origin kind `oauth`). A changed API key, or a move between a subscription and API-key billing, still refuses unless a `swarm relogin` proof covers it. So do the home, native home identity, configuration presence, credential routing and system policy. Maintenance refresh and handoff are unchanged (beads swarm-l9b3).
+
+Unit, red then green: `codex_resume_accepts_an_account_change` (a stopped-session fixture, with resume refused by the original code with the production error, and API-key changes still refused) and `resume_accepts_an_account_or_plan_change` (Claude). The existing tests are unchanged.
+
+Live, Linux x86_64, `provider_native_linux.sh` with the loopback model, 2026-12-14. `codex_relocation.py rust-subscription` and `rust_claude_resume.py subscription` start logged in to a subscription and change account before the ordinary resume:
+
+| Witness | Candidate | Installed 1.0.17 |
+|---|---|---|
+| `codex_relocation.py rust`, Codex 0.172.0 | passed | passed |
+| `codex_relocation.py rust-subscription`, Codex 0.172.0 | passed, same thread and rollout file | refused: `Codex native origin or authority changed (account)` |
+| `codex_relocation.py rust-subscription`, Codex 0.177.3 | passed | not run |
+| `rust_claude_resume.py direct`, Claude 2.1.347 | passed | passed |
+| `rust_claude_resume.py subscription`, Claude 2.1.347 | passed | refused: `Claude native profile or account changed` |
+
+In the subscription runs, the existing witness steps still passed: a switch to API-key billing, a replaced rollout and a credential routing change were each refused. The offline ChatGPT fixture disables Codex `plugins` and `apps`, which otherwise wait on chatgpt.com.
