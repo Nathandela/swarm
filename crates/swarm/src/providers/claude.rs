@@ -184,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_accepts_settings_drift_but_not_another_home_or_account() {
+    fn resume_accepts_settings_drift_but_not_another_home() {
         let root = std::env::temp_dir().join(format!(
             "claude-drift-{}",
             crate::supervisor::runtime::random_id().unwrap()
@@ -209,12 +209,36 @@ mod tests {
         let drifted = read("fixture");
         assert_ne!(original["settings"], drifted["settings"]);
         assert!(same_resume_profile(&original, &drifted));
-        assert!(!same_resume_profile(&original, &read("another account")));
         for (key, value) in [("home", json!("/other")), ("home_id", json!([0, 0]))] {
             let mut moved = drifted.clone();
             moved[key] = value;
             assert!(!same_resume_profile(&original, &moved), "{key}");
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Changing Claude plan or organization rewrites the OAuth account in .claude.json; the
+    /// owner's own stopped conversation must still resume (beads swarm-nlwn).
+    #[test]
+    fn resume_accepts_an_account_or_plan_change() {
+        let root = std::env::temp_dir().join(format!(
+            "claude-account-{}",
+            crate::supervisor::runtime::random_id().unwrap()
+        ));
+        crate::supervisor::runtime::private_dir(&root.join(".claude")).unwrap();
+        let home = std::fs::canonicalize(&root).unwrap();
+        let read = |account: &str, organization: &str| {
+            crate::supervisor::runtime::write_json(
+                &home.join(".claude.json"),
+                &json!({"oauthAccount":{"accountUuid":account,"organizationUuid":organization}}),
+            )
+            .unwrap();
+            let entries = vec![("HOME".to_owned(), home.to_str().unwrap().to_owned())];
+            profile(&entries, &json!([]), &Value::Null).unwrap()
+        };
+        let original = read("account", "personal");
+        assert!(same_resume_profile(&original, &read("account", "team")));
+        assert!(same_resume_profile(&original, &read("another", "personal")));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -786,17 +810,18 @@ pub(crate) fn profile(
     }))
 }
 
-/// Resume keeps the native home and account. Claude and its user rewrite settings.json, so a
-/// settings change is accepted drift (ADR-032 D1); credential helpers are refused by profile()
-/// and credential routing must match (D5). A profile saved by 1.0.11 has no routing digest, so
-/// its routing is proved only by unchanged settings or a current default routing.
+/// Resume keeps the native home. Claude and its user rewrite settings.json, so a settings change
+/// is accepted drift (ADR-032 D1), and so is the account: a plan or organization change in the
+/// same home is the owner's own login. Credential helpers are refused by profile() and credential
+/// routing must match (D5). A profile saved by 1.0.11 has no routing digest, so its routing is
+/// proved only by unchanged settings or a current default routing.
 pub(crate) fn same_resume_profile(old: &Value, current: &Value) -> bool {
     let routing = match old.get("routing") {
         Some(routing) => routing == &current["routing"],
         None => old["settings"] == current["settings"] || current["routing"] == DEFAULT_ROUTING,
     };
     routing
-        && ["home", "home_id", "origin"]
+        && ["home", "home_id"]
             .iter()
             .all(|key| old[*key] == current[*key])
 }

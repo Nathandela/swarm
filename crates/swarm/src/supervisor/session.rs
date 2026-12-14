@@ -637,7 +637,13 @@ impl Session {
         let mut environment = runtime::launch_env(&launch["env"]);
         let current = providers::claude::profile(&environment, &launch["env"], &info["options"])?;
         if !providers::claude::same_resume_profile(info, &current) {
-            return Err(io::Error::other("Claude native profile or account changed"));
+            return Err(io::Error::other("Claude native profile changed"));
+        }
+        if info["origin"] != current["origin"] {
+            eprintln!(
+                "daemon: resume accepted native account change for {} (claude)",
+                self.id
+            );
         }
         if info["settings"] != current["settings"] {
             eprintln!(
@@ -944,19 +950,17 @@ impl Session {
             self.verify_effective()?.to_owned()
         };
         let current = codex_continuity::profile(&env, &cwd, &old["options"])?;
-        let mut changes =
+        let changes =
             codex_continuity::origin_changes(old, &current, relocate && cwd != self.effective);
-        if old["account"] != current["account"]
-            && !relogin.is_some_and(|proof| {
-                proof["from"] == old["account"]
-                    && proof["to"] == current["account"]
-                    && proof["thread"] == thread
-            })
-        {
-            changes.push("account");
-        }
         if !changes.is_empty() {
             return Err(codex_continuity::origin_refusal(&changes));
+        }
+        // An account or plan change in the same native home is the owner's own login: accepted.
+        if old["account"] != current["account"] {
+            eprintln!(
+                "daemon: resume accepted native account change for {} (codex)",
+                self.id
+            );
         }
         let drift = codex_continuity::config_drift(old, &current);
         if !drift.is_empty() {
@@ -3340,5 +3344,83 @@ mod writer_hold_tests {
         let (session, dir) = crashed(killed(), (killed().0, 0));
         assert!(session.owns_codex_thread("thread-1"));
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod resume_account_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    /// A stopped Codex session in `cwd` whose owner was logged in to ChatGPT account `before`.
+    fn stopped_codex(root: &Path, home: &Path, cwd: &Path) -> (Session, String) {
+        let id = runtime::random_id().unwrap();
+        let token = runtime::random_id().unwrap();
+        let dir = root.join(&id);
+        runtime::private_dir(&dir).unwrap();
+        let env = [("HOME".to_owned(), home.to_str().unwrap().to_owned())];
+        let profile = providers::codex_continuity::profile(&env, cwd, &json!({})).unwrap();
+        let identity = cwd.metadata().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let owner =
+            json!({"token":token,"pid":child.id(),"birth":runtime::birth(child.id()).unwrap()});
+        child.kill().unwrap();
+        child.wait().unwrap();
+        for (name, value) in [
+            (
+                "session.json",
+                json!({"schema":1,"id":id,"token":token,"created_at":now(),
+                "name":"fixture","cwd":cwd,"cwd_identity":[identity.dev(),identity.ino()],
+                "provider":{"name":"codex","mode":"managed"}}),
+            ),
+            (
+                "codex-profile.json",
+                json!({"token":token,"profile":profile}),
+            ),
+            ("owner.json", owner),
+            ("exit.json", json!({"token":token,"code":null,"signal":15})),
+            (
+                "observation.json",
+                json!({"token":token,
+                "conversation_id":"01a273ff-f7c0-7c01-a778-97312eb65d53"}),
+            ),
+        ] {
+            runtime::write_json(&dir.join(name), &value).unwrap();
+        }
+        (Session::load(dir).unwrap(), id)
+    }
+
+    /// Changing ChatGPT account or plan rewrites auth.json; the owner's own stopped
+    /// conversation must still resume (beads swarm-nlwn).
+    #[test]
+    fn codex_resume_accepts_an_account_change() {
+        let root = crate::test_temp::root()
+            .canonicalize()
+            .unwrap()
+            .join(runtime::random_id().unwrap());
+        let (home, cwd) = (root.join("home"), root.join("work"));
+        runtime::private_dir(&home.join(".codex")).unwrap();
+        runtime::private_dir(&cwd).unwrap();
+        let login = |account: &str| {
+            runtime::write_json(
+                &home.join(".codex/auth.json"),
+                &json!({"auth_mode":"chatgpt","tokens":{"account_id":account}}),
+            )
+            .unwrap()
+        };
+        login("before");
+        let (session, id) = stopped_codex(&root, &home, &cwd);
+        login("after");
+        let launch = json!({"agent":"codex","cwd":cwd,"env":[format!("HOME={}", home.display())],
+            "options":{"resume_from":id}});
+        let error = session.prepare_codex_resume(&launch, &id).err().unwrap();
+        assert!(
+            !error.to_string().contains("origin or authority"),
+            "{error}"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }
