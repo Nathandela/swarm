@@ -950,12 +950,24 @@ impl Session {
             self.verify_effective()?.to_owned()
         };
         let current = codex_continuity::profile(&env, &cwd, &old["options"])?;
-        let changes =
+        let mut changes =
             codex_continuity::origin_changes(old, &current, relocate && cwd != self.effective);
+        // A ChatGPT login that changed plan or account is the owner's own; an API key, or a move
+        // between ChatGPT and API-key billing, is a credential change unless relogin proved it.
+        let subscription = |account: &Value| account["kind"] == "native";
+        if old["account"] != current["account"]
+            && !(subscription(&old["account"]) && subscription(&current["account"]))
+            && !relogin.is_some_and(|proof| {
+                proof["from"] == old["account"]
+                    && proof["to"] == current["account"]
+                    && proof["thread"] == thread
+            })
+        {
+            changes.push("account");
+        }
         if !changes.is_empty() {
             return Err(codex_continuity::origin_refusal(&changes));
         }
-        // An account or plan change in the same native home is the owner's own login: accepted.
         if old["account"] != current["account"] {
             eprintln!(
                 "daemon: resume accepted native account change for {} (codex)",
@@ -3421,6 +3433,31 @@ mod resume_account_tests {
             !error.to_string().contains("origin or authority"),
             "{error}"
         );
+        // Only a ChatGPT subscription login may change: API-key billing must keep its key.
+        let api_key = |key: &str| {
+            runtime::write_json(
+                &home.join(".codex/auth.json"),
+                &json!({"auth_mode":"apikey","OPENAI_API_KEY":key}),
+            )
+            .unwrap()
+        };
+        let refused = |session: &Session, id: &str| {
+            let launch = json!({"agent":"codex","cwd":cwd,"env":[format!("HOME={}", home.display())],
+                "options":{"resume_from":id}});
+            let error = session.prepare_codex_resume(&launch, id).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "Codex native origin or authority changed (account)"
+            );
+        };
+        api_key("another");
+        refused(&session, &id);
+        api_key("fixture");
+        let (keyed, keyed_id) = stopped_codex(&root, &home, &cwd);
+        api_key("another");
+        refused(&keyed, &keyed_id);
+        login("after");
+        refused(&keyed, &keyed_id);
         fs::remove_dir_all(root).unwrap();
     }
 }

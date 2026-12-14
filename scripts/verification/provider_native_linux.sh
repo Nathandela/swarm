@@ -27,9 +27,12 @@ case "$witness" in
     set -- /fixture/swarm /native/claude /native/codex --source "$source_agent" ;;
   codex_relocation.py)
     test "$#" -eq 4
-    case "$4" in go|rust) ;; *) exit 2 ;; esac
     mounted=/native/codex
-    set -- --binary /fixture/swarm --provider "$mounted" --implementation "$4" ;;
+    case "$4" in
+      go|rust) set -- --binary /fixture/swarm --provider "$mounted" --implementation "$4" ;;
+      rust-subscription) set -- --binary /fixture/swarm --provider "$mounted" --implementation rust --subscription ;;
+      *) exit 2 ;;
+    esac ;;
   rust_agy_schedule.py|rust_agy_handoff.py)
     test "$#" -eq 3
     mounted=/native/agy
@@ -41,6 +44,7 @@ case "$witness" in
   rust_claude_resume.py)
     case "${4:-direct}" in
       direct|internal) set -- ;;
+      subscription) set -- --subscription ;;
       external) set -- --external ;;
       external-go) set -- --external --go-owner /fixture/go-owner ;;
       capacity) set -- --external --capacity ;;

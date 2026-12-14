@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise a real Codex thread after deleting its original checkout, offline."""
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -71,13 +72,28 @@ def reroute_native_configuration(config):
     return text
 
 
+MINIMUM_CODEX = (0, 172, 0)
+
+
+def subscription_login(auth, account):
+    """Write an offline ChatGPT login; the fixture provider never sends it anywhere."""
+    claims = {"exp": 32503680000, "email": "fixture@example.invalid",
+              "https://api.openai.com/auth": {"chatgpt_account_id": account, "chatgpt_plan_type": "pro"}}
+    encode = lambda value: base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+    token = f'{encode({"alg": "none"})}.{encode(claims)}.fixture'
+    auth.write_text(json.dumps({"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "last_refresh": "2999-01-01T00:00:00Z",
+                                "tokens": {"id_token": token, "access_token": token, "refresh_token": "offline",
+                                           "account_id": account}}))
+    auth.chmod(0o600)
+
+
 def verify_context(row, cwd):
     assert row["cwd"] == str(cwd), row.get("cwd")
     assert row["sandbox_policy"]["type"] in ("read-only", "workspace-write"), row.get("sandbox_policy")
     return row["sandbox_policy"]["type"]
 
 
-def rehearse(binary, provider, implementation, root):
+def rehearse(binary, provider, implementation, root, subscription=False):
     tools, home, state, work, selected = (
         root / name for name in ("bin", "home", "state", "work", "selected")
     )
@@ -104,6 +120,10 @@ def rehearse(binary, provider, implementation, root):
     config = home / ".codex/config.toml"
     settings = config.read_text().replace('sandbox_mode="read-only"', 'sandbox_mode="workspace-write"', 1)
     config.write_text(settings + f'\n[projects."{selected}"]\ntrust_level="trusted"\n')
+    if subscription:
+        subscription_login(home / ".codex/auth.json", "subscription-before")
+        # A ChatGPT login enables remote plugins and apps, which wait on chatgpt.com offline.
+        config.write_text(config.read_text() + "\n[features]\nplugins=false\napps=false\n")
     env = fixture_env(root, state, tools) | {"TERM": "xterm-256color"}
     guard = None
 
@@ -178,7 +198,8 @@ def rehearse(binary, provider, implementation, root):
             binary = guard.wrap(binary, implementation)
             vendor = guard.wrap(vendor, "version-probe")
         reported = subprocess.check_output([vendor, "--version"], env=env).strip()
-        assert reported == b"codex-cli 0.172.0", reported
+        name, _, version = reported.decode().partition(" ")
+        assert name == "codex-cli" and tuple(map(int, version.split("."))) >= MINIMUM_CODEX, reported
         env["SWARM_FIXTURE_SESSION_ID"] = IDS[implementation][0]
         with daemon(binary, env, root / "source.log"):
             original, thread = launch_turn(work, 0)
@@ -233,6 +254,7 @@ def rehearse(binary, provider, implementation, root):
         contexts_seen.append(verify_context(contexts(rollout)[-1], selected))
         sessions = [original, moved]
         drift_accepted = None
+        account_accepted = None
         routing_refused = None
         if implementation == "rust":
             env["SWARM_FIXTURE_SESSION_ID"] = IDS[implementation][2]
@@ -249,6 +271,8 @@ def rehearse(binary, provider, implementation, root):
             finally:
                 config.write_text(saved)
             drift_native_configuration(config, root)
+            if subscription:
+                subscription_login(home / ".codex/auth.json", "subscription-after")
         for index in (2, 3):
             env["SWARM_FIXTURE_SESSION_ID"] = IDS[implementation][index]
             log = root / f"ordinary-resume-{index}.log"
@@ -261,6 +285,10 @@ def rehearse(binary, provider, implementation, root):
                 drift_accepted = next((line for line in log.read_text().splitlines()
                                        if "resume accepted native configuration drift" in line), None)
                 assert drift_accepted, log.read_text()
+                if subscription:
+                    account_accepted = next((line for line in log.read_text().splitlines()
+                                             if "resume accepted native account change" in line), None)
+                    assert account_accepted, log.read_text()
         if implementation == "rust":
             assert contexts_seen == ["read-only"] * len(PROMPTS), contexts_seen
         assert list((home / ".codex/sessions").rglob("*.jsonl")) == [rollout]
@@ -268,11 +296,12 @@ def rehearse(binary, provider, implementation, root):
         assert rollout.read_bytes().startswith(prefix)
         assert observed == list(PROMPTS), observed
         return {"implementation": implementation, "platform": sys.platform, "architecture": os.uname().machine,
-                "codex": "0.172.0", "same_native_thread": True, "same_rollout_file": True,
+                "codex": version, "same_native_thread": True, "same_rollout_file": True,
                 "original_rollout_prefix_sha256": hashlib.sha256(prefix).hexdigest(),
                 "changed_authority_refused": authority_refused,
                 "replacement_rollout_refused": replacement_refused, "inputs": len(observed),
                 "configuration_drift_accepted": drift_accepted,
+                "subscription_account_change_accepted": account_accepted,
                 "credential_routing_refused": routing_refused,
                 "turn_context_checkout": ["original", "selected", "selected", "selected"],
                 "turn_context_sandbox": contexts_seen}
@@ -288,11 +317,13 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--provider", type=Path, required=True)
     parser.add_argument("--implementation", choices=IDS, required=True)
+    parser.add_argument("--subscription", action="store_true",
+                        help="log in to ChatGPT and change account before the ordinary resume")
     args = parser.parse_args()
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="cx-", dir=Path("/tmp").resolve()) as root:
         print(json.dumps(rehearse(args.binary.resolve(), args.provider.resolve(),
-                                 args.implementation, Path(root)), sort_keys=True))
+                                 args.implementation, Path(root), args.subscription), sort_keys=True))
 
 
 if __name__ == "__main__":
