@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import termios
+import time
 
 from linked_owners import linked_owners, owner
 from test_board import DRIVER, p
@@ -37,20 +38,49 @@ def witness(root, local, remote, candidate, fake_codex):
             board.wait_bytes(landmark, offset)
             return offset
 
+        def screen_rows():
+            board.drain()
+            frame = board.capture.rsplit(b"\x1b[2J", 1)[-1]
+            parts = re.split(rb"\x1b\[([0-9]+);1H", frame)
+            rows = {}
+            for index in range(1, len(parts) - 1, 2):
+                rows[int(parts[index])] = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", parts[index + 1])
+            return rows
+
+        def focused_row():
+            return next((line for _, line in sorted(screen_rows().items())
+                         if line.startswith("▌ ".encode())), None)
+
         def select(label):
+            if label in (focused_row() or b""):
+                return
             for key in (b"\x1b[H", b"\x1b[B", b"\x1b[B", b"\x1b[B"):
+                before = focused_row()
                 offset = len(board.capture)
                 board.send(key)
+                if key == b"\x1b[H":
+                    deadline = time.monotonic() + 0.25
+                    while time.monotonic() < deadline:
+                        board.drain()
+                        raw = board.capture[offset:]
+                        if b"\x1b[2J" in raw or b"\x1b[?2026l" in raw:
+                            break
+                        time.sleep(0.01)
+                    if label in (focused_row() or b""):
+                        return
+                    continue
 
                 def focused():
                     board.drain()
                     raw = board.capture[offset:]
-                    if b"\x1b[2J" not in raw:
+                    if not raw:
                         return None
-                    frame = raw.rsplit(b"\x1b[2J", 1)[-1]
-                    rows = re.split(rb"\x1b\[[0-9]+;1H", frame)
-                    plain = [re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", line) for line in rows]
-                    return next((line for line in plain if line.startswith("▌ ".encode())), None)
+                    current = focused_row()
+                    if current is None:
+                        return None
+                    if b"\x1b[2J" in raw or current != before:
+                        return current
+                    return None
 
                 if label in p.wait_for(focused, "fresh selected Discussions row"):
                     return
@@ -83,9 +113,9 @@ def witness(root, local, remote, candidate, fake_codex):
             socket.rename(absent)
             try:
                 def detached_link():
-                    board.drain()
-                    frame = board.capture.rsplit(b"\x1b[2J", 1)[-1]
-                    return b"Local row" in frame and b"DISPATCHER" not in frame
+                    rows = screen_rows().values()
+                    return any(b"Local row" in line for line in rows) and not any(
+                        b"DISPATCHER" in line for line in rows)
                 p.wait_for(detached_link, "remote socket loss removes the linked rows")
             finally:
                 absent.rename(socket)

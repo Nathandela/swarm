@@ -1310,9 +1310,13 @@ def board_regressions_witness(root, cli, roster, env):
     def visible_rows():
         board.drain()
         frame = bytes(board.capture).decode(errors="replace").rsplit("\x1b[H\x1b[2J", 1)[-1]
-        if "More (m)" not in frame:
+        parts = re.split(r"\x1b\[(\d+);1H", frame)
+        rows = {}
+        for index in range(1, len(parts) - 1, 2):
+            rows[int(parts[index])] = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", parts[index + 1])
+        if not any("More (m)" in line for line in rows.values()):
             return []
-        return [(name, line.startswith("▌ ")) for line in re.split(r"\x1b\[\d+;1H", SGR.sub("", frame))
+        return [(name, line.startswith("▌ ")) for _, line in sorted(rows.items())
                 for name in identities if name in line]
 
     def worker_size():

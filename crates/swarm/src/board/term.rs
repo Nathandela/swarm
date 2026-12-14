@@ -6,6 +6,8 @@ use std::time::Duration;
 
 pub(super) const ENTER_BOARD: &str =
     "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b]2;swarm\x07";
+pub(super) const SYNC_BEGIN: &str = "\x1b[?2026h";
+pub(super) const SYNC_END: &str = "\x1b[?2026l";
 pub(super) const RESTORE: &str = concat!(
     "\x1b[0m\x1b[r\x1b[<99u\x1b[?1049l\x1b[<99u\x1b[>4m\x1b>\x1b[?25h\x1b]2;\x07",
     "\x1b[?9l\x1b[?1001l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l",

@@ -100,6 +100,7 @@ fn board(path: &Path) -> io::Result<()> {
     let mut previous_menu = None;
     let mut previous_editor = None;
     let mut previous_options = None;
+    let mut previous_roster: Option<roster::Frame> = None;
     let mut linked_poll = discussions::Poll::default();
     let mut timer_status = TimerStatusProbe::default();
     let mut retry = Instant::now();
@@ -237,21 +238,40 @@ fn board(path: &Path) -> io::Result<()> {
             let editor = board.editor_frame(geometry, shows_spinner);
             let options = board.options_frame(geometry);
             let mut display = String::new();
-            if let Some(frame) = &menu {
+            let next_roster = if let Some(frame) = &menu {
                 frame.paint(&mut display, previous_menu.as_ref());
+                None
             } else if let Some(frame) = &options {
                 frame.paint(&mut display, previous_options.as_ref());
-            } else if !editor
-                .as_ref()
-                .is_some_and(|frame| frame.paint_change(previous_editor.as_ref(), &mut display))
+                None
+            } else if let Some(frame) = &editor
+                && frame.paint_change(previous_editor.as_ref(), &mut display)
             {
+                if let Some(prev) = &mut previous_roster {
+                    prev.invalidate_row(frame.y);
+                }
+                previous_roster.take()
+            } else if let Some(frame) = board.roster_frame(geometry) {
+                frame.paint(&mut display, previous_roster.as_ref());
+                Some(frame)
+            } else {
                 display = board.view(geometry);
+                None
+            };
+            if !display.is_empty() {
+                let mut framed = String::with_capacity(
+                    term::SYNC_BEGIN.len() + display.len() + term::SYNC_END.len(),
+                );
+                framed.push_str(term::SYNC_BEGIN);
+                framed.push_str(&display);
+                framed.push_str(term::SYNC_END);
+                output.write_all(framed.as_bytes())?;
+                output.flush()?;
             }
-            output.write_all(display.as_bytes())?;
             previous_menu = menu;
             previous_editor = editor;
             previous_options = options;
-            output.flush()?;
+            previous_roster = next_roster;
             if let Some(Modal::Handoff(form)) = &board.modal {
                 let approval = form
                     .approval_frame(board.by_id(&form.source_id), board.form_viewport(geometry));
@@ -312,6 +332,7 @@ fn board(path: &Path) -> io::Result<()> {
                         board.skew_notice = skew_notice;
                         previous_editor = None;
                         previous_options = None;
+                        previous_roster = None;
                         board.press = None;
                         board.clamp_top(geometry.1);
                     }
@@ -418,6 +439,7 @@ fn board(path: &Path) -> io::Result<()> {
                                 previous_menu = None;
                                 previous_editor = None;
                                 previous_options = None;
+                                previous_roster = None;
                                 linked_poll = discussions::Poll::default();
                                 needs_paint = true;
                                 break;
@@ -442,6 +464,7 @@ fn board(path: &Path) -> io::Result<()> {
                         previous_menu = None;
                         previous_editor = None;
                         previous_options = None;
+                        previous_roster = None;
                     }
                     // Bytes from the initiating key batch belong to the board.
                     break;
@@ -1876,6 +1899,20 @@ impl Board {
             return None;
         }
         self.skew_notice.as_deref()
+    }
+
+    fn roster_frame(&self, geometry: (u16, u16)) -> Option<roster::Frame> {
+        if !usable(geometry) {
+            return None;
+        }
+        let inline_roster = match &self.modal {
+            None => true,
+            Some(Modal::Edit { id, .. } | Modal::Confirm { id, .. }) => {
+                self.inline_session_form(id, geometry)
+            }
+            _ => false,
+        };
+        inline_roster.then(|| roster::Frame::build(self, geometry))
     }
 
     fn roster_view(&self, screen: &mut String, cols: u16, rows: u16) {
