@@ -48,7 +48,7 @@ The refusal did not say which part changed. Resume, maintenance stop and handoff
 
 On 2026-12-14 the owner switched Codex to another ChatGPT account (fingerprint `167ca27f…`, rewriting `~/.codex/auth.json` at 20:42:39), interrupted the running "Dashboard refactor" session (`e9deba63…`, resumed from `a75d8971…`) and stopped it at 20:42:54. Every later resume of either session was refused with `Codex native origin or authority changed (account)`. The owner switches between accounts as a routine (three fingerprints in a week), so the 1.0.12 decision above is reversed at the owner's request (beads swarm-nlwn).
 
-Resume now accepts another subscription login in the same native home and logs `daemon: resume accepted native account change for <id> (codex|claude)`. That means another ChatGPT account for Codex (account kind `native`), or another OAuth account or organization for Claude (origin kind `oauth`). A changed API key, or a move between a subscription and API-key billing, still refuses unless a `swarm relogin` proof covers it. So do the home, native home identity, configuration presence, credential routing and system policy. Maintenance refresh and handoff are unchanged (beads swarm-l9b3).
+Resume now accepts another subscription login in the same native home and logs `daemon: resume accepted native account change for <id> (codex|claude)`. That means another ChatGPT account for Codex (account kind `native`), or another OAuth account or organization for Claude (origin kind `oauth`). A changed API key, or a move between a subscription and API-key billing, still refuses unless a `swarm relogin` proof covers it. So do the home, native home identity, configuration presence, credential routing and system policy. Maintenance refresh and handoff follow the same rule; see below.
 
 Unit, red then green: `codex_resume_accepts_an_account_change` (a stopped-session fixture, with resume refused by the original code with the production error, and API-key changes still refused) and `resume_accepts_an_account_or_plan_change` (Claude). The existing tests are unchanged.
 
@@ -63,3 +63,20 @@ Live, Linux x86_64, `provider_native_linux.sh` with the loopback model, 2026-12-
 | `rust_claude_resume.py subscription`, Claude 2.1.347 | passed | refused: `Claude native profile or account changed` |
 
 In the subscription runs, the existing witness steps still passed: a switch to API-key billing, a replaced rollout and a credential routing change were each refused. The offline ChatGPT fixture disables Codex `plugins` and `apps`, which otherwise wait on chatgpt.com.
+
+### Subscription account change in refresh and handoff
+
+Resume was not the only place that compared accounts exactly (beads swarm-l9b3). Maintenance refresh (`maintenance_preflight`), the hands-off source check (`hands_off_source`, which also gates Claude refresh) and the launch-time re-verification of a Codex hands-off source (`codex_continuity.rs`) each refused another subscription login. All of them now apply the resume rule through `codex_continuity::account_refused` and `claude::same_account`. A Claude hands-off source still refuses a home, home identity or settings change. The check between hands-off admission and target launch still requires the admitted account exactly.
+
+Unit, red then green: `only_a_changed_api_key_or_billing_kind_refuses_the_account` did not compile without `account_refused`. `cargo test -p swarm`: 478 passed.
+
+Live, Linux x86_64, `provider_native_linux.sh`, Claude 2.1.347 and Codex 0.172.0. `rust_cross_provider_handoff.py` gains `--subscription`, which logs the source in by subscription and changes account before the board hands-off. Modes: `hands-off-subscription` and `hands-off-codex-subscription`.
+
+| Witness | Candidate | `origin/main` 51a22440 |
+|---|---|---|
+| `hands-off` (Claude source) | passed | not run |
+| `hands-off-subscription` (Claude source) | passed | refused: no successor |
+| `hands-off-codex-subscription` (Codex source) | successor launched and received the pointer prompt | refused: no successor |
+| `hands-off-codex` (Codex source) | pointer assertion fails | pointer assertion fails |
+
+The first candidate build of `hands-off-codex-subscription` found the launch-time check: the successor started and then exited. The Codex-source witness fails on `origin/main` with no account change because Claude 2.1.347 receives the opening prompt with its newlines collapsed to spaces, while the witness expects the exact pointer block. That is unrelated to accounts and tracked separately. Refresh has no live witness for an account change: the relogin watcher (`swarm relogin`) recycles running sessions with a relogin proof, and only an unstamped session reaches the changed preflight.

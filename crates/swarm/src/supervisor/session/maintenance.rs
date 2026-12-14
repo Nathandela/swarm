@@ -123,7 +123,10 @@ impl Session {
                 let mut changes = providers::codex_continuity::origin_changes(old, &current, false);
                 for (part, changed) in [
                     ("token", origin["token"] != self.token),
-                    ("account", old["account"] != current["account"]),
+                    (
+                        "account",
+                        providers::codex_continuity::account_refused(old, &current),
+                    ),
                 ] {
                     if changed {
                         changes.push(part);

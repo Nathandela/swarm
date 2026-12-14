@@ -264,6 +264,13 @@ pub(crate) fn origin_changes(old: &Value, current: &Value, relocation: bool) -> 
     .collect()
 }
 
+/// Another ChatGPT login (a plan or account change) is the owner's own; a changed API key, or a
+/// move between ChatGPT and API-key billing, is a credential change.
+pub(crate) fn account_refused(old: &Value, current: &Value) -> bool {
+    let subscription = |profile: &Value| profile["account"]["kind"] == "native";
+    old["account"] != current["account"] && !(subscription(old) && subscription(current))
+}
+
 pub(crate) fn same_origin(old: &Value, current: &Value) -> bool {
     origin_changes(old, current, false).is_empty()
 }
@@ -803,7 +810,7 @@ pub(crate) fn verify_handoff(session_dir: &Path, lineage: &Value) -> io::Result<
     if !same_origin(original, &current)
         || !same_origin(admitted, &current)
         || admitted["account"] != current["account"]
-        || original["account"] != current["account"]
+        || account_refused(original, &current)
         || file["path"] != proof["transcript"]
         || file["identity"] != proof["identity"]
         || proof["cwd_identity"] != json!([dir.dev(), dir.ino()])
@@ -1308,6 +1315,25 @@ mod tests {
             origin_refusal(&["token", "account"]).to_string(),
             "Codex native origin or authority changed (token, account)"
         );
+    }
+
+    /// Another ChatGPT login is the owner's own (beads swarm-nlwn, swarm-l9b3); an API key must
+    /// stay the same, and moving between ChatGPT and API-key billing is a credential change.
+    #[test]
+    fn only_a_changed_api_key_or_billing_kind_refuses_the_account() {
+        let chatgpt = |id: &str| json!({"account":{"kind":"native","account":id}});
+        let key = |kind: &str, hash: &str| json!({"account":{"kind":kind,"key_hash":hash}});
+        assert!(!account_refused(&chatgpt("a"), &chatgpt("a")));
+        assert!(!account_refused(&chatgpt("a"), &chatgpt("b")));
+        assert!(!account_refused(&key("api-key", "k"), &key("api-key", "k")));
+        for (old, current) in [
+            (key("native-api-key", "k"), key("native-api-key", "other")),
+            (key("api-key", "k"), key("api-key", "other")),
+            (chatgpt("a"), key("native-api-key", "k")),
+            (key("native-api-key", "k"), chatgpt("a")),
+        ] {
+            assert!(account_refused(&old, &current), "{old} -> {current}");
+        }
     }
 
     #[test]
