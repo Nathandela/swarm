@@ -51,9 +51,10 @@ impl Session {
             &Value::Null,
             &profile["options"],
         )?;
-        if ["home", "home_id", "origin", "settings"]
+        if ["home", "home_id", "settings"]
             .iter()
             .any(|key| current[*key] != profile[*key])
+            || !providers::claude::same_account(profile, &current)
         {
             return Err(io::Error::other("Claude source profile or account changed"));
         }
@@ -111,7 +112,7 @@ impl Session {
         }
         let current = codex_continuity::profile(&env, &cwd, &old["options"])?;
         let mut changes = codex_continuity::origin_changes(old, &current, false);
-        if old["account"] != current["account"] {
+        if codex_continuity::account_refused(old, &current) {
             changes.push("account");
         }
         if !changes.is_empty() {

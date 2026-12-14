@@ -19,6 +19,8 @@ from native_fixture_sandbox import check_guards, guarded
 from parity_codex import model_fixture
 from parity_runtime import control, fixtures, read_control
 from rust_claude_worker_input import Provider, save
+from codex_relocation import subscription_login as codex_login
+from rust_claude_resume import subscription_login as claude_login
 
 SOURCE = "PRIVATE_SOURCE_TURN_FIXTURE_MARKER"
 FOLLOWUP = "PRIVATE_SOURCE_FOLLOWUP_FIXTURE_MARKER"
@@ -43,7 +45,7 @@ class ClaudeModel(Provider):
             self.rfile = stream
 
 
-def verify(root, candidate, claude, codex, anthropic, source_agent):
+def verify(root, candidate, claude, codex, anthropic, source_agent, subscription=False):
     for name in ("bin", "home", "home/.claude", "home/.codex", "runtime", "tmp", "work", "state"):
         (root / name).mkdir(mode=0o700)
     source = Path(__file__).resolve().parent
@@ -111,6 +113,21 @@ def verify(root, candidate, claude, codex, anthropic, source_agent):
             ANTHROPIC_BASE_URL=f"http://127.0.0.1:{anthropic.server_port}",
             CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
             CLAUDE_CODE_TMPDIR=str(root), CLAUDE_CODE_MAX_RETRIES="0")))
+
+        def subscribe(account):
+            """Log the source CLI in by subscription; the loopback models never check it."""
+            if source_agent == "codex":
+                codex_login(home / ".codex/auth.json", account)
+            else:
+                claude_login(home, account, f"organization-{account}")
+
+        if subscription:
+            if source_agent == "codex":
+                config = home / ".codex/config.toml"
+                config.write_text(config.read_text() + "\n[features]\nplugins=false\napps=false\n")
+            else:
+                env.pop("ANTHROPIC_API_KEY")
+            subscribe("before")
         with (root / "daemon-output.log").open("wb") as log:
             daemon = subprocess.Popen([*command, "daemon"], env=env, cwd=work, stdout=log, stderr=log)
             fixtures.wait_for(lambda: Path(env["SWARM_DAEMON_SOCK"]).exists(), "fixture owner")
@@ -184,6 +201,9 @@ def verify(root, candidate, claude, codex, anthropic, source_agent):
                 work.rmdir()
                 moved.rename(work)
             assert [row["id"] for row in rows()] == [sid] and not received
+            if subscription:
+                subscribe("after")
+                print(f"{source_agent} source changed subscription account before the hands-off")
 
             board = fixtures.Board(command, root, env)
             board.resize(118, 30)
@@ -301,6 +321,8 @@ if __name__ == "__main__":
     parser.add_argument("claude", type=fixtures.binary_path)
     parser.add_argument("codex", type=fixtures.binary_path)
     parser.add_argument("--source", choices=("claude", "codex"), default="claude")
+    parser.add_argument("--subscription", action="store_true",
+                        help="log the source in by subscription and change account before the hands-off")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="ch-", dir=Path("/tmp").resolve()))
     model = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ClaudeModel)
@@ -311,7 +333,7 @@ if __name__ == "__main__":
     threading.Thread(target=model.serve_forever, daemon=True).start()
     success = False
     try:
-        verify(root, args.candidate, args.claude, args.codex, model, args.source)
+        verify(root, args.candidate, args.claude, args.codex, model, args.source, args.subscription)
         assert not model.sentinel.exists()
         success = True
     finally:

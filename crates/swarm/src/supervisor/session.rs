@@ -952,11 +952,7 @@ impl Session {
         let current = codex_continuity::profile(&env, &cwd, &old["options"])?;
         let mut changes =
             codex_continuity::origin_changes(old, &current, relocate && cwd != self.effective);
-        // A ChatGPT login that changed plan or account is the owner's own; an API key, or a move
-        // between ChatGPT and API-key billing, is a credential change unless relogin proved it.
-        let subscription = |account: &Value| account["kind"] == "native";
-        if old["account"] != current["account"]
-            && !(subscription(&old["account"]) && subscription(&current["account"]))
+        if codex_continuity::account_refused(old, &current)
             && !relogin.is_some_and(|proof| {
                 proof["from"] == old["account"]
                     && proof["to"] == current["account"]

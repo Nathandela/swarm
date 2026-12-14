@@ -829,11 +829,17 @@ pub(crate) fn same_resume_profile(old: &Value, current: &Value) -> bool {
         None => old["settings"] == current["settings"] || current["routing"] == DEFAULT_ROUTING,
     };
     routing
-        && (old["origin"] == current["origin"]
-            || old["origin"]["kind"] == "oauth" && current["origin"]["kind"] == "oauth")
+        && same_account(old, current)
         && ["home", "home_id"]
             .iter()
             .all(|key| old[*key] == current[*key])
+}
+
+/// An OAuth login that changed plan, account or organization is the owner's own; an API key must
+/// stay the same.
+pub(crate) fn same_account(old: &Value, current: &Value) -> bool {
+    old["origin"] == current["origin"]
+        || old["origin"]["kind"] == "oauth" && current["origin"]["kind"] == "oauth"
 }
 
 /// Pinned ordinary Go records retain a launch key, but carry no historical OAuth identity.
