@@ -89,7 +89,10 @@ fn run_personal(
             cfg,
             &mut inbox,
             driver.sequence.load(std::sync::atomic::Ordering::Acquire),
-            dispatcher.is_some(),
+            Live {
+                primary: dispatcher.as_ref(),
+                linked: &[],
+            },
             driver.status(),
         )? {
             return Ok(());
@@ -541,7 +544,10 @@ fn run_guild(
             cfg,
             &mut inbox,
             driver.sequence.load(Ordering::Acquire),
-            dispatcher.is_some() || additional.iter().any(|slot| slot.dispatcher.is_some()),
+            Live {
+                primary: dispatcher.as_ref(),
+                linked: &additional,
+            },
             driver.status(),
         )? {
             return Ok(());
@@ -626,7 +632,7 @@ fn run_guild(
                     slot.inbox.mark_team_gap()?;
                 }
                 guild_events.clear();
-                if bridge.serve(cfg, &mut inbox, 0, false, "unavailable")? {
+                if bridge.serve(cfg, &mut inbox, 0, Live::default(), "unavailable")? {
                     return Ok(());
                 }
                 let Some(connected) = open_gateway(
@@ -833,7 +839,7 @@ fn serve_for(
 ) -> io::Result<bool> {
     let until = Instant::now() + pause;
     loop {
-        if bridge.serve(cfg, inbox, 0, false, "unavailable")? {
+        if bridge.serve(cfg, inbox, 0, Live::default(), "unavailable")? {
             return Ok(true);
         }
         let left = until.saturating_duration_since(Instant::now());
@@ -1111,7 +1117,7 @@ impl Bridge {
         cfg: &Config,
         inbox: &mut Inbox,
         sequence: u64,
-        native: bool,
+        live: Live<'_, '_>,
         calls: &str,
     ) -> io::Result<bool> {
         let (mut client, _) = match self.listener.accept() {
@@ -1119,7 +1125,7 @@ impl Bridge {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(err) => return Err(err),
         };
-        match request(&mut client, cfg, inbox, sequence, native, calls, Some(self)) {
+        match request(&mut client, cfg, inbox, sequence, live, calls, Some(self)) {
             Ok(stop) => Ok(stop),
             Err(_) => Ok(false), // A bad local request must not stop Gateway.
         }
@@ -1136,12 +1142,70 @@ impl Drop for Bridge {
     }
 }
 
+#[derive(Default)]
+struct Live<'a, 'api> {
+    primary: Option<&'a super::dispatcher::Dispatcher>,
+    linked: &'a [LinkedDiscussion<'api>],
+}
+
+#[derive(Default)]
+struct QueueStatus {
+    active: usize,
+    admitting: usize,
+    prepared: usize,
+    sending: usize,
+    held: bool,
+    startup_held: bool,
+    blocked: usize,
+    discussions: Vec<Value>,
+    deliveries: Vec<Value>,
+}
+
+impl QueueStatus {
+    fn phase(&self) -> &'static str {
+        if self.admitting > 0 {
+            "awaiting_native_admission"
+        } else if self.active > 0 {
+            "awaiting_turn_settlement"
+        } else {
+            "none"
+        }
+    }
+    fn add(&mut self, inbox: &Inbox, thread: &str, unavailable: bool) {
+        let (prepared, sending) = inbox.pending_counts();
+        self.prepared += prepared;
+        self.sending += sending;
+        self.held |= inbox.manager_exit_held();
+        self.startup_held |= inbox.manager_startup_exit_held();
+        let input = &inbox.manager()["input"];
+        if input["turn_id"].is_string() {
+            self.active += 1;
+        } else if !input.is_null() {
+            self.admitting += 1;
+        }
+        let blocked = unavailable || inbox.manager_exit_held();
+        self.blocked += usize::from(blocked);
+        if let Some(rows) = inbox.worker_status().as_array_mut() {
+            self.deliveries.append(rows);
+        }
+        let mut row = native_manager_status(inbox).unwrap_or_else(|| json!({}));
+        if row["native"].is_object() || prepared + sending > 0 || blocked {
+            if !thread.is_empty() {
+                row["thread_id"] = json!(thread);
+            }
+            row["pending"] = json!(inbox.pending_count());
+            row["blocked"] = json!(blocked);
+            self.discussions.push(row);
+        }
+    }
+}
+
 fn request(
     stream: &mut UnixStream,
     cfg: &Config,
     inbox: &mut Inbox,
     sequence: u64,
-    native: bool,
+    live: Live<'_, '_>,
     calls: &str,
     bridge: Option<&Bridge>,
 ) -> io::Result<bool> {
@@ -1196,35 +1260,49 @@ fn request(
             if cfg.0["calls"].is_object() {
                 status["calls"] = json!(calls);
             }
+            let native =
+                live.primary.is_some() || live.linked.iter().any(|slot| slot.dispatcher.is_some());
+            let mut queues = QueueStatus::default();
+            queues.add(
+                inbox,
+                cfg.0["team_discussion"]["thread_id"]
+                    .as_str()
+                    .unwrap_or_default(),
+                live.primary.is_some_and(|dispatcher| dispatcher.blocked()),
+            );
+            for slot in live.linked {
+                queues.add(
+                    &slot.inbox,
+                    &slot.thread.route.thread,
+                    slot.unhealthy
+                        || slot
+                            .dispatcher
+                            .as_ref()
+                            .is_some_and(|dispatcher| dispatcher.blocked()),
+                );
+            }
+            let (prepared, sending) = (queues.prepared, queues.sending);
             status["teammate"] = json!({
-                "pending": inbox.pending_count(),
+                "pending": prepared + sending,
                 "gateway_sequence": sequence,
                 "gap_epoch": inbox.team_gap_epoch(),
                 "ingress_issue": if inbox.team_gap_epoch() > 0 {
                     "guild mentions outside the linked thread may have been missed during a Gateway gap"
                 } else if native { "" } else { "native dispatcher reconciliation is unavailable" }
             });
-            if let Some(discussion) = native_manager_status(inbox) {
-                status["teammate"]["discussions"] = json!([discussion]);
+            if !queues.discussions.is_empty() {
+                status["teammate"]["discussions"] = json!(queues.discussions);
             }
-            let (prepared, sending) = inbox.pending_counts();
-            let input = &inbox.manager()["input"];
-            let manager_input = if input.is_null() {
-                "none"
-            } else if input["turn_id"].is_string() {
-                "awaiting_turn_settlement"
-            } else {
-                "awaiting_native_admission"
-            };
             status["connector"] = json!({
                 "state": if native { "scoped_dispatcher" } else { "receipt_only" },
                 "pending_admissions": prepared + sending,
                 "prepared_admissions": prepared,
                 "sending_admissions": sending,
-                "manager_input": manager_input,
-                "manager_exit_held": inbox.manager_exit_held(),
-                "manager_startup_exit_held": inbox.manager_startup_exit_held(),
-                "worker_deliveries":inbox.worker_status()
+                "manager_input": queues.phase(),
+                "manager_exit_held": queues.held,
+                "manager_startup_exit_held": queues.startup_held,
+                "blocked_discussions": queues.blocked,
+                "worker_deliveries":queues.deliveries
             });
             if let Some(bridge) = bridge.filter(|bridge| !bridge.disabled_reason.is_empty()) {
                 status["connector"]["disabled_reason"] = json!(bridge.disabled_reason);
@@ -2187,7 +2265,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {
                 if bridge
-                    .serve(&cfg, &mut inbox, 12, false, "inactive")
+                    .serve(&cfg, &mut inbox, 12, Live::default(), "inactive")
                     .unwrap()
                 {
                     return;
@@ -2242,7 +2320,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {
                 if bridge
-                    .serve(&cfg, &mut inbox, 0, false, "inactive")
+                    .serve(&cfg, &mut inbox, 0, Live::default(), "inactive")
                     .unwrap()
                 {
                     return;
@@ -2333,6 +2411,29 @@ mod tests {
         assert_eq!(found.unwrap(), Some(()));
         assert!(bridge.disabled_reason.is_empty());
         assert_eq!(owner.0.borrow().len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn idle_primary_does_not_hide_a_blocked_linked_message() {
+        let dir = fixture_dir();
+        runtime::private_dir(&dir.join("linked")).unwrap();
+        let cfg = config();
+        let primary = Inbox::open(&dir, &cfg).unwrap();
+        let mut linked = Inbox::open(&dir.join("linked"), &cfg).unwrap();
+        linked.checkpoint("400").unwrap();
+        linked
+            .admit(&owner_source("401", "private message"))
+            .unwrap()
+            .unwrap();
+        let mut queues = QueueStatus::default();
+        queues.add(&primary, "10", false);
+        queues.add(&linked, "20", true);
+        assert_eq!((queues.prepared, queues.sending, queues.blocked), (1, 0, 1));
+        assert_eq!(
+            queues.discussions,
+            vec![json!({"thread_id":"20","pending":1,"blocked":true})]
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2428,7 +2529,16 @@ mod tests {
                 "GET /status HTTP/1.0\r\nHost: local\r\nContent-Length: 0\r\n\r\n"
             )
             .unwrap();
-            request(&mut server, &cfg, &mut inbox, 4, true, "inactive", None).unwrap();
+            request(
+                &mut server,
+                &cfg,
+                &mut inbox,
+                4,
+                Live::default(),
+                "inactive",
+                None,
+            )
+            .unwrap();
             drop(server);
             let mut response = String::new();
             client.read_to_string(&mut response).unwrap();
