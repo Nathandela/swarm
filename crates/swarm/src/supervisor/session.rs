@@ -1515,6 +1515,21 @@ impl Session {
         self.dial_owner(self.owner_identity()?)
     }
 
+    /// A session listed while still starting has no shim socket yet: wait for it.
+    pub(super) fn dial_started(&self) -> io::Result<UnixStream> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let result = self.dial();
+            if result.is_ok()
+                || self.state.lock().unwrap().0 != Phase::Starting
+                || Instant::now() >= deadline
+            {
+                return result;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+
     fn dial_owner(&self, owner: (u32, u64)) -> io::Result<UnixStream> {
         self.dial_capabilities(owner).map(|(stream, _)| stream)
     }
@@ -3351,6 +3366,65 @@ mod writer_hold_tests {
         fs::remove_dir_all(dir).unwrap();
         let (session, dir) = crashed(killed(), (killed().0, 0));
         assert!(session.owns_codex_thread("thread-1"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod starting_attach_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    fn unstarted() -> (Session, PathBuf, String) {
+        let id = runtime::random_id().unwrap();
+        let dir = crate::test_temp::root().join(&id);
+        runtime::private_dir(&dir).unwrap();
+        let token = runtime::random_id().unwrap();
+        runtime::write_json(
+            &dir.join("session.json"),
+            &json!({"schema":1, "id":id, "token":token, "created_at":now(), "name":"fixture",
+                    "cwd":dir, "provider":{"name":"claude","mode":"managed"}}),
+        )
+        .unwrap();
+        (Session::load(dir.clone()).unwrap(), dir, token)
+    }
+
+    #[test]
+    fn attach_waits_for_a_starting_shim() {
+        let (session, dir, token) = unstarted();
+        session.transition(Phase::Starting);
+        let shim = {
+            let dir = dir.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(300));
+                let listener = UnixListener::bind(dir.join("p")).unwrap();
+                let pid = std::process::id();
+                runtime::write_json(
+                    &dir.join("owner.json"),
+                    &json!({"token":token,"pid":pid,"birth":runtime::birth(pid).unwrap()}),
+                )
+                .unwrap();
+                let (mut peer, _) = listener.accept().unwrap();
+                runtime::read_control(&mut peer).unwrap();
+                runtime::write_control(
+                    &mut peer,
+                    &json!({"type":"hello","wire_version":SHIM_VERSION,"token":token}),
+                )
+                .unwrap();
+            })
+        };
+        assert!(session.dial_started().is_ok());
+        shim.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn attach_to_a_settled_session_without_a_shim_fails_at_once() {
+        let (session, dir, _) = unstarted();
+        session.transition(Phase::Running);
+        let start = Instant::now();
+        assert!(session.dial_started().is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
         fs::remove_dir_all(dir).unwrap();
     }
 }

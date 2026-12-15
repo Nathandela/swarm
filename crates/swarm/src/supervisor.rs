@@ -1790,7 +1790,7 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                 let shim = if let Some(owner) = &owner {
                     owner.dial()?
                 } else {
-                    state.session(&request)?.dial()?
+                    state.session(&request)?.dial_started()?
                 };
                 attachment(&mut stream, &writer, state, &request, shim, owner.as_deref(), owner.is_none() && caps.contains(&"agy-permission-v1"))
             })(),

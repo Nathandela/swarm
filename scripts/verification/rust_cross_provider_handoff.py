@@ -45,7 +45,7 @@ class ClaudeModel(Provider):
             self.rfile = stream
 
 
-def verify(root, candidate, claude, codex, anthropic, source_agent, subscription=False):
+def verify(root, candidate, claude, codex, anthropic, source_agent, subscription=False, supervised=False):
     for name in ("bin", "home", "home/.claude", "home/.codex", "runtime", "tmp", "work", "state"):
         (root / name).mkdir(mode=0o700)
     source = Path(__file__).resolve().parent
@@ -225,6 +225,38 @@ def verify(root, candidate, claude, codex, anthropic, source_agent, subscription
             if selected != target_agent:
                 board.send(b"\x1b[C" if target_agent == "codex" else b"\x1b[D")
                 fixtures.wait_for(lambda: target_selected(target_agent), "selected target " + target_agent)
+
+            def landed(child):
+                board.drain()
+                screen = re.sub(rb"\x1b\[[0-9;?<>=]*[A-Za-z]", b" ", bytes(board.capture[-6000:]))
+                return f"{child['name']}".encode() in screen and b"ctrl+q returns to swarm" in screen
+
+            def successor():
+                return next((row for row in rows() if row.get("spawned_from") == local), None)
+
+            if supervised:
+                fixtures.wait_for(lambda: next(row for row in rows() if row["id"] == sid)
+                                  ["status"].get("Turn") == "idle", "idle source", timeout=25)
+                if "◂ hands-off ▸" in handoff_frame():
+                    board.send(b"\t\t\t\x1b[D")
+                fixtures.wait_for(lambda: "◂ supervised ▸" in handoff_frame(), "supervised method")
+                board.send(b"\r")
+                fixtures.wait_for(lambda: any("handoff --cli" in text for text in prompts[source_agent]),
+                                  "source received the supervised handoff instruction", timeout=25)
+                assert [row["id"] for row in rows()] == [sid]
+                # The loopback model cannot run tools: run the instructed command as the source would.
+                context = work / "handoff-context.md"
+                context.write_text("Goal: synthetic supervised handoff. Next step: none.\n")
+                subprocess.run([*command, "handoff", "--cli", target_agent, "--supervision", "none",
+                                "--context-file", str(context)], env=dict(env, SWARM_SESSION_ID=local),
+                               cwd=work, capture_output=True, timeout=60, check=True)
+                child = fixtures.wait_for(successor, "supervised successor", timeout=20)
+                assert child["agent"] == target_agent and child["spawn_intent"] == "handoff", child
+                fixtures.wait_for(lambda: landed(child), "board landed in the supervised successor")
+                print(f"{source_agent} → {target_agent}: supervised handoff landed the board in its successor")
+                for row in rows():
+                    invoke("kill", row["id"])
+                return
             if "◂ supervised ▸" in handoff_frame():
                 board.send(b"\t\t\t\x1b[C")
             fixtures.wait_for(lambda: "◂ hands-off ▸" in handoff_frame(), "hands-off method")
@@ -240,10 +272,9 @@ def verify(root, candidate, claude, codex, anthropic, source_agent, subscription
             board.send(b"\r")
             fixtures.wait_for(lambda: disclosure in handoff_frame(), "renewed disclosure")
             board.send(b"y")
-            child = fixtures.wait_for(lambda: next((row for row in rows()
-                                      if row.get("spawned_from") == local), None),
-                                      "confirmed native successor", timeout=20)
+            child = fixtures.wait_for(successor, "confirmed native successor", timeout=20)
             assert child["agent"] == target_agent and child["cwd"] == str(work), child
+            fixtures.wait_for(lambda: landed(child), "board landed in the hands-off successor")
             assert child["spawn_intent"] == "handoff" and not child.get("supervision"), child
 
             def pointer():
@@ -323,6 +354,8 @@ if __name__ == "__main__":
     parser.add_argument("--source", choices=("claude", "codex"), default="claude")
     parser.add_argument("--subscription", action="store_true",
                         help="log the source in by subscription and change account before the hands-off")
+    parser.add_argument("--supervised", action="store_true",
+                        help="use the supervised method and require the board to land in the successor")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="ch-", dir=Path("/tmp").resolve()))
     model = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ClaudeModel)
@@ -333,7 +366,8 @@ if __name__ == "__main__":
     threading.Thread(target=model.serve_forever, daemon=True).start()
     success = False
     try:
-        verify(root, args.candidate, args.claude, args.codex, model, args.source, args.subscription)
+        verify(root, args.candidate, args.claude, args.codex, model, args.source, args.subscription,
+               args.supervised)
         assert not model.sentinel.exists()
         success = True
     finally:
