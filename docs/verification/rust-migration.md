@@ -145,3 +145,40 @@ The unprivileged Linux x86_64 Go 1.26.9 normal and race package sets match exact
 At integration revision `cb630ec5`, the ordinary Rust workspace suite passed 146 tests on native macOS arm64 and 146 on Linux x86_64. Five cases on each host required opt-in prerequisites. The joined suite includes stopped Go compatibility, the terminal query path, cleanup lock release, enrolled team calls and signed-install write custody. Whole-product parity and production qualification remain open.
 
 At `3db0f3fd`, all 168 default Rust tests passed on each native host, with six opt-in cases. Linux and macOS each completed a true one-hour OpenCode run with 17 daemon recoveries. The signed Linux archive was used for the successful replacement run after disk exhaustion. Longer native and mixed workloads are still in progress. [Measured soak results](rust-m11-development.md) · [XTerm comparison](rust-board-more-2026-11-26.md) · [Context Guard](rust-context-guard.md).
+
+## Claude auto mode environment offer and linked Discord status
+
+Linux x86-64, Claude Code 2.1.347, December 15, 2026. The observed optional
+environment setup panel appeared above an idle composer after a completed
+turn. Cancelling it manually restored delivery once the operator input
+hold cleared. The existing admission and worker wake records sufficed.
+There was no need to submit the original task again.
+
+The automated tests cover the recorded panel layout, a dim suggestion,
+typed text, changed choices, another question, extra output, repeated
+frames and a queued message in a secondary discussion with an idle primary.
+Run the focused cases with these commands.
+
+```sh
+cargo test --locked --bin swarm environment_offer
+cargo test --locked --bin swarm offer_cancel
+cargo test --locked --bin swarm idle_primary
+```
+
+The installed Claude loopback fixture also passed in VM, VM worktree,
+VM revoked and VM status line modes. An additional Linux-only experiment
+used temporary fixture instrumentation inside the isolated PID, network
+and filesystem namespaces. After the synthetic native turn settled, the
+fixture paused its own synthetic provider and rendered the captured panel
+on its PTY. On the unmodified 1.0.18 source at `296b6c08` the panel remained
+without a cancellation for four seconds. On two patched runs the fixture
+observed one Escape, no second key over the next 2.5 seconds, and no
+direct input hold. The unrelated question and typed draft controls
+received no key. The fixture resumed its child during teardown.
+
+The provider did not spontaneously display this offer when seeded with
+five denials. This experiment verifies the recorded UI and actual shim
+input path. Different Claude layouts, languages and future versions still
+need separate evidence. Check `swarm discord status` for blocked discussions
+and inspect the bound terminal if Claude shows a different dialog. A
+connected Gateway alone does not establish manager availability.

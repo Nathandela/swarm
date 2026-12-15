@@ -176,6 +176,7 @@ pub(super) struct Dispatcher {
     pub(super) invalidate_late_before_effect: std::cell::Cell<bool>,
     idle_since: std::cell::Cell<Option<Instant>>,
     held_reason: std::cell::RefCell<String>,
+    blocked_since: std::cell::Cell<Option<Instant>>,
     /// The message waiting on a dispatcher or permission, and since when.
     stalled: std::cell::RefCell<Option<(String, Instant)>>,
     released_pins: std::cell::RefCell<std::collections::HashSet<String>>,
@@ -230,6 +231,7 @@ impl Dispatcher {
             invalidate_late_before_effect: std::cell::Cell::new(false),
             idle_since: std::cell::Cell::new(None),
             held_reason: Default::default(),
+            blocked_since: Default::default(),
             stalled: Default::default(),
             released_pins: Default::default(),
             next_quiet_probe: std::cell::Cell::new(None),
@@ -289,6 +291,14 @@ impl Dispatcher {
         api: &impl Audience,
     ) -> io::Result<()> {
         self.tick_calls(cfg, inbox, api, None)
+    }
+
+    pub(super) fn blocked(&self) -> bool {
+        !self.held_reason.borrow().is_empty()
+            || self
+                .blocked_since
+                .get()
+                .is_some_and(|since| since.elapsed() >= Duration::from_secs(60))
     }
 
     pub(super) fn tick_calls(
@@ -535,6 +545,11 @@ impl Dispatcher {
             return self.replace_steered(inbox, state, &status);
         }
         self.held_reason.borrow_mut().clear();
+        let blocked = status["ready_for_input"] != true
+            && matches!(field(&status["turn"], "state"), "idle" | "completed")
+            && status["provider_exhausted"] != true;
+        self.blocked_since
+            .set(blocked.then(|| self.blocked_since.get().unwrap_or_else(Instant::now)));
         inbox.clear_exited_manager_hold();
         let late_wake = super::late_mail::late_note(&state["input"]["worker_wake"]);
         if late_wake
