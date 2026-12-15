@@ -22,11 +22,13 @@ case "$witness" in
       hands-off-codex) source_agent=codex ;;
       hands-off-subscription) source_agent="claude --subscription" ;;
       hands-off-codex-subscription) source_agent="codex --subscription" ;;
+      supervised) source_agent="claude --supervised" ;;
+      supervised-codex) source_agent="codex --supervised" ;;
       *) exit 2 ;;
     esac
     extra_provider=$(realpath "$5")
     test -x "$extra_provider"
-    # shellcheck disable=SC2086 # source_agent may carry --subscription
+    # shellcheck disable=SC2086 # source_agent may carry a flag
     set -- /fixture/swarm /native/claude /native/codex --source $source_agent ;;
   codex_relocation.py)
     test "$#" -eq 4

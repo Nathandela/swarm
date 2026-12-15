@@ -297,6 +297,15 @@ fn board(path: &Path) -> io::Result<()> {
                     Ok(event) if field(&event, "op") == "event" => {
                         if board.refresh(client, geometry.1).is_err() {
                             connection = None;
+                        } else if let Some((id, label)) = board.successor.take()
+                            && board.modal.is_none()
+                        {
+                            board.notice.clear();
+                            board.attach(path, &id, &label, &mut output)?;
+                            previous_menu = None;
+                            previous_editor = None;
+                            previous_options = None;
+                            previous_roster = None;
                         }
                         needs_paint = true;
                     }
@@ -459,6 +468,7 @@ fn board(path: &Path) -> io::Result<()> {
                     }
                 }
                 Action::Attach { id, name } => {
+                    board.following = None;
                     if connection.is_some() {
                         board.attach(path, &id, &name, &mut output)?;
                         previous_menu = None;
@@ -577,6 +587,9 @@ fn board(path: &Path) -> io::Result<()> {
                     } else {
                         None
                     };
+                    // The board's only send_input is the supervised handoff instruction.
+                    let handoff_source = (field(&message, "op") == "send_input")
+                        .then(|| field(&message, "session_id").to_owned());
                     let response = if target == "launch" {
                         let timeout = ipc::launch_timeout(field(&message["launch"], "agent"));
                         client.exchange(message, target, timeout)
@@ -585,6 +598,11 @@ fn board(path: &Path) -> io::Result<()> {
                     };
                     match response {
                         Ok(reply) => {
+                            if let Some(source) = handoff_source {
+                                board.following = Some(source);
+                                board.notice =
+                                    "Handoff sent · opening the new agent when it starts".into();
+                            }
                             let id = field(&reply["session"], "id");
                             if label.is_some() && !id.is_empty() {
                                 board.set_focus(Focus::Session(id.to_owned()));
@@ -659,6 +677,8 @@ struct Board {
     upgrading: bool,
     banner: Option<(String, Instant)>,
     modal: Option<Modal>,
+    following: Option<String>,
+    successor: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -830,11 +850,33 @@ impl Board {
         if let Some(linked) = &self.linked {
             rows.extend(linked.rows.iter().cloned());
         }
+        self.replace_rows(rows, height);
+        Ok(())
+    }
+
+    fn replace_rows(&mut self, rows: Vec<Value>, height: u16) {
         let focus = self.roster_focus(height);
         self.note_attention(roster::attention_change(&self.rows, &rows));
+        // A supervised handoff's successor is launched later by its source; land on it.
+        let successor = self.following.as_deref().and_then(|source| {
+            let (endpoint, local) = source.rsplit_once('/').unwrap_or(("", source));
+            rows.iter().find(|row| {
+                let id = field(row, "id");
+                field(row, "spawned_from") == local
+                    && field(row, "spawn_intent") == "handoff"
+                    && id.rsplit_once('/').map_or("", |(owner, _)| owner) == endpoint
+                    && !self.rows.iter().any(|old| field(old, "id") == id)
+            })
+        });
+        let successor = successor.map(|row| (field(row, "id").to_owned(), name(row).to_owned()));
         self.rows = rows;
         self.rebuild_roster(focus, height);
-        Ok(())
+        if let Some((id, _)) = &successor {
+            self.following = None;
+            self.set_focus(Focus::Session(id.clone()));
+            self.reveal_focus(height);
+        }
+        self.successor = successor;
     }
 
     fn note_attention(&mut self, text: Option<String>) {
@@ -2477,5 +2519,52 @@ mod tests {
         edit.apply(Key::Right);
         edit.apply(Key::CtrlU);
         assert_eq!(edit.text, "界xz");
+    }
+
+    fn handoff_rows(children: &[Value]) -> Vec<Value> {
+        let mut rows = vec![json!({"id":"ep/src","endpoint_id":"ep","name":"Source",
+            "group":"working","status":{"Process":"running"}})];
+        rows.extend(children.iter().cloned());
+        rows
+    }
+
+    fn handoff_child(id: &str, intent: &str) -> Value {
+        json!({"id":format!("ep/{id}"),"endpoint_id":"ep","name":"Codex","spawned_from":"src",
+               "spawn_intent":intent,"group":"working","status":{"Process":"running"}})
+    }
+
+    #[test]
+    fn supervised_handoff_lands_on_its_new_successor() {
+        let mut board = Board::default();
+        board.replace_rows(handoff_rows(&[]), 24);
+        board.following = Some("ep/src".into());
+        board.replace_rows(handoff_rows(&[handoff_child("kid", "handoff")]), 24);
+        assert_eq!(board.successor, Some(("ep/kid".into(), "Codex".into())));
+        assert_eq!(board.selected, "ep/kid");
+        assert_eq!(board.following, None);
+    }
+
+    #[test]
+    fn handoff_follow_ignores_existing_and_delegated_children() {
+        let mut board = Board::default();
+        board.replace_rows(handoff_rows(&[handoff_child("old", "handoff")]), 24);
+        board.following = Some("ep/src".into());
+        board.replace_rows(
+            handoff_rows(&[
+                handoff_child("old", "handoff"),
+                handoff_child("worker", "delegate"),
+            ]),
+            24,
+        );
+        assert_eq!(board.successor, None);
+        assert_eq!(board.following.as_deref(), Some("ep/src"));
+    }
+
+    #[test]
+    fn unfollowed_handoff_child_does_not_attach() {
+        let mut board = Board::default();
+        board.replace_rows(handoff_rows(&[]), 24);
+        board.replace_rows(handoff_rows(&[handoff_child("kid", "handoff")]), 24);
+        assert_eq!(board.successor, None);
     }
 }

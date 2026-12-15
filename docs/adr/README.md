@@ -9,3 +9,4 @@ The original numbered ADRs document decisions for the shipped Go system. Use the
 | ADR | Title | Status | Date |
 |-----|-------|--------|------|
 | [039](ADR-039-provider-version-floors.md) | Provider versions are floors, never exact pins | Accepted | 2026-12-14 |
+| [040](ADR-040-handoff-lands-in-successor.md) | A handoff lands the board in its successor | Accepted | 2026-12-15 |
