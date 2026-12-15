@@ -916,7 +916,19 @@ fn doctor(place: &Place, cfg: &Config, channel: Option<&str>) -> io::Result<bool
             Err(err) => findings.push(doctor::finding("Discord app", Err(err))),
             Ok(username) => {
                 findings.push(doctor::finding("Discord app", Ok(&username)));
-                findings.push(doctor::finding("Gateway", place.probe_gateway(cfg)));
+                let status = local::call(&place.dir, "status", "", None).ok();
+                findings.push(doctor::finding(
+                    "Gateway",
+                    place.probe_gateway(cfg, status.as_ref()),
+                ));
+                if let Some(status) = status
+                    && status["installation_id"] == cfg.text("installation_id")
+                    && let Some(count) = status["connector"]["blocked_discussions"].as_u64()
+                    && count > 0
+                {
+                    findings.push(json!({"check":"dispatcher availability","status":"warn",
+                        "detail":format!("{count} blocked discussions. Inspect swarm discord status and the bound terminals.")}));
+                }
                 if cfg.text("mode") == "personal" {
                     findings.push(doctor::finding("owner DM", discord.verify_dm(cfg, channel)));
                 } else {

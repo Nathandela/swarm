@@ -573,6 +573,45 @@ pub(crate) fn scheduled_paste(prompt: &str) -> Option<&str> {
     body.strip_suffix(&format!("\n</pasted_content id=\"{id}\">\n"))
 }
 
+// Claude 2.1.347 draws this optional panel *above* the still visible composer.
+// Match the complete, bottom-anchored layout. A mention in chat, another question,
+// a different selection or a real draft must never trigger a key.
+pub(crate) fn environment_offer(screen: &vt100::Screen) -> bool {
+    let (rows, cols) = screen.size();
+    let cols = cols.get();
+    if !screen.bracketed_paste() || rows.get() < 12 {
+        return false;
+    }
+    let start = rows.get().saturating_sub(18);
+    let lines: Vec<_> = screen
+        .rows(0, cols)
+        .skip(usize::from(start))
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .collect();
+    let Some(panel) = lines.last_chunk::<10>() else {
+        return false;
+    };
+    let text = |i: usize| panel[i].1.trim();
+    let row = start + panel[7].0 as u16;
+    text(0) == "Teach auto mode about your environment?"
+        && text(1) == "Auto mode works better when it knows your environment. Takes about a minute."
+        && text(2) == "❯ 1. Yes"
+        && text(3) == "2. Not now"
+        && text(4) == "3. Don't show again"
+        && text(5) == "enter to confirm · esc to cancel"
+        && text(6).starts_with("────────")
+        && text(6).ends_with('─')
+        && text(7).starts_with('❯')
+        && (2..cols).all(|col| {
+            screen
+                .cell(row, col)
+                .is_none_or(|cell| !cell.has_contents() || cell.dim())
+        })
+        && text(8).chars().all(|c| c == '─')
+        && text(9).starts_with("⏵⏵ auto mode on")
+}
+
 pub(crate) fn empty_composer(screen: &vt100::Screen) -> bool {
     composer(screen, "", "")
 }
@@ -592,7 +631,7 @@ fn composer(screen: &vt100::Screen, draft: &str, footer: &str) -> bool {
     }
     let cols = screen.size().1.get();
     let (row, col) = screen.cursor_position();
-    if usize::from(col) != draft.len() + 2 || row < 1 {
+    if usize::from(col) != draft.len() + 2 || row < 1 || environment_offer(screen) {
         return false;
     }
     // Claude shows an idle placeholder suggestion in dim text; typed text is never dim.
@@ -643,6 +682,40 @@ pub(crate) fn startup_attention(screen: &vt100::Screen) -> bool {
 #[cfg(test)]
 mod schedule_tests {
     use super::*;
+
+    #[test]
+    fn environment_offer_is_not_a_composer_or_a_general_dialog_dismissal() {
+        let panel = "\x1b[?2004h\x1b[2;1HTeach auto mode about your environment?\r\n\r\nAuto mode works better when it knows your environment. Takes about a minute.\r\n\r\n❯ 1. Yes\r\n  2. Not now\r\n  3. Don't show again\r\n\r\nenter to confirm · esc to cancel";
+        for (body, draft, matches) in [
+            (panel.to_string(), "", true),
+            (panel.to_string(), "\x1b[2msuggestion\x1b[0m", true),
+            (panel.to_string(), "typed", false),
+            (panel.replace("1. Yes", "1. Allow"), "", false),
+            (panel.replace("❯ 1. Yes", "  1. Yes"), "", false),
+            (
+                panel.replace(
+                    "Teach auto mode about your environment?",
+                    "Permission required",
+                ),
+                "",
+                false,
+            ),
+            (panel.replace("esc to cancel", "esc to exit"), "", false),
+            (format!("{panel}\r\nunrelated response"), "", false),
+        ] {
+            let mut parser = vt100::Parser::new(16.try_into().unwrap(), 100.try_into().unwrap(), 0);
+            let rule = "─".repeat(100);
+            parser.process(format!("{body}\x1b[12;1H{rule}\r\n❯ {draft}\r\n{rule}\r\n  ⏵⏵ auto mode on (shift+tab to cycle)\x1b[13;3H").as_bytes());
+            assert_eq!(
+                environment_offer(parser.screen()),
+                matches,
+                "{body} {draft}"
+            );
+            if matches {
+                assert!(!empty_composer(parser.screen()));
+            }
+        }
+    }
 
     #[test]
     fn scheduled_composer_refuses_modal_or_owner_draft() {

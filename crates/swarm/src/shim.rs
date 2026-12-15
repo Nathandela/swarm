@@ -905,7 +905,15 @@ fn serve(dir: &Path) -> io::Result<()> {
     }
     let mut diagnostic_log = crate::ipc::env_path("SWARM_DAEMON_LOG")
         .and_then(|path| crate::clean::DiagnosticLog::from_stderr(&path).ok());
+    let unattended_claude = state.provider == "claude"
+        && (state.manager || config["mailbox"]["discussion"].is_string() || schedule.is_some());
+    let mut next_offer_check = Instant::now();
+    let mut offer = Offer::default();
     let status = loop {
+        if unattended_claude && Instant::now() >= next_offer_check {
+            next_offer_check = Instant::now() + Duration::from_secs(1);
+            offer.check(&state);
+        }
         if let Some(log) = &mut diagnostic_log {
             log.tick();
         }
@@ -1377,6 +1385,69 @@ fn claude_manager_evidence(state: &State) -> io::Result<Value> {
         evidence["observed_failure"] = observed.state.status()["Failure"].clone();
     }
     Ok(evidence)
+}
+
+#[derive(Default)]
+enum Offer {
+    #[default]
+    Absent,
+    Seen,
+    Cancelled,
+}
+
+impl Offer {
+    // Require two consecutive observations and never repeat Escape on a stuck screen.
+    fn observe(&mut self, visible: bool) -> bool {
+        if !visible {
+            *self = Self::Absent;
+        } else if matches!(self, Self::Seen) {
+            *self = Self::Cancelled;
+            return true;
+        } else if matches!(self, Self::Absent) {
+            *self = Self::Seen;
+        }
+        false
+    }
+
+    fn check(&mut self, state: &State) {
+        let Ok(owner) = state.control.try_lock() else {
+            return;
+        };
+        if *owner != 0 || state.terminal_input.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(observed) = state.observations.try_lock() else {
+            return;
+        };
+        let status = observed.state.status();
+        let Ok(screen) = state.screen.try_lock() else {
+            return;
+        };
+        if self.observe(
+            status["Turn"] == "idle"
+                && status["Interaction"] == "none"
+                && screen.subscriber.is_none()
+                && providers::claude::environment_offer(screen.parser.screen()),
+        ) && !manager_terminal::unresolved(state)
+        {
+            // Cancel only this optional offer. This is not operator input; recording
+            // it as a draft would hold all future manager admissions until Enter.
+            let _ = pty::input(&state.master, b"\x1b");
+        }
+    }
+}
+
+#[test]
+fn offer_cancel_requires_a_stable_panel_and_rearms_only_after_it_closes() {
+    let mut offer = Offer::default();
+    assert!(!offer.observe(true));
+    assert!(!offer.observe(false));
+    assert!(!offer.observe(true));
+    assert!(offer.observe(true));
+    assert!(!offer.observe(true));
+    assert!(!offer.observe(false));
+    assert!(!offer.observe(true));
+    assert!(offer.observe(true));
 }
 
 fn claude_manager_has_empty_composer(state: &State) -> bool {

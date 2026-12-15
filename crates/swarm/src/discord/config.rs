@@ -676,8 +676,12 @@ impl Place {
         Ok(updated)
     }
 
-    pub(super) fn probe_gateway(&self, cfg: &Config) -> io::Result<&'static str> {
-        if let Ok(status) = super::local::call(&self.dir, "status", "", None)
+    pub(super) fn probe_gateway(
+        &self,
+        cfg: &Config,
+        status: Option<&Value>,
+    ) -> io::Result<&'static str> {
+        if let Some(status) = status
             && status["connected"] == true
             && status["installation_id"] == cfg.text("installation_id")
         {
