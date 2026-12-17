@@ -8,7 +8,7 @@
 
 [1.0.15 maintenance checks](verification/rust-1.0.15-maintenance.md) cover dashboard latency, provider state, recovery, scheduling, signed packages and upgrade trials.
 
-[Codex scrollback on attach](verification/rust-codex-scrollback.md) shows the VS Code reproduction, the fix and compatibility with running sessions.
+[Agent scrollback on attach](verification/rust-codex-scrollback.md) shows the VS Code reproductions, checks across all five CLIs and compatibility with running sessions.
 
 | Work | Reference |
 |---|---|
