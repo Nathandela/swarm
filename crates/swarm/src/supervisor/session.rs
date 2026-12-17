@@ -215,6 +215,7 @@ pub(super) struct Session {
     manager: Value,
     pub(super) agent: String,
     resumed_from: Option<String>,
+    reserved_conversation: Option<String>,
     worker_native_installation: Option<String>,
     hermes_native: bool,
     hermes_authority: Mutex<()>,
@@ -276,6 +277,18 @@ impl Session {
                 .or_else(|| data["opencode_resume"]["resumed_from"].as_str())
                 .or_else(|| data["claude_resume"]["resumed_from"].as_str())
                 .or_else(|| data["codex_resume"]["resumed_from"].as_str())
+                .or_else(|| data["lineage"]["classic_hermes_resume"]["source"].as_str())
+                .or_else(|| data["lineage"]["hermes_native_resume"]["source"].as_str())
+                .filter(|source| !source.is_empty())
+                .map(str::to_owned),
+            reserved_conversation: data["codex_resume"]["thread"]
+                .as_str()
+                .or_else(|| data["claude_resume"]["conversation_id"].as_str())
+                .or_else(|| data["schedule_claude_conversation"].as_str())
+                .or_else(|| data["opencode_resume"]["rootID"].as_str())
+                .or_else(|| data["agy_launch"]["options"]["resume_conversation_id"].as_str())
+                .or_else(|| data["lineage"]["classic_hermes_resume"]["conversation"].as_str())
+                .filter(|id| !id.is_empty())
                 .map(str::to_owned),
             worker_native_installation: data["provider"][if data["provider"]["name"] == "claude" {
                 "claude_native_installation"
@@ -454,10 +467,14 @@ impl Session {
         }
         let tag = sanitize_name(field(req, "tag")).trim().to_owned();
         let mut lineage = json!({});
-        if let Some(original) = source.filter(|s| !s.hermes_native) {
-            lineage["classic_hermes_resume"] = json!({"conversation":launch["resume_conversation_id"],
-                "source":original.id,"instance":original.incarnation(),
-                "relocated":req["options"]["resume_relocate"] == "true"});
+        if let Some(original) = source {
+            if original.hermes_native {
+                lineage["hermes_native_resume"] = json!({"source": original.id});
+            } else {
+                lineage["classic_hermes_resume"] = json!({"conversation":launch["resume_conversation_id"],
+                    "source":original.id,"instance":original.incarnation(),
+                    "relocated":req["options"]["resume_relocate"] == "true"});
+            }
         }
 
         for key in ["spawned_from", "spawn_intent", "supervision"] {
@@ -2894,7 +2911,11 @@ impl Session {
             view["supervision_pending"] = json!(true);
         }
         if let Some(source) = &self.resumed_from {
-            view["resumed_from"] = json!(source);
+            view["resumed_from"] = if source.contains('/') {
+                json!(source)
+            } else {
+                json!(format!("{endpoint}/{source}"))
+            };
         }
         if labels.scheduled_completed && labels.tag == "automation" {
             view["scheduled_completed"] = json!(true);
@@ -2927,6 +2948,43 @@ impl Session {
             view["capabilities"] = json!({"session_instance":codex_receipt::provider_instance(&self.agent,&self.token)});
         }
         view
+    }
+
+    pub(super) fn discussion_hint(&self, view: &Value) -> super::discussions::Hint {
+        let conversation_id = self.discussion_conversation_id(view);
+        let prelaunch_failed = if view["status"]["Process"] == "running" {
+            false
+        } else {
+            self.exit().is_ok_and(|exit| !exit["error"].is_null())
+                || (self.state.lock().unwrap().0 == Phase::Lost
+                    && !self.dir.join("owner.json").try_exists().unwrap_or(false))
+        };
+        super::discussions::Hint {
+            conversation_id,
+            prelaunch_failed,
+        }
+    }
+
+    fn discussion_conversation_id(&self, view: &Value) -> String {
+        let existing = field(view, "conversation_id");
+        if !existing.is_empty() {
+            return existing.to_owned();
+        }
+        let observed = match self.agent.as_str() {
+            "opencode" => opencode::receipts::native(&self.dir, &self.token)
+                .ok()
+                .map(|record| field(&record, "rootID").to_owned())
+                .filter(|id| !id.is_empty()),
+            "codex" | "claude" | "agy" => runtime::read_json(&self.dir.join("observation.json"))
+                .ok()
+                .filter(|record| record["token"] == self.token)
+                .map(|record| field(&record, "conversation_id").to_owned())
+                .filter(|id| !id.is_empty()),
+            _ => None,
+        };
+        observed
+            .or_else(|| self.reserved_conversation.clone())
+            .unwrap_or_default()
     }
 }
 

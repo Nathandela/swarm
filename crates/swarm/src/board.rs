@@ -869,8 +869,30 @@ impl Board {
             })
         });
         let successor = successor.map(|row| (field(row, "id").to_owned(), name(row).to_owned()));
+        let superseded = (!self.selected.is_empty()
+            && !rows.iter().any(|row| field(row, "id") == self.selected))
+        .then(|| {
+            let endpoint = self.selected.split_once('/').map_or("", |(owner, _)| owner);
+            rows.iter()
+                .find(|row| {
+                    field(row, "endpoint_id") == endpoint
+                        && row["supersedes"].as_array().is_some_and(|prior| {
+                            prior
+                                .iter()
+                                .any(|id| id.as_str() == Some(self.selected.as_str()))
+                        })
+                })
+                .map(|row| field(row, "id").to_owned())
+        })
+        .flatten();
         self.rows = rows;
+        if let Some(id) = &superseded {
+            self.set_focus(Focus::Session(id.clone()));
+        }
         self.rebuild_roster(focus, height);
+        if superseded.is_some() {
+            self.reveal_focus(height);
+        }
         if let Some((id, _)) = &successor {
             self.following = None;
             self.set_focus(Focus::Session(id.clone()));
@@ -2566,5 +2588,34 @@ mod tests {
         board.replace_rows(handoff_rows(&[]), 24);
         board.replace_rows(handoff_rows(&[handoff_child("kid", "handoff")]), 24);
         assert_eq!(board.successor, None);
+    }
+
+    #[test]
+    fn focus_follows_superseded_successor_within_same_endpoint() {
+        let mut board = Board::default();
+        board.replace_rows(
+            vec![
+                json!({"id":"ep/other","endpoint_id":"ep","name":"Other",
+                       "group":"working","status":{"Process":"running"}}),
+                json!({"id":"ep/old","endpoint_id":"ep","name":"Target",
+                       "group":"completed","status":{"Process":"exited"}}),
+            ],
+            24,
+        );
+        board.set_focus(Focus::Session("ep/old".into()));
+        board.replace_rows(
+            vec![
+                json!({"id":"ep/other","endpoint_id":"ep","name":"Other",
+                       "group":"working","status":{"Process":"running"}}),
+                json!({"id":"foreign/hijack","endpoint_id":"foreign","name":"Foreign",
+                       "group":"working","supersedes":["ep/old"],
+                       "status":{"Process":"running"}}),
+                json!({"id":"ep/new","endpoint_id":"ep","name":"Target",
+                       "group":"working","supersedes":["ep/old"],
+                       "status":{"Process":"running"}}),
+            ],
+            24,
+        );
+        assert_eq!(board.selected, "ep/new");
     }
 }
