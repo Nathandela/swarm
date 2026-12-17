@@ -100,6 +100,9 @@ impl Drop for Upgrade {
 }
 
 pub(super) fn start(path: &Path, client: &Client) -> io::Result<Option<Upgrade>> {
+    if crate::upgrade::live_switch_pending() {
+        return Ok(None);
+    }
     if compare(client.build_version(), CLIENT) != Some(Ordering::Less) {
         return Ok(None);
     }

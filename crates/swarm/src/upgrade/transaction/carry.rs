@@ -4,7 +4,8 @@
 //! rerun finishes from the manifest without stopping or launching a session twice.
 mod live;
 
-use super::{Options, exists, owner_file, precheck, route, save, secure_lock, value};
+use super::super::{invalid, live_journal};
+use super::{Options, exists, owner_file, precheck_carry, route, save, secure_lock, value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fs, io, path::Path};
@@ -55,6 +56,8 @@ pub(super) struct Manifest {
     pub recorded_at: String,
     /// The active release when the manifest was recorded.
     pub release: String,
+    /// The intended target release when the manifest was recorded.
+    pub target: String,
     pub connector_error: String,
     pub sessions: Vec<Entry>,
 }
@@ -99,6 +102,7 @@ pub(super) fn record(
     path: &Path,
     step: &str,
     release: &str,
+    target: &str,
     mut sessions: Vec<Entry>,
 ) -> io::Result<()> {
     // The caller is stopped and relaunched last, after every other outcome is durable.
@@ -110,25 +114,41 @@ pub(super) fn record(
             phase: "stopping".into(),
             recorded_at: crate::supervisor::runtime::timestamp_now(),
             release: release.into(),
+            target: target.into(),
             sessions,
             ..Manifest::default()
         },
     )
 }
 
-/// Activation and rollback carry the running sessions. `None` means no daemon runs, so
-/// the plain transaction applies.
-pub(super) fn begin(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<Option<u8>> {
+/// Explicit `--carry` activation: validates slots and records manifest under
+/// `carry.lock` -> `admin.lock`, then releases both locks before spawning the detached worker.
+pub(super) fn begin(
+    root: &Path,
+    exe: &Path,
+    opts: &Options<'_>,
+    expected_target: Option<&str>,
+    expected_route: Option<&Path>,
+) -> io::Result<Option<u8>> {
     let path = root.join(MANIFEST);
-    if pending(&path)? {
-        eprintln!("upgrade: finishing the unfinished session carry");
-    } else {
-        let Some(sessions) = live::snapshot()? else {
-            return Ok(None);
-        };
-        precheck(root, opts.step)?;
-        live::refuse_blockers(&root.join("writers.lock"))?;
-        record(&path, opts.step, &route(root)?.active, sessions)?;
+    {
+        let _carry = carry_lock(root)?;
+        let _admin = secure_lock(&root.join("admin.lock"))?;
+        if live_journal::is_pending(root)? {
+            return Err(invalid(
+                "interrupted live switch is pending; run `swarm upgrade --activate` to recover",
+            ));
+        }
+        if pending(&path)? {
+            eprintln!("upgrade: finishing the unfinished session carry");
+        } else {
+            let Some(sessions) = live::snapshot()? else {
+                return Ok(None);
+            };
+            let target = precheck_carry(root, opts.step, expected_target, expected_route)?;
+            live::refuse_blockers(&root.join("writers.lock"))?;
+            record(&path, opts.step, &route(root)?.active, &target, sessions)?;
+        }
     }
     finish(root, exe, "carry", opts.json)
 }
@@ -164,6 +184,11 @@ fn live(root: &Path, exe: &Path) -> live::Live {
 /// The detached worker: `carry` finishes the carry, `carry-restore` restores.
 pub(super) fn work(root: &Path, exe: &Path, restore: bool) -> io::Result<u8> {
     let _lock = carry_lock(root)?;
+    if live_journal::is_pending(root)? {
+        return Err(invalid(
+            "interrupted live switch is pending; run `swarm upgrade --activate` to recover",
+        ));
+    }
     let path = root.join(MANIFEST);
     let mut host = live(root, exe);
     let manifest = if restore {
@@ -195,6 +220,18 @@ pub(super) fn restore(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result
             println!("{}", plan(entry, running, ended));
         }
         return Ok(0);
+    }
+    {
+        let _carry = carry_lock(root)?;
+        let _admin = secure_lock(&root.join("admin.lock"))?;
+        if live_journal::is_pending(root)? {
+            return Err(invalid(
+                "interrupted live switch is pending; run `swarm upgrade --activate` to recover",
+            ));
+        }
+        if !exists(&path)? {
+            return Err(io::Error::other("no carry manifest to restore from"));
+        }
     }
     finish(root, exe, "carry-restore", false).map(Option::unwrap_or_default)
 }
@@ -552,7 +589,14 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let manifest = dir.join(MANIFEST);
-        record(&manifest, "activate", "old-release", sessions).unwrap();
+        record(
+            &manifest,
+            "activate",
+            "old-release",
+            "new-release",
+            sessions,
+        )
+        .unwrap();
         Fake {
             manifest,
             ..Fake::default()

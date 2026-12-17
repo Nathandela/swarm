@@ -262,7 +262,22 @@ fn upgrade(root: &Path) -> Finding {
         );
     }
     let journal = match crate::upgrade::identify() {
-        Ok(Some((install, _))) => install.join("upgrade.json"),
+        Ok(Some((install, _))) => {
+            if let Ok(Some(live)) = crate::upgrade::live_journal::load(&install)
+                && live.phase != "done"
+            {
+                return finding(
+                    "auto-update",
+                    "warn",
+                    format!(
+                        "live switch {} -> {} is interrupted in phase {}",
+                        live.source, live.target, live.phase
+                    ),
+                    "swarm upgrade --activate (finishes live-switch recovery)",
+                );
+            }
+            install.join("upgrade.json")
+        }
         Ok(None) => root.join("upgrade.json"),
         Err(error) => {
             return finding(

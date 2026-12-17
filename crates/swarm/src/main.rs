@@ -29,7 +29,9 @@ mod upgrade;
 mod workspace;
 
 use std::io::{self, IsTerminal, Write};
-use std::process::ExitCode;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
 
 const USAGE: &str = include_str!("usage.txt");
 const GUIDE: &str = include_str!("../assets/swarm-dispatcher/guide.txt");
@@ -46,6 +48,43 @@ fn guide(args: &[String]) -> u8 {
         }
     };
     u8::from(io::stdout().lock().write_all(output.as_bytes()).is_err())
+}
+
+fn admit_writer(args: &[std::ffi::OsString]) -> io::Result<Option<upgrade::LeaseGuard>> {
+    let hook_role = matches!(
+        args.first().and_then(|arg| arg.to_str()),
+        Some("hook" | "native-input")
+    );
+    if !hook_role {
+        return upgrade::writer(args);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match upgrade::writer(args) {
+            Ok(guard) => return Ok(guard),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error)
+                if upgrade::is_hook_admission_race(&error)
+                    && std::env::var_os(upgrade::HOOK_RETRY_ENV).is_none() =>
+            {
+                let Some(launcher) = upgrade::stable_launcher_for_retry() else {
+                    return Err(error);
+                };
+                // Re-resolve through the stable managed launcher at most once before
+                // reading stdin or posting any provider hook effect.
+                let exec_err = Command::new(launcher)
+                    .args(args)
+                    .env(upgrade::HOOK_RETRY_ENV, "1")
+                    .exec();
+                return Err(exec_err);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -83,7 +122,7 @@ fn main() -> ExitCode {
     let _installation = if read_only || inventory || maintenance || stopped_go_inspection {
         None
     } else {
-        match upgrade::writer(&args) {
+        match admit_writer(&args) {
             Ok(lock) => lock,
             Err(error) => {
                 eprintln!("swarm: {error}");

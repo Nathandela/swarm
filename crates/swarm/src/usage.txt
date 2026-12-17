@@ -46,8 +46,9 @@ usage: swarm [--pilot|pilot|daemon|shim|hook|discord|setup-trust|dispatcher-guid
   swarm refresh    report provider CLI refresh progress ([--auto on|off] [--json])
   swarm relogin    recover native provider sign-in ([--dry-run] [--force] [--auto on|off])
   swarm upgrade    preview a signed managed upgrade, stage it, activate it, or roll back
-                   ([--stage|--activate|--rollback|--unattended [--carry]] [--json] [--dist DIRECTORY]);
-                   activation and rollback stop, switch and reopen running sessions
+                   ([--stage|--activate [--carry]|--rollback|--unattended [--carry]] [--json] [--dist DIRECTORY]);
+                   --activate adopts live shims when the pair is qualified (otherwise defers with exit 2);
+                   --activate --carry stops, switches and reopens running sessions; --rollback requires cold custody
   swarm restore    reopen the agents of the latest upgrade carry that are not running [--dry-run]
   swarm upgrade install --dist DIRECTORY --public-key FILE --prefix NEW_DIRECTORY
                    prepare a new native managed installation from signed local files

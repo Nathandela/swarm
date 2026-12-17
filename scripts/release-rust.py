@@ -529,6 +529,15 @@ def inspect_archive(data, match):
                 ) and compat["version"] == version
             and re.fullmatch(r"[0-9a-f]{40}", compat["source"])
             and compat["media_pins_sha256"] == digest(files["media-pins.json"]), "invalid compatibility card")
+    if "live_adoption" in compat:
+        require(type(compat["live_adoption"]) is int and compat["live_adoption"] >= 1,
+                "invalid live adoption capability")
+    if "forward_adoption_sources" in compat:
+        sources = compat["forward_adoption_sources"]
+        require(isinstance(sources, list)
+                and all(isinstance(item, str) and re.fullmatch(r"[0-9a-f]{40}", item) for item in sources)
+                and len(set(sources)) == len(sources),
+                "invalid forward adoption sources")
     pins = json.loads(files["media-pins.json"])
     require(pins.keys() == TARGETS.keys(), "media target set differs")
     expected = {"swarm", "compat.json", "media-pins.json", "LICENSE"}
@@ -572,9 +581,10 @@ def install_members(prefix, files):
         path.chmod(member_mode(name))
 
 
-def verified_archive(dist, archive_name, public_pem):
+def verified_archive_with_proof(dist, archive_name, public_pem):
     checksums, entries = artifact_set(dist)
     verify_release_signature(dist, checksums, public_pem)
+    sig = read_bounded(dist / "checksums.txt.sig", 4096)
     match = ASSET.fullmatch(archive_name)
     require(match and archive_name in entries, "archive is not signed for this preview")
     with (dist / archive_name).open("rb") as handle:
@@ -585,27 +595,42 @@ def verified_archive(dist, archive_name, public_pem):
         admin[name] = (dist / name).read_bytes()
         require(digest(admin[name]) == entries[name], f"installer content differs for {name}")
     files, compat = inspect_archive(data, match)
+    proof = {
+        "checksums.txt": checksums,
+        "checksums.txt.sig": sig,
+        archive_name: data,
+        **admin,
+    }
+    signers = dist / RELEASE_SIGNERS
+    if signers.exists():
+        proof[RELEASE_SIGNERS] = read_bounded(signers, MAX_AUTHORIZATION)
     if compat["channel"] == "rust-native-preview":
         with (dist / NATIVE_CHANNEL).open("rb") as handle:
             channel = handle.read(4097)
         require(len(channel) <= 4096 and digest(channel) == entries[NATIVE_CHANNEL]
                 and json.loads(channel) == {key: compat[key] for key in ("channel", "version", "source")},
                 "native channel metadata differs from the signed archive")
+        proof[NATIVE_CHANNEL] = channel
     else:
         require(NATIVE_CHANNEL not in entries, "legacy preview cannot advertise the native channel")
-    return files, compat, admin, entries[archive_name]
+    return files, compat, admin, entries[archive_name], proof
+
+
+def verified_archive(dist, archive_name, public_pem):
+    files, compat, admin, expected, _ = verified_archive_with_proof(dist, archive_name, public_pem)
+    return files, compat, admin, expected
 
 
 def verify(args):
     public = read_bounded(args.public_key, 4096)
-    files, compat, admin, expected = verified_archive(args.dist, args.archive, public)
+    files, compat, admin, expected, proof = verified_archive_with_proof(args.dist, args.archive, public)
     if args.prefix:
         require(host_platform() in GROUPS[ASSET.fullmatch(args.archive)[2]], "archive architecture does not match this host")
         require(args.prefix.parent.is_dir(), "create the install destination's parent first")
         args.prefix.mkdir(mode=0o700)
         try:
             if args.managed:
-                managed_install(args.prefix, public, files | admin, compat, args.check_media)
+                managed_install(args.prefix, public, files | admin, compat, args.check_media, proof=proof)
             else:
                 install_members(args.prefix, files)
                 check_executable(args.prefix, compat, args.check_media)
@@ -681,12 +706,27 @@ def point(root, active, previous, held=None):
         fsync_path(root)
 
 
-def managed_install(root, public, files, compat, media):
-    for name in ("releases", "routes", "effects", "inflight"):
+def write_proof(root, slot_name, proof):
+    target = root / "proofs" / slot_name
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".swarm-proof-") as tmp:
+        stage = Path(tmp)
+        for name, data in sorted(proof.items()):
+            require("/" not in name and "\\" not in name and name not in ("", ".", ".."),
+                    f"invalid proof member {name}")
+            private_write(stage / name, data)
+        fsync_path(stage)
+        os.rename(stage, target)
+        fsync_path(target.parent)
+
+
+def managed_install(root, public, files, compat, media, proof=None):
+    for name in ("releases", "routes", "effects", "inflight", "pins", "proofs"):
         (root / name).mkdir(mode=0o700)
-    for name, data in (("admin.lock", b""), ("writers.lock", b""), ("public.pem", public)):
+    for name, data in (("admin.lock", b""), ("admission.lock", b""), ("writers.lock", b""), ("public.pem", public)):
         private_write(root / name, data)
     active = populate(root, files, compat, media)
+    if proof is not None:
+        write_proof(root, active, proof)
     private_write(root / ".swarm-managed", b"2\n" if compat.get("upgrade_runtime") == 2 else b"1\n")
     fsync_path(root)
     (root / "swarm").symlink_to(Path("current") / "swarm")

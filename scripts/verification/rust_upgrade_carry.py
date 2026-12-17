@@ -1,7 +1,7 @@
 """Carry Claude and Codex sessions through a managed activation with loopback models.
 
 A private managed installation holds two stamped builds. A Claude and a Codex session
-ran a turn and a Claude session never did. `swarm upgrade --activate` must stop them,
+ran a turn and a Claude session never did. `swarm upgrade --activate --carry` must stop them,
 reap a dead writer marker, switch the release, restart the daemon on the new build and
 reopen all three with the same name and tag, the first two on their conversations.
 After the owner stops one successor and every Swarm process is killed, as in a crash,
@@ -198,7 +198,7 @@ def verify(old, new, installed, codex, root, server):
     before = {"carry claude": claude, "carry codex": codex}
 
     start = time.monotonic()
-    run = subprocess.run(guard([swarm, "upgrade", "--activate"]), env=env, cwd=work,
+    run = subprocess.run(guard([swarm, "upgrade", "--activate", "--carry"]), env=env, cwd=work,
                          capture_output=True, timeout=900)
     print(run.stdout.decode(errors="replace"))
     assert run.returncode == 0, run.stderr.decode(errors="replace")

@@ -1,8 +1,12 @@
-//! Cold install transactions with one durable route switch.
+//! Install transactions with durable route switches, cold custody, and live-switch adoption.
 pub(super) mod carry;
 pub(super) mod first_install;
+pub(super) mod live_switch;
 
-use super::{archive, go_cutover, invalid, owner_file, signers};
+use super::{
+    ADMISSION_LOCK, archive, ensure_admission_lock, go_cutover, invalid, live_journal, owner_file,
+    pins, signers,
+};
 use crate::supervisor::runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -164,6 +168,47 @@ fn release_path(root: &Path, slot: &str) -> io::Result<PathBuf> {
     Ok(root.join("releases").join(slot))
 }
 
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    match dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.is_dir() || meta.uid() != runtime::uid() || meta.mode() & 0o077 != 0 {
+                return Err(invalid(
+                    "managed directory must belong to this user and be private",
+                ));
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn validate_optional_live_fields(card: &Value) -> io::Result<()> {
+    if !card["live_adoption"].is_null() && card["live_adoption"].as_u64().is_none_or(|ver| ver == 0)
+    {
+        return Err(invalid("invalid live_adoption capability in release card"));
+    }
+    if !card["forward_adoption_sources"].is_null() {
+        let sources = card["forward_adoption_sources"]
+            .as_array()
+            .ok_or_else(|| invalid("invalid forward_adoption_sources in release card"))?;
+        let mut seen = BTreeSet::new();
+        for item in sources {
+            let sha = item
+                .as_str()
+                .filter(|sha| archive::hex(sha, 40))
+                .ok_or_else(|| invalid("invalid forward_adoption_sources entry in release card"))?;
+            if !seen.insert(sha) {
+                return Err(invalid(
+                    "duplicate forward_adoption_sources entry in release card",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn card_id(card: &Value) -> io::Result<String> {
     if card["format"] != 1
         || card["managed_format"] != 1
@@ -175,6 +220,7 @@ fn card_id(card: &Value) -> io::Result<String> {
             "release does not support this native managed channel",
         ));
     }
+    validate_optional_live_fields(card)?;
     Ok(format!(
         "{}-{}",
         required(card, "version")?,
@@ -323,52 +369,62 @@ struct SignedAsset {
     group: &'static str,
     source: String,
     sums: BTreeMap<String, String>,
+    proof: BTreeMap<String, Vec<u8>>,
 }
 
 impl SignedAsset {
     fn verify(feed: &Feed, metadata: &[u8], key: &[u8]) -> io::Result<Self> {
-        let sig = feed.get("checksums.txt.sig", 4096)?;
+        let sig_bytes = feed.get("checksums.txt.sig", 4096)?;
         let key = std::str::from_utf8(key).map_err(io::Error::other)?;
-        let sig = std::str::from_utf8(&sig).map_err(io::Error::other)?;
+        let sig = std::str::from_utf8(&sig_bytes).map_err(io::Error::other)?;
+        let mut signers_bytes = None;
         let sums = archive::checksums(key, metadata, sig, || {
-            feed.get(signers::FILE, signers::LIMIT)
+            let data = feed.get(signers::FILE, signers::LIMIT)?;
+            signers_bytes = Some(data.clone());
+            Ok(data)
         })?;
         let (version, name, group) = assets(&sums)?;
-        let source = channel_source(
-            &feed.get(CHANNEL_MANIFEST, 4096)?,
-            &sums[CHANNEL_MANIFEST],
-            version,
-        )?;
+        let channel_bytes = feed.get(CHANNEL_MANIFEST, 4096)?;
+        let source = channel_source(&channel_bytes, &sums[CHANNEL_MANIFEST], version)?;
         let version = version.to_owned();
+        let mut proof = BTreeMap::from([
+            ("checksums.txt".to_owned(), metadata.to_vec()),
+            ("checksums.txt.sig".to_owned(), sig_bytes),
+            (CHANNEL_MANIFEST.to_owned(), channel_bytes),
+        ]);
+        if let Some(signers) = signers_bytes {
+            proof.insert(signers::FILE.to_owned(), signers);
+        }
         Ok(Self {
             version,
             name,
             group,
             source,
             sums,
+            proof,
         })
     }
 
-    fn contents(&self, feed: &Feed) -> io::Result<(archive::Files, Value)> {
-        let files = archive::unpack(
-            &feed.get(&self.name, archive::MAX_ARCHIVE)?,
-            &self.sums[&self.name],
-        )?;
+    fn contents(&mut self, feed: &Feed) -> io::Result<(archive::Files, Value)> {
+        let archive_bytes = feed.get(&self.name, archive::MAX_ARCHIVE)?;
+        let files = archive::unpack(&archive_bytes, &self.sums[&self.name])?;
         let card = archive_card(&files, &self.version, self.group)?;
         if card["source"] != self.source {
             return Err(invalid(
                 "signed archive source differs from the channel manifest",
             ));
         }
+        self.proof.insert(self.name.clone(), archive_bytes);
         Ok((files, card))
     }
 
-    fn add_installer(&self, feed: &Feed, files: &mut archive::Files) -> io::Result<()> {
+    fn add_installer(&mut self, feed: &Feed, files: &mut archive::Files) -> io::Result<()> {
         for name in ADMIN {
             let data = feed.get(name, METADATA_LIMIT)?;
             if archive::sha(&data) != self.sums[name] {
                 return Err(invalid("signed installer bytes differ"));
             }
+            self.proof.insert(name.into(), data.clone());
             files.insert(name.into(), data);
         }
         Ok(())
@@ -655,6 +711,154 @@ fn write_slot(root: &Path, files: archive::Files, card: &Value, media: bool) -> 
     result
 }
 
+fn proof_path(root: &Path, slot: &str) -> io::Result<PathBuf> {
+    release_path(root, slot)?;
+    Ok(root.join("proofs").join(slot))
+}
+
+fn write_proof(root: &Path, slot_name: &str, proof: &BTreeMap<String, Vec<u8>>) -> io::Result<()> {
+    let proofs = root.join("proofs");
+    ensure_private_dir(&proofs)?;
+    let target = proof_path(root, slot_name)?;
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.uid() != runtime::uid() || meta.mode() & 0o077 != 0 {
+                return Err(invalid("release proof directory is unsafe"));
+            }
+            let mut existing = BTreeMap::new();
+            for entry in fs::read_dir(&target)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !entry.file_type()?.is_file() || name.contains('/') {
+                    return Err(invalid("unexpected entry in release proof directory"));
+                }
+                let data =
+                    archive::read_bounded(owner_file(&entry.path(), false)?, archive::MAX_ARCHIVE)?;
+                existing.insert(name, archive::sha(&data));
+            }
+            let expected: BTreeMap<_, _> = proof
+                .iter()
+                .map(|(name, data)| (name.clone(), archive::sha(data)))
+                .collect();
+            if existing != expected {
+                return Err(invalid("immutable release proof differs from signed bytes"));
+            }
+            return Ok(());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    let stage = proofs.join(format!(".swarm-proof-{}", runtime::random_id()?));
+    dir(&stage)?;
+    let result = (|| {
+        for (name, data) in proof {
+            if name.is_empty()
+                || name.contains('/')
+                || name.contains('\\')
+                || matches!(name.as_str(), "." | "..")
+            {
+                return Err(invalid("invalid release proof member"));
+            }
+            durable(&stage.join(name), data, 0o600)?;
+        }
+        File::open(&stage)?.sync_all()?;
+        fs::rename(&stage, &target)?;
+        File::open(&proofs)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result
+}
+
+/// Verifies the offline signed proof bundle for `slot_name` against `public.pem` and
+/// compares every archived member digest to the on-disk slot BEFORE invoking any target binary.
+fn verify_proof_and_slot(root: &Path, slot_name: &str) -> io::Result<Value> {
+    let proof_dir = proof_path(root, slot_name)?;
+    let proof_meta = fs::symlink_metadata(&proof_dir)?;
+    if !proof_meta.is_dir() || proof_meta.uid() != runtime::uid() || proof_meta.mode() & 0o077 != 0
+    {
+        return Err(invalid("release proof directory is absent or unsafe"));
+    }
+    let key = archive::read_bounded(owner_file(&root.join("public.pem"), false)?, 4096)?;
+    let feed = Feed::Local(proof_dir);
+    let metadata = feed.get("checksums.txt", 32 * 1024)?;
+    let mut asset = SignedAsset::verify(&feed, &metadata, &key)?;
+    let (mut files, card) = asset.contents(&feed)?;
+    asset.add_installer(&feed, &mut files)?;
+    if card_id(&card)? != slot_name {
+        return Err(invalid("signed proof release identity differs from slot"));
+    }
+    let expected: BTreeMap<String, String> = files
+        .iter()
+        .map(|(name, data)| (name.clone(), archive::sha(data)))
+        .collect();
+    let slot = release_path(root, slot_name)?;
+    let meta = fs::symlink_metadata(&slot)?;
+    if !meta.is_dir() || meta.uid() != runtime::uid() || meta.mode() & 0o077 != 0 {
+        return Err(invalid("release slot is absent or unsafe"));
+    }
+    let recorded: BTreeMap<String, String> = serde_json::from_slice(&archive::read_bounded(
+        owner_file(&slot.join(".members.json"), false)?,
+        METADATA_LIMIT,
+    )?)?;
+    if recorded != expected {
+        return Err(invalid(
+            "release slot member inventory differs from signed proof",
+        ));
+    }
+    let mut actual = BTreeMap::new();
+    slot_members(&slot, &slot, 0, &mut actual)?;
+    if actual != expected {
+        return Err(invalid(
+            "on-disk release slot differs from signed proof inventory",
+        ));
+    }
+    let disk_card = value(&slot.join("compat.json"))?;
+    if disk_card != card {
+        return Err(invalid("on-disk release card differs from signed proof"));
+    }
+    release_executable(&slot, &card, false)?;
+    Ok(card)
+}
+
+fn forward_adoption_eligible(old: &Value, new: &Value) -> io::Result<Result<(), String>> {
+    validate_optional_live_fields(old)?;
+    validate_optional_live_fields(new)?;
+    if compatible(old, new).is_err() {
+        return Ok(Err(
+            "release compatibility differs; live adoption requires matching ABI and wire versions"
+                .into(),
+        ));
+    }
+    if old["live_adoption"].as_u64() != Some(crate::release::LIVE_ADOPTION_VERSION)
+        || new["live_adoption"].as_u64() != Some(crate::release::LIVE_ADOPTION_VERSION)
+    {
+        return Ok(Err(
+            "active or target release does not support live adoption version 1".into(),
+        ));
+    }
+    let Some(sources) = new["forward_adoption_sources"].as_array() else {
+        return Ok(Err(
+            "target release does not advertise forward adoption sources".into(),
+        ));
+    };
+    let old_ver = required(old, "version")?;
+    let new_ver = required(new, "version")?;
+    if version(new_ver)? <= version(old_ver)? {
+        return Ok(Err(
+            "live adoption only permits forward version transitions".into(),
+        ));
+    }
+    let old_source = required(old, "source")?;
+    if !sources.iter().any(|item| item == old_source) {
+        return Ok(Err(format!(
+            "target release {new_ver} does not authorize live adoption from source {old_source}"
+        )));
+    }
+    Ok(Ok(()))
+}
+
 fn compatible(old: &Value, new: &Value) -> io::Result<()> {
     for field in [
         "channel",
@@ -787,8 +991,57 @@ fn reap_dead_writers(root: &Path) -> io::Result<Vec<String>> {
     Ok(reaped)
 }
 
+fn reap_dead_pins(root: &Path) -> io::Result<()> {
+    let dir = root.join(pins::DIR);
+    let meta = match fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !meta.is_dir() || meta.uid() != runtime::uid() || meta.mode() & 0o077 != 0 {
+        return Err(invalid("pins directory is unsafe"));
+    }
+    let mut removed = false;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if !name.ends_with(".json") || name.starts_with('.') {
+            return Err(invalid("unexpected or corrupt generation pin entry"));
+        }
+        let lock = match secure_lock(&path) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "a live generation pin holds the installation",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        let bytes = archive::read_bounded(lock.try_clone()?, 16 * 1024)?;
+        let record: pins::PinRecord = serde_json::from_slice(&bytes)?;
+        if pins::process_liveness(record.pid, record.birth, record.boot_id.as_deref())? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "a live generation pin holds the installation",
+            ));
+        }
+        fs::remove_file(&path)?;
+        removed = true;
+    }
+    if removed {
+        File::open(&dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 fn writer_locks(root: &Path) -> io::Result<Vec<File>> {
-    let mut custody = vec![secure_lock(&root.join("writers.lock"))?];
+    ensure_admission_lock(root)?;
+    let mut custody = vec![
+        secure_lock(&root.join(ADMISSION_LOCK))?,
+        secure_lock(&root.join("writers.lock"))?,
+    ];
     let scope = crate::ipc::state_path()?;
     let daemon = scope.join("daemon.lock");
     let paths = BTreeSet::from([
@@ -812,6 +1065,7 @@ fn writer_locks(root: &Path) -> io::Result<Vec<File>> {
     for name in reap_dead_writers(root)? {
         eprintln!("upgrade: reaped dead writer marker {name}");
     }
+    reap_dead_pins(root)?;
     if fs::read_dir(root.join("inflight"))?
         .next()
         .transpose()?
@@ -862,36 +1116,66 @@ fn precheck(root: &Path, step: &str) -> io::Result<()> {
     }
 }
 
-pub(super) fn run(root: &Path, exe: &Path, opts: Options<'_>) -> io::Result<u8> {
-    if matches!(opts.step, "carry" | "carry-restore") {
-        return carry::work(root, exe, opts.step == "carry-restore");
+/// Validates both slots and compatibility before any session is stopped by `--carry`.
+fn precheck_carry(
+    root: &Path,
+    step: &str,
+    expected_target: Option<&str>,
+    expected_route: Option<&Path>,
+) -> io::Result<String> {
+    if go_cutover::Binding::open(root)?.is_some() {
+        return Err(invalid(
+            "managed generation changes require finalizing the Go cutover",
+        ));
     }
-    if opts.step == "restore" {
-        return carry::restore(root, exe, &opts);
+    if step != "activate" {
+        return Err(invalid("--carry is only supported for activation"));
     }
-    if opts.step == "unattended" && opts.carry {
-        // Stage first; a stage then activates like an interactive activation.
-        let stage = Options {
-            step: "stage",
-            dist: opts.dist.clone(),
-            ..opts
-        };
-        transaction(root, exe, &stage)?;
-        if field_of(&root.join("upgrade.json"), "outcome")? != "staged" {
-            return Ok(0);
-        }
-        let activate = Options {
-            step: "activate",
-            ..stage
-        };
-        return run(root, exe, activate);
-    }
-    if matches!(opts.step, "activate" | "rollback")
-        && let Some(code) = carry::begin(root, exe, &opts)?
+    let current = route(root)?;
+    let route_id = fs::read_link(root.join("current"))?;
+    if let Some(expected) = expected_route
+        && expected != route_id
     {
-        return Ok(code);
+        return Err(invalid(
+            "active release route changed after unattended stage",
+        ));
     }
-    match transaction(root, exe, &opts) {
+    let pending = root.join("staged.json");
+    if !exists(&pending)? {
+        return Err(invalid("no stage for the active release"));
+    }
+    let staged: Stage = serde_json::from_value(value(&pending)?)?;
+    if !matches_route(&staged, &current, &route_id) {
+        return Err(invalid("no stage for the active release"));
+    }
+    if let Some(expected) = expected_target
+        && expected != staged.to
+    {
+        return Err(invalid("staged release changed after unattended stage"));
+    }
+    let old = verify_slot(&release_path(root, &current.active)?)?;
+    let target = verify_slot(&release_path(root, &staged.to)?)?;
+    compatible(&old, &target)?;
+    let installed = required(&old, "version")?;
+    let latest = required(&target, "version")?;
+    if current.held.as_deref() == Some(latest) {
+        return Err(invalid("this version was rolled back"));
+    }
+    match version(latest)?.cmp(&version(installed)?) {
+        Ordering::Less => {
+            if !staged.downgrade {
+                return Err(invalid("staged downgrade was not selected explicitly"));
+            }
+            reverse_allowed(root, &current.active, &old, &target)?;
+        }
+        Ordering::Equal => return Err(invalid("staged release is already current")),
+        Ordering::Greater => (),
+    }
+    Ok(staged.to)
+}
+
+fn map_would_block(opts: &Options<'_>, result: io::Result<u8>) -> io::Result<u8> {
+    match result {
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             let defer = matches!(opts.step, "activate" | "rollback" | "unattended");
             let outcome = if defer { "deferred-wirebump" } else { "busy" };
@@ -911,12 +1195,81 @@ pub(super) fn run(root: &Path, exe: &Path, opts: Options<'_>) -> io::Result<u8> 
     }
 }
 
+pub(super) fn run(root: &Path, exe: &Path, opts: Options<'_>) -> io::Result<u8> {
+    if matches!(opts.step, "carry" | "carry-restore") {
+        return carry::work(root, exe, opts.step == "carry-restore");
+    }
+    if opts.step == "restore" {
+        return carry::restore(root, exe, &opts);
+    }
+    if opts.step == "unattended" && opts.carry {
+        // Stage first, then bind carry to that exact staged route and destination.
+        let stage = Options {
+            step: "stage",
+            dist: opts.dist.clone(),
+            ..opts
+        };
+        let stage_code = map_would_block(&stage, transaction_cold(root, exe, &stage))?;
+        if stage_code != 0 || field_of(&root.join("upgrade.json"), "outcome")? != "staged" {
+            return Ok(stage_code);
+        }
+        let staged: Stage = serde_json::from_value(value(&root.join("staged.json"))?)?;
+        let activate = Options {
+            step: "activate",
+            carry: true,
+            ..stage
+        };
+        if let Some(code) = carry::begin(
+            root,
+            exe,
+            &activate,
+            Some(&staged.to),
+            staged.route.as_deref(),
+        )? {
+            return Ok(code);
+        }
+        return map_would_block(&activate, transaction_cold(root, exe, &activate));
+    }
+    if opts.step == "activate" && opts.carry {
+        if let Some(code) = carry::begin(root, exe, &opts, None, None)? {
+            return Ok(code);
+        }
+        return map_would_block(&opts, transaction_cold(root, exe, &opts));
+    }
+    if opts.step == "activate" {
+        return live_switch::activate(root, exe, &opts);
+    }
+    // `rollback`, `unattended` (cold), `stage`, `check`, `status`, `seal-go-rollback`.
+    map_would_block(&opts, transaction_cold(root, exe, &opts))
+}
+
+fn transaction_cold(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
+    if matches!(opts.step, "status" | "check") {
+        return transaction(root, exe, opts);
+    }
+    let carry_path = root.join("carry.lock");
+    owner_file(&carry_path, true)?;
+    let _carry = secure_lock(&carry_path)?;
+    if matches!(opts.step, "activate" | "rollback" | "unattended")
+        && live_journal::is_pending(root)?
+    {
+        return Err(invalid(
+            "interrupted live switch is pending; run `swarm upgrade --activate` to recover",
+        ));
+    }
+    transaction(root, exe, opts)
+}
+
 fn matches_route(stage: &Stage, current: &Route, route_id: &Path) -> bool {
     stage.from == current.active && stage.route.as_deref() == Some(route_id)
 }
 
 fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
-    let _admin = secure_lock(&root.join("admin.lock"))?;
+    let _admin = if opts.step == "status" {
+        None
+    } else {
+        Some(secure_lock(&root.join("admin.lock"))?)
+    };
     let current = route(root)?;
     let route_id = fs::read_link(root.join("current"))?;
     let active = release_path(root, &current.active)?;
@@ -966,6 +1319,8 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
             "{}",
             json!({"owner":"self","active":current.active,"previous":current.previous,"held":current.held,
             "staged":staged,"unfinished_writers":unfinished,"active_may_have_written":exists(&root.join("effects").join(&current.active))?,
+            "pins":pins::summary_readonly(root),
+            "live_switch":live_journal::summary_readonly(root),
             "carry":carry::load(&root.join(carry::MANIFEST)).ok().map(|m| carry::shown(&m))})
         );
         return Ok(0);
@@ -986,11 +1341,11 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
             Err(error) => return Err(error),
         };
         let key = archive::read_bounded(owner_file(&root.join("public.pem"), false)?, 4096)?;
-        let asset = SignedAsset::verify(&feed, &bytes, &key)?;
-        let latest = asset.version.as_str();
-        let cmp = version(latest)?.cmp(&version(installed)?);
+        let mut asset = SignedAsset::verify(&feed, &bytes, &key)?;
+        let latest = asset.version.clone();
+        let cmp = version(&latest)?.cmp(&version(installed)?);
         let allow = opts.allow_downgrade && opts.step != "unattended";
-        let (action, outcome, reason) = if current.held.as_deref() == Some(latest) {
+        let (action, outcome, reason) = if current.held.as_deref() == Some(latest.as_str()) {
             ("refuse", "held", "this version was rolled back".to_owned())
         } else if cmp == Ordering::Equal {
             ("current", "current", format!("{installed} is current"))
@@ -1009,25 +1364,27 @@ fn transaction(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
                 installed,
                 action,
                 &reason,
-                latest,
+                &latest,
                 if action == "refuse" { outcome } else { "" },
             ));
         }
         if action != "stage" {
-            return report(root, opts, installed, outcome, &reason, latest);
+            return report(root, opts, installed, outcome, &reason, &latest);
         }
         let (mut files, target) = asset.contents(&feed)?;
         compatible(&verify_slot(&active)?, &target)?;
         asset.add_installer(&feed, &mut files)?;
+        let slot_name = write_slot(root, files, &target, opts.check_media)?;
+        write_proof(root, &slot_name, &asset.proof)?;
         let next = Stage {
             route: Some(route_id),
             from: current.active.clone(),
-            to: write_slot(root, files, &target, opts.check_media)?,
+            to: slot_name,
             downgrade: cmp == Ordering::Less,
         };
         save(&pending, &next)?;
         if opts.step == "stage" {
-            return report(root, opts, installed, "staged", &next.to, latest);
+            return report(root, opts, installed, "staged", &next.to, &latest);
         }
         staged = Some(next);
     }
@@ -1329,6 +1686,135 @@ mod tests {
             &restored,
             &fs::read_link(root.join("current")).unwrap()
         ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn forward_adoption_requires_matching_abi_capability_direction_and_source() {
+        let base = |ver: &str, src: &str| {
+            json!({
+                "format": 1,
+                "managed_format": 1,
+                "upgrade_runtime": 2,
+                "state_abi": 1,
+                "protocol": 1,
+                "shimwire": 1,
+                "media_protocol": 1,
+                "channel": "rust-native-preview",
+                "version": ver,
+                "source": src,
+                "live_adoption": 1,
+                "forward_adoption_sources": [],
+            })
+        };
+        let old_sha = "a".repeat(40);
+        let new_sha = "b".repeat(40);
+        let old = base("1.0.20", &old_sha);
+        let mut target = base("1.0.21", &new_sha);
+
+        // Empty forward list defers cleanly (not corrupt).
+        assert!(forward_adoption_eligible(&old, &target).unwrap().is_err());
+
+        // Authorized exact source succeeds.
+        target["forward_adoption_sources"] = json!([old_sha]);
+        assert!(forward_adoption_eligible(&old, &target).unwrap().is_ok());
+
+        // Reverse direction or equal version is refused even if listed.
+        let mut reverse = base("1.0.19", &new_sha);
+        reverse["forward_adoption_sources"] = json!([old_sha]);
+        assert!(forward_adoption_eligible(&old, &reverse).unwrap().is_err());
+        let mut equal = base("1.0.20", &new_sha);
+        equal["forward_adoption_sources"] = json!([old_sha]);
+        assert!(forward_adoption_eligible(&old, &equal).unwrap().is_err());
+
+        // ABI mismatch is refused.
+        let mut bump = target.clone();
+        bump["shimwire"] = json!(2);
+        assert!(forward_adoption_eligible(&old, &bump).unwrap().is_err());
+
+        // Missing or unknown live_adoption version is refused.
+        let mut legacy = old.clone();
+        legacy.as_object_mut().unwrap().remove("live_adoption");
+        assert!(
+            forward_adoption_eligible(&legacy, &target)
+                .unwrap()
+                .is_err()
+        );
+        let mut future = target.clone();
+        future["live_adoption"] = json!(2);
+        assert!(forward_adoption_eligible(&old, &future).unwrap().is_err());
+
+        // Malformed forward_adoption_sources (non-hex, duplicate, non-array) returns error.
+        for malformed in [
+            json!(["not-hex"]),
+            json!([old_sha, old_sha]),
+            json!("string"),
+        ] {
+            let mut bad = target.clone();
+            bad["forward_adoption_sources"] = malformed;
+            assert!(forward_adoption_eligible(&old, &bad).is_err());
+        }
+    }
+
+    #[test]
+    fn write_proof_is_immutable_and_reap_dead_pins_respects_live_holders() {
+        let root = crate::test_temp::root()
+            .join(format!("swarm-proof-pin-{}", runtime::random_id().unwrap()));
+        dir(&root).unwrap();
+        let slot = format!("1.0.21-{}", "b".repeat(40));
+        let proof = BTreeMap::from([
+            ("checksums.txt".to_owned(), b"sums".to_vec()),
+            ("checksums.txt.sig".to_owned(), b"sig".to_vec()),
+        ]);
+        write_proof(&root, &slot, &proof).unwrap();
+        // Writing identical proof is idempotent.
+        write_proof(&root, &slot, &proof).unwrap();
+        // Altered proof is rejected.
+        let altered = BTreeMap::from([
+            ("checksums.txt".to_owned(), b"tampered".to_vec()),
+            ("checksums.txt.sig".to_owned(), b"sig".to_vec()),
+        ]);
+        assert!(write_proof(&root, &slot, &altered).is_err());
+
+        // Cold reap_dead_pins refuses when a live pin holds LOCK_SH, and reaps a dead one.
+        let live_pin = pins::publish(
+            &root,
+            &slot,
+            pins::PinSpec::Board {
+                state_root: root.clone(),
+                state_identity: [1, 2],
+                endpoint: "ep-12345678".into(),
+            },
+        )
+        .unwrap();
+        let err = reap_dead_pins(&root).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        live_pin.remove();
+
+        // Place a provably dead pin and verify cold reap removes it.
+        let dead_path = root
+            .join(pins::DIR)
+            .join(format!("board-{}-1.json", i32::MAX));
+        let dead = pins::PinRecord {
+            schema: 1,
+            role: "board".into(),
+            slot,
+            state_root: root.to_str().unwrap().into(),
+            state_identity: [1, 2],
+            endpoint: "ep-12345678".into(),
+            boot_id: crate::supervisor::session::boot_id(),
+            pid: i32::MAX as u32,
+            birth: 1,
+            lock_identity: None,
+            socket_identity: None,
+            session_id: None,
+            inflight: None,
+            owner_identity: None,
+            token_sha256: None,
+        };
+        durable(&dead_path, &serde_json::to_vec(&dead).unwrap(), 0o600).unwrap();
+        reap_dead_pins(&root).unwrap();
+        assert!(!dead_path.exists());
         fs::remove_dir_all(root).unwrap();
     }
 }
