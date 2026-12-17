@@ -21,6 +21,13 @@ pub(super) struct Touch {
 }
 
 impl Touch {
+    pub(super) fn passive() -> Self {
+        Self {
+            blocked: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn from_snapshot(snapshot: &[u8]) -> Self {
         let value: Value = serde_json::from_slice(snapshot).unwrap_or_default();
         let modes = Modes::from_snapshot(&value);
@@ -57,6 +64,8 @@ impl Touch {
         self.owned = enabled;
         self.row = geometry.1;
         self.repaint = false;
+        self.tracker.viewport =
+            (geometry.1 >= 3).then(|| super::term::launch_size((geometry.0, geometry.1 - 1)));
         enabled
     }
 
@@ -115,16 +124,16 @@ impl Touch {
         )
     }
 
-    pub(super) fn ground(&self) -> bool {
-        self.tracker.ground()
-    }
-
-    pub(super) fn needs_paint(&self) -> bool {
-        self.repaint
+    pub(super) fn needs_paint(&self, resized: bool) -> bool {
+        (resized || self.repaint) && self.tracker.can_paint()
     }
 
     pub(super) fn observe(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         self.tracker.feed(bytes, Some(out), |modes, change, out| {
+            if self.blocked {
+                self.repaint |= change.damage;
+                return Ok(());
+            }
             if change.query {
                 self.blocked = true;
                 if self.owned {
@@ -196,6 +205,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn passive_footer_waits_for_a_complete_clear_and_keeps_worker_margins() {
+        let mut footer = Touch::passive();
+        let mut paint = String::new();
+        let mut out = Vec::new();
+        footer.paint((80, 24), &mut paint);
+        footer
+            .observe(b"\x1b]0;ignore \x1b[2J\x07\x1b[2", &mut out)
+            .unwrap();
+        assert!(!footer.needs_paint(true));
+        footer
+            .observe(b"J\x1b[?1006h\x1b[1;8r\x1b[", &mut out)
+            .unwrap();
+        assert!(!footer.needs_paint(false));
+        footer.observe(b"H", &mut out).unwrap();
+        assert!(footer.needs_paint(false));
+        assert!(out.ends_with(b"\x1b[1;8r\x1b[H"));
+        assert!(!footer.paint((80, 24), &mut paint));
+        assert!(paint.is_empty() && !footer.needs_paint(false));
+        footer.observe(b"\x1b[?1003h", &mut out).unwrap();
+        assert!(!footer.needs_paint(false));
+    }
+
+    #[test]
+    fn bound_the_scroll_region_before_the_next_line_feed() {
+        let mut footer = Touch::passive();
+        footer.paint((32, 6), &mut String::new());
+        for reset in ["r", ";r", "1;r", "0;0r", "1;0r", "1;6r"] {
+            let mut out = Vec::new();
+            let stream = format!("\x1b[{reset}\x1b[5;1Hworker5\r\nworker6\r");
+            for chunk in stream.as_bytes().chunks(1) {
+                footer.observe(chunk, &mut out).unwrap();
+            }
+            let mut terminal = vt100::Parser::new(6.try_into().unwrap(), 32.try_into().unwrap(), 0);
+            terminal.process(b"\x1b[6;1Hfooter");
+            terminal.process(&out);
+            assert!(
+                terminal
+                    .screen()
+                    .contents()
+                    .ends_with("worker5\nworker6\nfooter"),
+                "{reset}"
+            );
+        }
+        let mut out = Vec::new();
+        footer
+            .observe(b"\x1b[2;r\x1b[2;4r\x1b[?1000r", &mut out)
+            .unwrap();
+        assert_eq!(out, b"\x1b[2;5r\x1b[2;4r\x1b[?1000r");
+    }
+
+    #[test]
+    fn footer_waits_for_the_worker_to_finish_drawing_across_frames() {
+        let mut footer = Touch::passive();
+        let mut out = Vec::new();
+        footer.paint((4, 6), &mut String::new());
+        footer.observe(b"\x1b[2J\r\n123", &mut out).unwrap();
+        assert!(footer.needs_paint(false));
+        footer.observe(b"4", &mut out).unwrap();
+        assert!(!footer.needs_paint(false));
+        for (start, end) in [
+            ("\x1b[2J1234\x1b[0m", "X\r\n"),
+            ("\x1b7\x1b[2J\x1b[1;3r\x1b[3;1H", "\x1b[r\x1b8"),
+            ("\x1b[s\x1b[2J\x1b[H", "\x1b[u"),
+            ("\x1b[?2026h\x1b[2J\x1b[H", "\x1b[?2026l"),
+        ] {
+            footer.observe(start.as_bytes(), &mut out).unwrap();
+            assert!(!footer.needs_paint(true), "{start:?}");
+            footer.observe(end.as_bytes(), &mut out).unwrap();
+            assert!(footer.needs_paint(false), "{end:?}");
+            footer.paint((4, 6), &mut String::new());
+        }
+    }
+
+    #[test]
     fn release_while_footer_is_hidden_does_not_swallow_the_next_click() {
         let mut touch = Touch::from_snapshot(br#"{"inputModes":{"known":true}}"#);
         let mut paint = String::new();
@@ -243,7 +326,7 @@ mod tests {
         let mut out = Vec::new();
         assert!(touch.paint((80, 24), &mut String::new()));
         touch.observe(b"bytes\x1b[?10", &mut out).unwrap();
-        assert!(!touch.ground());
+        assert!(!touch.needs_paint(true));
         assert!(touch.observe(b"16h", &mut out).is_err());
         assert_eq!(out, b"bytes");
     }

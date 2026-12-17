@@ -9,12 +9,29 @@ pub(super) const ENTER_BOARD: &str =
 pub(super) const SYNC_BEGIN: &str = "\x1b[?2026h";
 pub(super) const SYNC_END: &str = "\x1b[?2026l";
 pub(super) const RESTORE: &str = concat!(
-    "\x1b[0m\x1b[r\x1b[<99u\x1b[?1049l\x1b[<99u\x1b[>4m\x1b>\x1b[?25h\x1b]2;\x07",
+    "\x1b[0m\x1b[r\x1b[<99u\x1b[?1049l",
+    // The primary buffer has its own margins. Reset them without homing the shell cursor.
+    "\x1b7\x1b[r\x1b8\x1b[?7h",
+    // Close an interrupted hyperlink and leave line drawing and insert mode.
+    "\x1b]8;;\x1b\\\x0f\x1b(B\x1b[4l\x1b[0m",
+    "\x1b[<99u\x1b[>4m\x1b>\x1b[?25h\x1b]2;\x07",
     "\x1b[?9l\x1b[?1001l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l",
     "\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?1007l\x1b[?2031l\x1b[?2004l\x1b[?1l",
 );
 
 static STOP: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn return_to_board(output: &mut impl Write, footer: Option<u16>) -> io::Result<()> {
+    output.write_all(RESTORE.as_bytes())?;
+    // Leave the shell a clean prompt line only if we actually drew a worker footer.
+    if let Some(row @ 3..) = footer {
+        write!(output, "\x1b[?6l\x1b[{row};1H\x1b[2K")?;
+    }
+    if !stopped() {
+        output.write_all(ENTER_BOARD.as_bytes())?;
+    }
+    Ok(())
+}
 
 extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);

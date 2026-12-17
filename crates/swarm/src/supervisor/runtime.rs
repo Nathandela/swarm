@@ -19,6 +19,7 @@ pub(crate) fn timestamp_now() -> String {
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const SHIM_VERSION: u64 = 1;
 pub(crate) const MAX_PTY_DIMENSION: u16 = 300;
+pub(crate) const SCROLLBACK_ROWS: usize = 512;
 pub(crate) const DATA_OUT: u8 = 2;
 pub(crate) const DATA_IN: u8 = 3;
 pub(crate) const SNAPSHOT: u8 = 4;
