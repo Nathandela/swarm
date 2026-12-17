@@ -84,8 +84,19 @@ pub(super) fn run_client(
     let mut geometry = term::size();
     let mut paint = String::from(term::SYNC_BEGIN);
     paint.push_str(term::RESTORE);
-    let mut touch = touch_back.then(|| Touch::from_snapshot(&snapshot));
-    render_snapshot(&snapshot, geometry, name, cycle, touch.as_mut(), &mut paint)?;
+    let mut footer = if touch_back {
+        Touch::from_snapshot(&snapshot)
+    } else {
+        Touch::passive()
+    };
+    render_snapshot(
+        &snapshot,
+        geometry,
+        name,
+        cycle,
+        Some(&mut footer),
+        &mut paint,
+    )?;
     paint.push_str(term::SYNC_END);
     output.write_all(paint.as_bytes())?;
     output.flush()?;
@@ -110,7 +121,7 @@ pub(super) fn run_client(
         ..AttachKeys::default()
     };
     let mut filter = new_filter();
-    let mut repaint_pending = false;
+    let mut resized = false;
     let mut seen = Vec::new();
     let mut input = [0; 4096];
     let mut last_input = Instant::now();
@@ -119,17 +130,16 @@ pub(super) fn run_client(
         if next != geometry {
             geometry = next;
             send_control("resize", Some(worker_size(geometry)), &mut stream)?;
-            if let Some(touch) = &mut touch {
-                touch.cancel_press();
-            }
-            repaint_pending = true;
+            footer.cancel_press();
+            resized = true;
         }
-        if repaint_pending && touch.as_ref().is_none_or(Touch::ground) {
+        if footer.needs_paint(resized) {
             paint.clear();
-            repaint(&mut paint, name, geometry, cycle, touch.as_mut(), None);
+            let region = resized.then(|| default_region(geometry));
+            repaint(&mut paint, name, geometry, cycle, Some(&mut footer), region);
             output.write_all(paint.as_bytes())?;
             output.flush()?;
-            repaint_pending = false;
+            resized = false;
         }
         let (input_ready, socket_ready) = term::ready(Some(stream.as_raw_fd()), POLL)?;
         if socket_ready {
@@ -140,23 +150,12 @@ pub(super) fn run_client(
             };
             match tag {
                 LIVE_OUTPUT => {
-                    if let Some(touch) = &mut touch {
-                        seen.clear();
-                        if let Err(error) = touch.observe(&payload, &mut seen) {
-                            let _ = send_control("detach", None, &mut stream);
-                            return Err(error);
-                        }
-                        output.write_all(&seen)?;
-                        repaint_pending |= touch.needs_paint();
-                        if repaint_pending && touch.ground() {
-                            paint.clear();
-                            repaint(&mut paint, name, geometry, cycle, Some(touch), None);
-                            output.write_all(paint.as_bytes())?;
-                            repaint_pending = false;
-                        }
-                    } else {
-                        output.write_all(&payload)?;
+                    seen.clear();
+                    if let Err(error) = footer.observe(&payload, &mut seen) {
+                        let _ = send_control("detach", None, &mut stream);
+                        return Err(error);
                     }
+                    output.write_all(&seen)?;
                     output.flush()?;
                 }
                 wire::CONTROL => {
@@ -207,7 +206,8 @@ pub(super) fn run_client(
             }
             last_input = Instant::now();
             let was_paste = filter.paste;
-            let (bytes, command) = filter.feed_touch(&input[..count], touch.as_mut());
+            let (bytes, command) =
+                filter.feed_touch(&input[..count], touch_back.then_some(&mut footer));
             if let Some(menu) = &mut permission {
                 if was_paste
                     || filter.paste
@@ -239,7 +239,7 @@ pub(super) fn run_client(
             && last_input.elapsed() >= Duration::from_millis(50)
         {
             let mut pending = Vec::new();
-            filter.flush_pending(&mut pending, touch.as_mut());
+            filter.flush_pending(&mut pending, touch_back.then_some(&mut footer));
             if let Some(menu) = &mut permission {
                 if let Some(choice) = menu.input(&pending, output)? {
                     permission_control(
@@ -326,6 +326,10 @@ fn worker_size((cols, rows): (u16, u16)) -> (u16, u16) {
     (cols, if rows >= 3 { rows - 1 } else { rows })
 }
 
+fn default_region(geometry: (u16, u16)) -> (u16, u16) {
+    (1, worker_size(geometry).1.min(MAX_PTY_DIMENSION))
+}
+
 fn repaint(
     output: &mut String,
     name: &str,
@@ -344,12 +348,12 @@ fn repaint(
             format!("{name}  ctrl+q returns to swarm{nav}")
         };
         let text = super::clip(&label, cols);
-        let (top, bottom) = region.unwrap_or((1, (rows - 1).min(MAX_PTY_DIMENSION)));
-        let _ = write!(
-            output,
-            "\x1b7\x1b[?6l\x1b[{top};{bottom}r\x1b[{rows};1H\x1b[2m{text}\x1b[0m\x1b[K\x1b8"
-        );
-    } else {
+        output.push_str("\x1b7\x1b[?6l");
+        if let Some((top, bottom)) = region {
+            let _ = write!(output, "\x1b[{top};{bottom}r");
+        }
+        let _ = write!(output, "\x1b[{rows};1H\x1b[0;2m{text}\x1b[0m\x1b[K\x1b8");
+    } else if region.is_some() {
         output.push_str("\x1b[r");
     }
 }
@@ -371,29 +375,17 @@ fn render_snapshot(
     if snap["version"].as_u64() != Some(1) {
         return Err(io::Error::other("unsupported attach snapshot version"));
     }
+    let region =
+        |grid| Some(scroll_region(grid, geometry).unwrap_or_else(|| default_region(geometry)));
     if flag(&snap, "altScreen") {
         // An overlay can close without repainting. Older shims have no underlying grid.
         let primary = snap.get("primary").unwrap_or(&blank);
         render_grid(primary, geometry, name, output)?;
-        repaint(
-            output,
-            name,
-            geometry,
-            cycle,
-            None,
-            scroll_region(primary, geometry),
-        );
+        repaint(output, name, geometry, cycle, None, region(primary));
     }
     render_grid(&snap, geometry, name, output)?;
     restore_input_modes(&snap, output);
-    repaint(
-        output,
-        name,
-        geometry,
-        cycle,
-        touch,
-        scroll_region(&snap, geometry),
-    );
+    repaint(output, name, geometry, cycle, touch, region(&snap));
     Ok(())
 }
 
@@ -830,6 +822,28 @@ mod tests {
     }
 
     #[test]
+    fn leaving_a_full_screen_worker_releases_the_shells_last_row() {
+        let mut terminal = vt100::Parser::new(5.try_into().unwrap(), 48.try_into().unwrap(), 100);
+        terminal.process(b"\x1b[3;7H");
+        terminal.process(term::ENTER_BOARD.as_bytes());
+        terminal.process(term::RESTORE.as_bytes());
+        assert_eq!(terminal.screen().cursor_position(), (2, 6));
+        let overlay = json!({
+            "version":1, "altScreen":true, "lines":[{}],
+            "primary":{"lines":[{}]},
+        });
+        attach_grid(&mut terminal, overlay.to_string().as_bytes());
+        let mut board = Vec::new();
+        term::return_to_board(&mut board, Some(5)).unwrap();
+        terminal.process(&board);
+        terminal.process(term::RESTORE.as_bytes());
+        assert_eq!(terminal.screen().cursor_position(), (4, 0));
+        assert!(!terminal.screen().contents().contains("ctrl+q"));
+        terminal.process(b"\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6");
+        assert_eq!(terminal.screen().contents(), "2\n3\n4\n5\n6");
+    }
+
+    #[test]
     fn live_output_respects_a_reattached_workers_prompt_region() {
         let mut terminal = vt100::Parser::new(4.try_into().unwrap(), 32.try_into().unwrap(), 100);
         let snap = json!({
@@ -837,6 +851,9 @@ mod tests {
             "lines": (["B1","B2","prompt"].map(|text| json!({"runs":[{"width":6,"text":text}]}))),
         });
         attach_grid(&mut terminal, snap.to_string().as_bytes());
+        let mut footer = String::new();
+        repaint(&mut footer, "bravo", (32, 4), true, None, None);
+        terminal.process(footer.as_bytes());
         terminal.process(b"\r\nB3");
         assert!(terminal.screen().contents().starts_with("B2\nB3\nprompt"));
         terminal.screen_mut().set_scrollback(1);

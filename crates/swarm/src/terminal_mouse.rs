@@ -1,4 +1,4 @@
-//! Tracks DEC mouse modes, focus and alternate scroll across worker terminal controls.
+//! Tracks worker terminal controls and keeps live scrolling inside the attached PTY.
 use serde_json::{Value, json};
 use std::io;
 
@@ -42,9 +42,14 @@ pub(crate) struct Change {
 #[derive(Default)]
 pub(crate) struct Tracker {
     pub(crate) modes: Modes,
+    pub(crate) viewport: Option<(u16, u16)>,
     state: Output,
     pending: Vec<u8>,
     control_start: usize,
+    cursor_saved: bool,
+    synchronized: bool,
+    columns_left: u16,
+    may_wrap: bool,
 }
 
 impl Tracker {
@@ -60,8 +65,13 @@ impl Tracker {
                "tracking": self.modes.tracking, "encoding": self.modes.encoding})
     }
 
-    pub(crate) fn ground(&self) -> bool {
+    fn ground(&self) -> bool {
         matches!(self.state, Output::Ground)
+    }
+
+    pub(crate) fn can_paint(&self) -> bool {
+        // A footer uses DECSC/DECRC, which replaces a saved cursor and cancels delayed wrap.
+        self.ground() && !self.cursor_saved && !self.synchronized && !self.may_wrap
     }
 
     pub(crate) fn extend_input_modes(&self, input_modes: &mut Value) {
@@ -84,11 +94,29 @@ impl Tracker {
         mut on_control: impl FnMut(&Modes, Change, Option<&mut Vec<u8>>) -> io::Result<()>,
     ) -> io::Result<()> {
         for &b in bytes {
-            if self.ground() && !matches!(b, 0x1b | 0x80..=0x9f | 0xc2..=0xf4) {
-                if let Some(out) = &mut out {
-                    out.push(b);
+            if self.ground() {
+                match b {
+                    b'\r' => {
+                        self.columns_left = self.viewport.map_or(0, |(cols, _)| cols);
+                        self.may_wrap = false;
+                    }
+                    b'\n' => self.may_wrap = false,
+                    0x20..=0x7e => {
+                        self.columns_left = self.columns_left.saturating_sub(1);
+                        self.may_wrap = self.columns_left == 0;
+                    }
+                    b'\t' | 0xa0.. => {
+                        self.columns_left = 0;
+                        self.may_wrap = true;
+                    }
+                    _ => {}
                 }
-                continue;
+                if !matches!(b, 0x1b | 0x80..=0x9f | 0xc2..=0xf4) {
+                    if let Some(out) = &mut out {
+                        out.push(b);
+                    }
+                    continue;
+                }
             }
             if matches!(b, 0x1b | 0x9b)
                 && !matches!(self.state, Output::String { .. })
@@ -204,10 +232,22 @@ impl Tracker {
     }
 
     fn observe_control(&mut self) -> Change {
+        // Only count plain ASCII from a known left edge. A control can move the cursor.
+        self.columns_left = 0;
         let mut change = Change::default();
+        let mut new_screen = false;
         // An ESC cancelling an earlier partial CSI starts a fresh control.
         let bytes = &self.pending[self.control_start..];
-        if bytes == b"\x1bc" {
+        if matches!(bytes, b"\x1b7" | b"\x1b[s" | b"\x9bs") {
+            self.cursor_saved = true;
+        } else if matches!(bytes, b"\x1b8" | b"\x1b[u" | b"\x9bu") {
+            self.cursor_saved = false;
+            self.may_wrap = false;
+        } else if bytes == b"\x1bc" {
+            self.cursor_saved = false;
+            self.synchronized = false;
+            self.may_wrap = false;
+            new_screen = true;
             self.modes = Modes {
                 known: true,
                 ..Modes::default()
@@ -230,15 +270,36 @@ impl Tracker {
                 change.modes = true;
                 return change;
             }
-            if matches!(final_byte, b'J' | b'r') {
+            if matches!(final_byte, b'A'..=b'H' | b'd' | b'f' | b'r')
+                && body.iter().all(|b| b.is_ascii_digit() || *b == b';')
+            {
+                self.may_wrap = false;
+                // Bound DECSTBM before the very next byte can scroll into the footer.
+                if final_byte == b'r'
+                    && let Some((_, limit)) = self.viewport
+                {
+                    let mut params = body.split(|b| *b == b';');
+                    let top = params.next().and_then(decimal).unwrap_or(1).max(1);
+                    let bottom = params.next().and_then(decimal).unwrap_or(0);
+                    if (bottom == 0 || bottom > limit) && params.next().is_none() {
+                        self.pending.truncate(self.control_start);
+                        self.pending
+                            .extend_from_slice(format!("\x1b[{top};{limit}r").as_bytes());
+                    }
+                    return change;
+                }
+            }
+            if final_byte == b'J' && matches!(body, b"" | b"0" | b"2") {
                 change.damage = true;
             }
             if let Some(params) = body.strip_prefix(b"?") {
                 if params
                     .split(|byte| *byte == b';')
                     .any(|p| matches!(p, b"47" | b"1047" | b"1049"))
+                    && matches!(final_byte, b'h' | b'l')
                 {
                     change.damage = true;
+                    new_screen = final_byte == b'h';
                 }
                 let query = final_byte == b's' || (final_byte == b'p' && params.ends_with(b"$"));
                 let mutates = matches!(final_byte, b'h' | b'l' | b'r');
@@ -271,6 +332,9 @@ impl Tracker {
                     let Some(mode) = decimal(parameter) else {
                         continue;
                     };
+                    if mode == 2026 && matches!(final_byte, b'h' | b'l') {
+                        self.synchronized = final_byte == b'h';
+                    }
                     if let Some(flag) = match mode {
                         1004 => Some(&mut self.modes.focus),
                         1007 => Some(&mut self.modes.alt_scroll),
@@ -312,6 +376,10 @@ impl Tracker {
                 change.modes = changed;
                 change.encoding = old_encoding != self.modes.encoding;
             }
+        }
+        if new_screen && let Some((_, limit)) = self.viewport {
+            self.pending
+                .extend_from_slice(format!("\x1b7\x1b[1;{limit}r\x1b8").as_bytes());
         }
         change
     }

@@ -441,10 +441,13 @@ fn board(path: &Path) -> io::Result<()> {
                                     false,
                                     &mut output,
                                 );
+                                term::return_to_board(
+                                    &mut output,
+                                    attached.is_ok().then(|| term::size().1),
+                                )?;
                                 if let Err(error) = attached {
                                     board.notice = error.to_string();
                                 }
-                                board.restore_terminal(&mut output)?;
                                 previous_menu = None;
                                 previous_editor = None;
                                 previous_options = None;
@@ -814,9 +817,12 @@ impl Board {
                 ring.push((id.to_owned(), label.to_owned()));
                 ring.len() - 1
             });
+        let mut attached = false;
         loop {
             let (id, label) = &ring[index];
-            match attach::run(path, id, label, self.layout.touch_back, output) {
+            let result = attach::run(path, id, label, self.layout.touch_back, output);
+            attached |= result.is_ok();
+            match result {
                 Ok(attach::Exit::Next) => index = (index + 1) % ring.len(),
                 Ok(attach::Exit::Previous) => index = (index + ring.len() - 1) % ring.len(),
                 Ok(attach::Exit::Board) => break,
@@ -828,15 +834,7 @@ impl Board {
             self.set_focus(Focus::Session(ring[index].0.clone()));
             self.reveal_focus(term::size().1);
         }
-        self.restore_terminal(output)
-    }
-
-    fn restore_terminal(&self, output: &mut impl Write) -> io::Result<()> {
-        output.write_all(term::RESTORE.as_bytes())?;
-        if !term::stopped() {
-            output.write_all(term::ENTER_BOARD.as_bytes())?;
-        }
-        Ok(())
+        term::return_to_board(output, attached.then(|| term::size().1))
     }
 
     fn row(&self) -> Option<&Value> {
