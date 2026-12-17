@@ -3,6 +3,7 @@ use super::{
     touch::{LABEL, Touch},
 };
 use crate::ipc::{Client, field, wire};
+use crate::supervisor::runtime::{MAX_PTY_DIMENSION, SCROLLBACK_ROWS};
 use crate::terminal_mouse::utf8_continuations;
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -81,12 +82,11 @@ pub(super) fn run_client(
             wire::write_frame(stream, wire::CONTROL, &serde_json::to_vec(&message)?)
         };
     let mut geometry = term::size();
-    let mut paint = String::from(term::RESTORE);
-    if !snapshot.is_empty() {
-        render_snapshot(&snapshot, geometry, &mut paint)?;
-    }
+    let mut paint = String::from(term::SYNC_BEGIN);
+    paint.push_str(term::RESTORE);
     let mut touch = touch_back.then(|| Touch::from_snapshot(&snapshot));
-    repaint(&mut paint, name, geometry, cycle, touch.as_mut());
+    render_snapshot(&snapshot, geometry, name, cycle, touch.as_mut(), &mut paint)?;
+    paint.push_str(term::SYNC_END);
     output.write_all(paint.as_bytes())?;
     output.flush()?;
     send_control("resize", Some(worker_size(geometry)), &mut stream)?;
@@ -126,7 +126,7 @@ pub(super) fn run_client(
         }
         if repaint_pending && touch.as_ref().is_none_or(Touch::ground) {
             paint.clear();
-            repaint(&mut paint, name, geometry, cycle, touch.as_mut());
+            repaint(&mut paint, name, geometry, cycle, touch.as_mut(), None);
             output.write_all(paint.as_bytes())?;
             output.flush()?;
             repaint_pending = false;
@@ -150,7 +150,7 @@ pub(super) fn run_client(
                         repaint_pending |= touch.needs_paint();
                         if repaint_pending && touch.ground() {
                             paint.clear();
-                            repaint(&mut paint, name, geometry, cycle, Some(touch));
+                            repaint(&mut paint, name, geometry, cycle, Some(touch), None);
                             output.write_all(paint.as_bytes())?;
                             repaint_pending = false;
                         }
@@ -332,6 +332,7 @@ fn repaint(
     (cols, rows): (u16, u16),
     cycle: bool,
     touch: Option<&mut Touch>,
+    region: Option<(u16, u16)>,
 ) {
     use std::fmt::Write;
     let active = touch.is_some_and(|touch| touch.paint((cols, rows), output));
@@ -343,66 +344,166 @@ fn repaint(
             format!("{name}  ctrl+q returns to swarm{nav}")
         };
         let text = super::clip(&label, cols);
+        let (top, bottom) = region.unwrap_or((1, (rows - 1).min(MAX_PTY_DIMENSION)));
         let _ = write!(
             output,
-            "\x1b7\x1b[?6l\x1b[1;{}r\x1b[{rows};1H\x1b[2m{text}\x1b[0m\x1b[K\x1b8",
-            rows - 1
+            "\x1b7\x1b[?6l\x1b[{top};{bottom}r\x1b[{rows};1H\x1b[2m{text}\x1b[0m\x1b[K\x1b8"
         );
     } else {
         output.push_str("\x1b[r");
     }
 }
 
-fn render_snapshot(bytes: &[u8], geometry: (u16, u16), output: &mut String) -> io::Result<()> {
-    use std::fmt::Write;
-    let snap: Value = serde_json::from_slice(bytes)?;
+fn render_snapshot(
+    bytes: &[u8],
+    geometry: (u16, u16),
+    name: &str,
+    cycle: bool,
+    touch: Option<&mut Touch>,
+    output: &mut String,
+) -> io::Result<()> {
+    let blank = json!({"version":1, "lines":[], "cursorVisible":true});
+    let snap: Value = if bytes.is_empty() {
+        blank.clone()
+    } else {
+        serde_json::from_slice(bytes)?
+    };
     if snap["version"].as_u64() != Some(1) {
         return Err(io::Error::other("unsupported attach snapshot version"));
     }
-    let (cols, rows) = worker_size(geometry);
     if flag(&snap, "altScreen") {
-        output.push_str("\x1b[?1049h");
+        // An overlay can close without repainting. Older shims have no underlying grid.
+        let primary = snap.get("primary").unwrap_or(&blank);
+        render_grid(primary, geometry, name, output)?;
+        repaint(
+            output,
+            name,
+            geometry,
+            cycle,
+            None,
+            scroll_region(primary, geometry),
+        );
     }
-    output.push_str("\x1b[0m\x1b[2J\x1b[H");
+    render_grid(&snap, geometry, name, output)?;
+    restore_input_modes(&snap, output);
+    repaint(
+        output,
+        name,
+        geometry,
+        cycle,
+        touch,
+        scroll_region(&snap, geometry),
+    );
+    Ok(())
+}
+
+fn scroll_region(snap: &Value, geometry: (u16, u16)) -> Option<(u16, u16)> {
+    let (cols, rows) = term::launch_size(worker_size(geometry));
+    if snap["cols"] != cols || snap["rows"] != rows {
+        return None; // The imminent PTY resize resets the margins.
+    }
+    let top = u16::try_from(snap["scrollRegion"][0].as_u64()?).ok()?;
+    let bottom = u16::try_from(snap["scrollRegion"][1].as_u64()?).ok()?;
+    (top > 0 && top < bottom && bottom <= rows).then_some((top, bottom))
+}
+
+fn render_grid(
+    snap: &Value,
+    geometry: (u16, u16),
+    name: &str,
+    output: &mut String,
+) -> io::Result<()> {
+    use std::fmt::Write;
+    let (cols, rows) = term::launch_size(worker_size(geometry));
     let lines = snap["lines"]
         .as_array()
         .ok_or_else(|| io::Error::other("snapshot has no lines"))?;
-    for (row, line) in lines.iter().take(usize::from(rows)).enumerate() {
-        let _ = write!(output, "\x1b[{};1H", row + 1);
-        let mut remaining = cols;
-        if let Some(runs) = line["runs"].as_array() {
-            for run in runs {
-                let width = run["width"].as_u64().unwrap_or_default();
-                if remaining == 0 || width == 0 || width > 1000 {
-                    break;
-                }
-                style(run, output);
-                let width = remaining.min(width as u16);
-                output.push_str(&super::clip(field(run, "text"), width));
-                remaining -= width;
-            }
+    let cursor_y = snap["cursorY"]
+        .as_u64()
+        .unwrap_or_default()
+        .min(lines.len().saturating_sub(1) as u64) as usize;
+    let height = usize::from(rows);
+    // Match vt100's pending resize: keep the cursor visible and reclaim history when taller.
+    let push = (cursor_y + 1).saturating_sub(height);
+    let pull = if flag(snap, "altScreen") {
+        output.push_str("\x1b[?1049h\x1b[0m\x1b[2J\x1b[H");
+        0
+    } else {
+        let history = match snap.get("scrollback") {
+            None => &[][..],
+            Some(Value::Array(rows)) => &rows[rows.len().saturating_sub(SCROLLBACK_ROWS)..],
+            _ => return Err(io::Error::other("invalid attach scrollback")),
+        };
+        let pull = height.saturating_sub(lines.len()).min(history.len());
+        // Scroll the existing page into history, then leave a blank viewport between sessions.
+        let _ = write!(
+            output,
+            "\x1b[0m\x1b[?6l\x1b[r\x1b[?7h\x1b[{};1H",
+            geometry.1
+        );
+        for _ in 0..=geometry.1 {
+            output.push_str("\r\n");
         }
-    }
-    let cursor = |key, end: u16| {
-        snap[key]
-            .as_u64()
-            .unwrap_or_default()
-            .min(u64::from(end - 1))
-            + 1
+        let label = super::clip(&format!("── Swarm · {name} ──"), cols);
+        let _ = write!(output, "\x1b[2m{label}\x1b[0m");
+        for (index, line) in history.iter().enumerate() {
+            let text = line
+                .as_str()
+                .ok_or_else(|| io::Error::other("invalid scrollback row"))?;
+            let width = if index < history.len() - pull {
+                MAX_PTY_DIMENSION
+            } else {
+                cols
+            };
+            output.push_str("\r\n");
+            output.push_str(&super::clip(text, width));
+        }
+        for line in &lines[..push] {
+            output.push_str("\r\n");
+            render_line(line, MAX_PTY_DIMENSION, output);
+        }
+        output.push_str("\x1b[0m");
+        for _ in pull..usize::from(geometry.1) {
+            output.push_str("\r\n");
+        }
+        pull
     };
+    for (row, line) in (pull..height).zip(&lines[push..]) {
+        let _ = write!(output, "\x1b[{};1H", row + 1);
+        render_line(line, cols, output);
+    }
+    let cursor_x = snap["cursorX"]
+        .as_u64()
+        .unwrap_or_default()
+        .min(u64::from(cols - 1));
     let _ = write!(
         output,
         "\x1b[0m\x1b[{};{}H\x1b[?25{}",
-        cursor("cursorY", rows),
-        cursor("cursorX", cols),
-        if flag(&snap, "cursorVisible") {
+        (cursor_y + 1 + pull - push).min(height),
+        cursor_x + 1,
+        if flag(snap, "cursorVisible") {
             'h'
         } else {
             'l'
         }
     );
-    restore_input_modes(&snap, output);
     Ok(())
+}
+
+fn render_line(line: &Value, cols: u16, output: &mut String) {
+    let mut remaining = cols;
+    if let Some(runs) = line["runs"].as_array() {
+        for run in runs {
+            let width = run["width"].as_u64().unwrap_or_default();
+            if remaining == 0 || width == 0 || width > 1000 {
+                break;
+            }
+            style(run, output);
+            let width = remaining.min(width as u16);
+            output.push_str(&super::clip(field(run, "text"), width));
+            remaining -= width;
+        }
+    }
 }
 
 fn restore_input_modes(snap: &Value, output: &mut String) {
@@ -640,6 +741,125 @@ fn kitty_command(frame: &[u8]) -> Option<Exit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn attach_grid(terminal: &mut vt100::Parser, bytes: &[u8]) {
+        let (rows, cols) = terminal.screen().size();
+        let size = (cols.get(), rows.get());
+        let mut output = String::from(term::RESTORE);
+        render_snapshot(bytes, size, "bravo", true, None, &mut output).unwrap();
+        terminal.process(output.as_bytes());
+    }
+
+    #[test]
+    fn attach_scrollback_belongs_to_the_selected_session() {
+        let mut terminal = vt100::Parser::new(4.try_into().unwrap(), 32.try_into().unwrap(), 100);
+        terminal.process(b"shell\r\nA1\r\nA2\r\nA3\r\nA4\r\nA5\r\nA6");
+        let snapshot = json!({
+            "version": 1, "cursorY": 2, "cursorX": 2, "cursorVisible": true,
+            "scrollback": ["B1","B2","B3"],
+            "lines": (["B4","B5","B6"].map(|text| json!({"runs":[{"width":2,"text":text}]}))),
+        });
+        attach_grid(&mut terminal, snapshot.to_string().as_bytes());
+        let screen = terminal.screen_mut();
+        assert_eq!(screen.cursor_position(), (2, 2));
+        screen.set_scrollback(1);
+        assert_eq!(screen.contents(), "B3\nB4\nB5\nB6");
+        screen.set_scrollback(3);
+        assert_eq!(screen.contents(), "B1\nB2\nB3\nB4");
+        screen.set_scrollback(4);
+        assert!(screen.contents().starts_with("── Swarm · bravo ──\nB1"));
+        screen.set_scrollback(8);
+        assert!(screen.contents().is_empty());
+        screen.set_scrollback(12);
+        assert_eq!(screen.contents(), "A3\nA4\nA5\nA6");
+        screen.set_scrollback(usize::MAX);
+        assert!(screen.contents().starts_with("shell"));
+    }
+
+    #[test]
+    fn closing_a_reattached_overlay_cannot_reveal_another_worker() {
+        let mut terminal = vt100::Parser::new(4.try_into().unwrap(), 32.try_into().unwrap(), 100);
+        let mut overlay = json!({
+            "version":1, "altScreen":true,
+            "lines":[{"runs":[{"text":"transcript","width":10}]}],
+            "primary":{"scrollback":["B1"], "lines":[{"runs":[{"text":"B2","width":2}]},{},{}]},
+        });
+        terminal.process(b"unrelated");
+        attach_grid(&mut terminal, overlay.to_string().as_bytes());
+        assert!(terminal.screen().contents().starts_with("transcript"));
+        terminal.process(b"\x1b[?1049l");
+        assert!(terminal.screen().contents().starts_with("B2"));
+        terminal.screen_mut().set_scrollback(1);
+        assert!(terminal.screen().contents().starts_with("B1\nB2"));
+        terminal.screen_mut().set_scrollback(0);
+
+        overlay.as_object_mut().unwrap().remove("primary");
+        for bytes in [overlay.to_string().as_bytes(), b""] {
+            terminal.process(b"\x1b[Hunrelated");
+            attach_grid(&mut terminal, bytes);
+            terminal.process(b"\x1b[?1049l");
+            assert!(!terminal.screen().contents().contains("unrelated"));
+            assert!(terminal.screen().contents().contains("bravo"));
+        }
+    }
+
+    #[test]
+    fn reattach_matches_the_worker_when_height_and_width_change_together() {
+        let mut terminal = vt100::Parser::new(4.try_into().unwrap(), 5.try_into().unwrap(), 100);
+        let mut snap = json!({
+            "version":1, "scrollback":["1234567890"], "cursorY":1,
+            "lines":[{"runs":[{"text":"one","width":3}]},{"runs":[{"text":"two","width":3}]}],
+        });
+        attach_grid(&mut terminal, snap.to_string().as_bytes());
+        assert!(terminal.screen().contents().starts_with("12345\none\ntwo"));
+        assert_eq!(terminal.screen().cursor_position(), (2, 0));
+        snap["lines"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"runs":[{"text":"abcdefghij","width":10}]}));
+        snap["lines"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"runs":[{"text":"three","width":5}]}));
+        snap["cursorY"] = json!(3);
+        attach_grid(&mut terminal, snap.to_string().as_bytes());
+        assert!(terminal.screen().contents().starts_with("one\ntwo\nthree"));
+        assert_eq!(terminal.screen().cursor_position(), (2, 0));
+        terminal.screen_mut().set_scrollback(2);
+        assert!(terminal.screen().contents().starts_with("abcdefghij\none"));
+    }
+
+    #[test]
+    fn live_output_respects_a_reattached_workers_prompt_region() {
+        let mut terminal = vt100::Parser::new(4.try_into().unwrap(), 32.try_into().unwrap(), 100);
+        let snap = json!({
+            "version":1, "cols":32, "rows":3, "scrollRegion":[1,2], "cursorY":1,
+            "lines": (["B1","B2","prompt"].map(|text| json!({"runs":[{"width":6,"text":text}]}))),
+        });
+        attach_grid(&mut terminal, snap.to_string().as_bytes());
+        terminal.process(b"\r\nB3");
+        assert!(terminal.screen().contents().starts_with("B2\nB3\nprompt"));
+        terminal.screen_mut().set_scrollback(1);
+        assert_eq!(terminal.screen().contents(), "B1\nB2\nB3\nprompt");
+        assert_eq!(scroll_region(&snap, (32, 5)), None);
+    }
+
+    #[test]
+    fn scrollback_is_text_even_when_supplied_by_a_linked_owner() {
+        let snap = json!({"version":1, "lines":[], "scrollback":["\x1b]52;c;test\x07\u{202e}ok"]});
+        let mut out = String::new();
+        render_snapshot(
+            snap.to_string().as_bytes(),
+            (80, 24),
+            "name\x1b[3J",
+            true,
+            None,
+            &mut out,
+        )
+        .unwrap();
+        assert!(!out.contains("\x1b]52;") && !out.contains('\u{202e}') && !out.contains("\x1b[3J"));
+        assert!(out.contains("ok"));
+    }
 
     #[test]
     fn expired_escape_cannot_hide_the_next_detach() {

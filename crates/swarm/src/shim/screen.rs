@@ -22,6 +22,23 @@ pub(super) fn snapshot(
     screen: &Screen,
     mouse: &crate::terminal_mouse::Tracker,
 ) -> io::Result<Vec<u8>> {
+    // Inspect history and the underlying primary grid without changing the live parser.
+    let mut copy = vt100::Parser::default();
+    *copy.screen_mut() = screen.clone();
+    let mut snapshot = grid(&mut copy);
+    if screen.alternate_screen() {
+        copy.process(b"\x1b[?47l");
+        snapshot["primary"] = grid(&mut copy);
+    }
+    let mut input_modes = input_modes(screen);
+    mouse.extend_input_modes(&mut input_modes);
+    snapshot["inputModes"] = input_modes;
+    snapshot["mouse"] = mouse.snapshot();
+    Ok(serde_json::to_vec(&snapshot)?)
+}
+
+fn grid(copy: &mut vt100::Parser) -> Value {
+    let screen = copy.screen_mut();
     let (rows, cols) = screen.size();
     let (cursor_y, cursor_x) = screen.cursor_position();
     let lines: Vec<_> = (0..rows.get())
@@ -53,16 +70,34 @@ pub(super) fn snapshot(
             line
         })
         .collect();
-    let mut input_modes = input_modes(screen);
-    mouse.extend_input_modes(&mut input_modes);
     let mut snapshot = json!({
         "version": 1, "cols": cols.get(), "rows": rows.get(),
         "altScreen": screen.alternate_screen(), "cursorX": cursor_x,
         "cursorY": cursor_y, "cursorVisible": !screen.hide_cursor(), "lines": null,
-        "inputModes": input_modes, "mouse": mouse.snapshot(),
     });
     snapshot["lines"] = Value::Array(lines);
-    Ok(serde_json::to_vec(&snapshot)?)
+    if !screen.alternate_screen() {
+        let mut remaining = screen.scrollback_len();
+        let mut history = Vec::with_capacity(remaining);
+        while remaining > 0 {
+            screen.set_scrollback(remaining);
+            // A row saved before a resize can be wider than the current grid.
+            for row in screen.rows(0, u16::MAX).take(remaining) {
+                history.push(Value::String(row.chars().map(sanitize).collect()));
+            }
+            remaining = remaining.saturating_sub(usize::from(rows.get()));
+        }
+        snapshot["scrollback"] = Value::Array(history);
+    }
+    // vt100 has no margin getter. In origin mode, cursor movement clamps to the scroll region.
+    copy.process(b"\x1b[?6h");
+    let top = copy.screen().cursor_position().0 + 1;
+    copy.process(b"\x1b[65535;1H");
+    let bottom = copy.screen().cursor_position().0 + 1;
+    if (top, bottom) != (1, rows.get()) {
+        snapshot["scrollRegion"] = json!([top, bottom]);
+    }
+    snapshot
 }
 
 fn input_modes(screen: &Screen) -> Value {
@@ -199,6 +234,43 @@ fn rgb(color: Color) -> Option<(u8, u8, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_scrollback_includes_top_region_scroll_without_moving_the_live_grid() {
+        let mut parser = vt100::Parser::new(3.try_into().unwrap(), 12.try_into().unwrap(), 4);
+        parser.process(b"\x1b[3;1Hprompt\x1b[1;2r\x1b[H");
+        parser.process(
+            "old\r\n年e\u{301}\r\n\x1b]52;c;c2VjcmV0\x07A\u{202e}B\r\n3\r\n4\r\n5\r\n6".as_bytes(),
+        );
+        let before = terminal(parser.screen());
+        let read = |p: &vt100::Parser| -> Value {
+            serde_json::from_slice(&snapshot(p.screen(), &Default::default()).unwrap()).unwrap()
+        };
+        assert_eq!(read(&parser)["scrollRegion"], json!([1, 2]));
+        assert_eq!(
+            read(&parser)["scrollback"],
+            json!(["年e\u{301}", "A B", "3", "4"])
+        );
+        assert_eq!(parser.screen().scrollback(), 0);
+        assert_eq!(terminal(parser.screen()), before);
+        assert!(before["lines"][2].as_str().unwrap().starts_with("prompt"));
+        parser.process(b"\x1b[?1049htranscript");
+        let overlay = read(&parser);
+        assert_eq!(overlay["altScreen"], true);
+        assert!(overlay["scrollRegion"].is_null());
+        assert_eq!(overlay["primary"]["scrollRegion"], json!([1, 2]));
+        assert_eq!(overlay["primary"]["scrollback"][3], "4");
+        assert_eq!(
+            overlay["primary"]["lines"][0]["runs"][0]["text"],
+            "5           "
+        );
+        assert!(parser.screen().alternate_screen());
+        parser.process(b"\x1b[?1049l");
+        parser.process(b"\x1b[3J\x1b[2;3r");
+        let cleared = read(&parser);
+        assert_eq!(cleared["scrollback"], json!([]));
+        assert_eq!(cleared["scrollRegion"], json!([2, 3]));
+    }
 
     #[test]
     fn styled_rows_preserve_plain_snapshot_text() {

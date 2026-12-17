@@ -805,7 +805,11 @@ fn serve(dir: &Path) -> io::Result<()> {
         }),
         master,
         screen: Mutex::new(ScreenState {
-            parser: vt100::Parser::new(rows.try_into().unwrap(), cols.try_into().unwrap(), 0),
+            parser: vt100::Parser::new(
+                rows.try_into().unwrap(),
+                cols.try_into().unwrap(),
+                runtime::SCROLLBACK_ROWS,
+            ),
             mouse: crate::terminal_mouse::Tracker::new(crate::terminal_mouse::Modes::at_reset()),
             subscriber: None,
             agy_pending: None,
