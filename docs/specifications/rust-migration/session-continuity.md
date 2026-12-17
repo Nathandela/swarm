@@ -26,9 +26,11 @@ Transcript reviews of Claude and Codex sessions found the same manual remedies a
 | 4 | `resume_from` carries the name, tag and lineage. `swarm reattach` and raw relaunches with `resume_conversation_id` still create unrelated sessions. |
 | 5 | The board opens the relocation prompt only for a relocation or a missing source directory, and otherwise shows `Resume failed: <error>`. The daemon logs `daemon: resume refused for "<source>": <error>`, with the source quoted, for every resume that fails to reserve or start. |
 
-## Upgrade carry
+## Compatible live-switch activation and upgrade carry
 
-`swarm upgrade --activate` and `--rollback` carry running sessions when a daemon answers. They first record a manifest, `carry.json` in the installation root, with each session's agent, name, tag, directory, environment, size, conversation, manager flag and whether it started the upgrade. A detached worker, `swarm upgrade carry`, then does the rest. It runs in its own session and, under a systemd user manager, its own `systemd-run --user --scope`, so the end of the calling shell, session or unit does not stop it or the daemon it starts.
+`swarm upgrade --activate` uses the cold exclusive switch when no writers run. When a compatible supervisor and pinned shims are running, `--activate` runs compatible forward live-switch activation ([production contract](../production/continuity.md)): it verifies the offline signed proof bundle and `forward_adoption_sources` authorization, acquires `carry.lock` -> `admin.lock` -> `admission.lock`, quiesces and retires only the old supervisor, marks `effects/<target>` before switching `current`, and starts the target supervisor with a private one-use grant so every live shim keeps its PTY, process identity, and provider conversation without restarting. Unattached boards reconnect automatically. Missing forward authorization or an active blocker (attached client, Discord connector, schedule bridge, `pilot`, `watch`, or an earlier borrowed generation) returns `deferred-live-switch` with exit 2 and never falls through to stopping a session. Re-running `swarm upgrade --activate` completes an interrupted live switch idempotently.
+
+`swarm upgrade --activate --carry` and `--unattended --carry` explicitly stop, switch, and reopen running sessions. They first record a manifest, `carry.json` in the installation root, with each session's agent, name, tag, directory, environment, size, conversation, manager flag and whether it started the upgrade. A detached worker, `swarm upgrade carry`, then does the rest. It runs in its own session and, under a systemd user manager, its own `systemd-run --user --scope`, so the end of the calling shell, session or unit does not stop it or the daemon it starts. `--rollback` always requires exclusive cold custody.
 
 Before anything stops, a `pilot` or `watch` client holding the installation lease refuses the carry, as do a board or the connector on macOS, where the carry cannot close them. Inside a systemd unit the worker must get its own scope. The worker records and stops this installation's Discord connector unit, waits up to five minutes for every non-idle turn (not for sessions that never ran one), adds sessions launched meanwhile and stops them all, the caller last. It closes open boards, stops the daemon and switches the release. Writer markers whose process is gone, or whose PID names a newer process, are removed under the exclusive lease. The worker starts the daemon from the installation launcher with the saved daemon environment and restarts the connector. Each session reopens with `resume_from`, which keeps name, tag and lineage. A refused Claude or Codex resume falls back to external resume by conversation id, then to a fresh launch, each in the recorded directory with the recorded name and tag. A conversation without a transcript reopens fresh directly. The carry never relocates: if the recorded directory is gone the agent fails with `directory missing: <path>` and can be restored once the directory is back. Dispatcher sessions are left to the connector. Sessions stopped mid-turn, and the caller, receive a short note. A failed switch still reopens every session on the active release.
 
@@ -38,7 +40,7 @@ Each step is saved in the manifest. The command prints one line per session (`re
 
 After a crash or reboot the killed successors have no exit record. Rule 2 releases their conversations, so restore resumes them.
 
-`swarm upgrade --unattended` stages and activates only when no writer runs. It carries sessions only with `--carry`, for example `ExecStart=.../swarm upgrade --unattended --carry` in the nightly unit. Without it, run `swarm upgrade --activate` after a nightly stage.
+`swarm upgrade --unattended` stages and activates only when cold (no live writers). It carries sessions only with `--carry`, for example `ExecStart=.../swarm upgrade --unattended --carry` in the nightly unit. Without `--carry`, run `swarm upgrade --activate` after a nightly stage for live-switch activation (or `swarm upgrade --activate --carry` to explicitly restart sessions).
 
 ## Accepted limits
 
@@ -48,7 +50,7 @@ After a crash or reboot the killed successors have no exit record. Rule 2 releas
 
 ## Next steps
 
-- **Adopt live shims.** Adopting live shims of the same shim wire, protocol and state ABI would avoid stopping sessions during an upgrade. It needs its own qualification.
+- **Qualify the first live-adoption release pair.** The outgoing bridge and live-switch machinery ship with `forward_adoption_sources` empty until a signed pair passes the full two-generation qualification witness on macOS and Linux. Service overlap for Discord connectors and schedule bridges follows separately.
 - **Follow Claude conversation changes.** A session that ran `/clear`, `/resume` or a compacted continuation is refused as ambiguous. Resume the latest conversation its hooks reported.
 - **Keep the dispatcher account stable.** The Claude manager account fingerprint includes the `settings.json` digest, so a settings edit retires a running Claude dispatcher.
 - **Admit OpenCode updates.** OpenCode resume requires the exact executable and version.

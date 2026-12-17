@@ -13,6 +13,7 @@ use crate::ipc::field;
 use crate::providers::{self, LaunchPlan, codex_receipt, opencode};
 use crate::schedule::{Launch, Result as ScheduleResult, WorkerState, worker};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::{self, DirBuilder};
 use std::io;
@@ -231,6 +232,13 @@ pub(super) struct Session {
     observed_status: Mutex<Option<Value>>,
     context_guard_view: Mutex<Option<Value>>,
     opened: Instant,
+}
+
+pub(super) enum LiveSessionState {
+    Inactive,
+    Starting,
+    Blocked(String),
+    Live(crate::upgrade::live_journal::ExpectedSession),
 }
 
 impl Session {
@@ -1356,7 +1364,7 @@ impl Session {
                 }),
             )?;
         }
-        let mut shim = Command::new(env::current_exe()?);
+        let mut shim = Command::new(crate::upgrade::pinned_exe()?);
         shim.env_clear()
             .envs(provider.env)
             .env("SWARM_DAEMON_LOG", log_path);
@@ -2370,6 +2378,89 @@ impl Session {
                 .unwrap_or_default(),
             _ => Vec::new(),
         }
+    }
+
+    pub(super) fn live_switch_snapshot(&self) -> io::Result<LiveSessionState> {
+        self.reconcile();
+        let phase = self.state.lock().unwrap().0;
+        match phase {
+            Phase::Exited | Phase::Lost => Ok(LiveSessionState::Inactive),
+            Phase::Starting => Ok(LiveSessionState::Starting),
+            Phase::Running => {
+                if self.is_discord_manager() {
+                    return Ok(LiveSessionState::Blocked(format!(
+                        "session {} is a Discord manager",
+                        self.id
+                    )));
+                }
+                if self.schedule.is_some() {
+                    return Ok(LiveSessionState::Blocked(format!(
+                        "session {} is a scheduled worker",
+                        self.id
+                    )));
+                }
+                let (pid, birth) = match self.owner_identity() {
+                    Ok(id) => id,
+                    Err(_) if self.exit().is_ok() => {
+                        self.reconcile();
+                        return Ok(LiveSessionState::Inactive);
+                    }
+                    Err(err) => return Err(err),
+                };
+                if let Err(err) = self.dial_owner((pid, birth)) {
+                    if self.exit().is_ok() {
+                        self.reconcile();
+                        return Ok(LiveSessionState::Inactive);
+                    }
+                    return Err(err);
+                }
+                let token_sha256 = format!("{:x}", Sha256::digest(self.token.as_bytes()));
+                Ok(LiveSessionState::Live(
+                    crate::upgrade::live_journal::ExpectedSession {
+                        id: self.id.clone(),
+                        pid,
+                        birth,
+                        token_sha256,
+                        agent: self.agent.clone(),
+                        inflight: format!("{pid}-{birth}"),
+                    },
+                ))
+            }
+        }
+    }
+
+    /// Strictly verifies an expected live session during live-switch adoption.
+    /// Returns `Ok(true)` if live and verified via shim handshake, `Ok(false)` on a verified
+    /// natural exit, and `Err` if the live member is missing, mismatched, or unreachable.
+    pub(super) fn verify_adopted(
+        &self,
+        expected: &crate::upgrade::live_journal::ExpectedSession,
+    ) -> io::Result<bool> {
+        let token_sha256 = format!("{:x}", Sha256::digest(self.token.as_bytes()));
+        if self.id != expected.id || token_sha256 != expected.token_sha256 {
+            return Err(io::Error::other(format!(
+                "adopted session {} identity mismatch",
+                expected.id
+            )));
+        }
+        self.reconcile();
+        if self.exit().is_ok() {
+            return Ok(false);
+        }
+        let (pid, birth) = self.owner_identity()?;
+        if pid != expected.pid || birth != expected.birth {
+            return Err(io::Error::other(format!(
+                "adopted session {} owner process changed ({pid}-{birth} != {}-{})",
+                expected.id, expected.pid, expected.birth
+            )));
+        }
+        self.dial_owner((pid, birth))?;
+        self.transition(Phase::Running);
+        Ok(true)
+    }
+
+    pub(super) fn has_verified_exit(&self) -> bool {
+        self.exit().is_ok()
     }
 
     pub(super) fn reconcile(&self) -> bool {

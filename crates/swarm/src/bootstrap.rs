@@ -161,6 +161,53 @@ fn wait_for_start(mut child: std::process::Child, ready: impl Fn() -> bool) -> i
 }
 
 pub(crate) const RESTART: &str = "owner-daemon-restart";
+pub(crate) const LIVE_SWITCH: &str = "owner-live-switch-v1";
+
+/// Spawns the selected daemon launcher for live-switch adoption (or source recovery)
+/// with the verified saved daemon environment and a single inherited one-use grant fd.
+pub(crate) fn spawn_adopting(
+    launcher: &Path,
+    socket: &Path,
+    root: &Path,
+    tx_id: &str,
+    grant_fd: std::os::fd::RawFd,
+) -> io::Result<std::process::Child> {
+    let saved = crate::environment::restore(root)?;
+    runtime::private_dir(root)?;
+    let log_path = crate::clean::DiagnosticLog::path(root);
+    let log = crate::clean::DiagnosticLog::open_owner(&log_path)?;
+    let mut cmd = Command::new(launcher);
+    cmd.env_clear();
+    for kv in &saved {
+        let (key, value) = kv.split_once('=').expect("validated restart entry");
+        cmd.env(key, value);
+    }
+    cmd.env("SWARM_DAEMON_SOCK", socket);
+    for key in ["SWARM_DAEMON_LOCK", "SWARM_DAEMON_LOG"] {
+        if let Some(path) = ipc::env_path(key) {
+            cmd.env(key, path);
+        }
+    }
+    cmd.args(["daemon", "--adopt-live-switch", tx_id])
+        .env("SWARM_DAEMON_STATE", root)
+        .env(crate::upgrade::ADOPTION_GRANT_FD_ENV, grant_fd.to_string())
+        .stdin(Stdio::null())
+        .stdout(log.output()?)
+        .stderr(log.output()?);
+    // SAFETY: setsid and fcntl(F_SETFD) are async-signal-safe and use no Rust heap state.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(grant_fd, libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
+}
 
 /// A connected supervisor retires itself after its short transactions settle.
 /// Holding the connected socket avoids signalling a recycled PID.
