@@ -1,5 +1,7 @@
 //! Bootstrap a new managed prefix using the native updater's signed release reader.
-use super::{Feed, Route, SignedAsset, dir, durable, exists, invalid, point, read, write_slot};
+use super::{
+    Feed, Route, SignedAsset, dir, durable, exists, invalid, point, read, write_proof, write_slot,
+};
 use crate::{flags, supervisor::runtime};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -93,7 +95,7 @@ fn install(dist: &Path, key: &Path, prefix: &Path, media: bool) -> io::Result<Va
     }
     let key = read(key, 4096)?;
     let feed = Feed::Local(dist.to_owned());
-    let asset = SignedAsset::verify(&feed, &feed.get("checksums.txt", 32 * 1024)?, &key)?;
+    let mut asset = SignedAsset::verify(&feed, &feed.get("checksums.txt", 32 * 1024)?, &key)?;
     let (mut files, card) = asset.contents(&feed)?;
     asset.add_installer(&feed, &mut files)?;
 
@@ -102,11 +104,14 @@ fn install(dist: &Path, key: &Path, prefix: &Path, media: bool) -> io::Result<Va
     dir(&stage)?;
     let stage_identity = fs::symlink_metadata(&stage)?;
     let result = (|| {
-        for name in ["releases", "routes", "effects", "inflight"] {
+        for name in [
+            "releases", "routes", "effects", "inflight", "pins", "proofs",
+        ] {
             dir(&stage.join(name))?;
         }
         for (name, content) in [
             ("admin.lock", &b""[..]),
+            ("admission.lock", &b""[..]),
             ("writers.lock", &b""[..]),
             ("public.pem", &key),
             (".swarm-managed", &b"2\n"[..]),
@@ -114,6 +119,7 @@ fn install(dist: &Path, key: &Path, prefix: &Path, media: bool) -> io::Result<Va
             durable(&stage.join(name), content, 0o600)?;
         }
         let active = write_slot(&stage, files, &card, media)?;
+        write_proof(&stage, &active, &asset.proof)?;
         symlink("current/swarm", stage.join("swarm"))?;
         point(
             &stage,

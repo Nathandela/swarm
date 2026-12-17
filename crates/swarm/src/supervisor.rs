@@ -32,7 +32,7 @@ use std::net::Shutdown;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread;
@@ -84,6 +84,7 @@ pub(crate) fn run(args: &[String]) -> u8 {
             }
         };
     }
+    let mut adopt_tx = None;
     if let [role, pid, birth] = args
         && role == "--replace-idle"
     {
@@ -98,6 +99,14 @@ pub(crate) fn run(args: &[String]) -> u8 {
                 return 1;
             }
         }
+    } else if let [role, tx_id] = args
+        && role == "--adopt-live-switch"
+    {
+        if !runtime::valid_id(tx_id) {
+            eprintln!("daemon adoption: invalid live-switch transaction id");
+            return 2;
+        }
+        adopt_tx = Some(tx_id.as_str());
     } else if !args.is_empty() {
         eprintln!("usage: swarm daemon [restart|inspect-stopped-go|export-stopped-go]");
         return 2;
@@ -113,7 +122,7 @@ pub(crate) fn run(args: &[String]) -> u8 {
         eprintln!("daemon: not implemented");
         return 1;
     };
-    match serve(configured) {
+    match serve(configured, adopt_tx) {
         Ok(()) => 0,
         Err(err) => {
             eprintln!("daemon: serve: {err}");
@@ -122,9 +131,58 @@ pub(crate) fn run(args: &[String]) -> u8 {
     }
 }
 
+#[derive(Clone, Debug)]
+struct LiveSwitchLock {
+    tx_id: String,
+    controller_pid: u32,
+    controller_birth: u64,
+    route: String,
+    target: String,
+}
+
+#[derive(Clone, Debug)]
+struct AdoptedReadiness {
+    tx_id: String,
+    slot: String,
+    adopted: usize,
+    exited: usize,
+    receipt_listener_ready: bool,
+}
+
+struct AttachmentGuard<'a>(&'a AtomicUsize);
+
+impl<'a> AttachmentGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for AttachmentGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct PrepareGuard {
+    state: Arc<State>,
+    tx_id: String,
+}
+
+impl Drop for PrepareGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.live_switch.lock()
+            && guard.as_ref().is_some_and(|lock| lock.tx_id == self.tx_id)
+        {
+            *guard = None;
+        }
+    }
+}
+
 struct State {
     late_route: Value,
     lock_identity: [u64; 2],
+    socket_identity: [u64; 2],
     stopped_go: Option<stopped_go::Store>,
     go_hermes: Option<Mutex<stopped_go::live::hermes_ledger::Ledger>>,
     root: PathBuf,
@@ -141,6 +199,9 @@ struct State {
     deletion_gate: Mutex<()>,
     handoff_wake: SyncSender<()>,
     generation: AtomicU64,
+    attachments: AtomicUsize,
+    live_switch: Mutex<Option<LiveSwitchLock>>,
+    adopted_ready: Option<AdoptedReadiness>,
     schedule_socket: Option<PathBuf>,
 }
 
@@ -852,9 +913,10 @@ pub(crate) fn endpoint(root: &std::path::Path) -> String {
     )
 }
 
-fn serve(configured: PathBuf) -> io::Result<()> {
+fn serve(configured: PathBuf, adopt_tx: Option<&str>) -> io::Result<()> {
     runtime::private_dir(&configured)?;
     let root = fs::canonicalize(configured)?;
+    let root_meta = fs::symlink_metadata(&root)?;
     let canonical_lock = root.join("daemon.lock");
     let lock = ipc::env_path("SWARM_DAEMON_LOCK").unwrap_or_else(|| canonical_lock.clone());
     let bound = crate::upgrade::bound_go_state()?.is_some();
@@ -906,6 +968,40 @@ fn serve(configured: PathBuf) -> io::Result<()> {
         Some(runtime::lock(&ownership)?)
     };
     let endpoint = endpoint(&root);
+    let adopting_journal = if let Some(tx_id) = adopt_tx {
+        if stopped_go.is_some() {
+            return Err(io::Error::other(
+                "live-switch adoption is unsupported during Go cutover",
+            ));
+        }
+        let install = crate::upgrade::verified_install().ok_or_else(|| {
+            io::Error::other("live-switch adoption requires a verified managed installation")
+        })?;
+        let journal = crate::upgrade::live_journal::load(&install.root)?
+            .ok_or_else(|| io::Error::other("missing live-switch journal for adoption"))?;
+        let slot_matches = match journal.phase.as_str() {
+            "adopting" => journal.target == install.slot,
+            "recovering-source" => journal.source == install.slot,
+            _ => false,
+        };
+        if journal.tx_id != tx_id
+            || !slot_matches
+            || journal.endpoint != endpoint
+            || std::path::Path::new(&journal.state_root) != root
+            || journal.state_identity != [root_meta.dev(), root_meta.ino()]
+        {
+            return Err(io::Error::other(
+                "live-switch journal does not match this adopting supervisor",
+            ));
+        }
+        Some((install.slot.clone(), journal))
+    } else {
+        None
+    };
+    let expected_ids: std::collections::BTreeSet<&str> = adopting_journal
+        .as_ref()
+        .map(|(_, journal)| journal.sessions.iter().map(|s| s.id.as_str()).collect())
+        .unwrap_or_default();
     let runtime_root = root.join("rust-v1");
     let mut sessions = BTreeMap::new();
     if let Some(store) = &stopped_go {
@@ -928,7 +1024,10 @@ fn serve(configured: PathBuf) -> io::Result<()> {
         for entry in fs::read_dir(&runtime_root)? {
             let entry = entry?;
             if entry.file_type()?.is_dir()
-                && entry.file_name().to_str().is_some_and(runtime::valid_id)
+                && let Some(id) = entry
+                    .file_name()
+                    .to_str()
+                    .filter(|id| runtime::valid_id(id))
             {
                 match Session::load(entry.path()) {
                     Ok(session) => {
@@ -938,13 +1037,40 @@ fn serve(configured: PathBuf) -> io::Result<()> {
                         session.reconcile();
                         sessions.insert(session.id.clone(), Arc::new(session));
                     }
-                    Err(err) => eprintln!(
-                        "daemon: session {}: {err}",
-                        entry.file_name().to_string_lossy()
-                    ),
+                    Err(err) if expected_ids.contains(id) => {
+                        return Err(io::Error::other(format!(
+                            "live-switch adoption failed to load expected session {id}: {err}"
+                        )));
+                    }
+                    Err(err) => eprintln!("daemon: session {id}: {err}"),
                 }
             }
         }
+    }
+    let mut adopted_ready = None;
+    if let Some((slot, journal)) = &adopting_journal {
+        let mut adopted = 0usize;
+        let mut exited = 0usize;
+        for expected in &journal.sessions {
+            let session = sessions.get(&expected.id).ok_or_else(|| {
+                io::Error::other(format!(
+                    "live-switch adoption missing expected session {}",
+                    expected.id
+                ))
+            })?;
+            if session.verify_adopted(expected)? {
+                adopted += 1;
+            } else {
+                exited += 1;
+            }
+        }
+        adopted_ready = Some(AdoptedReadiness {
+            tx_id: journal.tx_id.clone(),
+            slot: slot.clone(),
+            adopted,
+            exited,
+            receipt_listener_ready: false,
+        });
     }
     if let Some(parent) = socket.parent().filter(|p| !p.as_os_str().is_empty()) {
         runtime::private_dir(parent)?;
@@ -959,6 +1085,9 @@ fn serve(configured: PathBuf) -> io::Result<()> {
         .then(|| crate::clean::DiagnosticLog::open_owner(&crate::clean::DiagnosticLog::path(&root)))
         .transpose()?;
     let listener = runtime::bind(&socket)?;
+    let sock_meta = fs::symlink_metadata(&socket)?;
+    let socket_identity = [sock_meta.dev(), sock_meta.ino()];
+    let lock_identity = [lock_meta.dev(), lock_meta.ino()];
     let late_route = if stopped_go.is_none() {
         late_mail_peer::register(&root, &socket).unwrap_or(Value::Null)
     } else {
@@ -978,6 +1107,26 @@ fn serve(configured: PathBuf) -> io::Result<()> {
     } else {
         None
     };
+    if let Some(ready) = adopted_ready.as_mut() {
+        ready.receipt_listener_ready = receipt.is_some();
+    }
+    if stopped_go.is_none() {
+        let pin = crate::upgrade::publish_pin(crate::upgrade::PinSpec::Daemon {
+            state_root: root.clone(),
+            state_identity: [root_meta.dev(), root_meta.ino()],
+            endpoint: endpoint.clone(),
+            lock_identity,
+            socket_identity,
+        });
+        if let Err(err) = pin {
+            if adopt_tx.is_some() {
+                return Err(io::Error::other(format!(
+                    "live-switch adoption could not publish daemon pin: {err}"
+                )));
+            }
+            eprintln!("daemon: retaining admission lock: {err}");
+        }
+    }
     let pilot_journal = stopped_go.is_none().then(|| {
         pilot_journal::Journal::load(
             &runtime_root,
@@ -986,7 +1135,8 @@ fn serve(configured: PathBuf) -> io::Result<()> {
     });
     let state = Arc::new(State {
         late_route,
-        lock_identity: [lock_meta.dev(), lock_meta.ino()],
+        lock_identity,
+        socket_identity,
         context_guard: context_guard::Store::open(&root),
         stopped_go,
         go_hermes,
@@ -1003,6 +1153,9 @@ fn serve(configured: PathBuf) -> io::Result<()> {
         transactions: RwLock::new(()),
         deletion_gate: Mutex::new(()),
         generation: AtomicU64::new(1),
+        attachments: AtomicUsize::new(0),
+        live_switch: Mutex::new(None),
+        adopted_ready,
         schedule_socket: receipt.as_ref().map(|(path, _)| path.clone()),
     });
     if state.stopped_go.is_none() {
@@ -1063,7 +1216,7 @@ fn reply(destination: &Writer, state: &State, mut message: Value) -> io::Result<
     runtime::write_control(&mut *destination.lock().unwrap(), &message)
 }
 
-fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
+fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
     let _cleanup = Close(stream.try_clone()?);
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -1153,6 +1306,7 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                         | "native-requests-v1"
                         | crate::bootstrap::UNATTENDED
                         | crate::bootstrap::RESTART
+                        | crate::bootstrap::LIVE_SWITCH
                 )
                 || (state.schedule_socket.is_some() && scheduling::CAPS.contains(cap)
                     || *cap == crate::schedule::catalog::CAP
@@ -1181,6 +1335,7 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
     stream.set_read_timeout(None)?;
     let mut subscribed = None;
     let mut peek_offer = None;
+    let mut held_prepare: Option<PrepareGuard> = None;
     loop {
         let (tag, payload) = wire::read_frame(&mut stream)?;
         if tag != wire::CONTROL {
@@ -1272,6 +1427,7 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                 json!({"op":op,"result":if commit {"stopping"} else {"ready"}}),
             )?;
             if commit {
+                crate::upgrade::release_pin();
                 std::process::exit(0);
             }
             continue;
@@ -1289,10 +1445,60 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
             }
             let _drained = state.transactions.write().unwrap();
             reply(&writer, state, json!({"op":"ok"}))?;
+            crate::upgrade::release_pin();
             std::process::exit(0);
         }
-        // Attach can stay open for hours. Its live lease is scoped to the socket.
-        let _transaction = (op != "attach").then(|| state.transactions.read().unwrap());
+        if op == "owner_live_switch" && caps.contains(&crate::bootstrap::LIVE_SWITCH) {
+            let response = handle_live_switch(&stream, state, &request, &mut held_prepare);
+            let retiring = response
+                .as_ref()
+                .is_ok_and(|msg| field(msg, "result") == "retiring");
+            let message = response.unwrap_or_else(
+                |err| json!({"op": "error", "error": format!("owner_live_switch: {err}")}),
+            );
+            reply(&writer, state, message)?;
+            if retiring {
+                crate::upgrade::release_pin();
+                std::process::exit(0);
+            }
+            continue;
+        }
+        if op == "owner_live_switch_ready" && caps.contains(&crate::bootstrap::LIVE_SWITCH) {
+            let message = handle_live_switch_ready(state, &request).unwrap_or_else(
+                |err| json!({"op": "error", "error": format!("owner_live_switch_ready: {err}")}),
+            );
+            reply(&writer, state, message)?;
+            continue;
+        }
+        // Attach can stay open for hours. Count it under the transaction lock before
+        // releasing that lock so prepare/commit cannot race an attachment admission.
+        let mut _attach_guard = None;
+        let _transaction = if op == "attach" {
+            let guard = state.transactions.read().unwrap();
+            if state.live_switch.lock().unwrap().is_some() {
+                drop(guard);
+                reply(
+                    &writer,
+                    state,
+                    json!({"op": "error", "error": "attach: supervisor is quiesced for live upgrade"}),
+                )?;
+                continue;
+            }
+            _attach_guard = Some(AttachmentGuard::enter(&state.attachments));
+            None
+        } else {
+            let guard = state.transactions.read().unwrap();
+            if !matches!(op, "list" | "subscribe") && state.live_switch.lock().unwrap().is_some() {
+                drop(guard);
+                reply(
+                    &writer,
+                    state,
+                    json!({"op": "error", "error": format!("{op}: supervisor is quiesced for live upgrade")}),
+                )?;
+                continue;
+            }
+            Some(guard)
+        };
         let result = match op {
             "context_guard_get" | "context_guard_set" => reply(&writer,state,state.context_guard.request(&request,caps.contains(&context_guard::CAPABILITY))),
             "native_relogin" if caps.contains(&crate::refresh::CAP) => maintenance::manual(state, &request)
@@ -1978,6 +2184,224 @@ fn attachment(
     }
 }
 
+fn handle_live_switch(
+    stream: &UnixStream,
+    state: &Arc<State>,
+    request: &Value,
+    held_prepare: &mut Option<PrepareGuard>,
+) -> io::Result<Value> {
+    if state.stopped_go.is_some() {
+        return Err(io::Error::other(
+            "live switch is unavailable during Go cutover",
+        ));
+    }
+    let install = crate::upgrade::verified_install()
+        .ok_or_else(|| io::Error::other("live switch requires a verified managed installation"))?;
+    let phase = field(request, "phase");
+    let tx_id = field(request, "tx_id");
+    let requested = std::path::Path::new(field(request, "state_dir"));
+    let route = field(request, "route");
+    let target = field(request, "target");
+    if !runtime::valid_id(tx_id) || Some(requested) != state.root.parent() {
+        return Err(io::Error::other(
+            "live switch requires valid tx_id and bound state directory",
+        ));
+    }
+    if request["lock_identity"] != json!(state.lock_identity)
+        || request["socket_identity"] != json!(state.socket_identity)
+    {
+        return Err(io::Error::other(
+            "live switch lock or socket identity does not match running supervisor",
+        ));
+    }
+    let peer_pid = runtime::peer_pid(stream)?;
+    let peer_birth = runtime::birth(peer_pid)?;
+    if request["controller_pid"].as_u64() != Some(u64::from(peer_pid))
+        || request["controller_birth"].as_u64() != Some(peer_birth)
+    {
+        return Err(io::Error::other("live switch peer identity mismatch"));
+    }
+    if field(request, "source") != install.slot {
+        return Err(io::Error::other("live switch source slot mismatch"));
+    }
+    let current_route = fs::read_link(install.root.join("current"))?;
+    if current_route != std::path::Path::new(route) {
+        return Err(io::Error::other("live switch route changed"));
+    }
+    let journal = crate::upgrade::live_journal::load(&install.root)?
+        .ok_or_else(|| io::Error::other("missing corroborating live-switch journal"))?;
+    let own_pid = std::process::id();
+    let own_birth = runtime::birth(own_pid)?;
+    let expected_journal_phase = match phase {
+        "prepare" => "prepared",
+        "commit" => "quiesced",
+        _ => return Err(io::Error::other("unknown live switch phase")),
+    };
+    if journal.tx_id != tx_id
+        || journal.phase != expected_journal_phase
+        || journal.source != install.slot
+        || journal.target != target
+        || journal.old_route != route
+        || journal.endpoint != state.endpoint
+        || std::path::Path::new(&journal.state_root) != requested
+        || journal.daemon_pid != own_pid
+        || journal.daemon_birth != own_birth
+    {
+        return Err(io::Error::other(
+            "corroborating live-switch journal does not match request",
+        ));
+    }
+    let _drained = state.transactions.write().unwrap();
+    let _launch = state.launch_gate.lock().unwrap();
+    let _delete = state.deletion_gate.lock().unwrap();
+    let maint = state.maintenance_gate.lock().unwrap();
+    let defer = |reason: String| {
+        Ok(json!({
+            "op": "owner_live_switch",
+            "result": "deferred",
+            "tx_id": tx_id,
+            "reason": reason,
+        }))
+    };
+    if state.attachments.load(Ordering::Acquire) > 0 {
+        return defer("an attached client is open".into());
+    }
+    if !maint.is_empty() {
+        return defer("provider maintenance is in progress".into());
+    }
+    let snapshot =
+        || -> io::Result<Result<Vec<crate::upgrade::live_journal::ExpectedSession>, String>> {
+            let mut live = Vec::new();
+            for session in state.sessions.read().unwrap().values() {
+                match session.live_switch_snapshot()? {
+                    session::LiveSessionState::Inactive => {}
+                    session::LiveSessionState::Starting => {
+                        return Ok(Err(format!("session {} is still starting", session.id)));
+                    }
+                    session::LiveSessionState::Blocked(reason) => return Ok(Err(reason)),
+                    session::LiveSessionState::Live(entry) => live.push(entry),
+                }
+            }
+            Ok(Ok(live))
+        };
+    if phase == "prepare" {
+        let mut active = state.live_switch.lock().unwrap();
+        if active.is_some() || held_prepare.is_some() {
+            return defer("another live switch prepare is already active".into());
+        }
+        let sessions = match snapshot()? {
+            Ok(sessions) => sessions,
+            Err(reason) => return defer(reason),
+        };
+        *active = Some(LiveSwitchLock {
+            tx_id: tx_id.to_owned(),
+            controller_pid: peer_pid,
+            controller_birth: peer_birth,
+            route: route.to_owned(),
+            target: target.to_owned(),
+        });
+        *held_prepare = Some(PrepareGuard {
+            state: Arc::clone(state),
+            tx_id: tx_id.to_owned(),
+        });
+        return Ok(json!({
+            "op": "owner_live_switch",
+            "result": "prepared",
+            "tx_id": tx_id,
+            "sessions": sessions,
+        }));
+    }
+    // Commit phase: must belong to this exact connection and prepared transaction.
+    let active = state.live_switch.lock().unwrap();
+    let matches_prepare = held_prepare
+        .as_ref()
+        .is_some_and(|guard| guard.tx_id == tx_id)
+        && active.as_ref().is_some_and(|lock| {
+            lock.tx_id == tx_id
+                && lock.controller_pid == peer_pid
+                && lock.controller_birth == peer_birth
+                && lock.route == route
+                && lock.target == target
+        });
+    if !matches_prepare {
+        return Err(io::Error::other(
+            "commit requires the same prepared controller connection",
+        ));
+    }
+    let sessions = match snapshot()? {
+        Ok(sessions) => sessions,
+        Err(reason) => return defer(reason),
+    };
+    let live_ids: std::collections::BTreeSet<&str> =
+        sessions.iter().map(|entry| entry.id.as_str()).collect();
+    let expected_ids: std::collections::BTreeSet<&str> = journal
+        .sessions
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
+    if live_ids.iter().any(|id| !expected_ids.contains(id)) {
+        return defer("membership changed between prepare and commit".into());
+    }
+    let mut exited = Vec::new();
+    let all = state.sessions.read().unwrap();
+    for expected in &journal.sessions {
+        if !live_ids.contains(expected.id.as_str()) {
+            let verified = all
+                .get(&expected.id)
+                .is_some_and(|session| session.has_verified_exit());
+            if !verified {
+                return defer(format!(
+                    "session {} disappeared without a verified exit receipt",
+                    expected.id
+                ));
+            }
+            exited.push(expected.id.clone());
+        }
+    }
+    Ok(json!({
+        "op": "owner_live_switch",
+        "result": "retiring",
+        "tx_id": tx_id,
+        "sessions": sessions,
+        "exited": exited,
+    }))
+}
+
+fn handle_live_switch_ready(state: &State, request: &Value) -> io::Result<Value> {
+    let install = crate::upgrade::verified_install().ok_or_else(|| {
+        io::Error::other("live-switch readiness requires a verified managed installation")
+    })?;
+    let ready = state
+        .adopted_ready
+        .as_ref()
+        .ok_or_else(|| io::Error::other("supervisor did not start in live-switch adoption mode"))?;
+    let tx_id = field(request, "tx_id");
+    let target = field(request, "target");
+    let requested = std::path::Path::new(field(request, "state_dir"));
+    if tx_id != ready.tx_id
+        || target != ready.slot
+        || ready.slot != install.slot
+        || Some(requested) != state.root.parent()
+    {
+        return Err(io::Error::other("live-switch readiness identity mismatch"));
+    }
+    if !ready.receipt_listener_ready {
+        return Err(io::Error::other(
+            "adopted supervisor schedule receipt listener is unavailable",
+        ));
+    }
+    Ok(json!({
+        "op": "owner_live_switch_ready",
+        "result": "ready",
+        "tx_id": ready.tx_id,
+        "slot": ready.slot,
+        "lock_identity": state.lock_identity,
+        "socket_identity": state.socket_identity,
+        "adopted": ready.adopted,
+        "exited": ready.exited,
+    }))
+}
+
 #[cfg(test)]
 mod manager_reservation_tests {
     use super::*;
@@ -1999,6 +2423,7 @@ mod manager_reservation_tests {
         State {
             late_route: Value::Null,
             lock_identity: [0, 0],
+            socket_identity: [0, 0],
             context_guard: context_guard::Store::open(root),
             stopped_go: None,
             go_hermes: None,
@@ -2019,6 +2444,9 @@ mod manager_reservation_tests {
             transactions: RwLock::new(()),
             deletion_gate: Mutex::new(()),
             generation: AtomicU64::new(1),
+            attachments: AtomicUsize::new(0),
+            live_switch: Mutex::new(None),
+            adopted_ready: None,
         }
     }
 

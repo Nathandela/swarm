@@ -66,6 +66,28 @@ pub(crate) fn run() -> u8 {
     }
 }
 
+fn publish_board_pin(client: &Client) {
+    use std::os::unix::fs::MetadataExt;
+    if crate::upgrade::verified_install().is_none() {
+        return;
+    }
+    let Ok(state_root) = ipc::state_path().and_then(|path| path.canonicalize()) else {
+        return;
+    };
+    let endpoint = crate::supervisor::endpoint(&state_root);
+    if client.endpoint() != endpoint {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(&state_root) else {
+        return;
+    };
+    let _ = crate::upgrade::publish_pin(crate::upgrade::PinSpec::Board {
+        state_root,
+        state_identity: [meta.dev(), meta.ino()],
+        endpoint,
+    });
+}
+
 fn board(path: &Path) -> io::Result<()> {
     let mut client = Client::dial(path, ROSTER_CAPS)?;
     let mut board = Board::load(path, &mut client)?;
@@ -84,6 +106,8 @@ fn board(path: &Path) -> io::Result<()> {
     let mut upgrade_result = None;
     if upgrade.is_some() {
         board.upgrading = true;
+    } else {
+        publish_board_pin(&client);
     }
     let mut connection = upgrade.is_none().then_some(client);
     let mut geometry = term::size();
@@ -350,6 +374,7 @@ fn board(path: &Path) -> io::Result<()> {
                             Ok(()) => "daemon upgraded".into(),
                             Err(error) => format!("daemon upgrade failed: {error}"),
                         }));
+                        publish_board_pin(&client);
                     }
                     board.hands_off = client.supports(handoff::CAP);
                     board.can_relocate = client.supports(resume::CAP);

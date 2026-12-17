@@ -81,6 +81,21 @@ class ArchiveTest(unittest.TestCase):
                     break
                 self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
 
+    def test_live_adoption_card_fields_are_validated(self):
+        card = json.loads(self.files["compat.json"])
+        valid = card | {"live_adoption": 1, "forward_adoption_sources": ["b" * 40]}
+        self.files["compat.json"] = release.json_bytes(valid)
+        self.assertEqual(self.inspect()[1]["live_adoption"], 1)
+        for bad, msg in (
+            (card | {"live_adoption": True}, "invalid live adoption capability"),
+            (card | {"live_adoption": 0}, "invalid live adoption capability"),
+            (card | {"forward_adoption_sources": ["not-a-sha"]}, "invalid forward adoption sources"),
+            (card | {"forward_adoption_sources": ["b" * 40, "b" * 40]}, "invalid forward adoption sources"),
+        ):
+            self.files["compat.json"] = release.json_bytes(bad)
+            with self.assertRaisesRegex(ValueError, msg):
+                self.inspect()
+
     def test_swapped_card(self):
         manifest = {name: release.digest(data) for name, data in self.files.items()}
         self.files["compat.json"] = self.files["compat.json"].replace(b"0.1.0", b"0.0.0")
@@ -263,6 +278,12 @@ class SignerAuthorizationTest(unittest.TestCase):
             release.verify(args)
         self.assertEqual((prefix / "public.pem").read_bytes(), self.root_public.read_bytes())
         self.assertNotEqual((prefix / "public.pem").read_bytes(), self.delegate_public.read_bytes())
+        self.assertTrue((prefix / "admission.lock").is_file())
+        self.assertTrue((prefix / "pins").is_dir())
+        proof = prefix / "proofs" / release.release_id(card)
+        for member in ("checksums.txt", "checksums.txt.sig", release.RELEASE_SIGNERS,
+                       release.NATIVE_CHANNEL, NAME, "swarm-rust-install.py", "swarm-rust-install.md"):
+            self.assertTrue((proof / member).is_file(), f"missing proof member {member}")
 
 
 if __name__ == "__main__":

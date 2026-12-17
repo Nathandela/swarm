@@ -84,6 +84,34 @@ fn prove_codex_relogin(
     Ok(())
 }
 
+fn publish_shim_pin(dir: &Path, session_id: &str, token: &str) -> io::Result<()> {
+    if crate::upgrade::verified_install().is_none() {
+        return Ok(());
+    }
+    let Some(inflight) = crate::upgrade::inflight_name() else {
+        return Err(io::Error::other("shim has no inflight marker to bind"));
+    };
+    let state_root = dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::other("shim session directory has no state root"))?
+        .canonicalize()?;
+    let state_meta = fs::symlink_metadata(&state_root)?;
+    let owner_meta = fs::symlink_metadata(dir.join("owner.json"))?;
+    let endpoint = crate::supervisor::endpoint(&state_root);
+    use sha2::{Digest, Sha256};
+    let token_sha256 = format!("{:x}", Sha256::digest(token.as_bytes()));
+    crate::upgrade::publish_pin(crate::upgrade::PinSpec::Shim {
+        state_root,
+        state_identity: [state_meta.dev(), state_meta.ino()],
+        endpoint,
+        session_id: session_id.to_owned(),
+        inflight,
+        owner_identity: [owner_meta.dev(), owner_meta.ino()],
+        token_sha256,
+    })
+}
+
 pub(crate) fn run(args: &[String]) -> u8 {
     if let [flag, path] = args
         && flag == "--rust-session"
@@ -409,7 +437,7 @@ fn serve(dir: &Path) -> io::Result<()> {
     let agy_args = if !agy_acp && provider["name"] == "agy" && provider["agy_status_line"] == true {
         agy::status_line_args(
             std::env::var_os("HOME").as_deref().map(Path::new),
-            &std::env::current_exe()?,
+            &crate::upgrade::launcher()?,
         )
     } else {
         Vec::new()
@@ -774,6 +802,14 @@ fn serve(dir: &Path) -> io::Result<()> {
         return Err(err);
     }
     drop(hermes_transfer);
+    if !rollback
+        && schedule.is_none()
+        && scope.is_null()
+        && !agy_acp
+        && let Err(err) = publish_shim_pin(dir, field(&config, "id"), token)
+    {
+        eprintln!("shim: retaining admission lock: {err}");
+    }
     let (action_sink, action_receiver) = mpsc::sync_channel(1);
     let state = Arc::new(State {
         token: token.into(),
