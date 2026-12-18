@@ -4541,6 +4541,11 @@ mod tests {
         owner_dm_after_draft(ReplyFixture::Directed);
     }
 
+    #[test]
+    fn retired_publication_of_a_finished_turn_cannot_be_republished() {
+        owner_dm_after_draft(ReplyFixture::RetiredReplay);
+    }
+
     enum ReplyFixture {
         Final,
         BoundExit,
@@ -4554,6 +4559,7 @@ mod tests {
         Files,
         Directed,
         PrimaryRecovered,
+        RetiredReplay,
     }
 
     fn publish_bridge(
@@ -5674,6 +5680,9 @@ mod tests {
                 check_file_publications(dispatcher, &cfg, inbox, &api, &state, &dir)
             }
             ReplyFixture::Directed => directed_publication(&dispatcher, &cfg, inbox, &api, &dir),
+            ReplyFixture::RetiredReplay => {
+                retired_turn_replay(&dispatcher, &cfg, inbox, &api, &state, &dir)
+            }
             ReplyFixture::PrimaryRecovered => {
                 let mut manager = inbox.manager().clone();
                 manager["primary_failed"] = json!(true);
@@ -5691,6 +5700,59 @@ mod tests {
         let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
         server.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A replayed call from a finished turn is refused by its native turn proof, so a
+    /// retired publication of that turn is never recreated.
+    fn retired_turn_replay(
+        dispatcher: &Dispatcher,
+        cfg: &Config,
+        mut inbox: Inbox,
+        api: &MockDiscord,
+        state: &Mutex<Record>,
+        dir: &Path,
+    ) {
+        dispatcher.tick(cfg, &mut inbox, api).unwrap();
+        let manager = inbox.manager().clone();
+        assert_eq!(manager["input"]["turn_id"], "authorized-turn");
+        let mut args = json!({"output_id":"old","sequence":1,"text":"old reply","final":true});
+        args.sort_all_objects();
+        let meta = json!({"callId":"old-call","threadId":"provider-thread","sessionId":"provider-thread",
+            "x-codex-turn-metadata":{"turn_id":"old-turn","thread_id":"provider-thread","session_id":"provider-thread"}});
+        let proof = json!({"binding":manager["binding"],"turn_id":"old-turn","source_id":"98",
+            "output_id":"old","body":"old reply","native_call_id":"old-call","host_meta":meta,
+            "arguments":args,"arguments_hash":hash(&args).unwrap(),
+            "call_receipt":{"main":true,"native_input_id":"b".repeat(64),
+                "native_turn_id":"old-turn","native_call_id":"old-call"}});
+        let nonce = publication_nonce(&proof).unwrap();
+        let path = dir.join("rust-text-v1.json");
+        let mut ledger = runtime::read_json(&path).unwrap();
+        ledger["messages"]["98"] = json!({"state":"accepted","authority":"owner_direct",
+            "author":{"id":"300"},"route":{"guild_id":"","channel_id":"400","message_id":"98"},
+            "revision":"old","operation_id":"old"});
+        // Past the retention budget, so the next write may retire the finished turn's row.
+        ledger["messages"]["97"] = json!({"state":"accepted","text":"x".repeat(600 * 1024)});
+        ledger["outbox"][&nonce] = json!({"proof":proof,"proof_digest":hash(&proof).unwrap(),
+            "state":"sent","body":"old reply","message_id":"102","history_seen":true});
+        runtime::write_json(&path, &ledger).unwrap();
+        let mut inbox = Inbox::open(dir, cfg).unwrap();
+        assert_eq!(inbox.publication(&nonce)["state"], "sent");
+        inbox.set_manager(manager.clone()).unwrap();
+        assert!(inbox.publication(&nonce).is_null());
+        let retained = fs::read(&path).unwrap();
+
+        let publish = json!({"version":1,"conversation_id":manager["binding"]["conversation_id"],
+            "session_id":"local","call":{"name":"publish","arguments":{
+                "output_id":"old","sequence":1,"text":"old reply","final":true},"meta":meta}});
+        state.lock().unwrap().wrong_turn = true;
+        let error = dispatcher.tool(cfg, &mut inbox, api, &publish).unwrap_err();
+        state.lock().unwrap().wrong_turn = false;
+        assert!(
+            error.to_string().contains("belongs to another turn"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), retained);
+        assert!(inbox.pending_publications().is_empty());
     }
 
     fn bound_exit_holds_receipts(
