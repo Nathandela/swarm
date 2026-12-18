@@ -4,7 +4,7 @@ use crate::ipc::field;
 
 pub(in crate::discord) const UNVERIFIED_REPLY: &str =
     "I don’t have a confirmed final answer for this yet. Ask me here for a status update.";
-const WINDOW_MS: u64 = 30 * 60_000;
+pub(super) const WINDOW_MS: u64 = 30 * 60_000;
 
 pub(in crate::discord) fn valid_missing_worker(worker: &Value) -> bool {
     worker.as_object().is_some_and(|fields| fields.len() == 5)
@@ -197,12 +197,12 @@ impl Inbox {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const CONVERSATION: &str = "discord-teammate-reply";
 
-    fn accept_partial(inbox: &mut Inbox, id: &str, admitted: u64) -> Value {
+    pub(in crate::discord) fn accept_partial(inbox: &mut Inbox, id: &str, admitted: u64) -> Value {
         let mut next = inbox.data.clone();
         let (_, mut partial) = fixture_publication("On it.");
         let binding = json!({"provider":"codex","native_session_id":"fixture-thread",
@@ -266,7 +266,7 @@ mod tests {
             "attempt_id":action["operation_id"],"native_turn_id":"11111111-2222-4333-8444-555555555555"})
     }
 
-    fn advance(inbox: &mut Inbox, now: u64, proof: Option<&Value>) -> bool {
+    pub(in crate::discord) fn advance(inbox: &mut Inbox, now: u64, proof: Option<&Value>) -> bool {
         inbox
             .advance_completed_reply(
                 CONVERSATION,

@@ -13,6 +13,8 @@ pub(crate) use quiet_reply::reply_worker_anchor;
 mod manager_notice;
 #[path = "receipt_reply_notice.rs"]
 mod reply_notice;
+#[path = "receipt_retention.rs"]
+mod retention;
 pub(super) use reply_notice::{UNVERIFIED_REPLY, valid_missing_worker};
 
 const VERSION: u64 = 2;
@@ -20,6 +22,7 @@ const VOICE_VERSION: u64 = 3;
 const ACTIVATION_HOLD_NOTICE: &str = "manager_activation_hold";
 const MAX_RECORDS: usize = 2048;
 const MAX_STORE_BYTES: usize = 1 << 20;
+const RETAIN_ABOVE_BYTES: usize = MAX_STORE_BYTES / 2;
 const MAX_GAP_NOTICES: usize = 32;
 pub(super) const MANAGER_UNAVAILABLE: &str = "The dispatcher is unavailable right now. Your message is saved and will be answered once it is back.";
 pub(super) const MANAGER_INTERRUPTED: &str = "The dispatcher stopped while handling this message and was restarted. It may not have finished. Ask it for a status update before resending.";
@@ -251,9 +254,20 @@ impl Inbox {
         self.write_locked(next)
     }
 
-    fn write_locked(&mut self, next: Value) -> io::Result<()> {
-        if serde_json::to_vec(&next)?.len() >= MAX_STORE_BYTES {
-            return Err(io::Error::other("Discord inbox reached its storage limit"));
+    fn write_locked(&mut self, mut next: Value) -> io::Result<()> {
+        let mut size = serde_json::to_vec(&next)?.len();
+        if size >= RETAIN_ABOVE_BYTES {
+            retention::retire_settled_publications(&mut next, crate::ipc::spawn::now_ms());
+            size = serde_json::to_vec(&next)?.len();
+        }
+        if size >= MAX_STORE_BYTES {
+            let bytes = |key: &str| serde_json::to_vec(&next[key]).map_or(0, |raw| raw.len());
+            return Err(io::Error::other(format!(
+                "Discord inbox reached its storage limit (messages {} B, outbox {} B, manager {} B)",
+                bytes("messages"),
+                bytes("outbox"),
+                bytes("manager")
+            )));
         }
         if let Err(err) = runtime::write_json(&self.file, &next) {
             // A directory fsync failure can follow a successful rename. Stop this
