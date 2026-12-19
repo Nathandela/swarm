@@ -10,6 +10,13 @@ const DISABLED: (&str, &str) = (
     ". Your message is saved and will be answered once it is back.",
 );
 
+fn disabled_body() -> String {
+    format!(
+        "{}the agent service cannot be reached{}",
+        DISABLED.0, DISABLED.1
+    )
+}
+
 fn body(cause: &str) -> Option<&'static str> {
     match cause {
         "permission" => Some(
@@ -96,19 +103,8 @@ impl Inbox {
         self.stage_notice(source_id, cause, body)
     }
 
-    /// Stage the notice that no dispatcher could be opened, and why.
-    pub(in crate::discord) fn stage_disabled_notice(
-        &mut self,
-        source_id: &str,
-        reason: &str,
-    ) -> io::Result<()> {
-        // Discord caps a message at 2000 characters.
-        let reason: String = reason.chars().take(1000).collect();
-        self.stage_notice(
-            source_id,
-            "disabled",
-            &format!("{}{reason}{}", DISABLED.0, DISABLED.1),
-        )
+    pub(in crate::discord) fn stage_disabled_notice(&mut self, source_id: &str) -> io::Result<()> {
+        self.stage_notice(source_id, "disabled", &disabled_body())
     }
 
     fn permission_source(&self, id: &str) -> bool {
@@ -121,6 +117,27 @@ impl Inbox {
             && input["final_nonce"].is_null()
             && origin["message_id"] == id
             && self.matches_owner_admission(id, &origin["revision"], "accepted")
+    }
+
+    // Existing permission notices record the channel but no audience. Readback can outlive the turn.
+    pub(super) fn permission_notice_target(&self, proof: &Value) -> bool {
+        let source = &self.data["messages"][field(proof, "source_id")];
+        let route = &source["route"];
+        let team = &self.data["team_discussion"];
+        proof["installation_id"] == self.identity()[0]
+            && proof["conversation_id"] == self.manager()["launch"]["manager"]["conversation_id"]
+            && proof["revision"] == source["revision"]
+            && proof["source_id"] == route["message_id"]
+            && proof["channel_id"] == route["channel_id"]
+            && if team.is_null() {
+                source["authority"] == "owner_direct"
+                    && route["guild_id"] == ""
+                    && route["channel_id"] == self.identity()[3]
+            } else {
+                source["authority"] == "team_participant"
+                    && route["guild_id"] == team["guild_id"]
+                    && route["channel_id"] == team["thread_id"]
+            }
     }
 
     fn stage_notice(&mut self, source_id: &str, cause: &str, body: &str) -> io::Result<()> {
@@ -166,9 +183,12 @@ impl Inbox {
             .map(|(key, entry)| {
                 let proof = &entry["proof"];
                 let source = &self.data["messages"][field(proof, "source_id")];
-                let waiting = source["revision"] == proof["revision"]
+                // Older pending notices may include a private socket path in the error.
+                let waiting = (proof["cause"] != "disabled" || proof["body"] == disabled_body())
+                    && source["revision"] == proof["revision"]
                     && if proof["cause"] == "permission" {
                         proof["generation"] == self.manager()["generation"]
+                            && self.permission_notice_target(proof)
                             && self.permission_source(field(proof, "source_id"))
                     } else {
                         matches!(source["state"].as_str(), Some("prepared" | "sending"))
@@ -201,4 +221,32 @@ impl Inbox {
             Err(invalid("dispatcher notice source changed before delivery"))
         }
     }
+}
+
+#[test]
+fn legacy_disabled_notice_must_not_republish_a_private_path() -> io::Result<()> {
+    let dir = crate::test_temp::root().join(runtime::random_id()?);
+    runtime::private_dir(&dir)?;
+    let cfg = Config(json!({"installation_id":"fixture","application_id":"200",
+        "owner_id":"300","dm_channel_id":"400"}));
+    let mut inbox = Inbox::open(&dir, &cfg)?;
+    inbox.checkpoint("100")?;
+    inbox
+        .admit(&json!({"id":"101","type":0,"channel_id":"400",
+        "content":"read this","author":{"id":"300"},"attachments":[]}))?
+        .unwrap();
+    inbox.stage_notice(
+        "101",
+        "disabled",
+        &format!("{}dial /private/PRIVATE{}", DISABLED.0, DISABLED.1),
+    )?;
+    let mut reopened = Inbox::open(&dir, &cfg)?;
+    let (key, waiting) = reopened.manager_notices().pop().unwrap();
+    assert!(!waiting);
+    assert!(reopened.manager_notice_source(&key).is_err());
+    reopened.drop_manager_notice(&key)?;
+    reopened.stage_disabled_notice("101")?;
+    assert!(reopened.manager_notice_source(&key).is_ok());
+    assert!(!reopened.publication(&key).to_string().contains("PRIVATE"));
+    std::fs::remove_dir_all(dir)
 }

@@ -12,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const MAX_RESPONSE: usize = 4 << 20;
+pub(super) const MAX_RESPONSE: usize = 4 << 20;
 const MAX_HEADERS: usize = 16 << 10;
 const TIMEOUT: Duration = Duration::from_secs(35);
 

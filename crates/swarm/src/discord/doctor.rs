@@ -11,6 +11,42 @@ pub(super) fn finding(name: &str, result: io::Result<&str>) -> Value {
     }
 }
 
+pub(super) fn route_action(state: &str) -> Option<&'static str> {
+    Some(match state {
+        "unavailable" => "Check the supervisor and manager provider, then wait for the next probe.",
+        "history_incomplete" => "Check thread access and history permissions before retrying.",
+        "reconciling" => {
+            "Inspect the existing manager in Swarm. Keep its session until reconciliation finishes."
+        }
+        "publication_unconfirmed" => {
+            "Check this discussion for the original post before replacing it."
+        }
+        "intervention" => "Finish or clear the local manager draft before resuming Discord work.",
+        _ => return None,
+    })
+}
+
+pub(super) fn route_findings(status: &Value, selected: Option<&str>) -> Vec<Value> {
+    status["connector"]["routes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(17)
+        .filter_map(|row| {
+            let channel = row["channel_id"].as_str().filter(|id| snowflake(id))?;
+            if selected.is_some_and(|id| channel != id) {
+                return None;
+            }
+            let state = row["state"].as_str()?;
+            let action = route_action(state)?;
+            Some(
+                json!({"check":format!("discussion {channel}"), "status":"warn",
+                "detail":state,"fix":action}),
+            )
+        })
+        .collect()
+}
+
 pub(super) fn channels(
     cfg: &Config,
     selected: Option<&str>,
@@ -121,6 +157,23 @@ fn check_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn route_warnings_are_scoped_and_do_not_echo_untrusted_text() {
+        let old = json!({"connector":{"state":"scoped_dispatcher"}});
+        assert!(route_findings(&old, None).is_empty());
+        let status = json!({"connector":{"routes":[
+            {"channel_id":"1","state":"publication_unconfirmed","next_action":"private"},
+            {"channel_id":"2","state":"unavailable"},
+            {"channel_id":"3","state":"private"},
+            {"channel_id":"private","state":"unavailable"},
+            {"channel_id":"4","state":"parked"}
+        ]}});
+        let all = route_findings(&status, None);
+        assert_eq!(all.len(), 2);
+        assert!(!json!(all).to_string().contains("private"));
+        assert_eq!(route_findings(&status, Some("1")), [all[0].clone()]);
+        assert_eq!(all[0]["detail"], "publication_unconfirmed");
+    }
 
     #[test]
     fn guild_findings_bind_current_parent_membership_and_permissions() {

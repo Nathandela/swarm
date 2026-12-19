@@ -291,10 +291,11 @@ impl Consent {
         }
         self.sources.insert(control.id);
         if control.action == Action::Join {
-            self.invitation = Some((control.user.clone(), deadline));
+            self.invitation = Some((control.user, deadline));
+        } else {
+            self.by_user
+                .insert(control.user, (session.to_owned(), deadline));
         }
-        self.by_user
-            .insert(control.user, (session.to_owned(), deadline));
         false
     }
 
@@ -335,7 +336,9 @@ impl Consent {
         }
     }
 
-    pub(super) fn remove(&mut self, user: &str) {
+    pub(super) fn remove(&mut self, user: &str, at: u64) {
+        // A delayed command issued before the roster change cannot bind a new voice session.
+        self.rearm_after = self.rearm_after.max(at);
         self.by_user.remove(user);
         if self
             .invitation
@@ -433,6 +436,8 @@ mod tests {
         assert!(!consent.apply(parse("8", "join", NOW, 1), Some("first"), NOW));
         assert_eq!(consent.deadline(users("second"), NOW), None);
         assert!(!consent.apply(parse("9", "consent", NOW + 1, 2), Some("second"), NOW + 1));
+        assert_eq!(consent.deadline(users("second"), NOW + 1), None);
+        assert!(!consent.apply(parse("8", "consent", NOW + 1, 3), Some("first"), NOW + 1));
         assert_eq!(
             consent.deadline(users("second"), NOW + 1),
             Some(NOW + CONSENT_MS)
@@ -445,6 +450,47 @@ mod tests {
         assert_eq!(consent.deadline(users("second"), NOW + 4), None);
         assert!(scope.configured("8"));
         assert!(!scope.configured("4"));
+    }
+
+    #[test]
+    fn invitation_neither_grants_nor_renews_consent() {
+        let scope = scope();
+        let mut consent = Consent::default();
+        let users = || [("8", "first")].into_iter();
+        let grant = |action, at| scope.control(&command("8", action, at, 1), at).1.unwrap();
+        consent.apply(grant("consent", NOW), Some("first"), NOW);
+        assert_eq!(consent.deadline(users(), NOW), None);
+        consent.apply(grant("join", NOW + 1), Some("first"), NOW + 1);
+        assert_eq!(consent.deadline(users(), NOW + 1), Some(NOW + CONSENT_MS));
+        let expired = NOW + CONSENT_MS;
+        consent.apply(grant("join", expired), Some("first"), expired);
+        assert_eq!(consent.deadline(users(), expired), None);
+    }
+
+    #[test]
+    fn delayed_invitation_cannot_authorize_a_replacement_voice_session() {
+        let scope = scope();
+        let mut consent = Consent::default();
+        let grant = |at, action| scope.control(&command("8", action, at, 1), at).1.unwrap();
+        consent.remove("8", NOW);
+        for at in [NOW - 1, NOW] {
+            consent.apply(grant(at, "join"), Some("replacement"), NOW + 1);
+            assert_eq!(
+                consent.deadline([("8", "replacement")].into_iter(), NOW + 1),
+                None
+            );
+        }
+        consent.apply(grant(NOW + 1, "consent"), Some("replacement"), NOW + 1);
+        assert_eq!(
+            consent.deadline([("8", "replacement")].into_iter(), NOW + 1),
+            None
+        );
+        consent.apply(grant(NOW + 2, "join"), Some("replacement"), NOW + 2);
+        assert!(
+            consent
+                .deadline([("8", "replacement")].into_iter(), NOW + 2)
+                .is_some()
+        );
     }
 
     #[test]

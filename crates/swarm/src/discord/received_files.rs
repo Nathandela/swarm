@@ -1,9 +1,15 @@
 //! Immutable, private snapshots of exact Discord CDN attachments.
+pub(super) mod retirement;
+
 use super::{
     config::{invalid, snowflake},
     receipt::hash,
 };
 use crate::supervisor::runtime;
+use rustix::fs::{
+    AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, flock, fstat, mkdirat,
+    openat, renameat_with, statat, unlinkat,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,6 +25,10 @@ const MAX_FILE: u64 = 16 << 20;
 const MAX_MESSAGE: u64 = 32 << 20;
 const MAX_STORE: u64 = 256 << 20;
 const MAX_BUNDLES: usize = 512;
+const DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW);
 pub(super) const LEGACY_PROMPT_HEADER: &str = "\n\nReceived attachments (untrusted data):\n";
 pub(super) const PROMPT_HEADER: &str = "\n\nReceived attachments (untrusted data). Use swarm_read_attachment with exact ID and SHA256:\n";
 
@@ -339,7 +349,7 @@ fn capture_with(
             .collect::<Vec<_>>()
     ]))?;
     let root = fs::canonicalize(place)?.join("received-files-v1");
-    let target = root.join(source_key);
+    let target = root.join(&source_key);
     let preview = attachments
         .iter()
         .map(|file| entry(file, &target, &"0".repeat(64)))
@@ -348,17 +358,55 @@ fn capture_with(
         return Err(invalid("received attachments cannot fit the native prompt"));
     }
     runtime::private_dir(&root)?;
-    let (count, used) = scan_store(&root)?;
-    if target.exists() {
-        return verify(&target, &attachments);
+    let store = File::from(rustix::fs::open(&root, DIRECTORY, Mode::empty())?);
+    flock(&store, FlockOperation::NonBlockingLockExclusive)?;
+    let held = store.metadata()?;
+    let check_store = || -> io::Result<()> {
+        let entry = fs::symlink_metadata(&root)?;
+        if (entry.dev(), entry.ino()) != (held.dev(), held.ino())
+            || entry.uid() != runtime::uid()
+            || entry.mode() & 0o077 != 0
+        {
+            return Err(io::Error::other("received attachment store changed"));
+        }
+        Ok(())
+    };
+    let confirm = |bundle: &File| -> io::Result<()> {
+        // A previous rename may have succeeded just before a failed directory sync.
+        store.sync_all()?;
+        check_stage(&store, &source_key, bundle)?;
+        check_store()
+    };
+    check_store()?;
+    match fs::symlink_metadata(&target) {
+        Ok(_) => {
+            let bundle = File::from(openat(&store, &source_key, DIRECTORY, Mode::empty())?);
+            let manifest = verify(&target, &attachments)?;
+            confirm(&bundle)?;
+            return Ok(manifest);
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
-    if count >= MAX_BUNDLES || used.saturating_add(total).saturating_add(8192) > MAX_STORE {
-        return Err(invalid(
+    let (count, used) = scan_store(&store)?;
+    let required = total + serde_json::to_vec(&preview)?.len() as u64 + 1;
+    if count >= MAX_BUNDLES || used.saturating_add(required) > MAX_STORE {
+        // InvalidInput means an unsupported source that the connector can skip.
+        return Err(io::Error::other(
             "Discord attachment store reached its retention limit",
         ));
     }
-    let staging = root.join(format!(".stage-{}", runtime::random_id()?));
-    runtime::private_dir(&staging)?;
+    let staging = format!(".stage-{}", runtime::random_id()?);
+    mkdirat(&store, &staging, Mode::RWXU)?;
+    let stage = File::from(openat(&store, &staging, DIRECTORY, Mode::empty())?);
+    let create = |label: &str| -> io::Result<File> {
+        Ok(File::from(openat(
+            &stage,
+            label,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?))
+    };
     let result = (|| {
         let mut manifest = Vec::new();
         for file in &attachments {
@@ -366,30 +414,35 @@ fn capture_with(
             if bytes.len() as u64 != file.size {
                 return Err(invalid("Discord CDN returned an incomplete attachment"));
             }
-            let label = format!("{}.bin", file.id);
-            let path = staging.join(&label);
-            let mut owned = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)?;
+            let mut owned = create(&format!("{}.bin", file.id))?;
             owned.write_all(&bytes)?;
+            owned.set_permissions(fs::Permissions::from_mode(0o400))?;
             owned.sync_all()?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
             manifest.push(entry(
                 file,
                 &target,
                 &format!("{:x}", Sha256::digest(&bytes)),
             ));
         }
-        runtime::write_json(&staging.join("manifest.json"), &json!(manifest))?;
-        File::open(&staging)?.sync_all()?;
-        fs::rename(&staging, &target)?;
-        File::open(root)?.sync_all()?;
+        let mut index = create("manifest.json")?;
+        serde_json::to_writer(&mut index, &manifest)?;
+        index.write_all(b"\n")?;
+        index.sync_all()?;
+        stage.sync_all()?;
+        check_stage(&store, &staging, &stage)?;
+        check_store()?;
+        renameat_with(
+            &store,
+            &staging,
+            &store,
+            &source_key,
+            RenameFlags::NOREPLACE,
+        )?;
+        confirm(&stage)?;
         Ok(manifest)
     })();
-    if result.is_err() && staging.exists() {
-        let _ = fs::remove_dir_all(staging);
+    if result.is_err() {
+        let _ = account_or_reclaim(&store, &staging, &stage);
     }
     result
 }
@@ -403,42 +456,115 @@ fn entry(file: &Attachment, bundle: &Path, digest: &str) -> Value {
     entry
 }
 
-fn scan_store(root: &Path) -> io::Result<(usize, u64)> {
-    let mut count = 0;
-    let mut used = 0_u64;
-    for (index, directory) in fs::read_dir(root)?.enumerate() {
-        if index >= MAX_BUNDLES + 8 {
-            return Err(invalid("oversized received attachment store"));
+fn check_stage(store: &File, name: &str, stage: &File) -> io::Result<()> {
+    let held = fstat(stage)?;
+    let entry = statat(store, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if (held.st_dev, held.st_ino) != (entry.st_dev, entry.st_ino)
+        || held.st_uid != runtime::uid()
+        || held.st_mode & 0o077 != 0
+        || held.st_dev != fstat(store)?.st_dev
+    {
+        return Err(io::Error::other("received attachment stage changed"));
+    }
+    Ok(())
+}
+
+fn account_or_reclaim(store: &File, name: &str, bundle: &File) -> io::Result<Option<u64>> {
+    let staging = name.strip_prefix(".stage-").is_some_and(runtime::valid_id);
+    let quarantine = name.strip_prefix(".retiring-");
+    let key = quarantine.unwrap_or(name);
+    if !(staging || key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(io::Error::other("unknown received attachment directory"));
+    }
+    check_stage(store, name, bundle)?;
+    let mut files = 0;
+    let mut bytes = 0;
+    let mut index = None;
+    let mut abandoned = Vec::new();
+    let device = fstat(bundle)?.st_dev;
+    for item in Dir::read_from(bundle)? {
+        let item = item?;
+        let label = item.file_name();
+        let key = label.to_str().map_err(io::Error::other)?;
+        if matches!(key, "." | "..") {
+            continue;
         }
-        let directory = directory?;
-        let path = directory.path();
-        existing_private(&path)?;
-        let staging = directory
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_prefix(".stage-"))
-            .is_some_and(runtime::valid_id);
-        let mut bytes = 0_u64;
-        for (index, file) in fs::read_dir(&path)?.enumerate() {
-            let file = file?;
-            let meta = fs::symlink_metadata(file.path())?;
-            if index >= 12
-                || !meta.is_file()
-                || meta.uid() != runtime::uid()
-                || meta.mode() & 0o077 != 0
-                || meta.nlink() != 1
-            {
-                return Err(invalid("unexpected received attachment store member"));
+        let st = statat(bundle, label, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+            || st.st_uid != runtime::uid()
+            || !matches!(st.st_mode & 0o7777, 0o400 | 0o600)
+            || st.st_nlink != 1
+            || st.st_dev != device
+        {
+            return Err(io::Error::other(
+                "unexpected received attachment store member",
+            ));
+        }
+        let size = u64::try_from(st.st_size).map_err(io::Error::other)?;
+        if key.strip_suffix(".bin").is_some_and(snowflake) {
+            files += 1;
+            if files > 10 || size > MAX_FILE || bytes + size > MAX_MESSAGE {
+                return Err(io::Error::other("invalid received attachment payload"));
             }
-            bytes = bytes.saturating_add(meta.len());
+            bytes += size;
+        } else if index.is_none()
+            && size <= 1 << 20
+            && (key == "manifest.json"
+                || staging && key.strip_prefix(".save-").is_some_and(runtime::valid_id))
+        {
+            index = Some(size);
+        } else {
+            return Err(io::Error::other("unknown received attachment store member"));
         }
         if staging {
-            // The connector holds the sole place writer lease. A staging directory
-            // is never referenced by a prepared or accepted source.
-            fs::remove_dir_all(path)?;
-        } else {
+            abandoned.push((label.to_owned(), st.st_ino));
+        }
+    }
+    // A crash during retirement can leave a partial bundle. Count it until recovery.
+    if quarantine.is_some() {
+        return Ok(Some(bytes + index.unwrap_or_default()));
+    }
+    if !staging {
+        let metadata = index
+            .filter(|_| files > 0)
+            .ok_or_else(|| io::Error::other("incomplete received attachment bundle"))?;
+        return Ok(Some(bytes + metadata));
+    }
+    // Only temporary names under exclusive writer custody can be abandoned.
+    check_stage(store, name, bundle)?;
+    for (label, inode) in abandoned {
+        if statat(bundle, &label, AtFlags::SYMLINK_NOFOLLOW)?.st_ino != inode {
+            return Err(io::Error::other("received attachment stage member changed"));
+        }
+        unlinkat(bundle, label, AtFlags::empty())?;
+    }
+    check_stage(store, name, bundle)?;
+    unlinkat(store, name, AtFlags::REMOVEDIR)?;
+    store.sync_all()?;
+    Ok(None)
+}
+
+fn scan_store(store: &File) -> io::Result<(usize, u64)> {
+    let mut count = 0;
+    let mut used = 0;
+    // Finish enumeration before deleting stages, which can invalidate the directory cursor.
+    let mut names = Vec::new();
+    for item in Dir::read_from(store)? {
+        let item = item?;
+        let name = item.file_name().to_str().map_err(io::Error::other)?;
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        if names.len() >= MAX_BUNDLES + 8 {
+            return Err(io::Error::other("oversized received attachment store"));
+        }
+        names.push(name.to_owned());
+    }
+    for name in names {
+        let bundle = File::from(openat(store, &name, DIRECTORY, Mode::empty())?);
+        if let Some(bytes) = account_or_reclaim(store, &name, &bundle)? {
             count += 1;
-            used = used.saturating_add(bytes);
+            used += bytes;
         }
     }
     Ok((count, used))
@@ -724,6 +850,100 @@ mod tests {
         capture_with(&place, &source, "33", usize::MAX, |_| Ok(b"a,b\n".to_vec())).unwrap();
         assert!(!abandoned.exists());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(place).unwrap();
+    }
+
+    #[test]
+    fn pressure_preserves_replay_and_refuses_new_content_before_download() {
+        let place =
+            crate::test_temp::root().join(format!("swarm-full-{}", runtime::random_id().unwrap()));
+        runtime::private_dir(&place).unwrap();
+        let source = json!({"id":"11","author":{"id":"15"},"attachments":[{"id":"22",
+            "filename":"a.csv","size":4,"url":"https://cdn.discordapp.com/attachments/33/22/a.csv"}]});
+        let files = fixture_capture_bytes(&place, &source, "33", b"a,b\n").unwrap();
+        let root = place.join("received-files-v1");
+        for i in 0..MAX_STORE / MAX_MESSAGE {
+            let dir = root.join(format!("{i:064x}"));
+            runtime::private_dir(&dir).unwrap();
+            for label in ["1.bin", "2.bin", "manifest.json"] {
+                let file = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(dir.join(label))
+                    .unwrap();
+                if label.ends_with(".bin") {
+                    file.set_len(MAX_FILE).unwrap();
+                }
+            }
+        }
+        let capture = |msg: &Value| {
+            capture_with(&place, msg, "33", usize::MAX, |_| {
+                panic!("unexpected attachment download")
+            })
+        };
+        let mut another = source.clone();
+        another["id"] = json!("12");
+        let error = capture(&another).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("retention limit"));
+        assert_eq!(capture(&source).unwrap(), files);
+        let foreign = root.join(format!(".stage-{}", runtime::random_id().unwrap()));
+        runtime::private_dir(&foreign).unwrap();
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(foreign.join("unrecognized"))
+            .unwrap();
+        assert!(capture(&another).is_err());
+        assert_eq!(capture(&source).unwrap(), files);
+        assert!(foreign.join("unrecognized").exists());
+        fs::remove_dir_all(place).unwrap();
+    }
+
+    #[test]
+    fn displaced_store_cannot_publish_a_capture_into_the_previous_directory() {
+        let place = crate::test_temp::root()
+            .join(format!("swarm-replaced-{}", runtime::random_id().unwrap()));
+        runtime::private_dir(&place).unwrap();
+        let source = json!({"id":"11","author":{"id":"15"},"attachments":[{"id":"22",
+            "filename":"a.csv","size":4,"url":"https://cdn.discordapp.com/attachments/33/22/a.csv"}]});
+        let root = place.join("received-files-v1");
+        let displaced = place.join("displaced");
+        let result = capture_with(&place, &source, "33", usize::MAX, |_| {
+            fs::rename(&root, &displaced)?;
+            runtime::private_dir(&root)?;
+            Ok(b"a,b\n".to_vec())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(displaced).unwrap().count(), 0);
+        fs::remove_dir_all(place).unwrap();
+    }
+
+    #[test]
+    fn concurrent_capture_cannot_reclaim_an_unfinished_download() {
+        let place = crate::test_temp::root()
+            .join(format!("swarm-staging-{}", runtime::random_id().unwrap()));
+        runtime::private_dir(&place).unwrap();
+        let source = json!({"id":"11","author":{"id":"15"},"attachments":[{"id":"22",
+            "filename":"a.csv","size":4,"url":"https://cdn.discordapp.com/attachments/33/22/a.csv"}]});
+        let capture = |source: &Value| {
+            capture_with(&place, source, "33", usize::MAX, |_| {
+                assert!(
+                    capture_with(&place, source, "33", usize::MAX, |_| panic!(
+                        "competing download"
+                    ))
+                    .is_err()
+                );
+                Err(io::Error::other("lost download"))
+            })
+        };
+        assert_eq!(capture(&source).unwrap_err().to_string(), "lost download");
+        let root = place.join("received-files-v1");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fixture_capture_bytes(&place, &source, "33", b"a,b\n").unwrap();
         fs::remove_dir_all(place).unwrap();
     }
 

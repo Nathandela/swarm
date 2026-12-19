@@ -126,7 +126,6 @@ function start(message) {
     return stop('invalid_start');
   }
   config = {guildId, channelId, botId};
-  encoder = codec();
   connection = joinVoiceChannel({
     guildId, channelId, selfDeaf: false, selfMute: false, daveEncryption: true,
     adapterCreator(methods) {
@@ -217,6 +216,9 @@ function command(message) {
       server = data;
       return handoff();
     case 'clear':
+      // Opus lookahead can carry cancelled speech into the next encoded frame.
+      encoder?.delete();
+      encoder = undefined;
       return clearPlayback();
     case 'play': {
       const pcm = pcmFrame(message.pcm);
@@ -266,6 +268,7 @@ function tick() {
   while (playback.length && now - playback[0].receivedAt > maxFrameAge) playback.shift();
   const frame = playback.shift();
   if (frame) {
+    encoder ??= codec();
     connection.playOpusPacket(encoder.encode(frame.pcm, frameSamples));
     speaking = true;
   } else if (speaking) {

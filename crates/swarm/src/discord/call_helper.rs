@@ -208,17 +208,26 @@ impl Pinned {
             .arg(format!("--allow-fs-read={}", self.root.display()))
             .arg("--allow-addons")
             .args(["--input-type=module", "--eval", &source]);
-        // SAFETY: the child closure only calls async-signal-safe fchdir on the
-        // open directory. It performs no Rust I/O after fork.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::fchdir(root.as_raw_fd()) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        let admission = crate::upgrade::media_admission()?;
+        enter_bundle(&mut command, root, admission);
         Ok(command)
+    }
+}
+
+fn enter_bundle(command: &mut Command, root: File, admission: Option<File>) {
+    // SAFETY: fchdir and fcntl borrow live descriptors and are async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fchdir(root.as_raw_fd()) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(pin) = &admission
+                && libc::fcntl(pin.as_raw_fd(), libc::F_SETFD, 0) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 }
 
@@ -313,6 +322,26 @@ mod tests {
     use super::*;
     use crate::supervisor::runtime;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn media_child_keeps_admission_until_it_exits() -> io::Result<()> {
+        let root = crate::test_temp::root().join(runtime::random_id()?);
+        runtime::private_dir(&root)?;
+        let path = root.join("admission.lock");
+        let lease = runtime::lock(&path)?;
+        let mut command = Command::new("/bin/cat");
+        command.stdin(std::process::Stdio::piped());
+        enter_bundle(&mut command, File::open(&root)?, Some(lease.try_clone()?));
+        let mut child = command.spawn()?;
+        drop(command);
+        drop(lease);
+        let held = runtime::lock(&path).is_err();
+        drop(child.stdin.take());
+        assert!(child.wait()?.success());
+        assert!(held);
+        drop(runtime::lock(&path)?);
+        fs::remove_dir_all(root)
+    }
 
     #[test]
     fn exact_helper_bundle_fails_closed_after_replacement() {

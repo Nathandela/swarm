@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const BRIDGE_RESPONSE_LIMIT: usize = 16_384;
 
-const TURN_GUIDANCE: &str = "A progress reply does not finish the current turn. After a direct reply or a handoff to a linked worker, finish the turn so later Discord messages can be delivered. When work is delegated, let worker mailbox notes wake you instead of repeatedly polling for them.";
+const TURN_GUIDANCE: &str = "A progress reply does not finish the current turn. After a direct reply or a handoff to a linked worker, finish the turn so later Discord messages can be delivered. When work is delegated, let worker mailbox notes wake you instead of repeatedly polling for them. For a voice request, start the final reply with one short, self-contained plain sentence on its own line, including any essential qualification. Keep code, links and logs in later lines. Never include credentials or private identifiers in speech.";
 
 pub(crate) fn run(args: &[String]) -> u8 {
     match args {

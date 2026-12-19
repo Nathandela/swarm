@@ -682,9 +682,13 @@ impl Place {
         status: Option<&Value>,
     ) -> io::Result<&'static str> {
         if let Some(status) = status
-            && status["connected"] == true
             && status["installation_id"] == cfg.text("installation_id")
         {
+            if status["connected"] != true {
+                return Err(io::Error::other(
+                    "installed connector reports no active Gateway, wait for reconnect",
+                ));
+            }
             return Ok("installed connector reports an active Gateway");
         }
         let _locks = self.lock()?;

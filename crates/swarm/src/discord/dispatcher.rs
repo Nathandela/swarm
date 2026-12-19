@@ -256,6 +256,10 @@ impl Dispatcher {
         self.launch.borrow().clone()
     }
 
+    pub(super) fn held(&self) -> bool {
+        !self.held_reason.borrow().is_empty()
+    }
+
     /// Adopt a persisted dispatcher launch that differs from this place only by provider.
     pub(super) fn adopt(&self, persisted: &Value) -> bool {
         let adopted = adoptable(&self.template, &persisted["launch"]);
@@ -294,7 +298,7 @@ impl Dispatcher {
     }
 
     pub(super) fn blocked(&self) -> bool {
-        !self.held_reason.borrow().is_empty()
+        self.held()
             || self
                 .blocked_since
                 .get()
@@ -308,12 +312,14 @@ impl Dispatcher {
         api: &impl Audience,
         calls: Option<(&Path, &super::call_runtime::Driver)>,
     ) -> io::Result<()> {
+        inbox.ensure_healthy()?;
         let mut permission = false;
         let result = self.advance(cfg, inbox, api, calls, &mut permission);
+        inbox.ensure_healthy()?;
         let permission = permission && result.is_ok();
         let held = result.is_err()
             || inbox.manager_exit_held()
-            || !self.held_reason.borrow().is_empty()
+            || self.held()
             || inbox.manager()["input"].is_null();
         let noticed = notice_stall(
             cfg,
@@ -345,6 +351,7 @@ impl Dispatcher {
         permission: &mut bool,
     ) -> io::Result<()> {
         self.serve_tool(cfg, inbox, api)?;
+        inbox.ensure_healthy()?;
         if let Err(error) = self.late.borrow_mut().tick(cfg, inbox, api, self)
             && !matches!(
                 error.kind(),
@@ -353,6 +360,7 @@ impl Dispatcher {
         {
             return Err(error);
         }
+        inbox.ensure_healthy()?;
         if cfg.text("project_access") == "enrolled"
             && self
                 .next_quiet_probe
@@ -482,6 +490,11 @@ impl Dispatcher {
         };
         let instance = field(&row["capabilities"], "session_instance").to_owned();
         if state["binding"].is_null() {
+            if !inbox.pending_startup_matches(&instance) {
+                return Err(invalid(
+                    "pending dispatcher incarnation changed during startup",
+                ));
+            }
             if let Some(generation) = state["generation"].as_u64() {
                 inbox.note_pending_roster(generation, &session, &instance);
             }
@@ -516,6 +529,8 @@ impl Dispatcher {
                     self.report_hold(&format!(
                         "discord: dispatcher {session} holds Discord input behind unsent text typed into its terminal; open it in Swarm and press Enter (an empty Enter is enough)"
                     ));
+                } else if !state["binding"].is_null() {
+                    self.report_hold("discord: waiting for a current dispatcher snapshot");
                 }
                 return Ok(());
             }
@@ -590,10 +605,12 @@ impl Dispatcher {
                 && input["composer"]["origin"]["voice"].is_null()
                 && input["final_nonce"].is_null();
             let observed_at = millis()?;
-            if let Some((_, driver)) = calls
+            if let Some((place, driver)) = calls
                 && !had_turn
                 && !state["input"]["turn_id"].is_null()
                 && state["input"]["composer"]["origin"]["voice"].is_object()
+                && super::call_runtime::verify_live(place, &state["input"]["composer"]["origin"])
+                    .is_ok()
             {
                 let origin = state["input"]["composer"]["origin"].clone();
                 let _ = driver
@@ -693,26 +710,25 @@ impl Dispatcher {
                     )
                 })
             {
-                let input = &state["input"];
-                let nonce = field(input, "final_nonce");
-                let origin = if input["worker_wake"]["voice_origin"].is_object() {
-                    &input["worker_wake"]["voice_origin"]
-                } else {
-                    &input["composer"]["origin"]
-                };
-                if let Some((_, driver)) = calls
-                    && !nonce.is_empty()
-                    && origin["voice"].is_object()
-                {
+                let readout = calls.and_then(|(place, driver)| {
+                    let input = &state["input"];
+                    let origin = publication_origin(input);
+                    let nonce = input["final_nonce"].as_str()?;
+                    if !origin["voice"].is_object()
+                        || !inbox.accepted_voice(field(input, "source_id"), origin)
+                    {
+                        return None;
+                    }
                     let entry = inbox.publication(nonce);
-                    let _ = driver
-                        .readout
-                        .try_send(super::call_runtime::Readout::Publication(
-                            nonce.into(),
-                            origin.clone(),
-                            field(&entry, "body").into(),
-                        ));
-                }
+                    let sentence = spoken_final(&entry)?;
+                    Some((
+                        place,
+                        driver,
+                        nonce.to_owned(),
+                        origin.clone(),
+                        sentence.to_owned(),
+                    ))
+                });
                 inbox.retire_completed_input(
                     state,
                     &observation,
@@ -720,6 +736,16 @@ impl Dispatcher {
                     &publications,
                     cfg.text("project_access") == "enrolled" && status["native_cli"] == false,
                 )?;
+                // A failed retirement cannot cause the same answer to be spoken on retry.
+                if let Some((place, driver, nonce, origin, sentence)) = readout
+                    && super::call_runtime::verify_live(place, &origin).is_ok()
+                {
+                    let _ = driver
+                        .readout
+                        .try_send(super::call_runtime::Readout::Publication(
+                            nonce, origin, sentence,
+                        ));
+                }
                 self.released_pins.borrow_mut().clear();
                 let mut manager = inbox.manager().clone();
                 if field(&manager["launch"], "agent") == cfg.text("manager_cli")
@@ -1151,6 +1177,17 @@ impl Dispatcher {
     /// the supervisor verifies its exit, resume its conversation under a successor.
     fn replace_exited(&self, inbox: &mut Inbox, state: Value) -> io::Result<()> {
         self.idle_since.set(None);
+        // Only a send that may have crossed the network needs readback.
+        if inbox.turn_publications(&state)?.iter().any(|nonce| {
+            matches!(
+                field(&inbox.publication(nonce), "state"),
+                "sending" | "uncertain"
+            )
+        }) {
+            inbox.hold_exited_manager();
+            self.report_hold("discord: dispatcher exit awaits a publication receipt");
+            return Ok(());
+        }
         // A dispatcher that keeps stopping right after its replacement waits, as in Go.
         let previous = state["history"]
             .as_array()
@@ -1288,6 +1325,17 @@ impl Dispatcher {
         voice: bool,
     ) -> io::Result<()> {
         let checkpoint = &state["retirement"];
+        let request = &checkpoint["request"];
+        if !state["binding"].is_object()
+            || request["binding"] != state["binding"]
+            || request["generation"] != state["generation"]
+            || request["binding"]["session"] != state["session"]
+            || checkpoint["operation_id"] != crate::supervisor::manager::retirement_id(request)?
+        {
+            return Err(invalid(
+                "retirement no longer matches the active dispatcher",
+            ));
+        }
         let phase = self.owner.retirement(checkpoint, true)?;
         let quota =
             checkpoint["request"]["replacement"] == crate::supervisor::manager::QUOTA_REPLACEMENT;
@@ -1296,6 +1344,16 @@ impl Dispatcher {
         if replacement && phase != "retired" {
             self.owner.retirement(checkpoint, false)?;
             return Ok(());
+        }
+        if request["replacement"] == crate::supervisor::manager::EXITED_REPLACEMENT {
+            // Persist withdrawal before unpinning. A retry still has the exact exhausted turn.
+            let order = inbox.withdraw_retired_publications(&state)?;
+            let settled: Vec<_> = order
+                .iter()
+                .map(|nonce| (nonce.as_str(), inbox.publication(nonce)))
+                .collect();
+            self.release_settled_pins(&settled)?;
+            self.released_pins.borrow_mut().clear();
         }
         if matches!(phase.as_str(), "prepared" | "uncertain") {
             let _ = self.owner.retirement(checkpoint, false);
@@ -1642,12 +1700,7 @@ impl Dispatcher {
         let source_id = field(input, "source_id");
         let origin = &input["composer"]["origin"];
         if super::call_origin::key(source_id) {
-            let voice = if input["worker_wake"]["voice_origin"].is_object() {
-                &input["worker_wake"]["voice_origin"]
-            } else {
-                origin
-            };
-            if !inbox.accepted_voice(source_id, voice) {
+            if !inbox.accepted_voice(source_id, publication_origin(input)) {
                 return Err(invalid(
                     "publication requires the original accepted voice admission",
                 ));
@@ -1689,7 +1742,7 @@ impl Dispatcher {
         Ok(())
     }
 
-    fn release_sent_pins(&self, entries: &[(&str, Value)]) -> io::Result<()> {
+    fn release_settled_pins(&self, entries: &[(&str, Value)]) -> io::Result<()> {
         let mut released = self.released_pins.borrow_mut();
         let mut batch = Vec::new();
         for (nonce, entry) in entries {
@@ -1794,7 +1847,7 @@ impl Dispatcher {
                 continue;
             }
             // Recover confirmed pins before claiming another output's file capacity.
-            self.release_sent_pins(&sent)?;
+            self.release_settled_pins(&sent)?;
             sent.clear();
             let publication = &entry["proof"];
             match field(&entry, "state") {
@@ -1862,9 +1915,9 @@ impl Dispatcher {
             if inbox.publication(nonce)["state"] != "sent" {
                 break;
             }
-            self.release_sent_pins(&[(nonce, entry)])?;
+            self.release_settled_pins(&[(nonce, entry)])?;
         }
-        self.release_sent_pins(&sent)?;
+        self.release_settled_pins(&sent)?;
         Ok(order)
     }
 
@@ -2473,6 +2526,70 @@ impl Dispatcher {
     }
 }
 
+fn publication_origin(input: &Value) -> &Value {
+    if input["worker_wake"]["voice_origin"].is_object() {
+        &input["worker_wake"]["voice_origin"]
+    } else {
+        &input["composer"]["origin"]
+    }
+}
+
+// turn_publications already verified the ordered receipts against this exact manager input.
+fn spoken_final(entry: &Value) -> Option<&str> {
+    let args = &entry["proof"]["arguments"];
+    if entry["state"] != "sent"
+        || args["final"] != true
+        || !args["recipient_id"].is_null()
+        || !args["file_ids"].is_null()
+    {
+        return None;
+    }
+    let first = entry["body"].as_str()?.lines().next()?;
+    let words = first.strip_suffix(['.', '!', '?', '。', '！', '？'])?;
+    (first.chars().count() <= 240
+        && words.starts_with(char::is_alphabetic)
+        && !words.ends_with(' ')
+        && !words
+            .split(|c: char| !c.is_alphanumeric())
+            .any(sensitive_word)
+        && words.chars().all(|c| {
+            c.is_alphanumeric() || matches!(c, ' ' | ',' | '’' | '\'' | '-' | '，' | '、')
+        }))
+    .then_some(first)
+}
+
+// Prefer a text-only reply for credential labels, log levels and opaque identifiers.
+fn sensitive_word(word: &str) -> bool {
+    let digits = word.chars().filter(|c| c.is_numeric()).count();
+    digits >= 6
+        || digits > 0 && word.chars().any(char::is_alphabetic)
+        || word.is_ascii() && word.len() >= 20
+        || matches!(
+            word.to_ascii_lowercase().as_str(),
+            "password"
+                | "passphrase"
+                | "passcode"
+                | "pin"
+                | "otp"
+                | "bearer"
+                | "authorization"
+                | "secret"
+                | "secrets"
+                | "credential"
+                | "credentials"
+                | "token"
+                | "tokens"
+                | "cookie"
+                | "key"
+                | "apikey"
+                | "sk"
+                | "debug"
+                | "trace"
+                | "info"
+                | "warn"
+        )
+}
+
 fn quota_input_settled(state: &Value, turn: &Value) -> bool {
     let input = &state["input"];
     let admission = &input["composer"]["manager_admission"];
@@ -2697,6 +2814,7 @@ pub(super) fn notice_stall(
     permission: bool,
     stage: impl FnOnce(&mut Inbox, &str) -> io::Result<()>,
 ) -> io::Result<()> {
+    inbox.ensure_healthy()?;
     let waiting = if permission {
         Some(field(&inbox.manager()["input"], "source_id").to_owned())
     } else {
@@ -2940,6 +3058,58 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn only_speak_a_plain_first_sentence_from_a_sent_final() {
+        let mut entry = json!({"state":"sent","proof":{"arguments":{"final":true}},
+            "body":"All 12 checks passed.\n```\nlogs\n```"});
+        assert_eq!(spoken_final(&entry), Some("All 12 checks passed."));
+        for state in ["prepared", "sending", "uncertain", "withdrawn"] {
+            entry["state"] = json!(state);
+            assert_eq!(spoken_final(&entry), None);
+        }
+        entry["state"] = json!("sent");
+        for args in [
+            json!({"final":false}),
+            json!({"final":true,"file_ids":["file"]}),
+            json!({"final":true,"recipient_id":"401"}),
+        ] {
+            entry["proof"]["arguments"] = args;
+            assert_eq!(spoken_final(&entry), None);
+        }
+        entry["proof"]["arguments"] = json!({"final":true});
+        for body in [
+            "",
+            "part one",
+            "Yes. But only in staging.",
+            "See example.org.",
+            "View https://example.org.",
+            "Run `make`.",
+            "    code.",
+            "ERROR: denied.",
+            "Open /etc/hosts.",
+            "Prompt\u{202e} text.",
+            "Your password is sample.",
+            "The API key is sk-test-abc123.",
+            "Use bearer ExampleValue.",
+            "Token sk-test-123.",
+            "Result abc123XY.",
+            "Use 123456.",
+            "TRACE request completed.",
+            "Value QWERTYUIOPASDFGHJKLZ.",
+        ] {
+            entry["body"] = json!(body);
+            assert_eq!(spoken_final(&entry), None, "{body}");
+        }
+        entry["body"] = json!(format!("{}。", "語".repeat(239)));
+        assert_eq!(spoken_final(&entry), entry["body"].as_str());
+        entry["body"] = json!(format!("{}。", "語".repeat(240)));
+        assert_eq!(spoken_final(&entry), None);
+
+        let wake = json!({"worker_wake":{"voice_origin":{"voice":{"turn_id":2}}},
+            "composer":{"origin":{"voice":{"turn_id":5}}}});
+        assert_eq!(publication_origin(&wake)["voice"]["turn_id"], 2);
+    }
 
     #[test]
     fn activation_evidence_distinguishes_held_cleared_and_unknown_input() {
@@ -3589,6 +3759,16 @@ mod tests {
                     json!({"op":"launch","operation_id":request["operation_id"],"session":self.row})
                 }
                 "list" => json!({"op":"list","sessions":[self.row]}),
+                "manager_retire_status" | "manager_retire" => {
+                    assert_eq!(self.row["status"]["Process"], "exited");
+                    if request["op"] == "manager_retire" {
+                        self.row["retired"] = json!(request["operation_id"]);
+                    }
+                    json!({"op":request["op"],"operation_id":request["operation_id"],
+                        "session_id":self.row["id"],"manager_retire":{
+                            "operation_id":request["operation_id"],
+                            "state":if self.row["retired"] == request["operation_id"] {"retired"} else {"unknown"}}})
+                }
                 "manager_runtime" if self.direct_input => json!({"op":"error",
                     "error_code":crate::shim::manager_terminal::CODE,
                     "error":crate::shim::manager_terminal::UNRESOLVED}),
@@ -3845,6 +4025,13 @@ mod tests {
             outcome: RefCell::new(Post::Acknowledged(Value::Null)),
             posted: RefCell::new(Vec::new()),
         };
+
+        assert!(!dispatcher.blocked());
+        dispatcher
+            .blocked_since
+            .set(Some(Instant::now() - Duration::from_secs(61)));
+        assert!(dispatcher.blocked());
+        dispatcher.blocked_since.set(None);
 
         // The owner finishes the draft while the connector waits for the send claim.
         let live = state.clone();
@@ -4537,6 +4724,16 @@ mod tests {
     }
 
     #[test]
+    fn exited_manager_withdraws_throttled_publication_only_after_retirement() {
+        owner_dm_after_draft(ReplyFixture::ExitAfterThrottle);
+    }
+
+    #[test]
+    fn exited_manager_waits_for_uncertain_send_then_withdraws_its_prepared_tail() {
+        owner_dm_after_draft(ReplyFixture::ExitAfterLostAck);
+    }
+
+    #[test]
     fn directed_publication_rechecks_a_participant_and_holds_the_original_nonce() {
         owner_dm_after_draft(ReplyFixture::Directed);
     }
@@ -4557,6 +4754,8 @@ mod tests {
         Edited,
         Ordered(bool),
         Files,
+        ExitAfterThrottle,
+        ExitAfterLostAck,
         Directed,
         PrimaryRecovered,
         RetiredReplay,
@@ -4821,6 +5020,7 @@ mod tests {
         api: &MockDiscord,
         native: &Mutex<Record>,
         dir: &Path,
+        fixture: ReplyFixture,
     ) {
         let mut manager = inbox.manager().clone();
         let note = mail_store::fixture_file_selection(
@@ -4910,6 +5110,57 @@ mod tests {
         let pinned = file_pins(dir, &note);
         assert!(pinned[&first].is_array());
         assert_eq!(api.posted.borrow().len(), 1);
+        if !matches!(fixture, ReplyFixture::Files) {
+            let lost_ack = matches!(fixture, ReplyFixture::ExitAfterLostAck);
+            let unsent = if lost_ack {
+                let second = queue(&dispatcher, &mut inbox, 2);
+                let state = inbox.manager().clone();
+                dispatcher
+                    .deliver(cfg, &mut inbox, &audience, &state, retry)
+                    .unwrap();
+                assert_eq!(inbox.publication(&first)["state"], "uncertain");
+                second
+            } else {
+                first.clone()
+            };
+            native.lock().unwrap().row["status"]["Process"] = json!("exited");
+            if lost_ack {
+                dispatcher.tick(cfg, &mut inbox, &audience).unwrap();
+                assert!(inbox.manager()["retirement"].is_null());
+                assert_eq!(file_pins(dir, &note), pinned);
+                let ack = json!({"id":"102","channel_id":"400","author":{"id":"200","bot":true},
+                    "nonce":first,"content":"part 1","attachments":[{"id":"200",
+                        "filename":note["files"][0]["name"],"size":note["files"][0]["size"]}]});
+                assert!(inbox.observe(&ack, Observation::Gateway).unwrap());
+            }
+            dispatcher.tick(cfg, &mut inbox, &audience).unwrap();
+            assert!(inbox.manager()["retirement"].is_object());
+            if lost_ack {
+                // Exercise compaction through withdrawal, a lost sync and the next owner's unpin.
+                let mut retiring = inbox.manager().clone();
+                retiring["fixture_pressure"] = json!("x".repeat(512 * 1024));
+                inbox.set_manager(retiring).unwrap();
+                assert_eq!(inbox.publication(&first)["state"], "sent");
+            }
+            dispatcher.tick(cfg, &mut inbox, &audience).unwrap();
+            assert_eq!(inbox.publication(&unsent)["state"], "prepared");
+            assert_eq!(file_pins(dir, &note), pinned);
+            inbox.fail_after_commit = true;
+            assert!(dispatcher.tick(cfg, &mut inbox, &audience).is_err());
+            assert_eq!(file_pins(dir, &note), pinned);
+            let mut inbox = Inbox::open(dir, cfg).unwrap();
+            assert_eq!(inbox.publication(&unsent)["state"], "withdrawn");
+            assert!(inbox.publication(&unsent)["retry_at"].is_null());
+            if lost_ack {
+                assert_eq!(inbox.publication(&first)["state"], "sent");
+            }
+            dispatcher.tick(cfg, &mut inbox, &audience).unwrap();
+            assert!(file_pins(dir, &note).as_object().unwrap().is_empty());
+            assert_eq!(inbox.manager()["generation"], 2);
+            assert!(inbox.pending_publications().is_empty());
+            assert_eq!(api.posted.borrow().len(), if lost_ack { 2 } else { 1 });
+            return;
+        }
         source_during_pin(2);
         assert!(
             dispatcher
@@ -5087,8 +5338,15 @@ mod tests {
         drop(inbox);
 
         let mut inbox = Inbox::open(dir, cfg).unwrap();
+        let pending = inbox.manager().clone();
+        dispatcher
+            .replace_exited(&mut inbox, pending.clone())
+            .unwrap();
+        assert!(dispatcher.held() && inbox.manager_exit_held());
+        assert_eq!(inbox.manager(), &pending);
         native.lock().unwrap().completed = true;
         dispatcher.tick(cfg, &mut inbox, api).unwrap();
+        assert!(!dispatcher.held() && !inbox.manager_exit_held());
         assert_eq!(api.posted.borrow().len(), 2);
         assert!(!inbox.manager()["input"].is_null());
         let wrong = json!({"id":"102","author":{"id":"200","bot":true},
@@ -5434,6 +5692,17 @@ mod tests {
             cfg.0["trusted_webhook_ids"] = json!(["300", "401"]);
             cfg.0["team_discussion"] = json!({"guild_id":"2000","thread_id":"400"});
         }
+        let mut caps = super::super::manager::CAPS.to_vec();
+        if matches!(
+            fixture,
+            ReplyFixture::ExitAfterLostAck | ReplyFixture::ExitAfterThrottle
+        ) {
+            caps.extend([
+                "manager-retire",
+                "manager-retire-resume-v1",
+                crate::supervisor::manager::EXITED_RETIRE_CAP,
+            ]);
+        }
         let listener = runtime::bind(&socket).unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(Record {
@@ -5475,7 +5744,7 @@ mod tests {
                     assert_eq!(hello["op"], "hello");
                     send(
                         &mut socket,
-                        json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":super::super::manager::CAPS}),
+                        json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":caps}),
                     );
                     let Ok((_, raw)) = wire::read_frame(&mut socket) else {
                         continue;
@@ -5523,6 +5792,10 @@ mod tests {
             inbox.set_manager(mismatched.clone()).unwrap();
             dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
             assert!(!inbox.manager_exit_held());
+            state.lock().unwrap().row["status"]["Process"] = json!("running");
+            assert!(dispatcher.tick(&cfg, &mut inbox, &api).is_err());
+            assert_eq!(inbox.manager(), &mismatched);
+            state.lock().unwrap().row["status"]["Process"] = json!("exited");
 
             mismatched["pending_manager_instance"] = json!("incarnation");
             inbox.set_manager(mismatched).unwrap();
@@ -5676,8 +5949,10 @@ mod tests {
             ReplyFixture::Ordered(final_reply) => {
                 ordered_publications(&dispatcher, &cfg, inbox, &api, &state, &dir, final_reply);
             }
-            ReplyFixture::Files => {
-                check_file_publications(dispatcher, &cfg, inbox, &api, &state, &dir)
+            ReplyFixture::Files
+            | ReplyFixture::ExitAfterThrottle
+            | ReplyFixture::ExitAfterLostAck => {
+                check_file_publications(dispatcher, &cfg, inbox, &api, &state, &dir, fixture)
             }
             ReplyFixture::Directed => directed_publication(&dispatcher, &cfg, inbox, &api, &dir),
             ReplyFixture::RetiredReplay => {

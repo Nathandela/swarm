@@ -82,6 +82,7 @@ fn dispatcher_guide_explains_mailbox_fallback_and_preserves_spawn_route() {
     let guide = String::from_utf8(output.stdout).unwrap();
     assert!(guide.contains("Start work with ordinary swarm spawn on this supervisor."));
     assert!(guide.contains("Use swarm teammate message for worker notifications."));
+    assert!(guide.contains("self-contained sentence on the first line"));
     assert!(guide.contains("explain that automatic updates are unavailable."));
     assert!(guide.contains(
         "Direct swarm message and swarm send text to the dispatcher cannot deliver worker updates."

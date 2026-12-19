@@ -43,6 +43,49 @@ fn array(value: &Value) -> io::Result<&[Value]> {
 }
 
 #[test]
+#[ignore = "read-only Discord guild and voice permission check, no call or audio"]
+fn owner_voice_room_access() -> io::Result<()> {
+    use crate::discord::guild::{lookup, member_permissions};
+    let bot = configured("SWARM_LIVE_BOT_NAME")?;
+    let name = configured("SWARM_LIVE_GUILD_NAME")?;
+    let cfg = Place::resolve(None)?.load()?;
+    let api = Discord::connect(&cfg)?;
+    if api.verify_app(&cfg)? != bot {
+        return Err(invalid("unexpected Discord application"));
+    }
+    let enrolled = api.request("/users/@me/guilds", None)?;
+    let guild = id(only(
+        array(&enrolled)?.iter().filter(|row| row["name"] == name),
+    )?)?;
+    let live = api.request(&format!("/guilds/{guild}"), None)?;
+    let owner = cfg.text("owner_id");
+    if live["id"] != guild || live["name"] != name || live["owner_id"] != owner {
+        return Err(invalid("guild is not owned by the enrolled human"));
+    }
+    let channels = api.request(&format!("/guilds/{guild}/channels"), None)?;
+    let required = (1 << 10) | (1 << 20) | (1 << 21);
+    let mut available = 0;
+    for room in array(&channels)?
+        .iter()
+        .filter(|c| c["guild_id"] == guild && c["type"] == 2)
+    {
+        let mut allowed = true;
+        for actor in [cfg.text("application_id"), owner] {
+            let bits = member_permissions(|path| lookup(&api, path), id(room)?, actor)?;
+            allowed &= bits & 8 != 0 || bits & required == required;
+        }
+        available += usize::from(allowed);
+    }
+    if available == 0 {
+        return Err(invalid(
+            "no ordinary voice room grants the bot and owner view, connect and speak",
+        ));
+    }
+    println!("{available} ordinary rooms with bot and owner voice access. No call joined.");
+    Ok(())
+}
+
+#[test]
 #[ignore = "creates two synthetic messages in a new private thread, then archives it"]
 fn personal_guild_text_and_attachment() -> io::Result<()> {
     let read_only = std::env::var_os("SWARM_LIVE_RECHECK_ONLY").is_some();

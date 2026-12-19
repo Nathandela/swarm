@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 pub(super) const FRAME_BYTES: usize = 960;
 const TEAM_QUIET: Duration = Duration::from_millis(420);
 const PERSONAL_QUIET: Duration = Duration::from_millis(850);
+pub(super) const MAX_FRAME_AGE: Duration = Duration::from_millis(120);
+const MAX_DURATION: Duration = Duration::from_secs(20);
 const MAX_UTTERANCE: usize = 1000 * FRAME_BYTES;
 
 pub(super) struct Floor {
@@ -16,6 +18,7 @@ pub(super) struct Floor {
 
 pub(super) struct Utterance {
     pub(super) speaker: String,
+    first_voice: Instant,
     pub(super) last_voice: Instant,
     pub(super) pcm: Vec<u8>,
     voiced: usize,
@@ -23,6 +26,7 @@ pub(super) struct Utterance {
 
 pub(super) struct Ingress {
     pub(super) complete: Option<Utterance>,
+    pub(super) started: bool,
     pub(super) interrupt: bool,
     pub(super) voiced: bool,
 }
@@ -63,9 +67,11 @@ impl Floor {
         let complete = self.settle(now);
         let signal = signal_samples(pcm);
         let voiced = signal > 0;
-        if voiced && self.turn.is_none() {
+        let started = voiced && self.turn.is_none();
+        if started {
             self.turn = Some(Utterance {
                 speaker: speaker.into(),
+                first_voice: now,
                 last_voice: now,
                 pcm: Vec::new(),
                 voiced: 0,
@@ -74,11 +80,20 @@ impl Floor {
         let mut interrupt = false;
         if let Some(turn) = &mut self.turn {
             if voiced {
+                // The helper omits Opus silence. Never join pulses across its stale-frame window.
+                if now.duration_since(turn.last_voice) > MAX_FRAME_AGE {
+                    self.occupied = 0;
+                }
                 turn.last_voice = now;
                 turn.voiced += 1;
-                self.invalid |= turn.speaker != speaker;
+                self.invalid |=
+                    turn.speaker != speaker || now.duration_since(turn.first_voice) >= MAX_DURATION;
                 self.occupied = self.occupied.saturating_add(signal);
-                if !self.team && self.occupied > FRAME_BYTES / 2 && !self.interrupted {
+                if !self.invalid
+                    && !self.team
+                    && self.occupied > FRAME_BYTES / 2
+                    && !self.interrupted
+                {
                     self.interrupted = true;
                     interrupt = true;
                 }
@@ -96,6 +111,7 @@ impl Floor {
         }
         Ingress {
             complete,
+            started,
             interrupt,
             voiced,
         }
@@ -192,6 +208,81 @@ mod tests {
                 .push("owner", &pulse(0, 480), now + period * 2)
                 .interrupt
         );
+    }
+
+    #[test]
+    fn brief_stops_interrupt_once_at_every_sample_alignment() {
+        let now = Instant::now();
+        let frame = Duration::from_millis(20);
+        for offset in 0..480 {
+            let mut floor = Floor::new(false);
+            let first = floor.push("owner", &pulse(offset, 480), now);
+            assert!(!first.interrupt);
+            let speech = pulse(0, 480);
+            let second = floor.push("owner", &speech, now + frame);
+            let third = floor.push("owner", &speech, now + frame * 2);
+            assert_eq!(second.interrupt, first.voiced);
+            assert_eq!(third.interrupt, !first.voiced);
+            assert!(!floor.push("owner", &speech, now + frame * 3).interrupt);
+        }
+    }
+
+    #[test]
+    fn separate_clicks_do_not_combine_when_opus_silence_is_omitted() {
+        let mut floor = Floor::new(false);
+        let now = Instant::now();
+        let pulse = pulse(0, 480);
+        assert!(!floor.push("owner", &pulse, now).interrupt);
+        let later = now + Duration::from_millis(200);
+        assert!(!floor.push("owner", &pulse, later).interrupt);
+        assert!(
+            floor
+                .push("owner", &pulse, later + Duration::from_millis(20))
+                .interrupt
+        );
+    }
+
+    #[test]
+    fn sparse_speech_hits_wall_clock_limit_even_with_room_left_for_pcm() {
+        let now = Instant::now();
+        let frame = pulse(0, 480);
+        for (team, delay) in [(true, TEAM_QUIET), (false, PERSONAL_QUIET)] {
+            let mut floor = Floor::new(team);
+            for n in 0..=100 {
+                floor.push("one", &frame, now + Duration::from_millis(200 * n));
+            }
+            let next = now + Duration::from_secs(20) + delay;
+            assert!(floor.settle(next).is_none());
+            for n in 0..5 {
+                floor.push("one", &frame, next + Duration::from_millis(20 * n));
+            }
+            assert_eq!(
+                floor
+                    .settle(next + delay + Duration::from_millis(80))
+                    .unwrap()
+                    .pcm
+                    .len(),
+                5 * FRAME_BYTES
+            );
+        }
+    }
+
+    #[test]
+    fn team_capture_starts_once_and_rotates_at_exact_quiet_boundary() {
+        let now = Instant::now();
+        let frame = pulse(0, 480);
+        let mut floor = Floor::new(true);
+        assert!(!floor.push("one", &[0; FRAME_BYTES], now).started);
+        for n in 0..5 {
+            let progress = floor.push("one", &frame, now + Duration::from_millis(20 * n));
+            assert_eq!(progress.started, n == 0);
+            assert!(!progress.interrupt);
+        }
+        let boundary = now + Duration::from_millis(80) + TEAM_QUIET;
+        assert!(!floor.quiet(boundary - Duration::from_nanos(1)));
+        let next = floor.push("two", &frame, boundary);
+        assert_eq!(next.complete.unwrap().speaker, "one");
+        assert!(next.started && !next.interrupt && !floor.quiet(boundary));
     }
 
     #[test]

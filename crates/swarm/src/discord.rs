@@ -923,11 +923,18 @@ fn doctor(place: &Place, cfg: &Config, channel: Option<&str>) -> io::Result<bool
                 ));
                 if let Some(status) = status
                     && status["installation_id"] == cfg.text("installation_id")
-                    && let Some(count) = status["connector"]["blocked_discussions"].as_u64()
-                    && count > 0
                 {
-                    findings.push(json!({"check":"dispatcher availability","status":"warn",
-                        "detail":format!("{count} blocked discussions. Inspect swarm discord status and the bound terminals.")}));
+                    let routes = doctor::route_findings(&status, channel);
+                    if routes.is_empty()
+                        && channel.is_none()
+                        && let Some(count) = status["connector"]["blocked_discussions"]
+                            .as_u64()
+                            .filter(|n| *n > 0)
+                    {
+                        findings.push(json!({"check":"dispatcher availability","status":"warn",
+                            "detail":format!("{count} blocked discussions. Inspect swarm discord status and the bound terminals.")}));
+                    }
+                    findings.extend(routes);
                 }
                 if cfg.text("mode") == "personal" {
                     findings.push(doctor::finding("owner DM", discord.verify_dm(cfg, channel)));

@@ -360,6 +360,91 @@ test('receive overflow faults before exporting a partial burst', () => {
   assert.equal(result.events.at(-1).code, 'receive_backlog');
 });
 
+function playbackTrial(trial) {
+  return mockConnection(`
+    const command = (message) => process.stdin.emit('data', Buffer.from(JSON.stringify(message) + '\\n'));
+    const play = (pcm) => command({type: 'play', pcm: pcm.toString('base64')});
+    const silence = Buffer.alloc(960);
+    let now = 0;
+    Object.defineProperty(performance, 'now', {value: () => now});
+    const setTimer = globalThis.setTimeout;
+    let pending;
+    globalThis.setTimeout = (callback, delay, ...args) => {
+      if (callback.name !== 'tick') return setTimer(callback, delay, ...args);
+      if (pending) throw new Error('two active timers');
+      return pending = callback;
+    };
+    const tick = (ms) => {
+      now = ms;
+      const timer = pending;
+      pending = undefined;
+      timer();
+    };
+    const packets = [];
+    this.playOpusPacket = (opus) => { packets.push(opus); return true; };
+    let stops = 0;
+    this.setSpeaking = (value) => { if (!value) stops++; };
+    ${trial}
+  `, state, server);
+}
+
+test('clear discards queued speech and encoder history before the next readout', () => {
+  const result = playbackTrial(`
+    const tone = Buffer.alloc(960);
+    for (let i = 0; i < 480; i++) tone.writeInt16LE(Math.round(24000 * Math.sin(i * 2 * Math.PI * 550 / 24000)), i * 2);
+    play(tone);
+    play(tone);
+    tick(20);
+    command({type: 'clear'});
+    command({type: 'clear'});
+    play(silence);
+    tick(40);
+    tick(60);
+    const fresh = new OpusScript(24000, 1, OpusScript.Application.VOIP);
+    if (stops !== 2 || pending || packets.length !== 2 || !packets[1].equals(fresh.encode(silence, 480))) {
+      throw new Error('cancelled audio crossed playback boundary');
+    }
+    fresh.delete();
+  `);
+  assert.deepEqual(result.events.map((event) => event.type), ['gateway', 'ready']);
+  assert.equal(result.status, 0);
+});
+
+test('helper drops stale playback, faults on queue overflow and fences queued frames on rekey', () => {
+  const stale = playbackTrial(`
+    play(silence);
+    tick(121);
+    if (packets.length || pending) throw new Error('stale frame');
+  `);
+  assert.equal(stale.status, 0);
+  const full = playbackTrial('for (let i = 0; i < 7; i++) play(silence);');
+  assert.equal(full.status, 1);
+  assert.equal(full.events.at(-1).code, 'playback_backlog');
+  const rekey = playbackTrial('play(silence); dave.session.epoch++; tick(20);');
+  assert.equal(rekey.status, 1);
+  assert.equal(rekey.events.at(-1).code, 'dave_changed');
+});
+
+test('clear preserves receive timing and faults still retire the helper', () => {
+  const incoming = `
+    const source = new OpusScript(24000, 1, OpusScript.Application.VOIP);
+    this.receiver.subscriptions.get('4').emit('data', {payload: source.encode(silence, 480)});
+    source.delete();
+    play(silence);
+    command({type: 'clear'});
+  `;
+  const cleared = playbackTrial(incoming + 'tick(20); if (packets.length || pending) throw new Error();');
+  assert.equal(cleared.status, 0);
+  assert.deepEqual(cleared.events.map((event) => event.type), ['gateway', 'ready', 'audio']);
+  const stale = playbackTrial(incoming + 'tick(121);');
+  assert.equal(stale.status, 1);
+  assert.equal(stale.events.at(-1).code, 'receive_stale');
+  const broken = playbackTrial(incoming + "process.stdin.emit('error', new Error()); tick(20);");
+  assert.equal(broken.status, 1);
+  assert.deepEqual(broken.events.map((event) => event.type), ['gateway', 'ready', 'fault']);
+  assert.equal(broken.events.at(-1).code, 'pipe_error');
+});
+
 test('sustained audio catches up after two stalls without bursting or overflowing', () => {
   const result = mockConnection(`
     let now = 0;

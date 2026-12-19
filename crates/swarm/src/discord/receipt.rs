@@ -3,7 +3,7 @@ use super::config::{Config, invalid, snowflake};
 use crate::{ipc::field, supervisor::runtime};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[path = "receipt_quiet.rs"]
@@ -53,7 +53,13 @@ pub(super) enum Observation {
 
 pub(super) struct Inbox {
     file: PathBuf,
+    pub(super) retention_lease: Option<std::fs::File>,
     data: Value,
+    commit_failed: bool,
+    #[cfg(test)]
+    fail_before_rename: bool,
+    #[cfg(test)]
+    pub(super) fail_after_commit: bool,
     checking_publication: bool,
     pending_roster: Option<PendingRoster>,
     exited_manager_binding: Option<Value>,
@@ -223,7 +229,13 @@ impl Inbox {
         }
         let inbox = Self {
             file,
+            retention_lease: None,
             data,
+            commit_failed: false,
+            #[cfg(test)]
+            fail_before_rename: false,
+            #[cfg(test)]
+            fail_after_commit: false,
             checking_publication: false,
             pending_roster: None,
             exited_manager_binding: None,
@@ -236,7 +248,17 @@ impl Inbox {
         Ok(inbox)
     }
 
+    pub(super) fn ensure_healthy(&self) -> io::Result<()> {
+        if self.commit_failed {
+            return Err(io::Error::other(
+                "Discord inbox needs reconciliation after a failed commit",
+            ));
+        }
+        Ok(())
+    }
+
     fn lock_writer(&self) -> io::Result<std::fs::File> {
+        self.ensure_healthy()?;
         super::worker_input::lock_ledger_writer(
             self.file
                 .parent()
@@ -255,12 +277,13 @@ impl Inbox {
     }
 
     fn write_locked(&mut self, mut next: Value) -> io::Result<()> {
-        let mut size = serde_json::to_vec(&next)?.len();
-        if size >= RETAIN_ABOVE_BYTES {
+        self.ensure_healthy()?;
+        let mut bytes = serde_json::to_vec(&next)?;
+        if bytes.len() >= RETAIN_ABOVE_BYTES {
             retention::retire_settled_publications(&mut next, crate::ipc::spawn::now_ms());
-            size = serde_json::to_vec(&next)?.len();
+            bytes = serde_json::to_vec(&next)?;
         }
-        if size >= MAX_STORE_BYTES {
+        if bytes.len() >= MAX_STORE_BYTES {
             let bytes = |key: &str| serde_json::to_vec(&next[key]).map_or(0, |raw| raw.len());
             return Err(io::Error::other(format!(
                 "Discord inbox reached its storage limit (messages {} B, outbox {} B, manager {} B)",
@@ -269,18 +292,33 @@ impl Inbox {
                 bytes("manager")
             )));
         }
-        if let Err(err) = runtime::write_json(&self.file, &next) {
-            // A directory fsync failure can follow a successful rename. Stop this
-            // writer before it can update a stale in-memory snapshot.
-            return Err(io::Error::other(format!(
-                "Discord inbox could not commit receipt: {err}"
-            )));
+        bytes.push(b'\n');
+        // A directory sync failure can follow a successful rename. Only a new owner may reconcile.
+        self.commit_failed = true;
+        if runtime::read_json(&self.file)? != self.data {
+            return Err(invalid("Discord inbox changed before commit"));
+        }
+        runtime::write_atomic(&self.file, |file| {
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_before_rename) {
+                return Err(io::Error::other("injected failure before receipt rename"));
+            }
+            file.write_all(&bytes)
+        })
+        .map_err(|err| {
+            io::Error::other(format!("Discord inbox could not commit receipt: {err}"))
+        })?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_after_commit) {
+            return Err(io::Error::other("injected failure after receipt rename"));
         }
         self.data = next;
+        self.commit_failed = false;
         Ok(())
     }
 
     pub(super) fn admit(&mut self, source: &Value) -> io::Result<Option<Value>> {
+        self.ensure_healthy()?;
         let channel = self.identity()[3].to_owned();
         if source["type"] == 19 {
             let owner = self.identity()[2].to_owned();
@@ -360,6 +398,7 @@ impl Inbox {
         address: Option<&str>,
         team: Option<&Config>,
     ) -> io::Result<Option<Value>> {
+        self.ensure_healthy()?;
         let [installation, application, owner, _, supervisor] = self.identity();
         let Some(id) = source["id"].as_str().filter(|id| snowflake(id)) else {
             return Ok(None);
@@ -487,6 +526,15 @@ impl Inbox {
                 super::received_files::verify_receipt(&place.canonicalize()?, saved)?;
                 saved.clone()
             } else {
+                if self.retention_lease.is_some() && !self.checking_publication && guild.is_empty()
+                {
+                    // A held bundle must not block a different admission with free capacity.
+                    let _ = super::received_files::retirement::collect(
+                        self,
+                        place,
+                        crate::ipc::spawn::now_ms(),
+                    );
+                }
                 match super::received_files::capture(place, source, source_channel, budget) {
                     Ok(files) => json!(files),
                     Err(err) if err.kind() == io::ErrorKind::InvalidInput => return Ok(None),
@@ -592,6 +640,7 @@ impl Inbox {
         origin: Value,
         text: &str,
     ) -> io::Result<Value> {
+        self.ensure_healthy()?;
         super::call_origin::validate(scope, &origin, text)?;
         let [installation, app, owner, channel, supervisor] = self.identity();
         if scope["installation_id"] != installation
@@ -707,6 +756,7 @@ impl Inbox {
         offset: u64,
         current: impl FnOnce(&str) -> io::Result<Option<Value>>,
     ) -> io::Result<Value> {
+        self.ensure_healthy()?;
         let source_id = input["source_id"]
             .as_str()
             .filter(|id| snowflake(id))
@@ -772,12 +822,29 @@ impl Inbox {
         {
             let mut next = self.data.clone();
             let record = &mut next["messages"][id];
+            let candidate = (record["state"] == "prepared"
+                && record["received_files"].is_array()
+                && record["route"]["guild_id"] == "")
+                .then(|| record.clone());
             if let Some(fields) = record.as_object_mut() {
                 fields.shift_remove("text");
                 fields.shift_remove("addressed_text");
             }
             record["state"] = json!("withdrawn");
             self.save(next)?;
+            // Withdrawal must survive a full ledger or an unverifiable file inventory.
+            if let Some(old) = candidate
+                && let Ok(_writer) = self.late_writer()
+                && let Some(place) = self.file.parent()
+                && let Ok(terminal) =
+                    super::received_files::retirement::certify(place, self, id, &old)
+            {
+                let mut next = self.data.clone();
+                next["messages"][id] = terminal;
+                if serde_json::to_vec(&next)?.len() < MAX_STORE_BYTES {
+                    self.write_locked(next)?;
+                }
+            }
         }
         Ok(())
     }
@@ -798,15 +865,23 @@ impl Inbox {
             return Ok(false);
         };
         let entry = &self.data["outbox"][nonce];
+        let proof = &entry["proof"];
+        let audience = if proof["kind"] == manager_notice::KIND && proof["cause"] == "permission" {
+            if !self.permission_notice_target(proof) {
+                return Ok(false);
+            }
+            &self.data["team_discussion"]
+        } else {
+            &proof["audience"]
+        };
         if !self.within_consent(id)
             || entry.is_null()
             || entry["state"] != "sending" && entry["state"] != "uncertain"
             || message["author"]["id"] != app
             || message["author"]["bot"] != true
-            || if entry["proof"]["audience"].is_null() {
+            || if audience.is_null() {
                 message["channel_id"] != channel || !message["guild_id"].is_null()
             } else {
-                let audience = &entry["proof"]["audience"];
                 audience != &self.data["team_discussion"]
                     || message["channel_id"] != audience["thread_id"]
                     || !message["guild_id"].is_null() && message["guild_id"] != audience["guild_id"]
@@ -1509,6 +1584,7 @@ impl Inbox {
     }
 
     pub(super) fn late_writer(&self) -> io::Result<std::fs::File> {
+        self.ensure_healthy()?;
         let file = super::worker_input::lock_ledger(
             self.file
                 .parent()
@@ -1883,7 +1959,50 @@ impl Inbox {
     }
 
     pub(super) fn turn_publications(&self, manager: &Value) -> io::Result<Vec<String>> {
-        let input = &manager["input"];
+        self.ordered_publications(manager, &manager["input"], false)
+    }
+
+    /// Called only after the supervisor confirms retirement of this exact manager.
+    pub(super) fn withdraw_retired_publications(
+        &mut self,
+        manager: &Value,
+    ) -> io::Result<Vec<String>> {
+        let retirement = &manager["retirement"];
+        if manager != self.manager()
+            || !manager["input"].is_null()
+            || retirement["request"]["replacement"]
+                != crate::supervisor::manager::EXITED_REPLACEMENT
+        {
+            return Err(invalid(
+                "publication withdrawal requires the exited dispatcher",
+            ));
+        }
+        let order = self.ordered_publications(manager, &retirement["exhausted_input"], true)?;
+        let mut next = None;
+        for nonce in &order {
+            match field(&self.data["outbox"][nonce], "state") {
+                "sent" | "withdrawn" => {}
+                "prepared" => {
+                    let entry = &mut next.get_or_insert_with(|| self.data.clone())["outbox"][nonce];
+                    entry["state"] = json!("withdrawn");
+                    entry["retry_at"] = Value::Null;
+                }
+                _ => return Err(invalid("retired dispatcher awaits publication readback")),
+            }
+        }
+        if let Some(next) = next {
+            self.save(next)?;
+        }
+        Ok(order)
+    }
+
+    fn ordered_publications(
+        &self,
+        manager: &Value,
+        input: &Value,
+        retired: bool,
+    ) -> io::Result<Vec<String>> {
+        self.ensure_healthy()?;
         let invalid_order = || invalid("Discord publication order does not match its bound turn");
         let final_nonce = match input.get("final_nonce") {
             Some(Value::String(nonce)) => Some(nonce.as_str()),
@@ -1920,11 +2039,13 @@ impl Inbox {
             let observed = ["gateway_seen", "history_seen", "rest_acknowledged"]
                 .iter()
                 .any(|kind| entry[*kind] == true);
+            let unsent = state == "prepared" || retired && state == "withdrawn";
             if !exact(proof)
                 || proof["voice_worker"] != worker
                 || proof["audience"] != self.data["team_discussion"]
-                || !matches!(state, "prepared" | "sending" | "uncertain" | "sent")
-                || awaiting && state != "prepared"
+                || !unsent && !matches!(state, "sending" | "uncertain" | "sent")
+                || awaiting && !unsent
+                || unsent && (observed || !entry["message_id"].is_null())
                 || (state == "sent")
                     != (observed && entry["message_id"].as_str().is_some_and(snowflake))
                 || sequence <= prior_sequence
@@ -1956,6 +2077,7 @@ impl Inbox {
         proof: Value,
         manager: Value,
     ) -> io::Result<()> {
+        self.ensure_healthy()?;
         let entry_new = json!({
             "proof":proof, "proof_digest":hash(&proof)?,
             "body":publication_body(&proof["arguments"]), "state":"prepared"
@@ -2286,4 +2408,94 @@ pub(super) fn fixture_publication(body: &str) -> (String, Value) {
         "call_receipt":{"main":true,"native_call_id":"fixture-call","native_turn_id":"fixture-turn","native_input_id":"a".repeat(64)}
     });
     (publication_nonce(&proof).unwrap(), proof)
+}
+
+#[cfg(test)]
+mod commit_tests {
+    use super::*;
+    use std::fs;
+
+    fn fixture() -> (PathBuf, Config, Inbox) {
+        let dir = crate::test_temp::root().join(format!("inbox-{}", runtime::random_id().unwrap()));
+        runtime::private_dir(&dir).unwrap();
+        let cfg = Config(json!({"installation_id":"fixture", "application_id":"200",
+            "owner_id":"300", "dm_channel_id":"400", "daemon_socket":"/fixture/supervisor"}));
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("100").unwrap();
+        (dir, cfg, inbox)
+    }
+
+    #[test]
+    fn uncertain_cutover_blocks_unrelated_writes_and_preserves_the_native_nonce() {
+        let (dir, cfg, mut inbox) = fixture();
+        let source = json!({"id":"101", "channel_id":"400", "author":{"id":"300"},
+            "type":0, "attachments":[], "content":"fixture"});
+        let row = inbox.admit(&source).unwrap().unwrap();
+        let mut stale = Inbox::open(&dir, &cfg).unwrap();
+        let nonce = "a".repeat(64);
+        let manager = json!({"input":{"composer":{"manager_admission":{"nonce":nonce}}}});
+        inbox.fail_after_commit = true;
+        assert!(
+            inbox
+                .cutover("101", field(&row, "revision"), manager)
+                .is_err()
+        );
+        assert!(inbox.ensure_healthy().is_err());
+        assert!(inbox.checkpoint("102").is_err());
+        assert!(inbox.admit(&source).is_err());
+        assert!(inbox.late_writer().is_err());
+        assert!(inbox.set_manager_locked(Value::Null).is_err());
+        assert!(stale.checkpoint("102").is_err());
+        let recovered = Inbox::open(&dir, &cfg).unwrap();
+        assert_eq!(recovered.pending_counts(), (0, 1));
+        assert_eq!(recovered.message("101")["native_input_id"], nonce);
+        assert_eq!(recovered.cursor(), Some("100"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn uncertain_publication_claim_requires_readback_even_after_restart() {
+        let (dir, cfg, mut inbox) = fixture();
+        let (nonce, proof) = fixture_publication("response");
+        inbox
+            .prepare_publication(&nonce, proof, Value::Null)
+            .unwrap();
+        let expected = inbox.publication(&nonce);
+        inbox.fail_after_commit = true;
+        assert!(matches!(
+            inbox.claim_publication(&nonce, &Value::Null, &expected, |_| Ok(())),
+            Err(PublicationClaimError::Commit(_))
+        ));
+        let mut recovered = Inbox::open(&dir, &cfg).unwrap();
+        for handle in [&mut inbox, &mut recovered] {
+            assert!(matches!(
+                handle
+                    .claim_publication(&nonce, &Value::Null, &expected, |_| panic!("stale retry")),
+                Err(PublicationClaimError::BeforeWrite(_))
+            ));
+        }
+        assert!(inbox.checkpoint("102").is_err());
+        assert_eq!(recovered.publication(&nonce)["state"], "sending");
+        assert!(recovered.pending_publications().is_empty());
+        recovered.checkpoint("102").unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_write_before_rename_requires_reopening_and_validating_the_disk() {
+        let (dir, cfg, mut inbox) = fixture();
+        let saved = fs::read(&inbox.file).unwrap();
+        inbox.fail_before_rename = true;
+        assert!(inbox.checkpoint("102").is_err());
+        assert_eq!(fs::read(&inbox.file).unwrap(), saved);
+        assert!(inbox.checkpoint("103").is_err());
+        fs::write(&inbox.file, b"{").unwrap();
+        assert!(Inbox::open(&dir, &cfg).is_err());
+        fs::write(&inbox.file, saved).unwrap();
+        assert!(inbox.checkpoint("102").is_err());
+        let mut recovered = Inbox::open(&dir, &cfg).unwrap();
+        recovered.checkpoint("102").unwrap();
+        assert_eq!(recovered.cursor(), Some("102"));
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

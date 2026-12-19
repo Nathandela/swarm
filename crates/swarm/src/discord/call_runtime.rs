@@ -1,10 +1,10 @@
 //! The call and media gate stays on the Gateway owner while native and speech I/O run separately.
 use super::{
-    call_floor::{FRAME_BYTES, Floor, authorized_words},
+    call_floor::{FRAME_BYTES, Floor, Utterance, authorized_words},
     call_helper::Helper,
     call_media::{Event, Media},
     call_origin,
-    call_room::{Change, Room},
+    call_room::{Admission, Change, Continuity, Room},
     call_speech,
     config::{Config, invalid, load_token},
     gateway,
@@ -12,13 +12,13 @@ use super::{
 use crate::{socket::DeadlineReader, supervisor::runtime};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     mpsc,
 };
@@ -39,6 +39,94 @@ pub(super) enum Readout {
     Publication(String, Value, String),
 }
 
+const ACK_WINDOW: Duration = Duration::from_millis(1500);
+const ACCEPTED: &str = "Request accepted.";
+
+#[derive(Default)]
+pub(super) struct Readouts(Mutex<Queue>);
+
+#[derive(Default)]
+struct Queue {
+    active: Option<(String, u64)>,
+    pending: VecDeque<(Instant, Readout)>,
+}
+
+impl Readouts {
+    fn bind(&self, active: Option<(String, u64)>) {
+        let mut queue = self.0.lock().unwrap();
+        queue.pending.clear();
+        queue.active = active;
+    }
+
+    pub(super) fn try_send(&self, readout: Readout) -> Result<(), ()> {
+        let mut state = self.0.lock().unwrap();
+        let voice = match &readout {
+            Readout::Acknowledge(origin) | Readout::Publication(_, origin, _) => &origin["voice"],
+        };
+        if !state.active.as_ref().is_some_and(|(id, generation)| {
+            voice["call_id"] == *id && voice["generation"] == *generation
+        }) {
+            return Err(());
+        }
+        let queue = &mut state.pending;
+        match readout {
+            Readout::Acknowledge(_) if !queue.is_empty() => return Err(()),
+            // A result always outranks a queued acknowledgement.
+            Readout::Publication(..) => {
+                queue.retain(|(_, item)| matches!(item, Readout::Publication(..)))
+            }
+            _ => {}
+        }
+        if queue.len() >= 8 {
+            return Err(());
+        }
+        queue.push_back((Instant::now(), readout));
+        Ok(())
+    }
+
+    fn interrupt(&self, through: Instant) {
+        self.0
+            .lock()
+            .unwrap()
+            .pending
+            .retain(|(at, _)| *at > through);
+    }
+
+    fn next(&self, renders: &'static AtomicU8) -> Option<(Permit, Instant, Readout)> {
+        let mut state = self.0.lock().unwrap();
+        let queue = &mut state.pending;
+        queue.front()?;
+        // A cancelled renderer can still own its permit until its socket closes.
+        let permit = Permit::take(renders)?;
+        let (issued, event) = queue.pop_front()?;
+        Some((permit, issued, event))
+    }
+}
+
+// One active and one retiring request per transport, including across Gateway replacement.
+static TRANSCRIPTS: AtomicU8 = AtomicU8::new(0);
+static RENDERS: AtomicU8 = AtomicU8::new(0);
+static AUDIENCE_CHECKS: AtomicU8 = AtomicU8::new(0);
+
+pub(super) struct Permit(&'static AtomicU8);
+
+impl Permit {
+    pub(super) fn take(count: &'static AtomicU8) -> Option<Self> {
+        count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < 2).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(count))
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub(super) enum Ingress {
     Discord(Value),
     Transcript(Value, String),
@@ -47,7 +135,7 @@ pub(super) enum Ingress {
 pub(super) struct Driver {
     pub(super) inbound: mpsc::Receiver<io::Result<Ingress>>,
     pub(super) sequence: Arc<AtomicU64>,
-    pub(super) readout: mpsc::SyncSender<Readout>,
+    pub(super) readout: Arc<Readouts>,
     stop: Arc<AtomicBool>,
     status: Arc<AtomicU8>,
     pub(super) discussion_ready: Arc<AtomicBool>,
@@ -57,7 +145,7 @@ pub(super) struct Driver {
 #[derive(Clone, Copy)]
 struct Backends {
     audience: fn(&Config, &super::call_team::Scope, &[String]) -> bool,
-    transcribe: fn(&ureq::Agent, &str, &[u8]) -> io::Result<String>,
+    transcribe: fn(&call_speech::Transcriber, &str, &[u8]) -> io::Result<String>,
     live: bool,
     render: fn(&call_speech::RenderCancel, &str, &str) -> io::Result<Vec<u8>>,
 }
@@ -86,8 +174,17 @@ impl Driver {
         cfg: &Config,
         dir: &Path,
         scope: Option<Value>,
+        continuity: &Continuity,
     ) -> Self {
-        Self::start_with(socket, cursor, cfg, dir, scope, Backends::default())
+        Self::start_with(
+            socket,
+            cursor,
+            cfg,
+            dir,
+            scope,
+            Backends::default(),
+            continuity,
+        )
     }
 
     fn start_with(
@@ -97,9 +194,12 @@ impl Driver {
         dir: &Path,
         scope: Option<Value>,
         backends: Backends,
+        continuity: &Continuity,
     ) -> Self {
+        let admission = continuity.connect();
         let (events, inbound) = mpsc::sync_channel(128);
-        let (readout, publications) = mpsc::sync_channel(8);
+        let readout = Arc::new(Readouts::default());
+        let publications = readout.clone();
         let sequence = Arc::new(AtomicU64::new(cursor.sequence()));
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(AtomicU8::new(UNAVAILABLE));
@@ -114,7 +214,9 @@ impl Driver {
                     .ok_or_else(|| {
                         invalid("personal calls require the qualified native discussion")
                     })
-                    .and_then(|scope| Calls::open(cfg, dir, scope, status.clone(), backends))
+                    .and_then(|scope| {
+                        Calls::open(cfg, dir, scope, status.clone(), backends, admission)
+                    })
             })
             .and_then(|result| match result {
                 Ok(calls) => Some(calls),
@@ -123,6 +225,9 @@ impl Driver {
                     None
                 }
             });
+        if continuity.suspended() {
+            status.store(SUSPENDED, Ordering::Release);
+        }
         let guild_mode = cfg.text("mode") != "personal";
         let join = {
             let stop = stop.clone();
@@ -174,12 +279,7 @@ impl Driver {
                             }
                         }
                         if let Some(calls) = &mut calls {
-                            calls.tick(
-                                &mut socket,
-                                &events,
-                                &publications,
-                                discussion_ready.load(Ordering::Acquire),
-                            )?;
+                            calls.tick(&mut socket, &events, &publications, &discussion_ready)?;
                         }
                     }
                     if let Some(calls) = &mut calls {
@@ -240,19 +340,137 @@ struct Call {
     next_turn: u64,
     turns: BTreeMap<u64, (String, String)>,
     speakers: Vec<String>,
-    play_started: Option<Instant>,
     seen: BTreeSet<String>,
-    play: Option<(Vec<u8>, usize, Instant)>,
-    render_epoch: u64,
-    transcriber: ureq::Agent,
-    render_cancel: Option<Arc<call_speech::RenderCancel>>,
+    publications: Arc<Readouts>,
+    output: Output,
+    input: Input,
+    transcriber: call_speech::Transcriber,
     live: Option<super::call_live::Live>,
+}
+
+#[derive(Default)]
+struct Input {
+    sequence: u64,
+    active: Option<u64>,
+    waiting: Option<Utterance>,
+}
+
+impl Input {
+    fn enqueue(&mut self, turn: Utterance, now: Instant) -> io::Result<Option<(u64, Utterance)>> {
+        if now.saturating_duration_since(turn.last_voice) > Duration::from_secs(2)
+            || self.waiting.is_some()
+        {
+            return Err(invalid("call transcription backlog expired or full"));
+        }
+        if self.active.is_some() {
+            self.waiting = Some(turn);
+            return Ok(None);
+        }
+        self.sequence += 1;
+        self.active = Some(self.sequence);
+        Ok(Some((self.sequence, turn)))
+    }
+
+    fn finish(&mut self, sequence: u64) -> bool {
+        if self.active != Some(sequence) {
+            return false;
+        }
+        self.active = None;
+        true
+    }
+}
+
+#[derive(Default)]
+struct Output {
+    epoch: u64,
+    started: Option<Instant>,
+    ack_until: Option<Instant>,
+    play: Option<(Vec<u8>, usize, Instant)>,
+    cancel: Option<Arc<call_speech::RenderCancel>>,
+}
+
+impl Output {
+    fn cancel_through(&mut self, through: Instant) -> bool {
+        if self.started.is_some_and(|start| start > through) {
+            return false;
+        }
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+        self.epoch += 1;
+        self.play = None;
+        self.started = None;
+        self.ack_until = None;
+        true
+    }
+
+    fn finish(&mut self, epoch: u64, audio: io::Result<Vec<u8>>, now: Instant) {
+        if self.epoch != epoch || self.cancel.take().is_none() {
+            return;
+        }
+        self.play = audio.ok().map(|pcm| (pcm, 0, now));
+    }
+}
+
+impl Call {
+    fn render(
+        &mut self,
+        (permit, issued, event): (Permit, Instant, Readout),
+        now: Instant,
+        key: &str,
+        tx: &mpsc::Sender<Speech>,
+        backends: Backends,
+    ) {
+        let (origin, text, deadline) = match event {
+            Readout::Acknowledge(origin)
+                if now < issued + ACK_WINDOW
+                    && matches_coordinate(self, &origin["voice"])
+                    && origin["voice"]["turn_id"] == self.next_turn =>
+            {
+                (origin, ACCEPTED.to_owned(), Some(issued + ACK_WINDOW))
+            }
+            Readout::Publication(nonce, origin, text)
+                if matches_coordinate(self, &origin["voice"])
+                    && self.seen.len() < 256
+                    && self.seen.insert(nonce.clone()) =>
+            {
+                (origin, text, None)
+            }
+            _ => return,
+        };
+        if let Some(live) = &self.live
+            && let Some(turn) = origin["voice"]["turn_id"].as_u64()
+        {
+            live.commentary(turn, &text);
+        }
+        let cancel = Arc::new(call_speech::RenderCancel::default());
+        self.output.epoch += 1;
+        self.output.started = Some(now);
+        self.output.ack_until = deadline;
+        self.output.cancel = Some(cancel.clone());
+        let (generation, epoch) = (self.generation, self.output.epoch);
+        let (key, tx) = (key.to_owned(), tx.clone());
+        if thread::Builder::new()
+            .spawn(move || {
+                let audio = (backends.render)(&cancel, &key, &text);
+                drop(permit);
+                let _ = tx.send(Speech::Render(generation, epoch, audio));
+            })
+            .is_err()
+        {
+            self.output.cancel_through(now);
+        }
+    }
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
-        self.transcriber.clone().shutdown();
-        if let Some(cancel) = &self.render_cancel {
+        self.publications.bind(None);
+        if let Some(live) = &self.live {
+            live.cancel();
+        }
+        self.transcriber.shutdown();
+        if let Some(cancel) = &self.output.cancel {
             cancel.cancel();
         }
     }
@@ -280,14 +498,12 @@ struct Calls {
     auth_path: PathBuf,
     tx: mpsc::Sender<Speech>,
     rx: mpsc::Receiver<Speech>,
-    transcribing: bool,
-    rendering: bool,
     status: Arc<AtomicU8>,
     backends: Backends,
 }
 
 enum Speech {
-    Text(u64, String, Instant, io::Result<String>, Vec<u8>),
+    Text(u64, u64, Utterance, io::Result<String>),
     Render(u64, u64, io::Result<Vec<u8>>),
 }
 
@@ -298,6 +514,7 @@ impl Calls {
         scope: Value,
         status: Arc<AtomicU8>,
         backends: Backends,
+        admission: Admission,
     ) -> io::Result<Self> {
         let cfg_call = &cfg.0["calls"];
         let team = super::call_team::Scope::from_config(cfg)?;
@@ -320,7 +537,7 @@ impl Calls {
         let guild = get("guild_id");
         let channel = get("room_id");
         let bot = cfg.text("application_id");
-        let mut room = Room::new(guild, channel, cfg.text("owner_id"), bot)?;
+        let mut room = Room::new(guild, channel, cfg.text("owner_id"), bot, admission)?;
         if let Some(team) = team {
             room = room.team(team);
         }
@@ -368,8 +585,6 @@ impl Calls {
             auth_path,
             tx,
             rx,
-            transcribing: false,
-            rendering: false,
             status,
             backends,
         })
@@ -412,13 +627,20 @@ impl Calls {
         Ok(handled)
     }
 
+    fn permitted(&self, now: Instant, ready: &AtomicBool) -> bool {
+        ready.load(Ordering::Acquire)
+            && self.key_valid
+            && (!self.room.is_team() || self.approved.is_some_and(|(_, until)| now < until))
+    }
+
     fn tick(
         &mut self,
         socket: &mut gateway::Connection,
         ingress: &mpsc::SyncSender<io::Result<Ingress>>,
-        publications: &mpsc::Receiver<Readout>,
-        discussion_ready: bool,
+        publications: &Arc<Readouts>,
+        ready: &AtomicBool,
     ) -> io::Result<()> {
+        let discussion_ready = ready.load(Ordering::Acquire);
         let now = Instant::now();
         if now >= self.next_key_check {
             self.key_valid = load_token(&self.key_file).is_ok_and(|key| key == self.key);
@@ -429,7 +651,11 @@ impl Calls {
         }
         if self.room.expire(now)
             || self.current.as_ref().is_some_and(|call| {
-                !call.ready && now.duration_since(call.opened) >= Duration::from_secs(10)
+                !discussion_ready
+                    || !call.ready && now.duration_since(call.opened) >= Duration::from_secs(10)
+                    || call.input.waiting.as_ref().is_some_and(|turn| {
+                        now.saturating_duration_since(turn.last_voice) > Duration::from_secs(2)
+                    })
                     || call
                         .live
                         .as_ref()
@@ -439,14 +665,20 @@ impl Calls {
             self.end(socket)?;
         }
         let wall = crate::ipc::spawn::now_ms();
+        if !discussion_ready {
+            self.room.hold_for_repair();
+        }
         if self.room.is_team() {
             self.team_audience(socket, now, wall, discussion_ready)?;
         }
-        if discussion_ready
-            && self.key_valid
-            && let Some((generation, speakers)) =
-                self.room
-                    .begin_verified(now, wall, self.approved.map(|(version, _)| version))
+        let pending = self.read_auth(socket)?;
+        let now = Instant::now();
+        if self.permitted(now, ready)
+            && let Some((generation, speakers)) = self.room.begin_verified(
+                now,
+                crate::ipc::spawn::now_ms(),
+                self.approved.map(|(version, _)| version),
+            )
         {
             let mut id = [0_u8; 16];
             std::fs::File::open("/dev/urandom")?.read_exact(&mut id)?;
@@ -464,34 +696,50 @@ impl Calls {
                         media,
                         floor: Floor::new(self.room.is_team()),
                         speakers,
-                        play_started: None,
                         opened: now,
                         ready: false,
                         next_turn: 0,
                         turns: BTreeMap::new(),
                         seen: BTreeSet::new(),
-                        play: None,
-                        render_epoch: 0,
+                        publications: publications.clone(),
+                        input: Input::default(),
+                        output: Output::default(),
                         transcriber: call_speech::transcription_session(),
-                        render_cancel: None,
                         live: None,
                     })
                 }
-                Err(_) => {
-                    eprintln!("discord: call helper unavailable; continuing in text");
+                Err(error) => {
+                    eprintln!(
+                        "discord: call helper unavailable ({:?}); continuing in text",
+                        error.kind()
+                    );
                     self.end(socket)?;
                 }
             }
         }
-        for _ in 0..8 {
+        // Drain up to two 20 ms frames per participant at the 16-speaker limit.
+        for _ in 0..32 {
+            let now = Instant::now();
+            if self.current.is_some() && !self.permitted(now, ready) {
+                return self.end(socket);
+            }
             let Some(call) = &mut self.current else {
                 break;
             };
             match call.media.poll() {
-                Ok(None) => break,
+                Ok(None) => {
+                    // Stop is immediate. A turn grant must wait for queued helper faults.
+                    if let Some((mut stream, value)) = pending
+                        && self.authorized(&value, ready)
+                    {
+                        let _ = stream.write_all(b"y");
+                    }
+                    break;
+                }
                 Ok(Some(Event::Join)) => {
                     if let Some(join) = self.room.join(call.generation, now) {
                         gateway::send(socket, join)?;
+                        eprintln!("discord: voice join requested");
                     } else {
                         self.end(socket)?;
                         break;
@@ -505,7 +753,10 @@ impl Calls {
                         self.end(socket)?;
                         break;
                     }
-                    call.play = Some((cue(), 0, now));
+                    publications.bind(Some((call.id.clone(), call.generation)));
+                    eprintln!("discord: encrypted voice media ready");
+                    call.output.play = Some((cue(), 0, now));
+                    call.output.started = Some(now);
                     if self.backends.live {
                         call.live = Some(super::call_live::Live::start(self.key.clone()));
                     }
@@ -525,21 +776,25 @@ impl Calls {
                         break;
                     }
                     if progress.interrupt {
-                        if let Some(cancel) = call.render_cancel.take() {
-                            cancel.cancel();
-                        }
-                        call.render_epoch += 1;
-                        call.play = None;
-                        if call.media.silence().is_err() {
-                            self.end(socket)?;
-                            break;
-                        }
+                        publications.interrupt(now);
+                        call.output.cancel_through(now);
+                    }
+                    if (progress.interrupt || self.room.is_team() && progress.started)
+                        && call.media.silence().is_err()
+                    {
+                        self.end(socket)?;
+                        break;
                     }
                     if let Some(turn) = progress.complete {
                         self.transcribe(turn, socket)?;
                     }
                 }
                 Err(err) => {
+                    eprintln!(
+                        "discord: voice media stopped ({:?}, ready={})",
+                        err.kind(),
+                        call.ready
+                    );
                     if err.kind() == io::ErrorKind::ConnectionAborted && self.room.rekey(now) {
                         self.approved = None;
                         self.last_check = None;
@@ -549,7 +804,10 @@ impl Calls {
                 }
             }
         }
-        self.check_auth(socket, now)?;
+        let now = Instant::now();
+        if self.current.is_some() && (!self.permitted(now, ready) || self.room.expire(now)) {
+            return self.end(socket);
+        }
         if let Some(turn) = self
             .current
             .as_mut()
@@ -559,8 +817,7 @@ impl Calls {
         }
         while let Ok(result) = self.rx.try_recv() {
             match result {
-                Speech::Text(generation, speaker, last_voice, text, pcm) => {
-                    self.transcribing = false;
+                Speech::Text(generation, sequence, turn, text) => {
                     let Some(call) = self
                         .current
                         .as_mut()
@@ -568,6 +825,9 @@ impl Calls {
                     else {
                         continue;
                     };
+                    if !call.input.finish(sequence) {
+                        continue;
+                    }
                     let Ok(text) = text else {
                         self.end(socket)?;
                         continue;
@@ -575,18 +835,15 @@ impl Calls {
                     let Some(text) = authorized_words(&text, self.room.is_team()) else {
                         continue;
                     };
-                    if self.room.is_team()
-                        && call
-                            .play_started
-                            .is_some_and(|started| started <= last_voice)
-                    {
-                        if let Some(cancel) = call.render_cancel.take() {
-                            cancel.cancel();
-                        }
-                        call.render_epoch += 1;
-                        call.play = None;
-                        call.play_started = None;
-                        if call.media.silence().is_err() {
+                    let Utterance {
+                        speaker,
+                        last_voice,
+                        pcm,
+                        ..
+                    } = turn;
+                    if self.room.is_team() {
+                        publications.interrupt(last_voice);
+                        if call.output.cancel_through(last_voice) && call.media.silence().is_err() {
                             self.end(socket)?;
                             continue;
                         }
@@ -619,73 +876,58 @@ impl Calls {
                     send_ingress(ingress, Ingress::Transcript(origin, text.into()))?;
                 }
                 Speech::Render(generation, epoch, audio) => {
-                    self.rendering = false;
                     if let Some(call) = self
                         .current
                         .as_mut()
-                        .filter(|call| call.generation == generation && call.render_epoch == epoch)
+                        .filter(|call| call.generation == generation)
                     {
-                        call.render_cancel = None;
-                        if let Ok(audio) = audio {
-                            call.play = Some((audio, 0, now));
-                        }
+                        call.output.finish(epoch, audio, now);
                     }
                 }
             }
         }
-        if !self.rendering
-            && let Some(call) = self
-                .current
-                .as_mut()
-                .filter(|call| call.play.is_none() && call.ready)
-            && let Ok(readout) = publications.try_recv()
+        if let Some(turn) = self
+            .current
+            .as_mut()
+            .filter(|call| call.input.active.is_none())
+            .and_then(|call| call.input.waiting.take())
         {
-            match readout {
-                Readout::Acknowledge(origin)
-                    if matches_turn(call, &origin) && call.floor.quiet(now) =>
-                {
-                    call.play = Some((cue(), 0, now));
-                    if let Some(live) = &call.live
-                        && let Some(turn) = origin["voice"]["turn_id"].as_u64()
-                    {
-                        live.commentary(turn, "The dispatcher accepted the request.");
-                    }
-                }
-                Readout::Publication(nonce, origin, text)
-                    if matches_turn(call, &origin)
-                        && call.seen.len() < 256
-                        && call.seen.insert(nonce.clone()) =>
-                {
-                    if let Some(live) = &call.live
-                        && let Some(turn) = origin["voice"]["turn_id"].as_u64()
-                    {
-                        live.commentary(turn, &text);
-                    }
-                    self.rendering = true;
-                    let (generation, epoch) = (call.generation, call.render_epoch);
-                    let (key, tx) = (self.key.clone(), self.tx.clone());
-                    let cancel = Arc::new(call_speech::RenderCancel::default());
-                    call.render_cancel = Some(cancel.clone());
-                    let render = self.backends.render;
-                    thread::spawn(move || {
-                        let _ = tx.send(Speech::Render(
-                            generation,
-                            epoch,
-                            render(&cancel, &key, &text),
-                        ));
-                    });
-                }
-                _ => {}
+            self.transcribe(turn, socket)?;
+        }
+        let now = Instant::now();
+        if self.current.is_some() && (!self.permitted(now, ready) || self.room.expire(now)) {
+            return self.end(socket);
+        }
+        if let Some(call) = self.current.as_mut().filter(|call| call.ready) {
+            if call.output.ack_until.is_some_and(|deadline| {
+                now >= deadline
+                    || !call.floor.quiet(now)
+                    || matches!(
+                        publications.0.lock().unwrap().pending.front(),
+                        Some((_, Readout::Publication(..)))
+                    )
+            }) {
+                call.output.cancel_through(now);
+            }
+            if call.output.play.is_none()
+                && call.output.cancel.is_none()
+                && call.floor.quiet(now)
+                && let Some(readout) = publications.next(&RENDERS)
+            {
+                call.render(readout, now, &self.key, &self.tx, self.backends);
             }
         }
+        let now = Instant::now();
+        let permitted = self.permitted(now, ready);
         if let Some(call) = self.current.as_mut()
-            && let Some((pcm, offset, next)) = &mut call.play
+            && let Some((pcm, offset, next)) = &mut call.output.play
             && now >= *next
             && call.floor.quiet(now)
         {
-            if !self
-                .room
-                .forward(call.generation, &call.speakers[0], false, now)
+            if !permitted
+                || !self
+                    .room
+                    .forward(call.generation, &call.speakers[0], false, now)
             {
                 return self.end(socket);
             }
@@ -696,12 +938,13 @@ impl Calls {
                 return self.end(socket);
             }
             if *offset == 0 {
-                call.play_started = Some(now);
+                call.output.started = Some(now);
+                call.output.ack_until = None;
             }
             *offset += count;
             *next = now + FRAME;
             if *offset == pcm.len() {
-                call.play = None;
+                call.output.play = None;
             }
         }
         Ok(())
@@ -748,54 +991,77 @@ impl Calls {
             && let Some(scope) = self.room.team_scope().cloned()
             && let Some(cfg) = self.team_config.clone()
         {
+            let Some(permit) = Permit::take(&AUDIENCE_CHECKS) else {
+                return self.end(socket);
+            };
             self.last_check = Some((version, now));
             self.checking = true;
             let tx = self.audience_tx.clone();
             let verify = self.backends.audience;
-            thread::spawn(move || {
-                let allowed = verify(&cfg, &scope, &speakers);
-                let _ = tx.send((version, now, allowed));
-            });
+            if thread::Builder::new()
+                .spawn(move || {
+                    let allowed = verify(&cfg, &scope, &speakers);
+                    drop(permit);
+                    let _ = tx.send((version, now, allowed));
+                })
+                .is_err()
+            {
+                self.checking = false;
+                self.approved = None;
+                return self.end(socket);
+            }
         }
         Ok(())
     }
 
-    fn transcribe(
-        &mut self,
-        turn: super::call_floor::Utterance,
-        socket: &mut gateway::Connection,
-    ) -> io::Result<()> {
-        let Some(call) = &self.current else {
+    fn transcribe(&mut self, turn: Utterance, socket: &mut gateway::Connection) -> io::Result<()> {
+        let Some(call) = &mut self.current else {
             return Ok(());
         };
-        if self.transcribing
-            || !call.speakers.contains(&turn.speaker)
-            || !self.key_valid
+        if !self.key_valid
             || !call.ready
-            || turn.last_voice.elapsed() > Duration::from_secs(2)
+            || !self
+                .room
+                .forward(call.generation, &turn.speaker, false, Instant::now())
         {
             return self.end(socket);
         }
-        self.transcribing = true;
+        let (sequence, turn) = match call.input.enqueue(turn, Instant::now()) {
+            Ok(Some(next)) => next,
+            Ok(None) => return Ok(()),
+            Err(_) => return self.end(socket),
+        };
+        let Some(permit) = Permit::take(&TRANSCRIPTS) else {
+            return self.end(socket);
+        };
         let generation = call.generation;
         let (key, tx) = (self.key.clone(), self.tx.clone());
         let transcriber = call.transcriber.clone();
         let transcribe = self.backends.transcribe;
-        thread::spawn(move || {
-            let _ = tx.send(Speech::Text(
-                generation,
-                turn.speaker,
-                turn.last_voice,
-                transcribe(&transcriber, &key, &turn.pcm),
-                turn.pcm,
-            ));
-        });
+        if thread::Builder::new()
+            .spawn(move || {
+                let text = if turn.last_voice.elapsed() > Duration::from_secs(2) {
+                    Err(invalid("call transcription expired before dispatch"))
+                } else {
+                    transcribe(&transcriber, &key, &turn.pcm)
+                };
+                // Receiving this result can immediately start the waiting utterance.
+                drop(permit);
+                let _ = tx.send(Speech::Text(generation, sequence, turn, text));
+            })
+            .is_err()
+        {
+            return self.end(socket);
+        }
         Ok(())
     }
 
-    fn check_auth(&mut self, socket: &mut gateway::Connection, now: Instant) -> io::Result<()> {
+    fn read_auth(
+        &mut self,
+        socket: &mut gateway::Connection,
+    ) -> io::Result<Option<(UnixStream, Value)>> {
         let Ok((mut stream, _)) = self.auth.accept() else {
-            return Ok(());
+            return Ok(None);
         };
         // This owner-only caller sends a complete bounded packet followed by EOF.
         stream.set_write_timeout(Some(Duration::from_millis(10)))?;
@@ -806,10 +1072,10 @@ impl Calls {
             .is_err()
             || bytes.len() > 2048
         {
-            return Ok(());
+            return Ok(None);
         }
         let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-            return Ok(());
+            return Ok(None);
         };
         if value.as_object().is_some_and(|fields| fields.len() == 1)
             && value["stop"].as_str() == self.scope["installation_id"].as_str()
@@ -819,24 +1085,33 @@ impl Calls {
             self.status.store(SUSPENDED, Ordering::Release);
             self.current.take();
             let _ = stream.write_all(b"y");
-            return self.end(socket);
+            self.end(socket)?;
+            return Ok(None);
         }
-        if let Some(call) = &self.current
-            && value.as_object().is_some_and(|fields| fields.len() == 4)
-            && matches_coordinate(call, &value)
-            && self
-                .room
-                .forward(call.generation, &call.speakers[0], false, now)
-        {
-            let _ = stream.write_all(b"y");
-        }
-        Ok(())
+        Ok(Some((stream, value)))
+    }
+
+    fn authorized(&mut self, value: &Value, ready: &AtomicBool) -> bool {
+        let now = Instant::now();
+        let Some(call) = &self.current else {
+            return false;
+        };
+        let Some(speaker) = value["speaker_id"].as_str() else {
+            return false;
+        };
+        self.permitted(now, ready)
+            && value.as_object().is_some_and(|fields| fields.len() == 5)
+            && matches_coordinate(call, value)
+            && call.media.can_authorize()
+            && self.room.forward(call.generation, speaker, false, now)
     }
 }
 
 impl Drop for Calls {
     fn drop(&mut self) {
-        self.status.store(UNAVAILABLE, Ordering::Release);
+        if self.status.load(Ordering::Acquire) != SUSPENDED {
+            self.status.store(UNAVAILABLE, Ordering::Release);
+        }
         let _ = std::fs::remove_file(&self.auth_path);
     }
 }
@@ -854,28 +1129,21 @@ fn cue() -> Vec<u8> {
         .collect::<Vec<_>>()
 }
 
-fn matches_turn(call: &Call, origin: &Value) -> bool {
-    let voice = &origin["voice"];
-    matches_coordinate(call, voice)
-        && voice["turn_id"]
-            .as_u64()
-            .and_then(|turn| call.turns.get(&turn))
-            .is_some_and(|(speaker, _)| voice["speaker_id"] == *speaker)
-}
-
 fn matches_coordinate(call: &Call, voice: &Value) -> bool {
     voice["call_id"] == call.id
         && voice["generation"] == call.generation
         && voice["turn_id"]
             .as_u64()
             .and_then(|turn| call.turns.get(&turn))
-            .is_some_and(|(_, digest)| voice["body_hash"] == *digest)
+            .is_some_and(|(speaker, digest)| {
+                voice["speaker_id"] == *speaker && voice["body_hash"] == *digest
+            })
 }
 
 pub(super) fn live_coordinate(origin: &Value) -> Value {
     let voice = &origin["voice"];
     json!({"call_id":voice["call_id"],"generation":voice["generation"],
-        "turn_id":voice["turn_id"],"body_hash":voice["body_hash"]})
+        "turn_id":voice["turn_id"],"speaker_id":voice["speaker_id"],"body_hash":voice["body_hash"]})
 }
 
 pub(super) fn verify_live(dir: &Path, origin: &Value) -> io::Result<()> {
@@ -929,6 +1197,262 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use tungstenite::{Message, WebSocket, accept, client, stream::MaybeTlsStream};
 
+    #[test]
+    #[ignore = "live owner-only Discord room, billed speech and bundled media required"]
+    fn personal_live_media_marker() -> io::Result<()> {
+        use crate::discord::{
+            config::{Place, snowflake},
+            guild,
+            rest::Discord,
+        };
+        let setting = |key| std::env::var(key).map_err(|_| invalid("missing live voice setting"));
+        let guild = setting("SWARM_LIVE_GUILD_ID")?;
+        let room = setting("SWARM_LIVE_ROOM_ID")?;
+        let mut cfg = Place::resolve(None)?.load()?;
+        if cfg.text("mode") != "personal"
+            || !cfg.0["calls"].is_null()
+            || !snowflake(&guild)
+            || !snowflake(&room)
+        {
+            return Err(invalid(
+                "expected a text-only personal connector and explicit room",
+            ));
+        }
+        let api = Discord::connect(&cfg)?;
+        let owner = cfg.text("owner_id");
+        let bot = cfg.text("application_id");
+        let server = api.request(&format!("/guilds/{guild}"), None)?;
+        if api.verify_app(&cfg)? != setting("SWARM_LIVE_BOT_NAME")?
+            || server["id"] != guild
+            || server["name"] != setting("SWARM_LIVE_GUILD_NAME")?
+            || server["owner_id"] != owner
+        {
+            return Err(invalid(
+                "expected the enrolled owner's guild and application",
+            ));
+        }
+        let channel = api.request(&format!("/channels/{room}"), None)?;
+        let voice = (1 << 10) | (1 << 20) | (1 << 21);
+        if channel["id"] != room || channel["guild_id"] != guild || channel["type"] != 2 {
+            return Err(invalid("expected the selected ordinary voice room"));
+        }
+        for actor in [owner, bot] {
+            let rights = guild::member_permissions(|path| guild::lookup(&api, path), &room, actor)?;
+            if rights & 8 == 0 && rights & voice != voice {
+                return Err(invalid("missing voice permissions"));
+            }
+        }
+        // Only the marker sink consumes transcripts. Never open a dispatcher or touch its bridge.
+        let scope = json!({"installation_id":cfg.text("installation_id"),"owner_id":owner,
+            "application_id":bot,"channel_id":cfg.text("dm_channel_id"),
+            "supervisor_socket":cfg.text("daemon_socket"),
+            "launch":{"manager":{"conversation_id":"discord-teammate-personal-smoke"}}});
+        cfg.0["calls"] = json!({"mode":"personal","guild_id":guild,"room_id":room,
+            "discussion_id":cfg.text("dm_channel_id"),"speech_state_dir":setting("SWARM_LIVE_SPEECH_DIR")?});
+        let dir = crate::test_temp::root().join(format!("voice-{}", runtime::random_id()?));
+        runtime::private_dir(&dir)?;
+        let result = (|| {
+            let continuity = Continuity::default();
+            // Require a fresh unmuted entry even if the owner was present at startup.
+            let _previous = continuity.connect();
+            let (socket, cursor) = gateway::open(&cfg)?;
+            let driver = Driver::start_with(
+                socket,
+                cursor,
+                &cfg,
+                &dir,
+                Some(scope),
+                Backends {
+                    live: true,
+                    ..Backends::default()
+                },
+                &continuity,
+            );
+            if driver.status() != "waiting" {
+                return Err(invalid("live media initialization failed"));
+            }
+            driver.discussion_ready.store(true, Ordering::Release);
+            eprintln!("Listening for a fresh owner entry. After the cue say: Purple umbrella.");
+            let deadline = Instant::now() + Duration::from_secs(300);
+            let mut joined = false;
+            while Instant::now() < deadline {
+                if driver.status() == "active" {
+                    if !joined {
+                        eprintln!("Media ready.");
+                    }
+                    joined = true;
+                } else if joined {
+                    return Err(invalid("call ended before the marker"));
+                }
+                match driver.inbound.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Ok(Ingress::Discord(_))) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Ok(Ok(Ingress::Transcript(origin, text))) => {
+                        if !text
+                            .trim()
+                            .trim_end_matches(['.', '!', '?'])
+                            .eq_ignore_ascii_case("purple umbrella")
+                        {
+                            eprintln!("Marker not recognized.");
+                            continue;
+                        }
+                        verify_live(&dir, &origin)?;
+                        driver
+                            .readout
+                            .try_send(Readout::Publication(
+                                "marker".into(),
+                                origin,
+                                "Purple umbrella verified.".into(),
+                            ))
+                            .map_err(|_| invalid("marker revoked"))?;
+                        eprintln!("Marker verified. Synthetic readout queued.");
+                        thread::sleep(Duration::from_secs(10));
+                        stop(&dir, cfg.text("installation_id"))?;
+                        return Ok(());
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => return Err(invalid("live Gateway stopped")),
+                }
+            }
+            Err(invalid("timed out waiting for owner marker"))
+        })();
+        fs::remove_dir(&dir)?;
+        result
+    }
+
+    #[test]
+    fn pending_transcript_is_queued_once_and_expires_before_upload() {
+        let start = Instant::now();
+        let capture = |speaker: &str| {
+            let mut floor = Floor::new(true);
+            for n in 0..5 {
+                floor.push(speaker, &[100; FRAME_BYTES], start + FRAME * n);
+            }
+            floor.settle(start + Duration::from_secs(1)).unwrap()
+        };
+        let mut input = Input::default();
+        let now = start + Duration::from_secs(1);
+        let (first, _) = input.enqueue(capture("8"), now).unwrap().unwrap();
+        assert!(input.enqueue(capture("9"), now).unwrap().is_none());
+        assert!(input.enqueue(capture("8"), now).is_err());
+        assert!(!input.finish(first + 1));
+        assert!(input.finish(first));
+        let waiting = input.waiting.take().unwrap();
+        let (second, turn) = input.enqueue(waiting, now).unwrap().unwrap();
+        assert_eq!(turn.speaker, "9");
+        assert!(!input.finish(first));
+        assert!(input.finish(second));
+        assert!(
+            input
+                .enqueue(capture("8"), start + Duration::from_secs(3))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn delayed_address_and_cancelled_render_cannot_displace_new_audio() {
+        let now = Instant::now();
+        let worker = Arc::new(call_speech::RenderCancel::default());
+        let mut output = Output {
+            started: Some(now),
+            cancel: Some(worker.clone()),
+            ..Output::default()
+        };
+        assert!(output.cancel_through(now));
+        assert!(worker.canceled());
+        let successor = Arc::new(call_speech::RenderCancel::default());
+        output.cancel = Some(successor.clone());
+        output.started = Some(now + FRAME);
+        let epoch = output.epoch;
+        assert!(!output.cancel_through(now));
+        assert!(!successor.canceled());
+        output.finish(epoch - 1, Ok(vec![2]), now);
+        output.finish(epoch - 1, Err(invalid("late")), now);
+        assert!(output.play.is_none());
+        output.finish(epoch, Ok(vec![3]), now + FRAME);
+        assert_eq!(output.play.as_ref().unwrap().0, [3]);
+        assert!(output.cancel_through(now + FRAME));
+        assert!(output.play.is_none());
+    }
+
+    fn origin(generation: u64) -> Value {
+        json!({"voice":{"call_id":"current", "generation":generation}})
+    }
+
+    #[test]
+    fn old_result_cannot_displace_a_new_call_acknowledgement() {
+        let queue = Readouts::default();
+        queue.bind(Some(("current".to_owned(), 1)));
+        queue.try_send(Readout::Acknowledge(origin(1))).unwrap();
+        queue.bind(None);
+        assert!(queue.try_send(Readout::Acknowledge(origin(1))).is_err());
+        queue.bind(Some(("current".to_owned(), 2)));
+        queue.try_send(Readout::Acknowledge(origin(2))).unwrap();
+        assert!(
+            queue
+                .try_send(Readout::Publication(
+                    "stale".into(),
+                    origin(1),
+                    "No.".into()
+                ))
+                .is_err()
+        );
+        let state = queue.0.lock().unwrap();
+        assert_eq!(state.pending.len(), 1);
+        assert!(matches!(
+            state.pending.front(),
+            Some((_, Readout::Acknowledge(_)))
+        ));
+    }
+
+    #[test]
+    fn publication_displaces_ack_and_interruption_only_discards_older_events() {
+        let queue = Readouts::default();
+        queue.bind(Some(("current".to_owned(), 1)));
+        queue.try_send(Readout::Acknowledge(origin(1))).unwrap();
+        for n in 0..8 {
+            queue
+                .try_send(Readout::Publication(
+                    n.to_string(),
+                    origin(1),
+                    "Done.".into(),
+                ))
+                .unwrap();
+        }
+        assert!(queue.try_send(Readout::Acknowledge(origin(1))).is_err());
+        assert!(
+            queue
+                .try_send(Readout::Publication("9".into(), origin(1), "No.".into()))
+                .is_err()
+        );
+        let now = Instant::now();
+        queue.0.lock().unwrap().pending.back_mut().unwrap().0 = now + FRAME;
+        queue.interrupt(now);
+        let remaining = &mut queue.0.lock().unwrap().pending;
+        assert_eq!(remaining.len(), 1);
+        assert!(
+            matches!(remaining.pop_front(), Some((_, Readout::Publication(nonce, _, _))) if nonce == "7")
+        );
+    }
+
+    #[test]
+    fn abandoned_requests_count_until_their_worker_exits() {
+        static REQUESTS: AtomicU8 = AtomicU8::new(0);
+        let queue = Readouts::default();
+        queue.bind(Some(("current".to_owned(), 1)));
+        queue
+            .try_send(Readout::Publication("1".into(), origin(1), "Done.".into()))
+            .unwrap();
+        let retired = Permit::take(&REQUESTS).unwrap();
+        let active = Permit::take(&REQUESTS).unwrap();
+        assert!(queue.next(&REQUESTS).is_none());
+        drop(retired);
+        assert!(
+            matches!(queue.next(&REQUESTS), Some((_, _, Readout::Publication(nonce, _, _))) if nonce == "1")
+        );
+        drop(active);
+        assert_eq!(REQUESTS.load(Ordering::Acquire), 0);
+    }
+
     fn voice(sequence: u64, user: &str, channel: Value) -> Value {
         json!({"op":0,"t":"VOICE_STATE_UPDATE","s":sequence,"d":{
             "guild_id":"1","channel_id":channel,"user_id":user,"session_id":"fixture-session",
@@ -962,6 +1486,99 @@ mod tests {
         };
         tcp.set_read_timeout(Some(FRAME)).unwrap();
         (socket, cursor)
+    }
+
+    #[test]
+    fn queued_helper_fault_precedes_live_turn_authorization() -> io::Result<()> {
+        let dir = crate::test_temp::root().join(format!("auth-{}", runtime::random_id()?));
+        runtime::private_dir(&dir)?;
+        let key = dir.join("openai.key");
+        fs::write(&key, "fixture-key")?;
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+        let helper = dir.join("helper");
+        fs::write(
+            &helper,
+            r#"read -r start
+read -r begin
+printf '%s\n' '{"type":"gateway","data":{"op":4,"d":{"guild_id":"1","channel_id":"2","self_deaf":false,"self_mute":false}}}'
+read -r first
+read -r second
+printf '%s\n' '{"type":"ready"}'
+read -r cue
+read -r start_fault
+printf '%s' '{"type":"fault"'
+: > "$0.partial"
+read -r clear
+printf '}\n'
+: > "$0.complete"
+read -r stop
+"#,
+        )?;
+        let cfg = Config(
+            json!({"mode":"personal","application_id":"3","owner_id":"4","dm_channel_id":"6",
+            "calls":{"mode":"personal","guild_id":"1","room_id":"2","discussion_id":"6",
+            "helper_path":helper,"speech_state_dir":dir}}),
+        );
+        let mut calls = Calls::open(
+            &cfg,
+            &dir,
+            json!({"installation_id":"test"}),
+            Arc::default(),
+            Backends::default(),
+            Continuity::default().connect(),
+        )?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let server = thread::spawn(move || accept(listener.accept().unwrap().0).unwrap());
+        let (mut socket, _) = client(
+            format!("ws://{address}"),
+            MaybeTlsStream::Plain(TcpStream::connect(address)?),
+        )
+        .unwrap();
+        let _peer = server.join().unwrap();
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let publications = Arc::default();
+        let ready = AtomicBool::new(true);
+        calls.room.event(
+            &json!({"t":"GUILD_CREATE","s":1,"d":{"id":"1","channels":[{"id":"2","type":2}],
+            "voice_states":[voice(1,"4",json!("2"))["d"]]}}),
+        );
+        calls.tick(&mut socket, &tx, &publications, &ready)?;
+        let call = calls.current.as_mut().unwrap();
+        call.media.silence()?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !matches!(call.media.poll()?, Some(Event::Join)) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(FRAME);
+        }
+        calls.room.join(call.generation, Instant::now()).unwrap();
+        call.turns.insert(1, ("4".into(), "digest".into()));
+        let value = json!({"call_id":call.id,"generation":call.generation,"turn_id":1,"speaker_id":"4","body_hash":"digest"});
+        calls.event(&voice(2, "3", json!("2")), &mut socket)?;
+        calls.event(&json!({"t":"VOICE_SERVER_UPDATE","s":3,"d":{"guild_id":"1","endpoint":"voice.invalid","token":"fixture"}}), &mut socket)?;
+        while !calls.current.as_ref().unwrap().ready {
+            assert!(Instant::now() < deadline);
+            calls.tick(&mut socket, &tx, &publications, &ready)?;
+            thread::sleep(FRAME);
+        }
+        calls.current.as_mut().unwrap().output.play = None;
+        assert!(calls.authorized(&value, &ready));
+        for stage in ["partial", "complete"] {
+            calls.current.as_mut().unwrap().media.silence()?;
+            while !helper.with_extension(stage).exists() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(FRAME);
+            }
+            let mut caller = UnixStream::connect(&calls.auth_path)?;
+            caller.set_read_timeout(Some(AUTH_TIMEOUT))?;
+            caller.write_all(&serde_json::to_vec(&value)?)?;
+            caller.shutdown(std::net::Shutdown::Write)?;
+            calls.tick(&mut socket, &tx, &publications, &ready)?;
+            assert_eq!(caller.read(&mut [0])?, 0, "authorized on {stage} fault");
+        }
+        assert!(calls.current.is_none());
+        drop(calls);
+        fs::remove_dir_all(dir)
     }
 
     #[test]
@@ -1039,13 +1656,14 @@ while read -r line; do :; done
                 "author":{"id":user},"mentions":[{"id":"3"}],"type":0,"id":id(at,seq),"timestamp":stamp,
                 "content":format!("<@3> voice {action}")}})
             };
-            send(&mut socket, message(3, "8", "join"));
+            send(&mut socket, message(3, "8", "consent"));
             send(&mut socket, message(4, "9", "consent"));
+            send(&mut socket, message(5, "8", "join"));
             assert_eq!(recv(&mut socket)["d"]["channel_id"], "2");
-            send(&mut socket, voice(5, "3", json!("2")));
+            send(&mut socket, voice(6, "3", json!("2")));
             send(
                 &mut socket,
-                json!({"op":0,"t":"VOICE_SERVER_UPDATE","s":6,"d":{
+                json!({"op":0,"t":"VOICE_SERVER_UPDATE","s":7,"d":{
                         "guild_id":"1","endpoint":"voice.invalid","token":"synthetic"}}),
             );
             if paused.recv().is_err() {
@@ -1053,7 +1671,7 @@ while read -r line; do :; done
             }
             send(
                 &mut socket,
-                json!({"op":0,"t":"MESSAGE_DELETE","s":7,"d":{"guild_id":"1","channel_id":"6","id":id(at,4)}}),
+                json!({"op":0,"t":"MESSAGE_DELETE","s":8,"d":{"guild_id":"1","channel_id":"6","id":id(at,4)}}),
             );
             assert!(recv(&mut socket)["d"]["channel_id"].is_null());
         });
@@ -1080,7 +1698,15 @@ while read -r line; do :; done
             },
             render: |_, _, _| panic!("fixture never uses a remote renderer"),
         };
-        let driver = Driver::start_with(socket, cursor, &cfg, &dir, Some(scope.clone()), backends);
+        let driver = Driver::start_with(
+            socket,
+            cursor,
+            &cfg,
+            &dir,
+            Some(scope.clone()),
+            backends,
+            &Continuity::default(),
+        );
         driver.discussion_ready.store(true, Ordering::Release);
         let mut inbox = super::super::receipt::Inbox::open(&dir, &cfg).unwrap();
         inbox.checkpoint("").unwrap();
@@ -1099,6 +1725,12 @@ while read -r line; do :; done
             assert_eq!(origin["voice"]["speaker_id"], speaker);
             assert_eq!(origin["channel_id"], "6");
             verify_live(&dir, &origin).unwrap();
+            let mut wrong = origin.clone();
+            wrong["voice"]["speaker_id"] = json!(if speaker == "8" { "9" } else { "8" });
+            assert!(verify_live(&dir, &wrong).is_err());
+            let mut old = live_coordinate(&origin);
+            old.as_object_mut().unwrap().remove("speaker_id");
+            assert!(auth_request(&dir, &old).is_err());
             inbox.admit_voice(&scope, origin, &text).unwrap();
         }
         leave.send(()).unwrap();
@@ -1234,6 +1866,7 @@ while read -r command; do :; done
             &cfg,
             &dir,
             Some(json!({"installation_id":"test"})),
+            &Continuity::default(),
         );
         driver.discussion_ready.store(true, Ordering::Release);
         let until = Instant::now() + Duration::from_secs(2);

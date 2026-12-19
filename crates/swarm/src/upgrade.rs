@@ -202,6 +202,23 @@ pub(crate) fn verified_install() -> Option<&'static VerifiedInstall> {
     VERIFIED.get()
 }
 
+/// Keep activation excluded if the connector dies while its media child is unloading.
+pub(crate) fn media_admission() -> io::Result<Option<File>> {
+    let guard = ACTIVE_LEASE
+        .lock()
+        .map_err(|_| invalid("installation lease lock poisoned"))?;
+    guard
+        .as_ref()
+        .map(|lease| {
+            lease
+                .admission
+                .as_ref()
+                .ok_or_else(|| invalid("media requires the active installation lease"))?
+                .try_clone()
+        })
+        .transpose()
+}
+
 pub(crate) fn inflight_name() -> Option<String> {
     ACTIVE_LEASE
         .lock()

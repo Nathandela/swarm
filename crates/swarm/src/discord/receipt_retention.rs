@@ -21,18 +21,22 @@ pub(super) fn retire_settled_publications(next: &mut Value, now: u64) {
 
 fn settled(data: &Value, nonce: &str, entry: &Value, now: u64, unsent_notices: &[Value]) -> bool {
     let manager = &data["manager"];
-    let input = &manager["input"];
+
     let proof = &entry["proof"];
     let source = &data["messages"][field(proof, "source_id")];
     let completion = &source["native_completion"];
-    let named = input["publication_nonces"]
-        .as_array()
-        .is_some_and(|order| order.iter().any(|named| named == nonce))
-        || input["final_nonce"] == nonce
-        || manager["activation_hold"]["notice_nonce"] == nonce;
-    let current_turn = input.is_object()
-        && (proof["source_id"] == input["source_id"]
-            || !input["turn_id"].is_null() && proof["turn_id"] == input["turn_id"]);
+    // A replacement retains the sent prefix until the tail is withdrawn and files unpinned.
+    let pinned = [&manager["input"], &manager["retirement"]["exhausted_input"]]
+        .into_iter()
+        .any(|input| {
+            input.is_object()
+                && (input["publication_nonces"]
+                    .as_array()
+                    .is_some_and(|order| order.iter().any(|named| named == nonce))
+                    || input["final_nonce"] == nonce
+                    || proof["source_id"] == input["source_id"]
+                    || !input["turn_id"].is_null() && proof["turn_id"] == input["turn_id"])
+        });
     // The quiet reply readers need the confirmed partials until the watch ends.
     let quiet_watch = source["state"] == "accepted"
         && !completion["proof"]["quiet"].is_null()
@@ -59,8 +63,8 @@ fn settled(data: &Value, nonce: &str, entry: &Value, now: u64, unsent_notices: &
             .iter()
             .any(|kind| entry[*kind] == true)
         && verify_publication(nonce, entry).is_ok()
-        && !named
-        && !current_turn
+        && !pinned
+        && manager["activation_hold"]["notice_nonce"] != nonce
         && matches!(
             source["state"].as_str(),
             Some("accepted" | "withdrawn" | "rejected")
@@ -155,6 +159,32 @@ mod tests {
         data["outbox"].as_object().unwrap().len()
     }
 
+    #[test]
+    fn retention_preserves_the_original_publications_until_retirement_settles() {
+        let (dir, cfg, mut inbox) = ledger();
+        let mut next = inbox.data.clone();
+        next["messages"]["101"] = accepted("101");
+        let (first, proof) = publication("101", "turn-101", 1, false, "first");
+        let (last, tail) = publication("101", "turn-101", 2, true, "last");
+        next["outbox"][&first] = sent(&proof);
+        next["outbox"][&last] = row(&tail, "prepared");
+        next["outbox"][&last]["retry_at"] = json!(NOW);
+        next["manager"] = json!({"retirement":{"exhausted_input":{
+            "source_id":"101","turn_id":"turn-101","publication_nonces":[first,last],"final_nonce":last
+        }}});
+        pad(&mut next);
+        inbox.save(next).unwrap();
+        drop(inbox);
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        assert_eq!(inbox.publication(&first)["state"], "sent");
+        assert_eq!(inbox.publication(&last)["retry_at"], NOW);
+        let mut next = inbox.data.clone();
+        next["manager"]["retirement"] = Value::Null;
+        inbox.save(next).unwrap();
+        assert!(inbox.publication(&first).is_null());
+        assert_eq!(inbox.publication(&last)["retry_at"], NOW);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn incident_shaped_ledger_recovers_on_the_next_admission() {
         let (dir, cfg, inbox) = ledger();

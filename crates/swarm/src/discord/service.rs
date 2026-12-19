@@ -1,6 +1,8 @@
 //! Discord connector. Personal calls and guild worker admissions each own their Gateway event order.
 use super::config::{Config, Place, invalid, snowflake};
+use super::enrolled_worker::authority::Service as Authority;
 use super::{
+    dispatcher::Dispatcher,
     gateway,
     receipt::{Inbox, Observation},
     rest::Discord,
@@ -8,12 +10,15 @@ use super::{
 use crate::socket::DeadlineReader;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+mod routes;
 
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
@@ -31,7 +36,10 @@ pub(super) fn run(place: &Place, cfg: &Config, unattended: bool) -> io::Result<(
     if cfg.managed() {
         super::unit::ensure_supervisor(cfg, unattended)?;
     }
-    let inbox = Inbox::open(&place.dir, cfg)?;
+    let mut inbox = Inbox::open(&place.dir, cfg)?;
+    if personal {
+        inbox.retention_lease = Some(lease.try_clone()?);
+    }
     let api = Discord::connect(cfg)?;
     api.verify_app(cfg)?;
     if unattended
@@ -43,7 +51,7 @@ pub(super) fn run(place: &Place, cfg: &Config, unattended: bool) -> io::Result<(
     if personal {
         run_personal(place, cfg, bridge, inbox, api)
     } else {
-        run_guild(place, cfg, bridge, inbox, api)
+        run_guild(place, cfg, bridge, inbox, api, VecDeque::new())
     }
 }
 
@@ -63,139 +71,149 @@ fn run_personal(
             .unwrap_or("");
         inbox.checkpoint(baseline)?;
     }
-    let mut dispatcher = bridge.dispatcher(super::dispatcher::Dispatcher::open(cfg, &place.dir)?);
-    let mut _enrolled = attach(cfg, &inbox, dispatcher.as_ref())?;
-    let Some((mut driver, mut scope)) =
-        personal_gateway(place, cfg, &bridge, &mut inbox, &api, dispatcher.as_ref())?
-    else {
-        return Ok(());
-    };
-    if dispatcher.is_none() {
-        eprintln!(
-            "discord: personal Gateway connected. Verified requests are queued locally pending native dispatcher support."
-        );
-    }
-    let mut reprobe = Reprobe {
-        next: Some(Instant::now() + REPROBE_EVERY),
-        ..Default::default()
-    };
+    let (mut dispatcher, enrolled) = bridge
+        .dispatcher(open_dispatcher(cfg, &inbox, &place.dir))
+        .unzip();
+    let mut _enrolled = enrolled.flatten();
+    let mut reprobe = Reprobe::deferred();
     let mut pending_event = None;
     let mut dispatch_wait = None;
     let mut worker_read_after = None;
     let mut worker_send = None;
-    let mut next = Instant::now();
-    loop {
-        if bridge.serve(
+    let mut reconnect = false;
+    'gateway: loop {
+        let Some((driver, scope)) = personal_gateway(
+            place,
             cfg,
+            &bridge,
             &mut inbox,
-            driver.sequence.load(std::sync::atomic::Ordering::Acquire),
-            Live {
-                primary: dispatcher.as_ref(),
-                linked: &[],
-            },
-            driver.status(),
-        )? {
+            &api,
+            dispatcher.as_ref(),
+            reconnect,
+        )?
+        else {
             return Ok(());
+        };
+        reconnect = true;
+        if dispatcher.is_none() {
+            eprintln!(
+                "discord: personal Gateway connected. Verified requests are queued locally pending native dispatcher support."
+            );
         }
-        if let Some(event) = pending_event.take() {
-            match ingest(cfg, &mut inbox, &event, |id| api.owner_message(cfg, id)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    pending_event = Some(event);
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                Err(error) => return Err(error),
+        let mut next = Instant::now();
+        loop {
+            if bridge.serve(
+                cfg,
+                &mut inbox,
+                driver.sequence.load(std::sync::atomic::Ordering::Acquire),
+                routes::View {
+                    connected: true,
+                    primary: dispatcher.is_some(),
+                    selected: dispatcher.as_ref(),
+                    history_ready: true,
+                    unhealthy: held(&dispatch_wait, dispatcher.as_ref()),
+                    additional: &[],
+                },
+                driver.status(),
+            )? {
+                return Ok(());
             }
-        }
-        let wait = next
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(200));
-        match driver.inbound.recv_timeout(wait) {
-            Ok(Ok(super::call_runtime::Ingress::Discord(event))) => {
+            if let Some(event) = pending_event.take() {
                 match ingest(cfg, &mut inbox, &event, |id| api.owner_message(cfg, id)) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        pending_event = Some(event)
+                        pending_event = Some(event);
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
                     }
                     Err(error) => return Err(error),
                 }
-                // Drain the ordered Gateway feed before scheduling native work.
-                continue;
             }
-            Ok(Ok(super::call_runtime::Ingress::Transcript(origin, text))) => {
-                if let Some(scope) = &scope
-                    && !inbox.manager()["binding"].is_null()
-                    && super::call_runtime::verify_live(&place.dir, &origin).is_ok()
-                {
-                    inbox.admit_voice(scope, origin, &text)?;
-                }
-                continue;
-            }
-            Ok(Err(err)) => return Err(err),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(invalid("Discord Gateway owner exited"));
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        if Instant::now() >= next {
-            super::worker::tick(
-                cfg,
-                &mut inbox,
-                &api,
-                &mut worker_read_after,
-                &mut worker_send,
-            )?;
-            let mut waiting = false;
-            if let Some(dispatcher) = &dispatcher {
-                waiting = note_dispatch_wait(
-                    &mut dispatch_wait,
-                    dispatcher.tick_calls(cfg, &mut inbox, &api, Some((&place.dir, &driver))),
-                );
-                driver.discussion_ready.store(
-                    !inbox.manager()["binding"].is_null(),
-                    std::sync::atomic::Ordering::Release,
-                );
-            } else {
-                match reprobe.tick(&mut bridge, cfg, &mut inbox, &api, || {
-                    super::dispatcher::Dispatcher::open(cfg, &place.dir)
-                }) {
-                    Ok(Some(found)) => {
-                        eprintln!(
-                            "discord: native dispatcher is available; adopting it on this Gateway"
-                        );
-                        _enrolled = attach(cfg, &inbox, Some(&found))?;
-                        dispatcher = Some(found);
-                        if cfg.0["calls"].is_object() {
-                            // Calls start with the Gateway reader, so only a new one
-                            // takes them under the adopted dispatcher's scope.
-                            drop(driver);
-                            let Some(reopened) = personal_gateway(
-                                place,
-                                cfg,
-                                &bridge,
-                                &mut inbox,
-                                &api,
-                                dispatcher.as_ref(),
-                            )?
-                            else {
-                                return Ok(());
-                            };
-                            (driver, scope) = reopened;
+            let wait = next
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(200));
+            match driver.inbound.recv_timeout(wait) {
+                Ok(Ok(super::call_runtime::Ingress::Discord(event))) => {
+                    match ingest(cfg, &mut inbox, &event, |id| api.owner_message(cfg, id)) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            pending_event = Some(event)
                         }
+                        Err(error) => return Err(error),
                     }
-                    // A notice that cannot be staged or posted keeps the Gateway too.
-                    held => waiting = note_dispatch_wait(&mut dispatch_wait, held.map(drop)),
+                    // Drain the ordered Gateway feed before scheduling native work.
+                    continue;
                 }
+                Ok(Ok(super::call_runtime::Ingress::Transcript(origin, text))) => {
+                    if let Some(scope) = &scope
+                        && ready(
+                            &inbox,
+                            true,
+                            held(&dispatch_wait, dispatcher.as_ref()),
+                            scope,
+                        )
+                        && super::call_runtime::verify_live(&place.dir, &origin).is_ok()
+                    {
+                        inbox.admit_voice(scope, origin, &text)?;
+                    }
+                    continue;
+                }
+                Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    continue 'gateway;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
-            next = Instant::now()
-                + if waiting {
-                    Duration::from_secs(5)
-                } else if cfg.0["calls"].is_object() {
-                    Duration::from_millis(200)
+            if Instant::now() >= next {
+                super::worker::tick(
+                    cfg,
+                    &mut inbox,
+                    &api,
+                    &mut worker_read_after,
+                    &mut worker_send,
+                )?;
+                let mut waiting = false;
+                if let Some(dispatcher) = &dispatcher {
+                    waiting = note_dispatch_wait(
+                        &mut dispatch_wait,
+                        dispatcher.tick_calls(cfg, &mut inbox, &api, Some((&place.dir, &driver))),
+                    );
+                    inbox.ensure_healthy()?;
+                    driver.discussion_ready.store(
+                        scope.as_ref().is_some_and(|scope| {
+                            ready(&inbox, true, held(&dispatch_wait, Some(dispatcher)), scope)
+                        }),
+                        std::sync::atomic::Ordering::Release,
+                    );
                 } else {
-                    Duration::from_secs(1)
-                };
+                    match reprobe.tick(&mut bridge, cfg, &mut inbox, &api, |inbox| {
+                        open_dispatcher(cfg, inbox, &place.dir)
+                    }) {
+                        Ok(Some((found, authority))) => {
+                            eprintln!(
+                                "discord: native dispatcher is available; adopting it on this Gateway"
+                            );
+                            _enrolled = authority;
+                            dispatcher = Some(found);
+                            if cfg.0["calls"].is_object() {
+                                // Calls start with the Gateway reader, so only a new one
+                                // takes them under the adopted dispatcher's scope.
+                                continue 'gateway;
+                            }
+                        }
+                        // A notice that cannot be staged or posted keeps the Gateway too.
+                        held => waiting = note_dispatch_wait(&mut dispatch_wait, held.map(drop)),
+                    }
+                }
+                inbox.ensure_healthy()?;
+                next = Instant::now()
+                    + if waiting {
+                        Duration::from_secs(5)
+                    } else if cfg.0["calls"].is_object() {
+                        Duration::from_millis(200)
+                    } else {
+                        Duration::from_secs(1)
+                    };
+            }
         }
     }
 }
@@ -208,44 +226,55 @@ fn personal_gateway(
     bridge: &Bridge,
     inbox: &mut Inbox,
     api: &Discord,
-    dispatcher: Option<&super::dispatcher::Dispatcher>,
+    dispatcher: Option<&Dispatcher>,
+    reconnect: bool,
 ) -> io::Result<Option<(super::call_runtime::Driver, Option<Value>)>> {
-    let Some((socket, cursor)) = open_after_budget(
-        || gateway::open(cfg),
-        |pause| serve_for(bridge, cfg, inbox, pause),
+    let Some((socket, cursor)) = open_gateway(
+        inbox,
+        |inbox| {
+            let connection = gateway::open(cfg)?;
+            repair(inbox, |before| api.owner_history(cfg, before, 100))?;
+            Ok(connection)
+        },
+        |inbox, pause| serve_for(bridge, cfg, inbox, pause),
+        reconnect,
     )?
     else {
         return Ok(None);
     };
-    repair(inbox, |before| api.owner_history(cfg, before, 100))?;
     // Serialize binding the call control socket with normal disconnect.
     let call_start = cfg.0["calls"].is_object().then(|| place.lock()).transpose();
     let scope = match &call_start {
         Ok(_) => dispatcher.map(|dispatcher| dispatcher.scope(cfg)),
         Err(_) => None,
     };
-    let driver = super::call_runtime::Driver::start(socket, cursor, cfg, &place.dir, scope.clone());
-    drop(call_start);
-    driver.discussion_ready.store(
-        !inbox.manager()["binding"].is_null(),
-        std::sync::atomic::Ordering::Release,
+    let driver = super::call_runtime::Driver::start(
+        socket,
+        cursor,
+        cfg,
+        &place.dir,
+        scope.clone(),
+        &bridge.calls,
     );
+    drop(call_start);
     Ok(Some((driver, scope)))
 }
 
 /// Adopts the persisted launch and, for an enrolled project, starts send authority.
-fn attach(
+fn open_dispatcher(
     cfg: &Config,
     inbox: &Inbox,
-    dispatcher: Option<&super::dispatcher::Dispatcher>,
-) -> io::Result<Option<super::enrolled_worker::authority::Service>> {
-    let Some(dispatcher) = dispatcher else {
-        return Ok(None);
-    };
-    dispatcher.adopt(inbox.manager());
-    (cfg.text("project_access") == "enrolled")
-        .then(|| dispatcher.start_send_authority(cfg))
+    dir: &std::path::Path,
+) -> Result<(Dispatcher, Option<Authority>), String> {
+    let found = Dispatcher::open(cfg, dir).map_err(|_| "native dispatcher unavailable")??;
+    if !inbox.manager().is_null() && !found.adopt(inbox.manager()) {
+        return Err("persisted native manager launch differs from this place".into());
+    }
+    let authority = (cfg.text("project_access") == "enrolled")
+        .then(|| found.start_send_authority(cfg))
         .transpose()
+        .map_err(|_| "native dispatcher send authority unavailable")?;
+    Ok((found, authority))
 }
 
 const REPROBE_EVERY: Duration = Duration::from_secs(60);
@@ -260,23 +289,35 @@ struct Reprobe {
 }
 
 impl Reprobe {
+    fn deferred() -> Self {
+        Self {
+            next: Some(Instant::now() + REPROBE_EVERY),
+            ..Self::default()
+        }
+    }
+
+    fn due(&mut self, now: Instant) -> bool {
+        if self.next.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.next = Some(now + REPROBE_EVERY);
+        true
+    }
+
     fn tick<T>(
         &mut self,
         bridge: &mut Bridge,
         cfg: &Config,
         inbox: &mut Inbox,
         api: &impl super::dispatcher::Audience,
-        open: impl FnOnce() -> io::Result<Result<T, String>>,
+        open: impl FnOnce(&Inbox) -> Result<T, String>,
     ) -> io::Result<Option<T>> {
-        if self.next.is_none_or(|at| Instant::now() >= at) {
-            self.next = Some(Instant::now() + REPROBE_EVERY);
-            let opened = open()
-                .unwrap_or_else(|error| Err(format!("native dispatcher unavailable: {error}")));
+        if self.due(Instant::now()) {
+            let opened = open(inbox);
             if let Some(found) = bridge.dispatcher(opened) {
                 return Ok(Some(found));
             }
         }
-        let reason = bridge.disabled_reason.clone();
         super::dispatcher::notice_stall(
             cfg,
             inbox,
@@ -284,7 +325,7 @@ impl Reprobe {
             &mut self.stalled,
             true,
             false,
-            |inbox, id| inbox.stage_disabled_notice(id, &reason),
+            Inbox::stage_disabled_notice,
         )?;
         Ok(None)
     }
@@ -315,7 +356,8 @@ struct LinkedDiscussion<'a> {
     inbox: Inbox,
     dispatcher: Option<super::dispatcher::Dispatcher>,
     _enrolled: Option<super::enrolled_worker::authority::Service>,
-    unhealthy: bool,
+    dispatch_wait: Option<String>,
+    reprobe: Reprobe,
     history_ready: bool,
     next_history_check: Instant,
 }
@@ -334,24 +376,18 @@ impl<'a> LinkedDiscussion<'a> {
             inbox.checkpoint("")?;
         }
         let thread = super::team_thread::ThreadAudience { route, api };
-        let dispatcher = super::dispatcher::Dispatcher::open(&cfg, &directory)?
+        let (dispatcher, enrolled) = open_dispatcher(&cfg, &inbox, &directory)
             .map_err(|reason| eprintln!("discord: {reason}"))
-            .ok();
-        if let Some(dispatcher) = &dispatcher {
-            dispatcher.adopt(inbox.manager());
-        }
-        let enrolled = dispatcher
-            .as_ref()
-            .filter(|_| cfg.text("project_access") == "enrolled")
-            .map(|dispatcher| dispatcher.start_send_authority(&cfg))
-            .transpose()?;
+            .ok()
+            .unzip();
         Ok(Self {
             cfg,
             thread,
             inbox,
             dispatcher,
-            _enrolled: enrolled,
-            unhealthy: false,
+            _enrolled: enrolled.flatten(),
+            dispatch_wait: None,
+            reprobe: Reprobe::deferred(),
             history_ready: false,
             next_history_check: Instant::now(),
         })
@@ -366,45 +402,70 @@ impl<'a> LinkedDiscussion<'a> {
         Ok(Some(scope))
     }
 
-    fn repair_history(&mut self) {
+    fn repair_history(&mut self) -> io::Result<()> {
         self.history_ready =
             refresh_linked_history(&self.cfg, &mut self.inbox, &self.thread).unwrap_or(false);
+        self.inbox.ensure_healthy()
     }
 
-    fn tick(&mut self, place: &Place, driver: &super::call_runtime::Driver) {
+    fn tick(&mut self, place: &Place, driver: &super::call_runtime::Driver) -> io::Result<()> {
         if Instant::now() >= self.next_history_check {
             self.next_history_check = Instant::now() + Duration::from_secs(5);
             if !self.history_ready {
-                self.repair_history();
+                self.repair_history()?;
             }
             let _ = super::team_history::send_gap_notice(&self.cfg, &mut self.inbox, &self.thread);
+            self.inbox.ensure_healthy()?;
         }
-        if !self.history_ready {
-            return;
-        }
-        if let Some(dispatcher) = &self.dispatcher {
-            let before = self.unhealthy;
-            self.unhealthy = dispatcher
-                .tick_calls(
+        if self.history_ready
+            && let Some(dispatcher) = &self.dispatcher
+        {
+            note_dispatch_wait(
+                &mut self.dispatch_wait,
+                dispatcher.tick_calls(
                     &self.cfg,
                     &mut self.inbox,
                     &self.thread,
                     Some((&place.dir, driver)),
-                )
-                .is_err();
-            if self.unhealthy && !before {
-                eprintln!(
-                    "discord: linked discussion {} is waiting for native reconciliation",
-                    self.thread.route.thread
-                );
-            }
+                ),
+            );
+            self.inbox.ensure_healthy()?;
         }
+        Ok(())
     }
+}
+
+fn held(wait: &Option<String>, dispatcher: Option<&Dispatcher>) -> bool {
+    wait.is_some() || dispatcher.is_none_or(Dispatcher::blocked)
+}
+
+fn ready(inbox: &Inbox, history_ready: bool, held: bool, scope: &Value) -> bool {
+    let manager = inbox.manager();
+    let binding = &manager["binding"];
+    history_ready
+        && !held
+        && inbox.ensure_healthy().is_ok()
+        && routes::unconfirmed(inbox) == 0
+        && !inbox.manager_exit_held()
+        && !inbox.team_gap_pending()
+        && manager["activation_hold"].is_null()
+        && manager["retirement"].is_null()
+        && manager["launch"] == scope["launch"]
+        && binding["conversation_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        && binding["conversation_id"] == scope["launch"]["manager"]["conversation_id"]
+        && binding["session"].as_str().is_some_and(|s| !s.is_empty())
+        && binding["session"] == manager["session"]
+        && binding["session_instance"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
 }
 
 fn call_ready(
     inbox: &Inbox,
     history_ready: bool,
+    primary_held: bool,
     additional: &[LinkedDiscussion<'_>],
     scope: Option<&Value>,
 ) -> bool {
@@ -412,15 +473,33 @@ fn call_ready(
         return false;
     };
     if scope["call_place"].is_null() {
-        return history_ready && !inbox.manager()["binding"].is_null();
+        return ready(inbox, history_ready, primary_held, scope);
     }
     additional.iter().any(|slot| {
-        scope["guild_id"] == slot.thread.route.guild
-            && scope["channel_id"] == slot.thread.route.thread
-            && slot.history_ready
-            && !slot.unhealthy
-            && !slot.inbox.manager()["binding"].is_null()
+        slot.thread.route.matches(scope)
+            && ready(
+                &slot.inbox,
+                slot.history_ready,
+                held(&slot.dispatch_wait, slot.dispatcher.as_ref()),
+                scope,
+            )
     })
+}
+
+/// Probe at most one eligible discussion per pass, even after a long outage.
+fn due_route(
+    cursor: &mut usize,
+    count: usize,
+    mut due: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    for _ in 0..count {
+        let index = *cursor % count;
+        *cursor = (index + 1) % count;
+        if due(index) {
+            return Some(index);
+        }
+    }
+    None
 }
 
 fn run_guild(
@@ -429,6 +508,7 @@ fn run_guild(
     mut bridge: Bridge,
     mut inbox: Inbox,
     api: Discord,
+    mut guild_events: VecDeque<Value>,
 ) -> io::Result<()> {
     if inbox.cursor().is_none() {
         inbox.checkpoint("")?;
@@ -441,7 +521,7 @@ fn run_guild(
         if next.0 != cfg.0 {
             drop(inbox);
             let inbox = Inbox::open(&place.dir, &next)?;
-            return run_guild(place, &next, bridge, inbox, api);
+            return run_guild(place, &next, bridge, inbox, api, guild_events);
         }
     }
     let mut enrollment = cfg.clone();
@@ -459,22 +539,15 @@ fn run_guild(
     let mut dispatch_wait = None;
     let mut worker_read_after = None;
     let mut worker_send: Option<super::worker::Flight> = None;
-    let mut guild_events = std::collections::VecDeque::new();
+    let mut reprobe = Reprobe::deferred();
+    let mut probe_cursor = 0;
     let thread = super::team_thread::Route::configured(cfg)?
         .map(|route| super::team_thread::ThreadAudience { route, api: &api });
-    let dispatcher = if thread.is_some() {
-        bridge.dispatcher(super::dispatcher::Dispatcher::open(cfg, &place.dir)?)
-    } else {
-        None
-    };
-    if let Some(dispatcher) = &dispatcher {
-        dispatcher.adopt(inbox.manager());
-    }
-    let _enrolled = dispatcher
+    let (mut dispatcher, enrolled) = thread
         .as_ref()
-        .filter(|_| cfg.text("project_access") == "enrolled")
-        .map(|dispatcher| dispatcher.start_send_authority(cfg))
-        .transpose()?;
+        .and_then(|_| bridge.dispatcher(open_dispatcher(cfg, &inbox, &place.dir)))
+        .unzip();
+    let mut _enrolled = enrolled.flatten();
     let mut additional = super::team_thread::Route::additional(cfg)?
         .into_iter()
         .map(|(route, cfg)| LinkedDiscussion::open(place, route, cfg, &api))
@@ -487,27 +560,51 @@ fn run_guild(
             discussion.mark_team_gap()?;
         }
     }
-    let scope = if let Some(selected) = additional
+    let mut scope = if let Some(selected) = additional
         .iter()
         .find(|slot| slot.thread.route.accepts_voice(cfg))
     {
         selected.scope(place)?
     } else {
-        dispatcher.as_ref().map(|dispatcher| dispatcher.scope(cfg))
+        dispatcher
+            .as_ref()
+            .filter(|_| thread.as_ref().is_some_and(|t| t.route.accepts_voice(cfg)))
+            .map(|dispatcher| dispatcher.scope(cfg))
     };
-    let Some((mut driver, mut history_ready)) = open_gateway(
+    let connect = |bridge: &Bridge,
+                   cfg: &Config,
+                   inbox: &mut Inbox,
+                   additional: &mut [LinkedDiscussion<'_>],
+                   scope: Option<Value>,
+                   reconnect| {
+        open_gateway(
+            &mut (inbox, additional),
+            |(inbox, slots)| {
+                guild_gateway(
+                    place,
+                    cfg,
+                    inbox,
+                    thread.as_ref(),
+                    slots,
+                    scope.clone(),
+                    &bridge.calls,
+                )
+            },
+            |(inbox, slots), pause| {
+                for slot in slots.iter() {
+                    slot.inbox.ensure_healthy()?;
+                }
+                serve_for(bridge, cfg, inbox, pause)
+            },
+            reconnect,
+        )
+    };
+    let Some((mut driver, mut history_ready)) = connect(
+        &bridge,
+        &enrollment,
         &mut inbox,
-        |inbox| {
-            guild_gateway(
-                place,
-                cfg,
-                inbox,
-                thread.as_ref(),
-                &mut additional,
-                scope.clone(),
-            )
-        },
-        |inbox, pause| serve_for(&bridge, cfg, inbox, pause),
+        &mut additional,
+        scope.clone(),
         false,
     )?
     else {
@@ -528,7 +625,29 @@ fn run_guild(
             let _ = worker_send.take().unwrap().join.join();
         }
         if worker_send.is_none() {
-            while let Some(event) = guild_events.pop_front() {
+            loop {
+                let event = guild_events.pop_front();
+                let route = match &event {
+                    Some(event) => {
+                        super::thread_creation::ingest(&enrollment, &mut inbox, &api, event)?
+                    }
+                    None => super::thread_creation::retry_due(&enrollment, &mut inbox, &api)?,
+                };
+                if let Some(route) = route {
+                    let next = place.link_automatic(&enrollment, route.clone())?;
+                    inbox.finish_thread_creation(&next)?;
+                    if thread.is_none() {
+                        drop(driver);
+                        drop(additional);
+                        drop(_guild_authority);
+                        drop(inbox);
+                        let inbox = Inbox::open(&place.dir, &next)?;
+                        return run_guild(place, &next, bridge, inbox, api, guild_events);
+                    }
+                    add_linked(place, &api, &next, &route, &mut additional)?;
+                    enrollment = next;
+                }
+                let Some(event) = event else { break };
                 ingest_guild(
                     cfg,
                     &mut inbox,
@@ -541,182 +660,208 @@ fn run_guild(
             }
         }
         if bridge.serve(
-            cfg,
+            &enrollment,
             &mut inbox,
             driver.sequence.load(Ordering::Acquire),
-            Live {
-                primary: dispatcher.as_ref(),
-                linked: &additional,
+            routes::View {
+                connected: true,
+                primary: dispatcher.is_some(),
+                selected: dispatcher.as_ref(),
+                history_ready,
+                unhealthy: held(&dispatch_wait, dispatcher.as_ref()),
+                additional: &additional,
             },
             driver.status(),
         )? {
             return Ok(());
         }
-        super::worker::tick(
-            cfg,
-            &mut inbox,
-            &api,
-            &mut worker_read_after,
-            &mut worker_send,
-        )?;
+        let mut reopen = false;
         if worker_send.is_none() {
+            let now = Instant::now();
+            if let Some(index) = due_route(&mut probe_cursor, additional.len() + 1, |index| {
+                if index == 0 {
+                    thread.is_some() && history_ready && dispatcher.is_none() && reprobe.due(now)
+                } else {
+                    let slot = &mut additional[index - 1];
+                    slot.history_ready && slot.dispatcher.is_none() && slot.reprobe.due(now)
+                }
+            }) {
+                if index == 0 {
+                    if let Some((found, authority)) =
+                        bridge.dispatcher(open_dispatcher(cfg, &inbox, &place.dir))
+                    {
+                        _enrolled = authority;
+                        dispatcher = Some(found);
+                        if thread.as_ref().is_some_and(|t| t.route.accepts_voice(cfg)) {
+                            scope = dispatcher.as_ref().map(|d| d.scope(cfg));
+                            reopen = true;
+                        }
+                    }
+                } else {
+                    let slot = &mut additional[index - 1];
+                    let directory = slot.thread.route.directory(&place.dir.canonicalize()?)?;
+                    match open_dispatcher(&slot.cfg, &slot.inbox, &directory) {
+                        Ok((found, authority)) => {
+                            slot._enrolled = authority;
+                            slot.dispatcher = Some(found);
+                            if slot.thread.route.accepts_voice(cfg) {
+                                scope = slot.scope(place)?;
+                                reopen = true;
+                            }
+                        }
+                        Err(reason) => {
+                            note_dispatch_wait(
+                                &mut slot.dispatch_wait,
+                                Err(io::Error::other(reason)),
+                            );
+                        }
+                    }
+                }
+            }
             if let Some(thread) = &thread {
                 if Instant::now() >= next_history_check {
                     next_history_check = Instant::now() + Duration::from_secs(5);
                     if !history_ready {
                         history_ready =
                             refresh_linked_history(cfg, &mut inbox, thread).unwrap_or(false);
+                        inbox.ensure_healthy()?;
                     }
                     let _ = super::team_history::send_gap_notice(cfg, &mut inbox, thread);
+                    inbox.ensure_healthy()?;
                 }
                 if history_ready && let Some(dispatcher) = &dispatcher {
                     note_dispatch_wait(
                         &mut dispatch_wait,
                         dispatcher.tick_calls(cfg, &mut inbox, thread, Some((&place.dir, &driver))),
                     );
+                    inbox.ensure_healthy()?;
                 }
             }
             for slot in &mut additional {
-                slot.tick(place, &driver);
+                slot.tick(place, &driver)?;
             }
             driver.discussion_ready.store(
-                call_ready(&inbox, history_ready, &additional, scope.as_ref()),
+                !reopen
+                    && call_ready(
+                        &inbox,
+                        history_ready,
+                        held(&dispatch_wait, dispatcher.as_ref()),
+                        &additional,
+                        scope.as_ref(),
+                    ),
                 Ordering::Release,
             );
-        }
-        if worker_send.is_none()
-            && let Some(route) = super::thread_creation::retry_due(&enrollment, &mut inbox, &api)?
-        {
-            let next = place.link_automatic(&enrollment, route.clone())?;
-            inbox.finish_thread_creation(&next)?;
-            if thread.is_none() {
-                drop(driver);
-                drop(additional);
-                drop(_guild_authority);
-                drop(inbox);
-                let inbox = Inbox::open(&place.dir, &next)?;
-                return run_guild(place, &next, bridge, inbox, api);
-            }
-            add_linked(place, &api, &next, &route, &mut additional)?;
-            enrollment = next;
-        }
-        let event = match driver.inbound.recv_timeout(Duration::from_millis(200)) {
-            Ok(Ok(Ingress::Discord(event))) => event,
-            Ok(Ok(Ingress::Transcript(origin, text))) => {
-                if let Some(scope) = &scope
-                    && call_ready(&inbox, history_ready, &additional, Some(scope))
-                    && super::call_runtime::verify_live(&place.dir, &origin).is_ok()
-                {
-                    if scope["call_place"].is_null() {
-                        inbox.admit_voice(scope, origin, &text)?;
-                    } else if let Some(slot) = additional.iter_mut().find(|slot| {
-                        origin["guild_id"] == slot.thread.route.guild
-                            && origin["channel_id"] == slot.thread.route.thread
-                    }) {
-                        slot.inbox.admit_voice(scope, origin, &text)?;
-                    }
-                }
-                continue;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                // Retire the only Gateway owner before reconnecting. A disputed
-                // native effect remains in its original ledger entry.
-                drop(driver);
-                if let Some(flight) = worker_send.take() {
-                    super::worker_proof::invalidate(&place.dir, Some(&flight.operation))?;
-                    let _ = flight.join.join();
-                }
-                inbox.mark_team_gap()?;
-                for slot in &mut additional {
-                    slot.inbox.mark_team_gap()?;
-                }
-                guild_events.clear();
-                if bridge.serve(cfg, &mut inbox, 0, Live::default(), "unavailable")? {
-                    return Ok(());
-                }
-                let Some(connected) = open_gateway(
+            // Give every free pass to the discussions before starting another worker flight.
+            if !reopen {
+                super::worker::tick(
+                    cfg,
                     &mut inbox,
-                    |inbox| {
-                        guild_gateway(
-                            place,
-                            cfg,
-                            inbox,
-                            thread.as_ref(),
-                            &mut additional,
-                            scope.clone(),
+                    &api,
+                    &mut worker_read_after,
+                    &mut worker_send,
+                )?;
+            }
+        }
+        let incoming = if reopen {
+            None
+        } else {
+            match driver.inbound.recv_timeout(Duration::from_millis(200)) {
+                Ok(Ok(Ingress::Discord(event))) => Some(event),
+                Ok(Ok(Ingress::Transcript(origin, text))) => {
+                    if let Some(scope) = &scope
+                        && call_ready(
+                            &inbox,
+                            history_ready,
+                            held(&dispatch_wait, dispatcher.as_ref()),
+                            &additional,
+                            Some(scope),
                         )
-                    },
-                    |inbox, pause| serve_for(&bridge, cfg, inbox, pause),
-                    true,
-                )?
-                else {
-                    return Ok(());
-                };
-                (driver, history_ready) = connected;
-                next_history_check = Instant::now();
-                continue;
+                        && super::call_runtime::verify_live(&place.dir, &origin).is_ok()
+                    {
+                        if scope["call_place"].is_null() {
+                            inbox.admit_voice(scope, origin, &text)?;
+                        } else if let Some(slot) = additional
+                            .iter_mut()
+                            .find(|slot| slot.thread.route.matches(scope))
+                        {
+                            slot.inbox.admit_voice(scope, origin, &text)?;
+                        }
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
             }
         };
-        if worker_send.is_none()
-            && let Some(route) =
-                super::thread_creation::ingest(&enrollment, &mut inbox, &api, &event)?
-        {
-            let next = place.link_automatic(&enrollment, route.clone())?;
-            inbox.finish_thread_creation(&next)?;
-            if thread.is_none() {
-                drop(driver);
-                drop(additional);
-                drop(_guild_authority);
-                drop(inbox);
-                let inbox = Inbox::open(&place.dir, &next)?;
-                return run_guild(place, &next, bridge, inbox, api);
-            }
-            add_linked(place, &api, &next, &route, &mut additional)?;
-            enrollment = next;
-        }
-        if let Some(flight) = &worker_send {
-            use super::worker_proof::Invalidation;
-            match super::worker_proof::invalidates(
-                cfg,
-                inbox.worker_source(&flight.operation),
-                &event,
-            ) {
-                Invalidation::None => {}
-                Invalidation::Refresh => super::worker_proof::invalidate(&place.dir, None)?,
-                Invalidation::Cancel => {
-                    super::worker_proof::invalidate(&place.dir, Some(&flight.operation))?
+        if let Some(event) = incoming {
+            if let Some(flight) = &worker_send {
+                use super::worker_proof::Invalidation;
+                match super::worker_proof::invalidates(
+                    cfg,
+                    inbox.worker_source(&flight.operation),
+                    &event,
+                ) {
+                    Invalidation::None => {}
+                    Invalidation::Refresh => super::worker_proof::invalidate(&place.dir, None)?,
+                    Invalidation::Cancel => {
+                        super::worker_proof::invalidate(&place.dir, Some(&flight.operation))?
+                    }
+                }
+
+                if !super::guild::needs_ingest(&enrollment, &inbox, &event, &guild_events)
+                    && !thread
+                        .as_ref()
+                        .is_some_and(|thread| thread.route.matches(&event["d"]))
+                    && !additional
+                        .iter()
+                        .any(|slot| slot.thread.route.matches(&event["d"]))
+                {
+                    continue;
                 }
             }
-        }
-        if worker_send.is_some() {
-            if !super::guild::needs_ingest(cfg, &inbox, &event)
-                && !thread
-                    .as_ref()
-                    .is_some_and(|thread| thread.route.matches(&event["d"]))
-                && !additional
-                    .iter()
-                    .any(|slot| slot.thread.route.matches(&event["d"]))
-            {
+            // Direct and deferred events share the same thread opening and admission path.
+            if guild_events.len() < 128 {
+                guild_events.push_back(event);
                 continue;
             }
-            if guild_events.len() >= 128 {
-                return Err(invalid(
-                    "guild event backlog exceeded its safe bound during a worker effect",
-                ));
-            }
-            guild_events.push_back(event);
-        } else {
-            ingest_guild(
-                cfg,
-                &mut inbox,
-                &api,
-                thread.as_ref(),
-                history_ready,
-                &mut additional,
-                &event,
-            )?;
+            eprintln!(
+                "discord: guild event backlog exceeded its safe bound during a worker effect"
+            );
         }
+        // Retire the only Gateway owner before reconnecting. A disputed
+        // native effect remains in its original ledger entry.
+        driver.discussion_ready.store(false, Ordering::Release);
+        if let Some(flight) = worker_send.take() {
+            super::worker_proof::invalidate(&place.dir, Some(&flight.operation))?;
+            let _ = flight.join.join();
+        }
+        drop(driver);
+        inbox.mark_team_gap()?;
+        for slot in &mut additional {
+            slot.inbox.mark_team_gap()?;
+        }
+        if bridge.serve(
+            &enrollment,
+            &mut inbox,
+            0,
+            routes::View::offline(),
+            "unavailable",
+        )? {
+            return Ok(());
+        }
+        let Some(connected) = connect(
+            &bridge,
+            &enrollment,
+            &mut inbox,
+            &mut additional,
+            scope.clone(),
+            true,
+        )?
+        else {
+            return Ok(());
+        };
+        (driver, history_ready) = connected;
+        next_history_check = Instant::now();
     }
 }
 
@@ -759,13 +904,14 @@ fn add_linked<'a>(
         })
         .ok_or_else(|| invalid("verified new thread lacks its durable linked scope"))?;
     let mut slot = LinkedDiscussion::open(place, route, cfg, api)?;
-    slot.repair_history();
+    slot.repair_history()?;
     additional.push(slot);
     Ok(())
 }
 
 /// Opens the Gateway, waiting out a spent IDENTIFY budget in process so the
 /// unit does not restart every 10s. `None` means a stop arrived while waiting.
+#[cfg(test)]
 fn open_after_budget<T>(
     mut open: impl FnMut() -> io::Result<T>,
     mut wait: impl FnMut(Duration) -> io::Result<bool>,
@@ -839,7 +985,8 @@ fn serve_for(
 ) -> io::Result<bool> {
     let until = Instant::now() + pause;
     loop {
-        if bridge.serve(cfg, inbox, 0, Live::default(), "unavailable")? {
+        inbox.ensure_healthy()?;
+        if bridge.serve(cfg, inbox, 0, routes::View::offline(), "unavailable")? {
             return Ok(true);
         }
         let left = until.saturating_duration_since(Instant::now());
@@ -857,23 +1004,21 @@ fn guild_gateway(
     thread: Option<&super::team_thread::ThreadAudience<'_>>,
     additional: &mut [LinkedDiscussion<'_>],
     scope: Option<Value>,
+    calls: &super::call_room::Continuity,
 ) -> io::Result<(super::call_runtime::Driver, bool)> {
     let (socket, cursor) = gateway::open(cfg)?;
     let history_ready = match thread {
-        Some(thread) => refresh_linked_history(cfg, inbox, thread)?,
+        Some(thread) => refresh_linked_history(cfg, inbox, thread).unwrap_or(false),
         None => true,
     };
+    inbox.ensure_healthy()?;
     for slot in additional.iter_mut() {
-        slot.repair_history();
+        slot.repair_history()?;
     }
-    let ready = call_ready(inbox, history_ready, additional, scope.as_ref());
     let call_start = cfg.0["calls"].is_object().then(|| place.lock()).transpose();
     let scope = if call_start.is_ok() { scope } else { None };
-    let driver = super::call_runtime::Driver::start(socket, cursor, cfg, &place.dir, scope);
+    let driver = super::call_runtime::Driver::start(socket, cursor, cfg, &place.dir, scope, calls);
     drop(call_start);
-    driver
-        .discussion_ready
-        .store(ready, std::sync::atomic::Ordering::Release);
     Ok((driver, history_ready))
 }
 
@@ -1078,6 +1223,7 @@ struct Bridge {
     lock_id: (u64, u64),
     notices: Option<super::schedule_notice::Watch>,
     disabled_reason: String,
+    calls: super::call_room::Continuity,
 }
 
 impl Bridge {
@@ -1090,6 +1236,7 @@ impl Bridge {
             lock_id: (0, 0),
             notices: None,
             disabled_reason: String::new(),
+            calls: Default::default(),
         };
         this.listener.set_nonblocking(true)?;
         Ok(this)
@@ -1102,7 +1249,11 @@ impl Bridge {
                 self.disabled_reason.clear();
                 Some(dispatcher)
             }
-            Err(reason) => {
+            Err(raw) => {
+                let reason = match raw.as_str() {
+                    "native dispatcher disabled: daemon lacks manager-launch" => raw,
+                    _ => "native dispatcher disabled: supervisor unavailable".to_owned(),
+                };
                 if reason != self.disabled_reason {
                     eprintln!("discord: {reason}");
                     self.disabled_reason = reason;
@@ -1112,23 +1263,24 @@ impl Bridge {
         }
     }
 
-    fn serve(
+    fn serve<'a>(
         &self,
         cfg: &Config,
         inbox: &mut Inbox,
         sequence: u64,
-        live: Live<'_, '_>,
+        routes: impl Into<routes::View<'a>>,
         calls: &str,
     ) -> io::Result<bool> {
+        inbox.ensure_healthy()?;
         let (mut client, _) = match self.listener.accept() {
             Ok(pair) => pair,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(err) => return Err(err),
         };
-        match request(&mut client, cfg, inbox, sequence, live, calls, Some(self)) {
-            Ok(stop) => Ok(stop),
-            Err(_) => Ok(false), // A bad local request must not stop Gateway.
-        }
+        let stop = request(&mut client, cfg, inbox, sequence, routes, calls, Some(self));
+        // Malformed requests are local, but an uncertain receipt poisons the writer.
+        inbox.ensure_healthy()?;
+        Ok(stop.unwrap_or(false))
     }
 }
 
@@ -1140,12 +1292,6 @@ impl Drop for Bridge {
             let _ = fs::remove_file(&self.path);
         }
     }
-}
-
-#[derive(Default)]
-struct Live<'a, 'api> {
-    primary: Option<&'a super::dispatcher::Dispatcher>,
-    linked: &'a [LinkedDiscussion<'api>],
 }
 
 #[derive(Default)]
@@ -1200,12 +1346,12 @@ impl QueueStatus {
     }
 }
 
-fn request(
+fn request<'a>(
     stream: &mut UnixStream,
     cfg: &Config,
     inbox: &mut Inbox,
     sequence: u64,
-    live: Live<'_, '_>,
+    routes: impl Into<routes::View<'a>>,
     calls: &str,
     bridge: Option<&Bridge>,
 ) -> io::Result<bool> {
@@ -1254,56 +1400,14 @@ fn request(
         let identity = Sha256::digest(cfg.text("installation_id").as_bytes());
         let stop_path = format!("/installation-v1/{identity:x}/shutdown");
         let stop = method == "POST" && path == stop_path && body == b"{}";
+        let routes = routes.into();
         if method == "GET" && path == "/status" && length == 0 {
             let mut status = cfg.status();
-            status["connected"] = json!(true);
+            status["connected"] = json!(routes.connected);
             if cfg.0["calls"].is_object() {
                 status["calls"] = json!(calls);
             }
-            let native =
-                live.primary.is_some() || live.linked.iter().any(|slot| slot.dispatcher.is_some());
-            let mut queues = QueueStatus::default();
-            queues.add(
-                inbox,
-                cfg.0["team_discussion"]["thread_id"]
-                    .as_str()
-                    .unwrap_or_default(),
-                live.primary.is_some_and(|dispatcher| dispatcher.blocked()),
-            );
-            for slot in live.linked {
-                queues.add(
-                    &slot.inbox,
-                    &slot.thread.route.thread,
-                    slot.unhealthy
-                        || slot
-                            .dispatcher
-                            .as_ref()
-                            .is_some_and(|dispatcher| dispatcher.blocked()),
-                );
-            }
-            let (prepared, sending) = (queues.prepared, queues.sending);
-            status["teammate"] = json!({
-                "pending": prepared + sending,
-                "gateway_sequence": sequence,
-                "gap_epoch": inbox.team_gap_epoch(),
-                "ingress_issue": if inbox.team_gap_epoch() > 0 {
-                    "guild mentions outside the linked thread may have been missed during a Gateway gap"
-                } else if native { "" } else { "native dispatcher reconciliation is unavailable" }
-            });
-            if !queues.discussions.is_empty() {
-                status["teammate"]["discussions"] = json!(queues.discussions);
-            }
-            status["connector"] = json!({
-                "state": if native { "scoped_dispatcher" } else { "receipt_only" },
-                "pending_admissions": prepared + sending,
-                "prepared_admissions": prepared,
-                "sending_admissions": sending,
-                "manager_input": queues.phase(),
-                "manager_exit_held": queues.held,
-                "manager_startup_exit_held": queues.startup_held,
-                "blocked_discussions": queues.blocked,
-                "worker_deliveries":queues.deliveries
-            });
+            routes.project(cfg, inbox, &mut status, sequence);
             if let Some(bridge) = bridge.filter(|bridge| !bridge.disabled_reason.is_empty()) {
                 status["connector"]["disabled_reason"] = json!(bridge.disabled_reason);
             }
@@ -1336,7 +1440,7 @@ fn request(
                 .ok_or_else(|| invalid("missing worker session ID"))?;
             inbox.set_worker_excluded(target, path.ends_with("/exclude"))?;
             let mut status = cfg.status();
-            status["connected"] = json!(true);
+            status["connected"] = json!(routes.connected);
             status["connector"] = json!({"worker_deliveries":inbox.worker_status()});
             respond(stream, "200 OK", status)?;
         } else if stop {
@@ -1448,6 +1552,60 @@ mod tests {
     use crate::supervisor::runtime;
 
     #[test]
+    fn guild_reprobes_are_independent_and_fair_across_all_configured_routes() {
+        let mut probes: [Reprobe; 17] = std::array::from_fn(|_| Reprobe::default());
+        let mut cursor = 3;
+        let now = Instant::now();
+        for index in (3..17).chain(0..3) {
+            assert_eq!(
+                due_route(&mut cursor, probes.len(), |i| probes[i].due(now)),
+                Some(index)
+            );
+        }
+        assert_eq!(
+            due_route(&mut cursor, probes.len(), |i| probes[i].due(now)),
+            None
+        );
+        let later = now + REPROBE_EVERY;
+        assert_eq!(
+            due_route(&mut cursor, probes.len(), |i| i != 3
+                && probes[i].due(later)),
+            Some(4)
+        );
+        assert_eq!(
+            due_route(&mut cursor, probes.len(), |i| probes[i].due(later)),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn a_binding_does_not_authorize_voice_during_reconciliation() {
+        let dir = fixture_dir();
+        let mut inbox = Inbox::open(&dir, &config()).unwrap();
+        let scope = json!({"launch":{"manager":{"conversation_id":"discussion"}}});
+        let mut manager = json!({"launch":scope["launch"], "session":"ep/worker",
+            "binding":{"session":"ep/worker","session_instance":"instance","conversation_id":"discussion"}});
+        inbox.set_manager(manager.clone()).unwrap();
+        assert!(call_ready(&inbox, true, false, &[], Some(&scope)));
+        assert!(!call_ready(&inbox, false, false, &[], Some(&scope)));
+        assert!(!call_ready(&inbox, true, true, &[], Some(&scope)));
+        assert!(!call_ready(
+            &inbox,
+            true,
+            false,
+            &[],
+            Some(&json!({"launch":{}}))
+        ));
+        inbox.hold_exited_manager();
+        assert!(!call_ready(&inbox, true, false, &[], Some(&scope)));
+        inbox.clear_exited_manager_hold();
+        manager["activation_hold"] = json!({"cause":"direct_input"});
+        inbox.set_manager(manager).unwrap();
+        assert!(!call_ready(&inbox, true, false, &[], Some(&scope)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn dispatcher_waits_keep_the_gateway_and_report_each_new_reason_once() {
         let mut last = None;
         assert!(!note_dispatch_wait(&mut last, Ok(())));
@@ -1459,14 +1617,17 @@ mod tests {
     }
 
     fn spent_budget() -> io::Error {
-        let ledger = fixture_dir().join("identify.json");
+        let dir = fixture_dir();
+        let ledger = dir.join("identify.json");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        (0..=20)
+        let refused = (0..=20)
             .find_map(|_| gateway::admit_identify(&ledger, now).err())
-            .unwrap()
+            .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        refused
     }
 
     #[test]
@@ -1852,7 +2013,8 @@ mod tests {
             inbox: linked_inbox,
             dispatcher: None,
             _enrolled: None,
-            unhealthy: false,
+            dispatch_wait: None,
+            reprobe: Reprobe::deferred(),
             history_ready: false,
             next_history_check: Instant::now(),
         }];
@@ -1927,7 +2089,7 @@ mod tests {
             "rest_acknowledged"
         );
         wire.lock().unwrap().linked_history = true;
-        additional[0].repair_history();
+        additional[0].repair_history().unwrap();
         assert!(additional[0].history_ready);
         assert!(!additional[0].inbox.team_gap_pending());
         team_history::send_gap_notice(
@@ -2265,7 +2427,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {
                 if bridge
-                    .serve(&cfg, &mut inbox, 12, Live::default(), "inactive")
+                    .serve(&cfg, &mut inbox, 12, false, "inactive")
                     .unwrap()
                 {
                     return;
@@ -2277,6 +2439,7 @@ mod tests {
         let status = super::super::local::call(&dir, "status", "", None).unwrap();
         assert_eq!(status["connector"]["state"], "receipt_only");
         assert_eq!(status["connector"]["pending_admissions"], 2);
+        assert_eq!(status["connector"]["blocked_discussions"], 1);
         assert_eq!(status["connector"]["prepared_admissions"], 1);
         assert_eq!(status["connector"]["sending_admissions"], 1);
         assert_eq!(status["connector"]["manager_exit_held"], false);
@@ -2309,6 +2472,52 @@ mod tests {
     }
 
     #[test]
+    fn local_shutdown_path_cannot_continue_after_an_uncertain_receipt_write() {
+        let dir = fixture_dir();
+        let cfg = config();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        let socket = dir.join("bridge.sock");
+        let bridge = Bridge::new(socket.clone(), runtime::bind(&socket).unwrap()).unwrap();
+        inbox.fail_after_commit = true;
+        assert!(inbox.checkpoint("400").is_err());
+        assert!(
+            bridge
+                .serve(&cfg, &mut inbox, 0, false, "inactive")
+                .is_err()
+        );
+        drop(bridge);
+        drop(inbox);
+        let inbox = Inbox::open(&dir, &cfg).unwrap();
+        assert_eq!(inbox.cursor(), Some("400"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn identify_backoff_never_reports_an_active_gateway() {
+        let dir = fixture_dir();
+        let cfg = config();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        let socket = dir.join("bridge.sock");
+        let bridge = Bridge::new(socket.clone(), runtime::bind(&socket).unwrap()).unwrap();
+        let server = std::thread::spawn(move || {
+            assert!(serve_for(&bridge, &cfg, &mut inbox, Duration::from_secs(5)).unwrap());
+        });
+        let status = super::super::local::call(&dir, "status", "", None).unwrap();
+        assert_eq!(status["connected"], false);
+        assert!(
+            Place::fixture(dir.clone())
+                .probe_gateway(&config(), Some(&status))
+                .unwrap_err()
+                .to_string()
+                .contains("wait for reconnect")
+        );
+        assert_eq!(status["connector"]["routes"][0]["state"], "unavailable");
+        super::super::local::call(&dir, "shutdown", "", Some(("issued", &json!({})))).unwrap();
+        server.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn private_runtime_reports_why_the_dispatcher_is_disabled() {
         let dir = fixture_dir();
         let cfg = config();
@@ -2320,7 +2529,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {
                 if bridge
-                    .serve(&cfg, &mut inbox, 0, Live::default(), "inactive")
+                    .serve(&cfg, &mut inbox, 0, false, "inactive")
                     .unwrap()
                 {
                     return;
@@ -2330,6 +2539,7 @@ mod tests {
             panic!("bound shutdown did not stop bridge");
         });
         let status = super::super::local::call(&dir, "status", "", None).unwrap();
+        assert_eq!(status["connected"], true);
         assert_eq!(
             status["connector"]["disabled_reason"],
             "native dispatcher disabled: daemon lacks manager-launch"
@@ -2364,9 +2574,9 @@ mod tests {
                 Post::Unconfirmed
             }
         }
-        fn disabled(opens: &mut u32) -> io::Result<Result<(), String>> {
+        fn disabled(opens: &mut u32) -> Result<(), String> {
             *opens += 1;
-            Ok(Err("native dispatcher disabled: fixture".into()))
+            Err("native dispatcher disabled: dial /private/PRIVATE/daemon.sock".into())
         }
         let dir = fixture_dir();
         let cfg = config();
@@ -2379,7 +2589,7 @@ mod tests {
         let mut reprobe = Reprobe::default();
         let mut opens = 0;
         for _ in 0..2 {
-            let found = reprobe.tick(&mut bridge, &cfg, &mut inbox, &owner, || {
+            let found = reprobe.tick(&mut bridge, &cfg, &mut inbox, &owner, |_| {
                 disabled(&mut opens)
             });
             assert!(found.unwrap().is_none());
@@ -2388,12 +2598,12 @@ mod tests {
         assert!(owner.0.borrow().is_empty(), "a short wait stays quiet");
         assert_eq!(
             bridge.disabled_reason,
-            "native dispatcher disabled: fixture"
+            "native dispatcher disabled: supervisor unavailable"
         );
 
         reprobe.stalled.as_mut().unwrap().1 -= super::super::dispatcher::STALL_NOTICE_AFTER;
         for _ in 0..3 {
-            let found = reprobe.tick(&mut bridge, &cfg, &mut inbox, &owner, || {
+            let found = reprobe.tick(&mut bridge, &cfg, &mut inbox, &owner, |_| {
                 disabled(&mut opens)
             });
             assert!(found.unwrap().is_none());
@@ -2401,13 +2611,13 @@ mod tests {
         assert_eq!(
             *owner.0.borrow(),
             [
-                "The dispatcher is unavailable: native dispatcher disabled: fixture. Your message is saved and will be answered once it is back."
+                "The dispatcher is unavailable: the agent service cannot be reached. Your message is saved and will be answered once it is back."
             ]
         );
         assert_eq!(inbox.next_prepared().unwrap()["route"]["message_id"], "401");
 
         reprobe.next = Some(Instant::now());
-        let found = reprobe.tick(&mut bridge, &cfg, &mut inbox, &owner, || Ok(Ok(())));
+        let found = reprobe.tick(&mut bridge, &cfg, &mut inbox, &owner, |_| Ok(()));
         assert_eq!(found.unwrap(), Some(()));
         assert!(bridge.disabled_reason.is_empty());
         assert_eq!(owner.0.borrow().len(), 1);
@@ -2529,16 +2739,7 @@ mod tests {
                 "GET /status HTTP/1.0\r\nHost: local\r\nContent-Length: 0\r\n\r\n"
             )
             .unwrap();
-            request(
-                &mut server,
-                &cfg,
-                &mut inbox,
-                4,
-                Live::default(),
-                "inactive",
-                None,
-            )
-            .unwrap();
+            request(&mut server, &cfg, &mut inbox, 4, false, "inactive", None).unwrap();
             drop(server);
             let mut response = String::new();
             client.read_to_string(&mut response).unwrap();
