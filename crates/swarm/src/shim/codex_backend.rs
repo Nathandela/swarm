@@ -435,6 +435,12 @@ impl Observation {
         if method == "thread/started" {
             let thread = &payload["thread"];
             let id = field(thread, "id");
+            // Child and guardian threads share the app-server but never own the viewer.
+            if !thread["source"]["subAgent"].is_null()
+                || codex_receipt::canonical_thread(field(thread, "parentThreadId"))
+            {
+                return false;
+            }
             // The installed viewer starts a proven ephemeral title generator
             // after a reply. It never owns the native rollout or the PTY.
             if thread["ephemeral"] == true
@@ -573,7 +579,7 @@ fn persist_observation(observation: &mut Observation, target: &SemanticTarget<'_
     if observation.ambiguous {
         let _ = runtime::write_json(
             &target.dir.join("codex-thread-changed.json"),
-            &json!({"token":target.token}),
+            &json!({"token":target.token, "primary_changed":true}),
         );
     }
     if observation.rollout.is_null()
@@ -1599,6 +1605,39 @@ mod tests {
         );
         assert_eq!(observation.initial_manager_name(&successor("codex")), None);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_a_different_primary_thread_invalidates_the_viewer() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let root = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+        let other = "019dc0a0-6bd5-71e1-9bd7-629de956bfe5";
+        let started = |id: &str, source: Value| {
+            json!({"method":"thread/started","params":{"thread":{
+                "id":id, "cwd":cwd, "source":source, "status":{"type":"idle"}
+            }}})
+        };
+        let mut native = Observation::default();
+        let helper = started(other, json!({"subAgent":{"other":"guardian"}}));
+        assert!(!native.apply(&helper, &cwd));
+        assert!(native.thread.is_empty());
+        assert!(native.apply(&started(root, json!("vscode")), &cwd));
+        native.joined = true;
+        let child = started(
+            other,
+            json!({"subAgent":{"thread_spawn":{"parent_thread_id":root,"depth":1}}}),
+        );
+        let mut nested = started(other, json!("vscode"));
+        nested["params"]["thread"]["parentThreadId"] = json!(root);
+        for event in [helper, child, nested] {
+            assert!(!native.apply(&event, &cwd));
+            assert!(native.schedule_ready());
+            assert_eq!(native.thread, root);
+        }
+        assert!(native.apply(&started(other, json!("vscode")), &cwd));
+        assert!(native.ambiguous);
+        assert!(!native.schedule_ready());
+        assert_eq!(native.thread, root);
     }
 
     #[test]

@@ -460,6 +460,9 @@ esac
                     print("Claude resumed after a subscription account and organization change")
             assert resumed["op"]=="launch",resumed
             assert resumed["session"]["resumed_from"]==original
+            visible, = [row for row in json.loads(cli("ls", "--json"))
+                        if row["id"] in (original, resumed["session"]["id"])]
+            assert visible["id"] == resumed["session"]["id"] and original in visible["supersedes"]
             assert resumed["session"]["cwd"]==str(effective)
             new_id=resumed["session"]["id"]
             directory=state / "rust-v1" / new_id.split("/")[1]

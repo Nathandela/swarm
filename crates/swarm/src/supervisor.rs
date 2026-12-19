@@ -1,5 +1,6 @@
 mod claude_takeover;
 pub(crate) mod context_guard;
+mod discussions;
 pub(crate) mod handoff;
 pub(crate) use handoff::verify_handoff_artifact;
 mod late_mail;
@@ -239,8 +240,8 @@ impl State {
     }
 
     fn rows(&self) -> Vec<Value> {
-        let sessions = self.sessions.read().unwrap();
-        let mut rows: Vec<_> = sessions.values().map(|s| s.view(&self.endpoint)).collect();
+        let sessions: Vec<_> = self.sessions.read().unwrap().values().cloned().collect();
+        let mut rows: Vec<_> = sessions.iter().map(|s| s.view(&self.endpoint)).collect();
         if let Some(store) = &self.stopped_go {
             rows.extend(store.rows(&self.endpoint).into_iter().map(|mut row| {
                 if self.go_hermes.is_some() && row["provider_mode"] == "shared-native" {
@@ -249,11 +250,39 @@ impl State {
                 }
                 row
             }));
+        }
+        let linked = discussions::linked_locals(&self.endpoint, &rows);
+        let hints = sessions
+            .iter()
+            .zip(&rows)
+            .filter(|(session, _)| linked.contains(&session.id))
+            .map(|(session, row)| (session.id.clone(), session.discussion_hint(row)))
+            .collect();
+        discussions::project(&self.endpoint, &mut rows, &hints);
+        if self.stopped_go.is_some() {
             rows.sort_by_key(|row| std::cmp::Reverse(stopped_go::timestamp(&row["created_at"])));
         } else {
             rows.sort_by(|a, b| field(b, "created_at").cmp(field(a, "created_at")));
         }
         rows
+    }
+
+    fn projected_row(&self, mut row: Value) -> Value {
+        let id = field(&row, "id");
+        let mut current = self.rows();
+        if let Some(index) = current
+            .iter()
+            .position(|candidate| field(candidate, "id") == id)
+        {
+            return current.swap_remove(index);
+        }
+        // A buffered event for a deleted viewer must not bring it back.
+        if let Some(successor) = discussions::existing_successor(&self.endpoint, &current, id) {
+            row["superseded_by"] = json!(successor);
+        } else {
+            row["roster_hidden"] = json!(true);
+        }
+        row
     }
 
     fn live_go(&self, request: &Value) -> Option<Arc<stopped_go::live::Owner>> {
@@ -281,10 +310,17 @@ impl State {
     fn publish(&self, session: &Session) {
         self.pilot_refresh(session);
         let _ = self.handoff_wake.try_send(());
-        self.publish_row(session.view(&self.endpoint));
+        if !self.subscribers.lock().unwrap().is_empty() {
+            self.publish_row(session.view(&self.endpoint));
+        }
     }
 
     fn publish_row(&self, row: Value) {
+        let row = self.projected_row(row);
+        self.broadcast_row(row);
+    }
+
+    fn broadcast_row(&self, row: Value) {
         let event = json!({
             "op": "event", "endpoint_id": self.endpoint, "session": row
         });
@@ -721,7 +757,7 @@ impl State {
                     ));
                 }
             } else {
-                predecessor.verify_effective()?;
+                predecessor.resume_directory()?;
                 predecessor.hermes_check_successor()?;
             }
         }
@@ -754,6 +790,9 @@ impl State {
             return Err(io::Error::other(
                 "Codex thread already has a live or unconfirmed writer",
             ));
+        }
+        if prepared.codex_resume["external_rollout"].is_object() && self.stopped_go.is_none() {
+            prepared.link_reattachment(&self.endpoint, &self.sessions.read().unwrap());
         }
         if !prepared.resume.is_null()
             && self
@@ -886,8 +925,14 @@ impl State {
         };
         session.start(&log)?;
         session.await_ready()?;
-        self.publish(session);
-        Ok(session.view(&self.endpoint))
+        self.pilot_refresh(session);
+        let _ = self.handoff_wake.try_send(());
+        let mut view = session.view(&self.endpoint);
+        if view["resumed_from"].is_string() {
+            view = self.projected_row(view);
+        }
+        self.broadcast_row(view.clone());
+        Ok(view)
     }
 }
 
@@ -1046,6 +1091,9 @@ fn serve(configured: PathBuf, adopt_tx: Option<&str>) -> io::Result<()> {
                 }
             }
         }
+    }
+    if stopped_go.is_none() {
+        session::roster::link_imports(&mut sessions);
     }
     let mut adopted_ready = None;
     if let Some((slot, journal)) = &adopting_journal {
@@ -1665,6 +1713,13 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
                     } else {
                         Err(err)
                     };
+                }
+                // A signal acknowledgement can precede the exit report and release of the writer.
+                if let Err(err) = session.wait_verified_exit() {
+                    return reply(&writer,state,json!({"op":"error","error_code":"outcome_unknown","error":err.to_string()}));
+                }
+                if session.reconcile() {
+                    state.publish(&session);
                 }
                 reply(
                     &writer,

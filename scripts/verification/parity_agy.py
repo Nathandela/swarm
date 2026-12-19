@@ -234,6 +234,9 @@ def run_fixture(binary, version, *, settings=False, rust=False):
 
             args = wait_for(resumed_argv, "resumed agy argv")
             assert args[-4:] == ["--model", "Synthetic model", "--conversation", CONVERSATION], args
+            if rust:
+                current, = roster()
+                assert current["id"] == resumed["id"] and current["supersedes"] == [sid]
         finally:
             for sid in set(active) | {row["id"] for row in roster() or []}:
                 cli("kill", sid, ok=False)

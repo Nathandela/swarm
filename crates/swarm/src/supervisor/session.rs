@@ -7,6 +7,8 @@ mod manager_retire;
 pub(super) use manager_retire::retire_deleted;
 mod manager_runtime;
 mod opencode_handoff;
+pub(super) mod roster;
+pub(crate) use roster::resume_source;
 
 use super::runtime::{self, IO_TIMEOUT, SHIM_VERSION};
 use crate::ipc::field;
@@ -216,6 +218,8 @@ pub(super) struct Session {
     manager: Value,
     pub(super) agent: String,
     resumed_from: Option<String>,
+    reserved_conversation: Option<String>,
+    stopped_hint: OnceLock<super::discussions::Hint>,
     worker_native_installation: Option<String>,
     hermes_native: bool,
     hermes_authority: Mutex<()>,
@@ -279,11 +283,16 @@ impl Session {
                 _ => "claude",
             }
             .into(),
-            resumed_from: data["agy_launch"]["resumed_from"]
+            resumed_from: resume_source(&data).map(str::to_owned),
+            stopped_hint: OnceLock::new(),
+            reserved_conversation: data["codex_resume"]["thread"]
                 .as_str()
-                .or_else(|| data["opencode_resume"]["resumed_from"].as_str())
-                .or_else(|| data["claude_resume"]["resumed_from"].as_str())
-                .or_else(|| data["codex_resume"]["resumed_from"].as_str())
+                .or_else(|| data["claude_resume"]["conversation_id"].as_str())
+                .or_else(|| data["schedule_claude_conversation"].as_str())
+                .or_else(|| data["opencode_resume"]["rootID"].as_str())
+                .or_else(|| data["agy_launch"]["options"]["resume_conversation_id"].as_str())
+                .or_else(|| data["lineage"]["classic_hermes_resume"]["conversation"].as_str())
+                .filter(|id| !id.is_empty())
                 .map(str::to_owned),
             worker_native_installation: data["provider"][if data["provider"]["name"] == "claude" {
                 "claude_native_installation"
@@ -415,7 +424,7 @@ impl Session {
         let requested = Path::new(field(req, "cwd"));
         let cwd = match source {
             Some(source) if req["options"]["resume_relocate"].is_null() => {
-                source.verify_effective()?
+                source.resume_directory()?
             }
             Some(_) if !requested.is_absolute() => {
                 return Err(io::Error::other(
@@ -431,7 +440,7 @@ impl Session {
         if cwd.to_str().is_none() {
             return Err(io::Error::other("cwd is not representable as UTF-8"));
         }
-        let label = sanitize_name(field(req, "name"));
+        let mut label = sanitize_name(field(req, "name"));
         let mut launch = req.clone();
         if let Some(source) = source {
             if field(req, "agent") != "hermes" || source.agent != "hermes" {
@@ -440,6 +449,9 @@ impl Session {
                 ));
             }
             source.hermes_resume(&mut launch, &mut cwd)?;
+            if label.is_empty() {
+                label = source.labels.lock().unwrap().name.clone();
+            }
         }
         let provider = providers::prepare_with_executable(
             field(req, "agent"),
@@ -460,12 +472,19 @@ impl Session {
         if isolated && !crate::workspace::is_repo(&cwd) {
             return Err(io::Error::other("worktree: cwd is not a git repository"));
         }
-        let tag = sanitize_name(field(req, "tag")).trim().to_owned();
+        let mut tag = sanitize_name(field(req, "tag")).trim().to_owned();
         let mut lineage = json!({});
-        if let Some(original) = source.filter(|s| !s.hermes_native) {
-            lineage["classic_hermes_resume"] = json!({"conversation":launch["resume_conversation_id"],
-                "source":original.id,"instance":original.incarnation(),
-                "relocated":req["options"]["resume_relocate"] == "true"});
+        if let Some(original) = source {
+            if tag.is_empty() {
+                tag = original.labels.lock().unwrap().tag.clone();
+            }
+            if original.hermes_native {
+                lineage["hermes_native_resume"] = json!({"source": original.id});
+            } else {
+                lineage["classic_hermes_resume"] = json!({"conversation":launch["resume_conversation_id"],
+                    "source":original.id,"instance":original.incarnation(),
+                    "relocated":req["options"]["resume_relocate"] == "true"});
+            }
         }
 
         for key in ["spawned_from", "spawn_intent", "supervision"] {
@@ -682,7 +701,7 @@ impl Session {
             }
             match self.effective.symlink_metadata() {
                 Ok(_) => {
-                    self.verify_effective()?;
+                    self.resume_directory()?;
                     self.claude_project_authority(home, &self.effective)?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -692,7 +711,7 @@ impl Session {
             }
             selected.canonicalize()?
         } else {
-            self.verify_effective()?.to_owned()
+            self.resume_directory()?.to_owned()
         };
         let authority = if relocate {
             providers::claude::project_authority(home, &cwd)?
@@ -902,18 +921,11 @@ impl Session {
             || meta["id"] != self.id
             || meta["cwd"] != self.cwd
             || meta["provider"]["mode"] != "managed"
-            || self
-                .dir
-                .join("codex-thread-changed.json")
-                .symlink_metadata()
-                .is_ok()
         {
             return Err(io::Error::other("unproved Codex thread custody"));
         }
-        let thread = self.semantic_thread()?;
-        if thread.is_empty() {
-            return Err(io::Error::other("source has no exact Codex conversation"));
-        }
+        let previous = &meta["codex_resume"];
+        let (thread, observed) = codex_continuity::resume_thread(&self.dir, &self.token, previous)?;
         let origin = runtime::read_json(&self.dir.join("codex-profile.json"))?;
         if origin["token"] != self.token || !origin["profile"].is_object() {
             return Err(io::Error::other("original Codex profile is unproven"));
@@ -939,7 +951,7 @@ impl Session {
             match self.effective.symlink_metadata() {
                 Ok(_) => {
                     let previous =
-                        codex_continuity::profile(&env, self.verify_effective()?, &old["options"])?;
+                        codex_continuity::profile(&env, self.resume_directory()?, &old["options"])?;
                     if !codex_continuity::same_origin(old, &previous) {
                         return Err(io::Error::other("Codex source project authority changed"));
                     }
@@ -955,7 +967,7 @@ impl Session {
             }
             selected.canonicalize()?
         } else {
-            self.verify_effective()?.to_owned()
+            self.resume_directory()?.to_owned()
         };
         let current = codex_continuity::profile(&env, &cwd, &old["options"])?;
         let mut changes =
@@ -993,15 +1005,17 @@ impl Session {
         env.retain(|(key, _)| key != "PATH");
         env.push(("PATH".into(), path.into()));
         let native_home = Path::new(field(old, "native_home"));
-        let previous = &meta["codex_resume"];
         let rollout = if relocate {
             codex_continuity::relocating_rollout(native_home, &self.effective, &thread, previous)?
         } else {
             codex_continuity::retained_rollout(native_home, &cwd, &thread, previous)?
         };
-        let observed =
-            codex_continuity::verify_observed_rollout(&self.dir, &self.token, &thread, &rollout)?;
-        if relocate && cwd != self.effective && previous.is_null() && !observed {
+        if !observed.is_null() && !codex_continuity::matches_rollout(&observed, &rollout) {
+            return Err(io::Error::other(
+                "original Codex rollout differs from the observed worker",
+            ));
+        }
+        if relocate && cwd != self.effective && previous.is_null() && observed.is_null() {
             return Err(io::Error::other(
                 "Codex relocation requires the original rollout proof",
             ));
@@ -2626,15 +2640,16 @@ impl Session {
         }
         options.insert("resume_conversation_id".into(), json!(conversation));
         if relocate.is_none() {
+            let cwd = self.resume_directory()?;
             if !field(launch, "cwd").is_empty()
-                && fs::canonicalize(field(launch, "cwd")).ok().as_deref()
-                    != Some(Path::new(&self.cwd))
+                && !fs::canonicalize(field(launch, "cwd"))
+                    .is_ok_and(|path| path == Path::new(&self.cwd) || path == cwd)
             {
                 return Err(io::Error::other(
                     "resume directory differs from the original workspace",
                 ));
             }
-            launch["cwd"] = json!(self.cwd);
+            launch["cwd"] = json!(cwd);
         } else if !Path::new(field(launch, "cwd")).is_absolute() {
             return Err(io::Error::other(
                 "resume relocation requires an absolute directory",
@@ -2680,8 +2695,19 @@ impl Session {
     }
 
     pub(super) fn verify_effective(&self) -> io::Result<&Path> {
+        self.checked_directory(crate::workspace::verify)
+    }
+
+    pub(super) fn resume_directory(&self) -> io::Result<&Path> {
+        self.checked_directory(crate::workspace::verify_resume)
+    }
+
+    fn checked_directory(
+        &self,
+        check: fn(&Path, &str, &Value) -> io::Result<()>,
+    ) -> io::Result<&Path> {
         if let Some((repo, record)) = self.checkout_record()? {
-            crate::workspace::verify(&repo, &self.id, &record)?;
+            check(&repo, &self.id, &record)?;
         } else {
             let meta = runtime::read_json(&self.dir.join("session.json"))?;
             let actual = self.effective.metadata()?;
@@ -2695,7 +2721,7 @@ impl Session {
                 )
             {
                 return Err(io::Error::other(
-                    "handoff: source checkout identity changed or cannot be proved",
+                    "source checkout identity changed or cannot be proved",
                 ));
             }
         }
@@ -2985,7 +3011,11 @@ impl Session {
             view["supervision_pending"] = json!(true);
         }
         if let Some(source) = &self.resumed_from {
-            view["resumed_from"] = json!(source);
+            view["resumed_from"] = if source.contains('/') {
+                json!(source)
+            } else {
+                json!(format!("{endpoint}/{source}"))
+            };
         }
         if labels.scheduled_completed && labels.tag == "automation" {
             view["scheduled_completed"] = json!(true);
@@ -3018,6 +3048,54 @@ impl Session {
             view["capabilities"] = json!({"session_instance":codex_receipt::provider_instance(&self.agent,&self.token)});
         }
         view
+    }
+
+    pub(super) fn discussion_hint(&self, view: &Value) -> super::discussions::Hint {
+        let phase = self.state.lock().unwrap().0;
+        let missing_owner = phase == Phase::Lost
+            && self
+                .dir
+                .join("owner.json")
+                .try_exists()
+                .is_ok_and(|exists| !exists);
+        // Exited sessions cannot change their native binding. Avoid reopening every
+        // receipt from a long resume chain on each status update.
+        let hint = || super::discussions::Hint {
+            conversation_id: self.discussion_conversation_id(view),
+            prelaunch_failed: missing_owner
+                || phase == Phase::Exited
+                    && self.exit().is_ok_and(|exit| exit["error"].is_string()),
+            unconfirmed: phase == Phase::Lost
+                && !missing_owner
+                && !writer_released(&self.dir, &self.token).unwrap_or(false),
+        };
+        if phase == Phase::Exited {
+            self.stopped_hint.get_or_init(hint).clone()
+        } else {
+            hint()
+        }
+    }
+
+    fn discussion_conversation_id(&self, view: &Value) -> String {
+        let existing = field(view, "conversation_id");
+        if !existing.is_empty() {
+            return existing.to_owned();
+        }
+        let observed = match self.agent.as_str() {
+            "opencode" => opencode::receipts::native(&self.dir, &self.token)
+                .ok()
+                .map(|record| field(&record, "rootID").to_owned())
+                .filter(|id| !id.is_empty()),
+            "codex" | "claude" | "agy" => runtime::read_json(&self.dir.join("observation.json"))
+                .ok()
+                .filter(|record| record["token"] == self.token)
+                .map(|record| field(&record, "conversation_id").to_owned())
+                .filter(|id| !id.is_empty()),
+            _ => None,
+        };
+        observed
+            .or_else(|| self.reserved_conversation.clone())
+            .unwrap_or_default()
     }
 }
 

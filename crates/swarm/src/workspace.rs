@@ -689,14 +689,7 @@ pub(crate) fn remove(repo: &Path, id: &str, record: &Value, journal: &Path) -> i
     } else {
         match owner_marker(path) {
             Ok(marker) if marker.symlink_metadata().is_ok() => {
-                verify_claim_owner(path, id, record)?;
-                if git_common(path)? != git_common(repo)?
-                    || git(path, ["rev-parse", "--show-toplevel"])? != path.as_os_str().as_bytes()
-                {
-                    return Err(io::Error::other(
-                        "worktree: owned checkout identity changed",
-                    ));
-                }
+                verify_owned_checkout(repo, path, id, record)?;
                 true
             }
             _ => {
@@ -764,6 +757,39 @@ fn verify_claim_owner(path: &Path, id: &str, record: &Value) -> io::Result<()> {
         return Err(io::Error::other("worktree: checkout directory changed"));
     }
     check_owner(path, id, false)
+}
+
+fn verify_owned_checkout(repo: &Path, path: &Path, id: &str, record: &Value) -> io::Result<()> {
+    verify_claim_owner(path, id, record)?;
+    if git_common(path)? != git_common(repo)?
+        || git(path, ["rev-parse", "--show-toplevel"])? != path.as_os_str().as_bytes()
+    {
+        return Err(io::Error::other(
+            "worktree: owned checkout identity changed",
+        ));
+    }
+    Ok(())
+}
+
+/// A user may switch branches or detach HEAD after the initial checkout was proved.
+pub(crate) fn verify_resume(repo: &Path, id: &str, record: &Value) -> io::Result<()> {
+    if record["claim"].is_null() {
+        return verify(repo, id, record);
+    }
+    let (path, _) = coordinates(repo, id, record)?;
+    verify_owned_checkout(repo, path, id, record)?;
+    if registered_paths(repo)?
+        .iter()
+        .skip(1)
+        .filter(|p| **p == path)
+        .count()
+        != 1
+    {
+        return Err(io::Error::other(
+            "worktree: expected one registered checkout",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn repair_reservation(repo: &Path, id: &str, record: &Value) -> io::Result<()> {
@@ -906,9 +932,14 @@ mod tests {
         assert_eq!(fs::read(&marker).unwrap(), second_id.as_bytes());
         fs::write(&marker, first_id).unwrap();
         assert!(create(&subdir, second_id, &second).is_err());
+        assert!(verify_resume(&subdir, second_id, &second).is_err());
         assert!(removal(&subdir, second_id, &second).is_err());
         fs::write(&marker, second_id).unwrap();
+        git(target, ["checkout", "-b", "feature/new-branch"]).unwrap();
+        assert!(verify(&subdir, second_id, &second).is_err());
+        verify_resume(&subdir, second_id, &second).unwrap();
         git(target, ["checkout", "--detach"]).unwrap();
+        verify_resume(&subdir, second_id, &second).unwrap();
         removal(&root, first_id, &first).unwrap();
         removal(&subdir, second_id, &second).unwrap();
         assert!(!target.exists());
