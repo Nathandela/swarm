@@ -2,6 +2,7 @@
 mod actions;
 mod authority;
 pub(crate) use authority::authorize_control_start;
+pub(in crate::discord) use authority::verify_selected;
 pub(in crate::discord) mod callbacks;
 mod launch;
 mod projection;
@@ -45,6 +46,7 @@ struct State {
     cache: Cache,
     epoch: AtomicU64,
     verified_epoch: AtomicU64,
+    repaired_epoch: AtomicU64,
     permit: authority::Permit,
     stopped: AtomicBool,
     authorized: AtomicBool,
@@ -81,6 +83,10 @@ impl State {
             && self.authorized.load(Ordering::Acquire)
     }
     fn set_ready(&self, ready: bool) {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let ready = ready
+            && self.repaired_epoch.load(Ordering::Acquire) == epoch
+            && self.current(epoch, &self.registration.generation);
         self.ready.store(ready, Ordering::Release);
         if let Some(workers) = self.slots.get() {
             workers.set_ready(ready);
@@ -112,13 +118,22 @@ impl State {
     }
     fn check_command(&self, event: &Event) -> io::Result<()> {
         self.check(event)?;
+        self.verify_generation(event.epoch, &event.generation)?;
+        self.check(event)
+    }
+    fn verify_generation(&self, epoch: u64, generation: &str) -> io::Result<()> {
+        if !self.current(epoch, generation) {
+            return Err(stale());
+        }
         if let Err(error) =
             registration::verify_command(&self.place, &self.cfg, &self.api, &self.registration)
         {
-            self.unverified(event.epoch);
+            self.unverified(epoch);
             return Err(error);
         }
-        self.check(event)
+        self.current(epoch, generation)
+            .then_some(())
+            .ok_or_else(stale)
     }
     fn unverified(&self, epoch: u64) {
         if self
@@ -126,6 +141,7 @@ impl State {
             .compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            self.set_ready(false);
             self.voice.revoke();
         }
     }
@@ -329,6 +345,7 @@ impl Personal {
             cache: Cache::new(cfg, registration.generation.clone()),
             epoch: AtomicU64::new(0),
             verified_epoch: AtomicU64::new(0),
+            repaired_epoch: AtomicU64::new(0),
             permit: Default::default(),
             stopped: AtomicBool::new(false),
             authorized: AtomicBool::new(true),
@@ -491,6 +508,7 @@ impl Personal {
     pub(super) fn ready(&self) {
         let s = &self.endpoint.state;
         if self.connected() && s.authorized.load(Ordering::Acquire) {
+            s.repaired_epoch.store(self.epoch, Ordering::Release);
             s.set_ready(true);
         }
     }
@@ -577,6 +595,14 @@ fn stale() -> io::Error {
 }
 
 impl PersonalTargets for Option<Personal> {
+    fn verify_reply(&self, generation: &str) -> bool {
+        self.as_ref().is_some_and(|p| {
+            p.endpoint
+                .state
+                .verify_generation(p.epoch, generation)
+                .is_ok()
+        })
+    }
     fn pending(&self, primary: &Inbox) -> io::Result<Vec<String>> {
         let mut ids = Vec::new();
         for slot in ["codex", "claude"] {
@@ -644,9 +670,17 @@ impl PersonalTargets for Option<Personal> {
             .retained(slot)?
             .ok_or_else(stale)?;
         let (source, target) = (source.clone(), target.clone());
+        let personal = self.as_ref().ok_or_else(stale)?;
+        let state = personal.endpoint.state.clone();
+        let epoch = personal.epoch;
         let row = writer.repair(move |cfg, inbox, api, _| {
             Ok(inbox
-                .admit_routed(&source, &target, |id| api.owner_message(cfg, id))?
+                .admit_routed(
+                    &source,
+                    &target,
+                    |id| api.owner_message(cfg, id),
+                    |generation| state.verify_generation(epoch, generation).is_ok(),
+                )?
                 .unwrap_or_default())
         })?;
         Ok((!row.is_null()).then_some(row))

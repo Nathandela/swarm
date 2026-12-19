@@ -686,6 +686,7 @@ impl Inbox {
         &mut self,
         source: &Value,
         current: &mut impl FnMut(&str) -> io::Result<Option<Value>>,
+        verify: impl FnOnce(&str) -> bool,
     ) -> io::Result<bool> {
         let target = field(&source["message_reference"], "message_id");
         if !snowflake(target) || !reserved(&self.data, target) || !snowflake(field(source, "id")) {
@@ -737,6 +738,7 @@ impl Inbox {
         if card["id"] != target
             || reply(&self.data, &card, source).is_err()
             || reply(&self.data, &card, &fresh).is_err()
+            || !verify(&generation)
         {
             return Ok(false);
         }

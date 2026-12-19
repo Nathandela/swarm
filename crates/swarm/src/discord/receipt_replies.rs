@@ -584,9 +584,22 @@ impl Inbox {
     pub(in crate::discord) fn admit_personal(
         &mut self,
         source: &Value,
+        current: impl FnMut(&str) -> io::Result<Option<Value>>,
+    ) -> io::Result<Option<Value>> {
+        self.admit_checked(source, current, |_| false)
+    }
+
+    fn admit_checked(
+        &mut self,
+        source: &Value,
         mut current: impl FnMut(&str) -> io::Result<Option<Value>>,
+        verify: impl FnOnce(&str) -> bool,
     ) -> io::Result<Option<Value>> {
         self.ensure_healthy()?;
+        let source_id = field(source, "id");
+        if self.data["reply_routes"][source_id]["state"] == "refused" {
+            return Ok(None);
+        }
         if source["type"] != 19 {
             if self.data["identity"][6].is_string()
                 || !source["referenced_message"].is_null()
@@ -613,12 +626,20 @@ impl Inbox {
             if let Some(receipt) = presentation::recorded_reply(&self.data, source)? {
                 return Ok(Some(receipt));
             }
-            if self.answer_replied_card(source, &mut current)? {
+            if self.answer_replied_card(source, &mut current, verify)? {
                 return presentation::recorded_reply(&self.data, source)?
                     .map(Some)
                     .ok_or_else(|| invalid("missing recorded reply receipt"));
             }
-            return self.guidance(source);
+            // A grant acquired after this observation cannot turn a refusal into a choice.
+            if self.data["identity"][6].is_null() {
+                self.pin_route(
+                    source_id,
+                    json!({"state":"refused","target":{"message_id":id},
+                    "source_digest":source_digest(source)?}),
+                )?;
+            }
+            return Ok(None);
         }
         let Some(target) = self.verified_target(source, current)? else {
             return self.guidance(source);
@@ -630,6 +651,9 @@ impl Inbox {
 
 /// Implementations contact each discussion's existing writer, never while holding another inbox.
 pub(in crate::discord) trait PersonalTargets {
+    fn verify_reply(&self, _generation: &str) -> bool {
+        false
+    }
     fn changed(&self, _: &Inbox, _: &str) {}
     fn pending(&self, _: &Inbox) -> io::Result<Vec<String>> {
         Ok(Vec::new())
@@ -746,7 +770,7 @@ fn valid_routes(data: &Value, enabled: bool) -> bool {
                             || matches!(field(pin, "slot"), "codex" | "claude"))
                 } else if !digest(&pin["source_digest"]) {
                     false
-                } else if matches!(field(pin, "state"), "locating" | "blocked") {
+                } else if matches!(field(pin, "state"), "locating" | "blocked" | "refused") {
                     target["message_id"].as_str().is_some_and(snowflake) && pin["slot"].is_null()
                 } else if pin["state"] == "answered" {
                     matches_slot(&data["identity"], field(pin, "slot"), target)
@@ -833,7 +857,7 @@ impl Inbox {
             return Ok(());
         }
         let mut next = self.data.clone();
-        if pin["state"] == "declined"
+        if matches!(field(&pin, "state"), "declined" | "refused")
             && id
                 .parse::<u64>()
                 .is_ok_and(|id| id > boundary(&next["reply_guidance"]["id"]))
@@ -861,7 +885,8 @@ impl Inbox {
         let mut pin = self.data["reply_routes"][id].clone();
         match field(&pin, "state") {
             "" => return self.withdraw(id),
-            "withdrawn" | "blocked" | "echo" => return Ok(()),
+            "echo" if self.observed_locally(id) => return self.release_observation(id),
+            "withdrawn" | "blocked" | "echo" | "refused" => return Ok(()),
             "answered" => {
                 pin["acknowledge"] = json!(false);
                 return self.pin_route(id, pin);
@@ -895,6 +920,9 @@ impl Inbox {
             return self.withdraw_personal(id, targets);
         }
         if pin["state"] == "echo" {
+            if self.observed_locally(id) {
+                return self.release_observation(id);
+            }
             if let Ok(Some(mut post)) = current(id)
                 && post["id"] == id
             {
@@ -950,6 +978,7 @@ impl Inbox {
         source: &Value,
         target: &Value,
         mut current: impl FnMut(&str) -> io::Result<Option<Value>>,
+        verify: impl FnOnce(&str) -> bool,
     ) -> io::Result<Option<Value>> {
         self.ensure_healthy()?;
         let Some(id) = reply_reference(source) else {
@@ -981,7 +1010,7 @@ impl Inbox {
                 && saved["reply_target"] == *target)
                 .then(|| saved.clone()));
         }
-        self.admit_personal(&fresh, current)
+        self.admit_checked(&fresh, current, verify)
     }
 
     pub(in crate::discord) fn route_personal(
@@ -1002,7 +1031,10 @@ impl Inbox {
             }
             return Ok(None);
         }
-        if matches!(field(prior, "state"), "withdrawn" | "blocked" | "echo") {
+        if matches!(
+            field(prior, "state"),
+            "withdrawn" | "blocked" | "echo" | "refused"
+        ) {
             return Ok(None);
         }
         if prior["state"] == "withdrawing" {
@@ -1110,8 +1142,13 @@ impl Inbox {
                 return self.guidance(source);
             };
             let recovering = prior["state"] == "locating";
-            let admitted = self.admit_routed(source, &target, current)?;
-            if recovering && admitted.is_none() {
+            let admitted = self.admit_routed(source, &target, current, |generation| {
+                targets.verify_reply(generation)
+            })?;
+            if recovering
+                && admitted.is_none()
+                && self.data["reply_routes"][id]["state"] == "locating"
+            {
                 self.withdraw_personal(id, targets)?;
             }
             return Ok(admitted);

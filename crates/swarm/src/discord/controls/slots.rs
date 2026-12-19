@@ -543,6 +543,7 @@ enum Job {
 struct History {
     requested: AtomicU64,
     verified: AtomicU64,
+    edits: AtomicU64,
 }
 
 impl History {
@@ -550,12 +551,19 @@ impl History {
         Self {
             requested: AtomicU64::new(1),
             verified: AtomicU64::new(0),
+            edits: AtomicU64::new(0),
         }
     }
     fn invalidate(&self) {
         self.requested.fetch_add(1, Ordering::AcqRel);
     }
     fn current(&self) -> io::Result<u64> {
+        if self.edits.load(Ordering::Acquire) != 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.epoch()
+    }
+    fn epoch(&self) -> io::Result<u64> {
         let verified = self.verified.load(Ordering::Acquire);
         if verified != self.requested.load(Ordering::Acquire) {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -571,6 +579,10 @@ pub(in crate::discord) struct Writer {
 }
 
 impl Writer {
+    pub(in crate::discord) fn history_ready(&self) -> bool {
+        self.history.current().is_ok()
+    }
+
     fn submit(&self, job: Job) -> io::Result<()> {
         self.sender
             .try_send(job)
@@ -609,7 +621,10 @@ impl Writer {
     }
 
     pub(in crate::discord) fn request_repair(&self) -> io::Result<()> {
-        self.history.invalidate();
+        // A routine bot edit needs a source recheck within the same live call.
+        if self.history.edits.fetch_add(1, Ordering::AcqRel) != 0 {
+            return Ok(());
+        }
         match self.sender.try_send(Job::Recheck) {
             Ok(()) | Err(mpsc::TrySendError::Full(_)) => Ok(()),
             Err(mpsc::TrySendError::Disconnected(_)) => Err(io::ErrorKind::BrokenPipe.into()),
@@ -624,7 +639,7 @@ impl Writer {
     }
 
     pub(in crate::discord) fn transcript(&self, origin: Value, text: String) -> io::Result<()> {
-        self.submit(Job::Transcript(self.history.current()?, origin, text))
+        self.submit(Job::Transcript(self.history.epoch()?, origin, text))
     }
 }
 
@@ -834,26 +849,36 @@ impl Discussion {
         if !authorized() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        if history.current().is_ok() {
+        let edits = history.edits.load(Ordering::Acquire);
+        if edits == 0 && history.epoch().is_ok() {
             return Ok(());
         }
         if Instant::now() < self.next_repair {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         self.next_repair = Instant::now() + Duration::from_secs(5);
-        self.inbox.repair_selected(|id| {
-            if !authorized() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            shared.api.owner_message(cfg, id)
-        })?;
-        self.verify(shared, dir)?;
+        self.inbox
+            .repair_selected(|id| {
+                if !authorized() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                shared.api.owner_message(cfg, id)
+            })
+            .and_then(|_| self.verify(shared, dir))
+            .inspect_err(|_| {
+                history.verified.store(0, Ordering::Release);
+            })?;
         if !authorized() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        self.tickets = Tickets::default();
+        self.next_repair = Instant::now();
+        if history.epoch().is_err() {
+            self.tickets = Tickets::default();
+        }
+        // Leave edits received while the exact GETs were in flight pending.
+        history.edits.fetch_sub(edits, Ordering::AcqRel);
         history.verified.store(epoch, Ordering::Release);
-        history.current().map(drop)
+        history.epoch().map(drop)
     }
 
     fn connect(&mut self, cfg: &Config, dir: &Path) -> io::Result<&Dispatcher> {
@@ -1171,7 +1196,9 @@ fn run(
             }
             Some(Job::Transcript(epoch, origin, text)) => {
                 if let Some(d) = &mut discussion
-                    && (history.current().ok() != Some(epoch)
+                    && (history.epoch().ok() != Some(epoch)
+                        || d.verify(&shared, &dir).is_err()
+                        || d.repair(&shared, &cfg, &dir, &history).is_err()
                         || d.transcript(&shared, &cfg, &dir, origin, text).is_err())
                 {
                     d.release(&shared);
@@ -1197,7 +1224,12 @@ fn run(
                     Ok(_) => {
                         let healthy = d
                             .repair(&shared, &cfg, &dir, &history)
-                            .and_then(|_| d.tick(&shared, &cfg, &dir))
+                            .and_then(|_| {
+                                if history.edits.load(Ordering::Acquire) != 0 {
+                                    return Ok(());
+                                }
+                                d.tick(&shared, &cfg, &dir)
+                            })
                             .is_ok();
                         if !healthy {
                             d.release(&shared);

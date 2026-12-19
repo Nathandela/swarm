@@ -872,6 +872,9 @@ impl Dispatcher {
                         }
                     }
                 }
+                if let Some(scope) = &self.slot_scope {
+                    super::controls::verify_selected(scope)?;
+                }
                 state = if origin["decision"].is_object() {
                     let generation =
                         match inbox.check_choice_cutover(&self.owner, inbox.message(id)) {
@@ -1118,6 +1121,9 @@ impl Dispatcher {
             state["input"]["reply_admitted_at"] = json!(millis()?);
             // This enrolled-only input starts with complete coverage of the scoped worker tool boundary.
             state["input"]["worker_actions"] = json!({});
+        }
+        if let Some(scope) = &self.slot_scope {
+            super::controls::verify_selected(scope)?;
         }
         if current["decision_origin"].is_object() {
             let generation = match inbox.check_choice_cutover(&self.owner, current) {
@@ -6668,19 +6674,38 @@ mod tests {
                             state.lock().unwrap().row["choice_worker"]["status"]["Process"]=json!("exited");
                             Ok(Some(card.clone()))
                         }else if id=="808" { Ok(Some(reply.clone())) }else{Ok(Some(original.clone()))}
-                    }).unwrap());
+                    },|_|true).unwrap());
                     assert!(inbox.answer_preflight(&cfg, &card).is_err());
                     state.lock().unwrap().row["choice_worker"]["status"]["Process"] =
                         json!("running");
+                    let mut read = |id: &str| {
+                        Ok(Some(if id == card["id"] {
+                            card.clone()
+                        } else if id == "808" {
+                            reply.clone()
+                        } else {
+                            original.clone()
+                        }))
+                    };
+                    assert!(
+                        !inbox
+                            .answer_replied_card(&reply, &mut read, |_| false)
+                            .unwrap()
+                    );
+                    assert!(inbox.next_prepared().is_none());
                     assert!(
                         inbox
-                            .answer_replied_card(&reply, &mut |id| Ok(Some(if id == card["id"] {
-                                card.clone()
-                            } else if id == "808" {
-                                reply.clone()
-                            } else {
-                                original.clone()
-                            })))
+                            .answer_replied_card(
+                                &reply,
+                                &mut |id| Ok(Some(if id == card["id"] {
+                                    card.clone()
+                                } else if id == "808" {
+                                    reply.clone()
+                                } else {
+                                    original.clone()
+                                })),
+                                |_| true
+                            )
                             .unwrap()
                     );
                     let row = inbox.next_prepared().unwrap();
@@ -6716,6 +6741,118 @@ mod tests {
                             )
                             .is_err()
                     );
+
+                    // A worker can read the exact answer and exit while its manager's final is throttled.
+                    state.lock().unwrap().row["choice_worker"]["status"]["Process"] =
+                        json!("running");
+                    let (_, mut final_proof) = super::super::receipt::fixture_publication(
+                        "The worker received your answer.",
+                    );
+                    let mut accepted = inbox.begin_draft_retry(&held).unwrap();
+                    accepted["input"]["turn_id"] = final_proof["turn_id"].clone();
+                    inbox.settled_input(id, accepted.clone()).unwrap();
+                    inbox
+                        .choice_worker_reply(
+                            &cfg,
+                            &dir,
+                            &accepted["input"],
+                            &json!({"text":"Friday"}),
+                        )
+                        .unwrap();
+                    final_proof["binding"] = accepted["binding"].clone();
+                    final_proof["source_id"] = json!(id);
+                    let host = &mut final_proof["host_meta"];
+                    for (key, native) in [("threadId", "thread_id"), ("sessionId", "session_id")] {
+                        host[key] = accepted["binding"]["native_session_id"].clone();
+                        host["x-codex-turn-metadata"][native] = host[key].clone();
+                    }
+                    final_proof["call_receipt"]["native_input_id"] =
+                        accepted["input"]["composer"]["manager_admission"]["nonce"].clone();
+                    let final_nonce = publication_nonce(&final_proof).unwrap();
+                    accepted["input"]["final_nonce"] = json!(final_nonce);
+                    inbox
+                        .prepare_publication(&final_nonce, final_proof.clone(), accepted.clone())
+                        .unwrap();
+                    let claim = |inbox: &mut Inbox| {
+                        inbox.claim_publication(
+                            &final_nonce,
+                            &accepted,
+                            &inbox.publication(&final_nonce),
+                            |inbox| {
+                                inbox.recheck_publication_worker(
+                                    &dispatcher.owner,
+                                    &accepted["input"],
+                                    &final_proof,
+                                )
+                            },
+                        )
+                    };
+                    assert!(claim(&mut inbox).is_ok());
+                    api.outcome.replace(Post::RateLimited(1));
+                    Dispatcher::post_claimed(
+                        &cfg,
+                        &mut inbox,
+                        &api,
+                        &final_nonce,
+                        field(&final_proof, "body"),
+                        None,
+                        &[],
+                    )
+                    .unwrap();
+                    assert_eq!(inbox.publication(&final_nonce)["state"], "prepared");
+                    state.lock().unwrap().row["choice_worker"]["status"]["Process"] =
+                        json!("exited");
+                    assert!(claim(&mut inbox).is_err());
+                    state.lock().unwrap().row["choice_worker"]["status"]["Process"] =
+                        json!("running");
+                    let worker = &entry["proof"]["control"]["worker"];
+                    let receipt =
+                        mail_store::fixture_receive(&dir, &worker["binding"], field(worker, "id"))
+                            .unwrap();
+                    assert_eq!(receipt["Answer"], "Friday");
+                    state.lock().unwrap().row["choice_worker"]["status"]["Process"] =
+                        json!("exited");
+                    assert!(dispatcher.owner.verify_choice_worker(worker).is_err());
+                    let mut wrong = accepted["input"].clone();
+                    wrong["composer"]["origin"]["decision"]["option"] = json!(2);
+                    assert!(
+                        inbox
+                            .recheck_publication_worker(&dispatcher.owner, &wrong, &final_proof)
+                            .is_err()
+                    );
+                    assert!(
+                        inbox
+                            .recheck_publication_worker(
+                                &dispatcher.owner,
+                                &m["input"],
+                                &entry["proof"]
+                            )
+                            .is_err()
+                    );
+                    assert!(claim(&mut inbox).is_ok());
+                    api.outcome.replace(Post::Acknowledged(Value::Null));
+                    Dispatcher::post_claimed(
+                        &cfg,
+                        &mut inbox,
+                        &api,
+                        &final_nonce,
+                        field(&final_proof, "body"),
+                        None,
+                        &[],
+                    )
+                    .unwrap();
+                    let completed = json!({"state":"completed","native_turn_id":final_proof["turn_id"],
+                        "native_input_id":final_proof["call_receipt"]["native_input_id"],"external_input":0});
+                    inbox
+                        .retire_completed_input(
+                            accepted,
+                            &completed,
+                            millis().unwrap(),
+                            &[final_nonce],
+                            false,
+                        )
+                        .unwrap();
+                    assert!(inbox.manager()["input"].is_null());
                 } else {
                     let pending = state.clone();
                     super::super::receipt::fixture_before_claim(move || {

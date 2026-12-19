@@ -299,7 +299,14 @@ impl Inbox {
         if worker.is_null() {
             return Ok(());
         }
-        if event(proof)["kind"] == "decision" {
+        let reporting_answer = decision.is_object()
+            && publication["arguments"]["final"] == true
+            && event(publication).is_null()
+            && publication["source_id"] == input["source_id"]
+            && publication["turn_id"] == input["turn_id"]
+            && publication["binding"] == proof["binding"]
+            && self.message(field(input, "source_id"))["decision_origin"] == *decision;
+        if event(proof)["kind"] == "decision" && !reporting_answer {
             manager.verify_choice_worker(worker)?;
         }
         let note = mail_store::lookup(
@@ -320,6 +327,16 @@ impl Inbox {
                     && expected.is_some_and(|v| v.is_string() && note["Answer"] == *v))
         {
             return Err(bad());
+        }
+        // A worker may exit after consuming the selected answer while its DM receipt waits on a 429.
+        if reporting_answer
+            && !(note["Kind"] == "needs-input"
+                && note["State"] == "answered"
+                && note["Settled"]
+                    .as_str()
+                    .is_some_and(|at| !at.is_empty() && at != "0001-01-01T00:00:00Z"))
+        {
+            manager.verify_choice_worker(worker)?;
         }
         Ok(())
     }

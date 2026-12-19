@@ -186,6 +186,20 @@ fn pending_nonce(data: &Value, nonce: &str) -> bool {
         })
 }
 
+fn settled_observation(data: &Value, id: &str, nonce: &str) -> bool {
+    let post = &data["outbox"][nonce];
+    post["state"] == "sent" && post["message_id"] == id
+        || data["views"].as_object().is_some_and(|rows| {
+            rows.values()
+                .any(|v| v["confirmed"]["message_id"] == id && v["confirmed"]["nonce"] == nonce)
+        })
+        || data["late_operations"].as_object().is_some_and(|rows| {
+            rows.values()
+                .any(|v| v["card"] == id && v["nonce"] == nonce)
+        })
+        || !data["reply_deliveries"][id].is_null()
+}
+
 impl Inbox {
     /// No writer call or second ledger lock is required to classify a shared-channel message.
     pub(in crate::discord) fn selected_snapshot(&self, slot: &str) -> io::Result<Option<Value>> {
@@ -241,19 +255,7 @@ impl Inbox {
                     }
                 }
                 Ok(Some(data)) if prior["slot"] == slot => {
-                    if data["outbox"][nonce]["message_id"] == id
-                        || data["views"].as_object().is_some_and(|rows| {
-                            rows.values().any(|v| {
-                                v["confirmed"]["message_id"] == id
-                                    && v["confirmed"]["nonce"] == nonce
-                            })
-                        })
-                        || data["late_operations"].as_object().is_some_and(|rows| {
-                            rows.values()
-                                .any(|v| v["card"] == id && v["nonce"] == nonce)
-                        })
-                        || !data["reply_deliveries"][id].is_null()
-                    {
+                    if settled_observation(&data, id, nonce) {
                         self.release_observation(id)?;
                     }
                     return Ok(None);
@@ -277,7 +279,16 @@ impl Inbox {
         Ok(None)
     }
 
-    fn release_observation(&mut self, id: &str) -> io::Result<()> {
+    // A confirmed post can disappear from Discord before the intake writer sees the receipt.
+    pub(super) fn observed_locally(&self, id: &str) -> bool {
+        let pin = &self.data["reply_routes"][id];
+        pin["slot"]
+            .as_str()
+            .and_then(|slot| self.selected_snapshot(slot).ok().flatten())
+            .is_some_and(|data| settled_observation(&data, id, field(pin, "nonce")))
+    }
+
+    pub(super) fn release_observation(&mut self, id: &str) -> io::Result<()> {
         let mut next = self.data.clone();
         next["reply_routes"]
             .as_object_mut()

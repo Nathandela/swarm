@@ -83,6 +83,12 @@ fn safe_heading(question: &str) -> String {
     }
 }
 
+fn checked(kind: &str, elapsed: Duration) -> String {
+    let seconds = spawn::now_ms().saturating_sub(elapsed.as_millis() as u64) / 1000;
+    let note = if elapsed > FRESH { " · stale" } else { "" };
+    format!("\n{kind} checked <t:{seconds}:T>{note}")
+}
+
 fn page(title: &str, lines: &[String], index: u8, size: usize) -> String {
     if lines.is_empty() {
         return format!("**{title}** · None");
@@ -285,20 +291,13 @@ impl Cache {
         } else {
             None
         };
-        let stale = scopes
-            .values()
-            .map(|v| v.at.elapsed())
-            .max()
-            .filter(|age| *age > FRESH);
+        let last_check = scopes.values().map(|view| view.at.elapsed()).max();
+        let incomplete = !ready
+            || !scopes.contains_key("primary")
+            || scopes.values().any(|v| v.route["history_ready"] == false);
         let mut out = String::new();
-        if !ready || !scopes.contains_key("primary") {
+        if incomplete && !matches!(command, Command::Agents { .. }) {
             out.push_str("Refreshing message history. Counts may be incomplete.\n");
-        }
-        if let Some(stale) = stale {
-            out.push_str(&format!(
-                "Last message check {}s ago · stale\n",
-                stale.as_secs()
-            ));
         }
         match command {
             Command::Agents { page: index } => {
@@ -308,11 +307,9 @@ impl Cache {
                 let Some(roster) = roster else {
                     return "Agent list unavailable. Check the supervisor on this machine.".into();
                 };
-                let elapsed = roster.at.elapsed();
-                if elapsed > FRESH {
-                    out.push_str(&format!("Last roster {}s ago · stale\n", elapsed.as_secs()));
-                }
                 out.push_str(&page("Agents", &roster.agents, *index, 5));
+                out.push_str(&checked("Agents", roster.at.elapsed()));
+                return out;
             }
             Command::Queue { page: index } => {
                 let mut rows = Vec::new();
@@ -346,7 +343,11 @@ impl Cache {
                 }
                 rows.sort_unstable_by_key(|r| r.0);
                 let lines = rows.into_iter().map(|(_, s)| s).collect::<Vec<_>>();
-                out.push_str(&page("Queue", &lines, *index, 4));
+                if lines.is_empty() && incomplete {
+                    out.push_str("**Queue** · Checking saved messages");
+                } else {
+                    out.push_str(&page("Queue", &lines, *index, 4));
+                }
             }
             Command::Pending { page: index } => {
                 let mut lines = Vec::new();
@@ -370,11 +371,20 @@ impl Cache {
                         lines.push(format!("[{heading}](https://discord.com/channels/@me/{}/{id}) · {slot} · {state}",self.channel));
                     }
                 }
-                out.push_str(&page("Decisions", &lines, *index, 4));
-                if let Some(r) = roster
-                    && r.attention != 0
-                {
-                    out.push_str(&format!("\n{} agents need local attention.", r.attention));
+                if lines.is_empty() && incomplete {
+                    out.push_str("**Decisions** · Checking requests");
+                } else {
+                    out.push_str(&page("Decisions", &lines, *index, 4));
+                }
+                if let Some(r) = roster {
+                    match r.attention {
+                        0 => {}
+                        1 => out.push_str("\n1 agent needs local attention."),
+                        count => out.push_str(&format!("\n{count} agents need local attention.")),
+                    }
+                    out.push_str(&checked("Agents", r.at.elapsed()));
+                } else if vm {
+                    out.push_str("\nAgent list unavailable.");
                 }
             }
             _ => {
@@ -443,6 +453,9 @@ impl Cache {
                 }
             }
         }
+        if let Some(age) = last_check {
+            out.push_str(&checked("Messages", age));
+        }
         out
     }
 }
@@ -477,7 +490,26 @@ mod tests {
         let text = cache.read(&Command::Pending { page: 1 }, "off", true, false);
         assert!(text.contains("[Continue now?](https://discord.com/channels/@me/500/101)"));
         assert!(text.contains("delivery unconfirmed"));
+        assert!(text.contains("Messages checked <t:") && !text.contains("stale"));
         assert!(text.contains("[Review choice](https://discord.com/channels/@me/500/202)"));
         assert!(!text.contains("everyone") && !text.contains("http://"));
+    }
+
+    #[test]
+    fn unavailable_counts_are_not_empty_and_pending_marks_a_stale_roster() {
+        let cache = Cache::new(&Config(serde_json::json!({})), "grant".into());
+        let queue = cache.read(&Command::Queue { page: 1 }, "off", false, true);
+        assert!(queue.contains("Checking saved messages") && !queue.contains("None"));
+        *cache.roster.lock().unwrap() = Some(Arc::new(Roster {
+            at: Instant::now() - Duration::from_secs(7),
+            agents: vec!["A".into()],
+            attention: 1,
+        }));
+        let pending = cache.read(&Command::Pending { page: 1 }, "off", false, true);
+        assert!(
+            pending.contains("1 agent needs local attention.")
+                && pending.contains("Agents checked <t:")
+                && pending.contains("stale")
+        );
     }
 }

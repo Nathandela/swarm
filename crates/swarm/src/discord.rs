@@ -417,6 +417,12 @@ pub(crate) fn verify_connector_input(
     supervisor_root: Option<&Path>,
 ) -> io::Result<()> {
     let live = current_manager_scope(scope, supervisor_root)?;
+    if scope["discussion_slot"].is_string() {
+        controls::verify_selected(
+            live.as_ref()
+                .ok_or_else(|| invalid("selected input requires a native owner"))?,
+        )?;
+    }
     let data = connector_intent(scope)?;
     let manager = &data["manager"];
     let input = &manager["input"];

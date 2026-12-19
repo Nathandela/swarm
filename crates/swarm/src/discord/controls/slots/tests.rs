@@ -643,6 +643,45 @@ fn followups_queue_behind_the_active_native_turn_in_capture_order() -> io::Resul
 }
 
 #[test]
+fn verified_bot_edits_keep_the_call_epoch_and_queued_speech() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let cfg = select(&f.cfg, "codex")?;
+    let dir = directory(&f.root, "codex")?;
+    let shared = f.shared()?;
+    let mut d = Discussion::open(&shared, &cfg, &dir, true)?;
+    let (sender, rx) = mpsc::sync_channel(4);
+    let history = Arc::new(History::new());
+    let writer = Writer {
+        sender,
+        history: history.clone(),
+    };
+    d.repair(&shared, &cfg, &dir, &history)?;
+    let epoch = history.current()?;
+    let scope = voice_scope(&open_scope(&cfg, &dir)?.unwrap())?;
+    let origin = crate::discord::call_origin::origin(&scope, &"c".repeat(32), 1, 1, "follow-up")?;
+    // The watch edit and disabled decision both signal the selected writer.
+    writer.request_repair()?;
+    writer.request_repair()?;
+    assert!(!writer.history_ready());
+    assert!(writer.apply(|_, _, _, _| unreachable!()).is_err());
+    writer.transcript(origin.clone(), "follow-up".into())?;
+    assert!(matches!(rx.try_recv(), Ok(Job::Recheck)));
+    d.repair(&shared, &cfg, &dir, &history)?;
+    assert!(writer.history_ready());
+    assert_eq!(d.ticket_epoch, epoch);
+    assert_eq!(history.current()?, epoch);
+    assert!(matches!(rx.try_recv(),Ok(Job::Transcript(e, value, _)) if e==epoch && value==origin));
+
+    // A failed recheck must still fence speech and ordinary actions.
+    writer.request_repair()?;
+    runtime::write_atomic(&f.root.join("token"), |f| f.write_all(b"changed"))?;
+    assert!(d.repair(&shared, &cfg, &dir, &history).is_err());
+    assert!(!writer.history_ready());
+    assert!(writer.transcript(origin, "follow-up".into()).is_err());
+    Ok(())
+}
+
+#[test]
 fn invalidation_closes_effects_immediately_and_forgets_old_tickets() -> io::Result<()> {
     let f = Fixture::new()?;
     let cfg = select(&f.cfg, "codex")?;
@@ -668,12 +707,59 @@ fn invalidation_closes_effects_immediately_and_forgets_old_tickets() -> io::Resu
             .unwrap())
     };
     let old = code(&mut d)?;
-    writer.request_repair()?;
+    history.invalidate();
     assert!(writer.apply(|_, _, _, _| unreachable!()).is_err());
     assert!(writer.transcript(Value::Null, String::new()).is_err());
     shared.ready.store(false, Ordering::Release);
     assert!(d.repair(&shared, &cfg, &dir, &history).is_err());
     assert_ne!(d.ticket_epoch, epoch);
     assert_ne!(old, code(&mut d)?);
+    Ok(())
+}
+
+#[test]
+fn selected_input_rechecks_history_after_interrupted_lookup() -> io::Result<()> {
+    use crate::discord::controls::{Personal, verify_selected};
+    let f = Fixture::new()?;
+    drop(f.create("codex")?);
+    let place = Place::fixture(f.root.clone());
+    let api = Discord::loopback_fixture(&f.cfg, 1)?;
+    let reg = registration::current(&place, &f.cfg)?.unwrap();
+    let mut controls = Personal::start(&place, &f.cfg, &api, reg, &Default::default(), &f._lease)?;
+    let _connection = controls.connect(true)?;
+    controls.open_slots()?;
+    let scope = scope(&place, &f.cfg, "codex")?;
+    assert!(verify_selected(&scope).is_err());
+    controls.ready();
+    let end = Instant::now() + Duration::from_secs(3);
+    while verify_selected(&scope).is_err() {
+        assert!(
+            Instant::now() < end,
+            "waiting for an empty discussion history"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    // The writer has read a source and is waiting to hand it off.
+    let (release, wait) = mpsc::channel();
+    let after = scope.clone();
+    let lookup = thread::spawn(move || {
+        wait.recv().unwrap();
+        verify_selected(&after)
+    });
+    controls.disconnect();
+    release.send(()).unwrap();
+    assert!(lookup.join().unwrap().is_err());
+    let _next = controls.connect(true)?;
+    assert!(verify_selected(&scope).is_err());
+    controls.ready();
+    let end = Instant::now() + Duration::from_secs(3);
+    while verify_selected(&scope).is_err() {
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let s = &controls.endpoint.state;
+    s.unverified(controls.epoch);
+    assert!(!s.ready.load(Ordering::Acquire));
+    assert!(verify_selected(&scope).is_err());
     Ok(())
 }

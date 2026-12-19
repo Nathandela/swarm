@@ -54,12 +54,12 @@ pub(super) fn remote(s: Arc<State>) {
             if active == 0 {
                 if verified(&s) && s.epoch.load(Ordering::Acquire) == epoch && s.local_grant() {
                     seen = 0;
-                    let _ = s.verified_epoch.compare_exchange(
-                        0,
-                        epoch,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
+                    if s.verified_epoch
+                        .compare_exchange(0, epoch, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        s.set_ready(true);
+                    }
                 }
             } else if registration::verify_command(&s.place, &s.cfg, &s.api, &s.registration)
                 .is_err()
@@ -252,6 +252,7 @@ pub(super) fn voices(s: Arc<State>, rx: mpsc::Receiver<Job>) {
         let result = arm(&s, &mut job);
         if let (Ok(text), Some(start)) = (&result, start) {
             if s.current(job.event.epoch, &job.event.generation) && s.voice.current(&start) {
+                s.cache.result(String::new());
                 let _ = s.notices.try_send(Notice::Arm {
                     key: job.event.id,
                     start,

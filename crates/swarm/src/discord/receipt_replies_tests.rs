@@ -454,13 +454,18 @@ impl PersonalTargets for Other {
         if self.unavailable.get() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let receipt = self.inbox.borrow_mut().admit_routed(source, target, |id| {
-            Ok(Some(if id == source["id"] {
-                source.clone()
-            } else {
-                self.original.clone()
-            }))
-        })?;
+        let receipt = self.inbox.borrow_mut().admit_routed(
+            source,
+            target,
+            |id| {
+                Ok(Some(if id == source["id"] {
+                    source.clone()
+                } else {
+                    self.original.clone()
+                }))
+            },
+            |_| false,
+        )?;
         if self.lose_receipt.replace(false) {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -927,42 +932,65 @@ fn unavailable_slot_never_withdraws_a_committed_but_unacknowledged_reply() {
 
 #[test]
 fn only_matching_nonces_pin_a_selected_echo_until_the_writer_confirms_it() {
-    let (dir, _, mut primary, other) = selected_fixture();
-    let mut next = other.inbox.borrow().data.clone();
-    let nonce = field(&other.original, "nonce");
-    let row = next["outbox"][nonce].as_object_mut().unwrap();
-    row.shift_remove("message_id");
-    row.shift_remove("rest_acknowledged");
-    row.shift_remove("reply_digest");
-    row.insert("state".into(), json!("uncertain"));
-    other.inbox.borrow_mut().save(next).unwrap();
-    let targets: Option<crate::discord::controls::Personal> = None;
-    let mut unrelated = other.original.clone();
-    unrelated["nonce"] = json!("f".repeat(24));
-    targets
-        .observe(&mut primary, &unrelated, Observation::Gateway)
-        .unwrap();
-    assert!(primary.pending_routes().is_empty());
-    targets
-        .observe(&mut primary, &other.original, Observation::Gateway)
-        .unwrap();
-    assert_eq!(primary.pending_routes(), ["101"]);
-    assert_eq!(primary.data["reply_routes"]["101"]["slot"], "codex");
-    assert_eq!(primary.data["reply_routes"]["101"]["nonce"], nonce);
-    assert!(
-        other
-            .inbox
-            .borrow_mut()
-            .observe(&other.original, Observation::History)
-            .unwrap()
-    );
-    let mut fresh = other.original.clone();
-    fresh.as_object_mut().unwrap().shift_remove("nonce");
-    primary
-        .retry_personal(|_| Ok(Some(fresh.clone())), &targets, &mut None)
-        .unwrap();
-    assert!(primary.pending_routes().is_empty());
-    std::fs::remove_dir_all(dir).unwrap();
+    for gateway_delete in [false, true] {
+        let (dir, _, mut primary, other) = selected_fixture();
+        let mut next = other.inbox.borrow().data.clone();
+        let nonce = field(&other.original, "nonce");
+        let row = next["outbox"][nonce].as_object_mut().unwrap();
+        row.shift_remove("message_id");
+        row.shift_remove("rest_acknowledged");
+        row.shift_remove("reply_digest");
+        row.insert("state".into(), json!("uncertain"));
+        other.inbox.borrow_mut().save(next).unwrap();
+        let targets: Option<crate::discord::controls::Personal> = None;
+        let mut unrelated = other.original.clone();
+        unrelated["nonce"] = json!("f".repeat(24));
+        targets
+            .observe(&mut primary, &unrelated, Observation::Gateway)
+            .unwrap();
+        assert!(primary.pending_routes().is_empty());
+        targets
+            .observe(&mut primary, &other.original, Observation::Gateway)
+            .unwrap();
+        assert_eq!(primary.pending_routes(), ["101"]);
+        assert_eq!(primary.data["reply_routes"]["101"]["slot"], "codex");
+        assert_eq!(primary.data["reply_routes"]["101"]["nonce"], nonce);
+        let mut fresh = other.original.clone();
+        fresh.as_object_mut().unwrap().shift_remove("nonce");
+        primary
+            .retry_personal(|_| Ok(Some(fresh.clone())), &targets, &mut None)
+            .unwrap();
+        primary
+            .retry_personal(|_| Ok(None), &targets, &mut None)
+            .unwrap();
+        primary.withdraw_personal("101", &targets).unwrap();
+        assert_eq!(primary.pending_routes(), ["101"]);
+        assert!(
+            other
+                .inbox
+                .borrow_mut()
+                .observe(&other.original, Observation::History)
+                .unwrap()
+        );
+        if gateway_delete {
+            primary.withdraw_personal("101", &targets).unwrap();
+        } else {
+            let mut reads = 0;
+            primary
+                .retry_personal(
+                    |_| {
+                        reads += 1;
+                        Ok(None)
+                    },
+                    &targets,
+                    &mut None,
+                )
+                .unwrap();
+            assert_eq!(reads, 0);
+        }
+        assert!(primary.pending_routes().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]
@@ -1067,4 +1095,89 @@ fn secondary_steering_reply_preserves_the_choice_operation_and_reports_once_afte
         assert_eq!(primary.pending_count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn refused_primary_card_reply_is_terminal_before_the_grant_recovers() {
+    let (dir, mut cfg, mut inbox) = fixture();
+    let root = dir.canonicalize().unwrap();
+    let enrollment = json!({"version":1,"enabled":true,"name":"Fixture","manager_cli":"codex",
+        "token_file":root.join("unused"),"work_dir":root,"supervisor":{"state_dir":root,"lock":root.join("lock"),"log":root.join("log")}});
+    cfg.0
+        .as_object_mut()
+        .unwrap()
+        .extend(enrollment.as_object().unwrap().clone());
+    runtime::write_json(&dir.join("config.json"), &cfg.0).unwrap();
+    runtime::write_json(&dir.join(".rust-offline-owner.json"), &json!("fixture")).unwrap();
+    runtime::write_json(
+        &dir.join("discord-enrollments-v1.json"),
+        &json!({"fixture":{"directory":root,
+        "application_id":"200","owner_id":"300","supervisor_socket":"/fixture/supervisor"}}),
+    )
+    .unwrap();
+    assert!(
+        crate::discord::controls::registration::presentation_generation(&dir, &cfg)
+            .unwrap()
+            .is_none()
+    );
+    inbox.enable_replies("100").unwrap();
+    let mut next = inbox.data.clone();
+    next["decisions"]["retained"] = json!({"state":"retired","message_id":"101","revision":1,
+        "task":"a".repeat(64),"scope":"b".repeat(64)});
+    inbox.save(next).unwrap();
+    let card = json!({"id":"101","channel_id":"400","type":0,"author":{"id":"200","bot":true},"attachments":[],"content":"choose"});
+    let mut source = reply("102", "101");
+    source["content"] = json!("choice 1");
+    let current = |id: &str| {
+        Ok(Some(if id == "102" {
+            source.clone()
+        } else {
+            card.clone()
+        }))
+    };
+    assert!(
+        inbox
+            .route_personal(&source, current, &())
+            .unwrap()
+            .is_none()
+    );
+    let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+    let pin = &inbox.data["reply_routes"]["102"];
+    assert_eq!(pin["state"], "refused");
+    assert_eq!(pin["source_digest"], source_digest(&source).unwrap());
+    assert_eq!(pin["target"]["message_id"], "101");
+    assert_eq!(inbox.take_reply_guidance().unwrap().as_deref(), Some("102"));
+    let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+    let replay = |_: &str| panic!("a refused choice must not attempt authorization again");
+    inbox.admit_personal(&source, replay).unwrap();
+    let new = owner("103", "new work");
+    service::repair(
+        &mut inbox,
+        |_| Ok(vec![source.clone(), new.clone()]),
+        replay,
+        &(),
+    )
+    .unwrap();
+    assert_eq!(inbox.cursor(), Some("103"));
+    assert!(inbox.message("102").is_null());
+    assert!(inbox.take_reply_guidance().unwrap().is_none());
+    assert!(inbox.take_reply_acknowledgement().unwrap().is_none());
+    assert_eq!(inbox.message("103")["state"], "prepared");
+    let mut later = source.clone();
+    later["id"] = json!("104");
+    inbox
+        .route_personal(
+            &later,
+            |id| {
+                Ok(Some(if id == "104" {
+                    later.clone()
+                } else {
+                    card.clone()
+                }))
+            },
+            &(),
+        )
+        .unwrap();
+    assert_eq!(inbox.take_reply_guidance().unwrap().as_deref(), Some("104"));
+    std::fs::remove_dir_all(dir).unwrap();
 }

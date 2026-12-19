@@ -85,6 +85,27 @@ pub(super) fn live(place: &Path, generation: &str) -> io::Result<()> {
     )
 }
 
+pub(in crate::discord) fn verify_selected(scope: &Value) -> io::Result<()> {
+    let slot = scope["discussion_slot"]
+        .as_str()
+        .filter(|slot| matches!(*slot, "claude" | "codex"))
+        .ok_or_else(stale)?;
+    let generation = scope["control_generation"].as_str().ok_or_else(stale)?;
+    let dir = Path::new(scope["call_place"].as_str().ok_or_else(stale)?);
+    request(
+        dir,
+        &json!({"active":generation,"discussion":slot}),
+        None,
+        Instant::now() + TIMEOUT,
+    )
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "selected discussion awaiting verified history",
+        )
+    })
+}
+
 struct Intent {
     epoch: u64,
     guard: Guard,
@@ -197,6 +218,16 @@ impl Listener {
         let allow = if packet == json!({"active":state.registration.generation}) {
             let epoch = state.epoch.load(Ordering::Acquire);
             state.current(epoch, &state.registration.generation)
+        } else if let Some(slot) = packet["discussion"].as_str() {
+            let epoch = state.epoch.load(Ordering::Acquire);
+            packet == json!({"active":state.registration.generation,"discussion":slot})
+                && state.current(epoch, &state.registration.generation)
+                && state.ready.load(Ordering::Acquire)
+                && state.slots.get().is_some_and(|slots| {
+                    slots
+                        .writer(slot)
+                        .is_ok_and(|writer| writer.history_ready())
+                })
         } else {
             state
                 .permit

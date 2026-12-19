@@ -778,9 +778,11 @@ fn stale_account_unverified_card_and_unknown_grant_never_record_a_choice() {
     assert!(f.inbox.answer_preflight(&f.cfg, &json!({})).is_err());
     assert!(
         !f.inbox
-            .answer_replied_card(&json!({}), &mut |_| panic!(
-                "unrelated source should not be read"
-            ))
+            .answer_replied_card(
+                &json!({}),
+                &mut |_| panic!("unrelated source should not be read"),
+                |_| panic!("unrelated reply")
+            )
             .unwrap()
     );
     for field in ["login_epoch", "session_instance", "native_session_id"] {
