@@ -2008,6 +2008,46 @@ impl Session {
         };
         {
             let _operation = lock_operation();
+            // Recheck selected history after the operation queue. The durable binding
+            // commits direct text to this provider. Speech still needs live call consent.
+            if self.is_discord_manager()
+                && self.manager["discussion_slot"] == self.agent
+                && let Err(error) = crate::discord::verify_connector_input(
+                    &self.manager,
+                    operation,
+                    body,
+                    state.root.parent(),
+                )
+            {
+                if error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<codex_receipt::SelectedUnavailable>())
+                {
+                    return codex_receipt::reject_selected(
+                        &state.root,
+                        &self.dir,
+                        operation,
+                        session,
+                        instance,
+                        body,
+                    );
+                }
+                if body["origin"]["decision"].is_object()
+                    && error
+                        .get_ref()
+                        .is_some_and(|cause| cause.is::<codex_receipt::StaleChoice>())
+                {
+                    return codex_receipt::reject_choice(
+                        &state.root,
+                        &self.dir,
+                        operation,
+                        session,
+                        instance,
+                        body,
+                    );
+                }
+                return Err(error);
+            }
             if worker_origin {
                 codex_receipt::bind_intent(&state.root, operation, session, instance, &intent)?;
             } else {

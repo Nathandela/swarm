@@ -341,7 +341,7 @@ impl Broker {
             }
             let nonce = field(admission, "nonce");
             codex_proof::claude::envelope(nonce, text)?;
-            crate::discord::verify_connector_input(
+            crate::discord::verify_bound_connector_input(
                 &self.manager,
                 operation,
                 &composer,
@@ -526,7 +526,7 @@ impl Broker {
                                 == Some(input)
                     })
                     .ok_or_else(refused)?;
-                crate::discord::verify_connector_input(
+                crate::discord::verify_bound_connector_input(
                     &self.manager,
                     operation,
                     &entry.composer,
@@ -691,7 +691,7 @@ impl Broker {
             } else {
                 (|| {
                     let lock = crate::discord::lock_manager_mail_effect(&self.manager)?;
-                    crate::discord::verify_connector_input(
+                    crate::discord::verify_bound_connector_input(
                         &self.manager,
                         operation,
                         &entry.composer,

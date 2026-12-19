@@ -330,8 +330,128 @@ done
         h.heartbeat();
     }
     assert!(inbox.manager().is_null());
+    // Keep the first writer paused at its card edit until the second sees disconnect.
+    let (arrived, wait) = std::sync::mpsc::channel();
+    let (release, paused) = std::sync::mpsc::channel();
+    let codex = handoff_after_binding(&h, "codex", Some((arrived, paused)))?;
+    wait.recv_timeout(WAIT).unwrap();
+    let claude = handoff_after_binding(&h, "claude", None)?.join().unwrap();
+    drop(release);
+    codex.join().unwrap()?;
+    claude?;
     assert_eq!(peer.finish()?, ["codex", "claude"]);
     assert_eq!(h.controls.status()["missed"], 1);
     fs::write(Path::new(&home).join("complete"), b"")?;
     Ok(())
+}
+
+type Pause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+fn handoff_after_binding(
+    h: &Harness,
+    agent: &'static str,
+    pause: Option<Pause>,
+) -> io::Result<thread::JoinHandle<io::Result<Value>>> {
+    use crate::discord::{
+        mail_wake, manager::Manager, verify_bound_connector_input, verify_connector_input,
+    };
+    use crate::providers::codex_receipt;
+    use crate::supervisor::{mail, mail_store};
+    let endpoint = h.controls.endpoint.clone();
+    let epoch = h.controls.epoch;
+    let root = h.bot.place.dir.clone();
+    let writer = endpoint.state.slots.get().unwrap().writer(agent)?;
+    let signal = writer.clone();
+    let check = move |cfg: &Config, inbox: &mut Inbox| -> io::Result<Value> {
+        let mut manager = inbox.manager().clone();
+        let scope = crate::discord::native_manager_enrollment_at(&root, &manager["launch"])?;
+        let owner = Manager::new(cfg)?;
+        let status = json!({"ready_for_input":true,"binding":manager["binding"],"turn":{"state":"idle","external_input":0}});
+        let id = ((spawn::now_ms() - 1_420_070_400_000) << 22).to_string();
+        let row=inbox.admit(&json!({"id":id,"type":0,"author":{"id":"233"},"channel_id":"344","content":"continue","attachments":[]}))?.unwrap();
+        let request = owner.composer(&row, &status, "")?;
+        let op = codex_receipt::operation()?;
+        manager["input"] = json!({"source_id":id,"operation":op,"composer":request});
+        inbox.cutover(&id, field(&row, "revision"), manager.clone())?;
+        verify_connector_input(&scope, &op, &request, Some(&root))?;
+        assert!(verify_bound_connector_input(&scope, &op, &request, Some(&root)).is_err());
+        let bind = |op: &str, c: &Value| {
+            codex_receipt::bind(
+                &root.join("rust-v1"),
+                op,
+                field(c, "session"),
+                field(c, "session_instance"),
+                field(c, "text"),
+            )
+        };
+        bind(&op, &request)?;
+        // The supervisor bound the turn. Interrupt the route before a provider checks it.
+        if pause.is_none() {
+            endpoint.disconnected(epoch);
+        } else {
+            signal.request_repair()?;
+        }
+        let denied = verify_connector_input(&scope, &op, &request, Some(&root)).unwrap_err();
+        assert!(
+            denied
+                .get_ref()
+                .is_some_and(|e| e.is::<codex_receipt::SelectedUnavailable>())
+        );
+        verify_bound_connector_input(&scope, &op, &request, Some(&root))?;
+        let mut changed = request.clone();
+        changed["text"] = json!("different");
+        assert!(verify_bound_connector_input(&scope, &op, &changed, Some(&root)).is_err());
+        // The final provider-side check after preparation sees the same admitted request.
+        verify_bound_connector_input(&scope, &op, &request, Some(&root))?;
+        manager["input"]["turn_id"] = json!("fixture-turn");
+        inbox.settled_input(&id, manager.clone())?;
+
+        // The worker note remains queued. Reading it is deferred until history is repaired.
+        let binding = &manager["binding"];
+        let (ep, parent) = field(binding, "session").split_once('/').unwrap();
+        let worker = json!({"Discussion":binding["conversation_id"],"Parent":parent,
+            "Session":format!("{ep}/worker-{agent}"),"Instance":"worker","Attempt":format!("job-{agent}"),
+            "Agent":"codex","Project":"private","ParentInputHash":mail::parent_hash(field(&request["manager_admission"],"nonce"))});
+        let note =
+            mail_store::fixture_submit(&root, &worker, &format!("note-{agent}"), "needs-input")?;
+        let key = mail_wake::key(&note)?;
+        let mut source = inbox.message(&id).clone();
+        source["operation_id"] = json!(format!("mail_{key}"));
+        source["revision"] = json!(key);
+        source["text"] = json!(mail_wake::text(
+            &note,
+            crate::manager_prompt::input_budget_version(agent, "", true, 1)
+        )?);
+        let wake = owner.composer(&source, &status, "")?;
+        let op = codex_receipt::operation()?;
+        manager["input"] = json!({"source_id":id,"operation":op,"composer":wake,
+            "worker_wake":{"id":note["ID"],"binding":mail_wake::identity(&note),"key":key,
+                "owner_revision":row["revision"],"note_digest":mail_wake::note_digest(&note)?}});
+        inbox.set_manager(manager)?;
+        mail_wake::verify(inbox.late_data(), &scope, &root, &wake)?;
+        let error = verify_connector_input(&scope, &op, &wake, Some(&root)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        bind(&op, &wake)?;
+        assert_eq!(
+            verify_bound_connector_input(&scope, &op, &wake, Some(&root))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            mail_store::lookup(&root, &worker, field(&note, "ID"))?["State"],
+            "queued"
+        );
+        if let Some((arrived, wait)) = pause {
+            arrived.send(()).unwrap();
+            assert_eq!(
+                wait.recv_timeout(WAIT),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            );
+        }
+        Ok(Value::Null)
+    };
+    Ok(thread::spawn(move || {
+        writer.apply(move |cfg, inbox, _, _| check(cfg, inbox))
+    }))
 }

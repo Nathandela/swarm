@@ -896,7 +896,7 @@ fn submit(
         let external = admission["expected_external_input"]
             .as_u64()
             .ok_or_else(|| io::Error::other("manager admission lacks external input evidence"))?;
-        crate::discord::verify_connector_input(
+        crate::discord::verify_bound_connector_input(
             target.manager,
             &action.operation,
             &action.composer,
@@ -981,7 +981,7 @@ fn submit(
         return Ok(receipt);
     }
     if manager_nonce.is_some() {
-        crate::discord::verify_connector_input(
+        crate::discord::verify_bound_connector_input(
             target.manager,
             &action.operation,
             &action.composer,
@@ -1015,7 +1015,7 @@ fn submit(
         {
             return Ok(receipt);
         }
-        crate::discord::verify_connector_input(
+        crate::discord::verify_bound_connector_input(
             target.manager,
             &action.operation,
             &action.composer,

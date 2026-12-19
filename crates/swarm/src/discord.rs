@@ -416,6 +416,37 @@ pub(crate) fn verify_connector_input(
     composer: &Value,
     supervisor_root: Option<&Path>,
 ) -> io::Result<()> {
+    check_input(scope, operation, composer, supervisor_root, false)
+}
+
+// Only provider delivery after a durable supervisor binding can survive a transient history gap.
+pub(crate) fn verify_bound_connector_input(
+    scope: &Value,
+    operation: &str,
+    composer: &Value,
+    supervisor_root: Option<&Path>,
+) -> io::Result<()> {
+    let selected = scope["discussion_slot"].is_string();
+    if selected {
+        let root = supervisor_root.ok_or_else(|| invalid("missing selected supervisor"))?;
+        crate::providers::codex_receipt::verify_binding(
+            &root.join("rust-v1"),
+            operation,
+            ipc::field(composer, "session"),
+            ipc::field(composer, "session_instance"),
+            &crate::providers::codex_receipt::hash(ipc::field(composer, "text")),
+        )?;
+    }
+    check_input(scope, operation, composer, supervisor_root, selected)
+}
+
+fn check_input(
+    scope: &Value,
+    operation: &str,
+    composer: &Value,
+    supervisor_root: Option<&Path>,
+    bound: bool,
+) -> io::Result<()> {
     let live = current_manager_scope(scope, supervisor_root)?;
     let data = connector_intent(scope)?;
     let manager = &data["manager"];
@@ -431,7 +462,16 @@ pub(crate) fn verify_connector_input(
         }
         let root = supervisor_root
             .ok_or_else(|| invalid("worker wake requires local supervisor custody"))?;
-        return mail_wake::verify(&data, scope, root, composer);
+        mail_wake::verify(&data, scope, root, composer)?;
+        // Wakes are resumable by note identity. Even a late note needs current history.
+        if scope["discussion_slot"].is_string() {
+            controls::verify_selected(
+                live.as_ref()
+                    .ok_or_else(|| invalid("missing selected worker route"))?,
+                input,
+            )?;
+        }
+        return Ok(());
     }
     let id = input["source_id"]
         .as_str()
@@ -513,9 +553,10 @@ pub(crate) fn verify_connector_input(
             scope,
             supervisor_root.ok_or_else(|| invalid("missing decision supervisor custody"))?,
             composer,
+            bound,
         )
         .map_err(|e| {
-            if selected && e.kind() == io::ErrorKind::WouldBlock {
+            if selected && !bound && e.kind() == io::ErrorKind::WouldBlock {
                 unavailable()
             } else {
                 e
@@ -540,14 +581,14 @@ pub(crate) fn verify_connector_input(
         .ok_or_else(|| invalid("invalid connector custody directory"))?;
         let call_place = scope["call_place"].as_str().map(Path::new).unwrap_or(place);
         call_runtime::verify_live(call_place, origin).map_err(|_| {
-            if selected {
+            if selected && !bound {
                 unavailable()
             } else {
                 invalid(call_runtime::WITHDRAWN)
             }
         })?;
     }
-    if selected {
+    if selected && !bound {
         let selected = live
             .as_ref()
             .ok_or_else(|| invalid("selected input requires a native owner"))?;

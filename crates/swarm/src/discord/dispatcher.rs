@@ -1904,6 +1904,9 @@ impl Dispatcher {
             }
             state["input"] = json!({"operation":semantic,"composer":composer,"source_id":id,"worker_wake":wake,"starting_prompt":starting_prompt,"rendering_version":rendering_version});
             let mut native = self.owner.dial()?;
+            if let Some(scope) = &self.slot_scope {
+                super::controls::verify_selected(scope, &state["input"])?;
+            }
             if late {
                 let scope = self.scope(cfg);
                 let _effect = match super::lock_manager_mail_effect(&scope) {

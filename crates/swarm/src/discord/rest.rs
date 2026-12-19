@@ -1174,6 +1174,16 @@ server.listen(0,'127.0.0.1',()=>console.log(server.address().port));"#;
             api.post_json(&url, &json!({"name":"fixture"})),
             ThreadPost::Outcome(Post::RateLimited(200))
         ));
+        // A local cooldown is a known refusal. The next actual request loses its response.
+        assert!(matches!(
+            api.post_json(&url, &json!({"name":"fixture"})),
+            ThreadPost::Outcome(Post::RateLimited(1..=200))
+        ));
+        let end = Instant::now() + Duration::from_secs(2);
+        while !api.message_ready() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(matches!(
             api.post_json(&url, &json!({"name":"fixture"})),
             ThreadPost::Outcome(Post::Unconfirmed)

@@ -552,6 +552,7 @@ pub(in crate::discord) fn verify_answer_input(
     scope: &Value,
     root: &Path,
     composer: &Value,
+    bound: bool,
 ) -> io::Result<()> {
     let input = &data["manager"]["input"];
     let id = field(input, "source_id");
@@ -565,7 +566,12 @@ pub(in crate::discord) fn verify_answer_input(
         .and_then(Path::parent)
         .ok_or_else(bad)?;
     let cfg = registration::presentation_config(place, root, field(scope, "installation_id"))?;
-    let generation = registration::presentation_generation(place, &cfg)?.ok_or_else(bad)?;
+    let generation = if bound {
+        registration::bound_generation(place, &cfg)?
+    } else {
+        registration::presentation_generation(place, &cfg)?
+    }
+    .ok_or_else(bad)?;
     if !valid_answer(data, id)
         || !current(data, proof, &generation)
         || data["decisions"][nonce]["state"] != "recorded"

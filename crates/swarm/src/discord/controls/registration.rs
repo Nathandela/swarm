@@ -388,6 +388,11 @@ fn presentation(dir: &Path, cfg: &Config) -> io::Result<(Place, Config)> {
     Ok((place, parent))
 }
 
+pub(in crate::discord) fn bound_generation(dir: &Path, cfg: &Config) -> io::Result<Option<String>> {
+    let (place, parent) = presentation(dir, cfg)?;
+    Ok(current(&place, &parent)?.map(|grant| grant.generation))
+}
+
 pub(in crate::discord) fn presentation_generation(
     dir: &Path,
     cfg: &Config,
