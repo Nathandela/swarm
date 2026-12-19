@@ -2680,17 +2680,23 @@ impl Dispatcher {
         if request["call"]["name"] == "swarm_mailbox" {
             return self.mailbox_tool(cfg, inbox, &request["call"]);
         }
+        let mut early_publish = false;
         if state["input"]["turn_id"].is_null() {
             if super::late_mail::late_note(&state["input"]["worker_wake"]) {
                 if self.reconcile_late(cfg, inbox, &mut state)? {
                     return Err(invalid("late note is awaiting exact native admission"));
                 }
             } else {
-                let _ = self.reconcile_input(inbox, &mut state)?;
+                let observed = self.reconcile_input(inbox, &mut state)?;
+                // Codex can invoke publish before its observer records the user message.
+                // Only this call can wait for the existing native proof below.
+                early_publish = observed["state"] == "prepared"
+                    && state["binding"]["provider"] == "codex"
+                    && request["call"]["name"] == "publish";
             }
         }
         let input = &state["input"];
-        if !input["turn_id"].is_string()
+        if !early_publish && !input["turn_id"].is_string()
             || input["composer"]["manager_admission"]["binding"] != state["binding"]
         {
             return Err(invalid(
@@ -2872,6 +2878,10 @@ impl Dispatcher {
             &hash(&args)?,
             &call["meta"],
         )?;
+        if early_publish && self.reconcile_input(inbox, &mut state)?["state"] != "running" {
+            return Err(invalid("native manager publication is no longer active"));
+        }
+        let input = &state["input"];
         if proof["native_turn_id"] != input["turn_id"] {
             return Err(invalid("manager publication belongs to another turn"));
         }
@@ -4721,11 +4731,17 @@ mod tests {
                         request["manager_input_status_request"],
                         self.composer["manager_admission"]
                     );
+                    let lag = self
+                        .row
+                        .as_object_mut()
+                        .unwrap()
+                        .shift_remove("observe_next")
+                        .is_some();
                     json!({"op":"manager_input_status","session_id":self.row["id"],
                     "manager_input_status":{
-                       "state":if !self.input_observed {"unknown"} else if self.completed {"completed"} else {"running"}, "external_input":0,
+                       "state":if lag {"prepared"} else if !self.input_observed {"unknown"} else if self.completed {"completed"} else {"running"}, "external_input":0,
                        "native_input_id":self.composer["manager_admission"]["nonce"],
-                       "native_turn_id":if self.input_observed {"authorized-turn"} else {""}
+                       "native_turn_id":if !lag && self.input_observed {"authorized-turn"} else {""}
                     }})
                 }
                 "manager_resolve_call" => {
@@ -5777,6 +5793,11 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_publication_can_reach_the_bridge_before_the_observer_records_its_turn() {
+        owner_dm_after_draft(ReplyFixture::EarlyPublish);
+    }
+
+    #[test]
     fn retired_publication_of_a_finished_turn_cannot_be_republished() {
         owner_dm_after_draft(ReplyFixture::RetiredReplay);
     }
@@ -5808,6 +5829,7 @@ mod tests {
         Directed,
         PrimaryRecovered,
         QuotaRace,
+        EarlyPublish,
         RetiredReplay,
     }
 
@@ -7340,6 +7362,44 @@ mod tests {
             ReplyFixture::Directed => directed_publication(&dispatcher, &cfg, inbox, &api, &dir),
             ReplyFixture::RetiredReplay => {
                 retired_turn_replay(&dispatcher, &cfg, inbox, &api, &state, &dir)
+            }
+            ReplyFixture::EarlyPublish => {
+                let publish = |inbox: &mut Inbox| {
+                    publish_bridge(
+                        &dispatcher,
+                        &cfg,
+                        inbox,
+                        &api,
+                        json!({
+                            "output_id":"early","sequence":1,"text":"deliberate reply","final":true
+                        }),
+                        "provider-call",
+                    )
+                };
+                assert!(inbox.manager()["input"]["turn_id"].is_null());
+                state.lock().unwrap().input_observed = false;
+                assert_eq!(publish(&mut inbox)["error"], "unconfirmed");
+                assert!(inbox.pending_publications().is_empty());
+                {
+                    let mut fixture = state.lock().unwrap();
+                    fixture.input_observed = true;
+                    fixture.wrong_turn = true;
+                    fixture.row["observe_next"] = json!(true);
+                }
+                assert_eq!(publish(&mut inbox)["error"], "unconfirmed");
+                assert!(inbox.pending_publications().is_empty());
+                assert!(inbox.manager()["input"]["turn_id"].is_null());
+                state.lock().unwrap().wrong_turn = false;
+                state.lock().unwrap().row["observe_next"] = json!(true);
+                let reply = publish(&mut inbox);
+                assert_eq!(reply["data"]["state"], "prepared", "{reply}");
+                assert_eq!(inbox.manager()["input"]["turn_id"], "authorized-turn");
+                assert_eq!(inbox.pending_publications().len(), 1);
+                api.outcome.replace(Post::Acknowledged(Value::Null));
+                dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+                dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+                assert_eq!(api.posted.borrow().len(), 1);
+                assert_eq!(state.lock().unwrap().sends, 2);
             }
             ReplyFixture::QuotaRace => {
                 let source = inbox.manager()["input"]["source_id"].clone();
