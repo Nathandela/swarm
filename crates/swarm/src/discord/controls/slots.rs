@@ -579,8 +579,12 @@ pub(in crate::discord) struct Writer {
 }
 
 impl Writer {
-    pub(in crate::discord) fn history_ready(&self) -> bool {
-        self.history.current().is_ok()
+    pub(in crate::discord) fn history_ready(&self, speech: bool) -> bool {
+        if speech {
+            self.history.epoch().is_ok()
+        } else {
+            self.history.current().is_ok()
+        }
     }
 
     fn submit(&self, job: Job) -> io::Result<()> {
@@ -650,7 +654,7 @@ struct Shared {
     api: Discord,
     voice: VoiceControl,
     snapshot: Snapshot,
-    ready: AtomicBool,
+    gateway: Arc<super::Gateway>,
     stop: AtomicBool,
 }
 
@@ -665,9 +669,7 @@ impl Shared {
     }
 
     fn active(&self, start: &VoiceStart) -> bool {
-        self.ready.load(Ordering::Acquire)
-            && !self.stop.load(Ordering::Acquire)
-            && self.voice.current(start)
+        self.gateway.ready() && !self.stop.load(Ordering::Acquire) && self.voice.current(start)
     }
 }
 
@@ -682,6 +684,7 @@ impl Workers {
         cfg: &Config,
         api: &Discord,
         voice: VoiceControl,
+        gateway: Arc<super::Gateway>,
         snapshot: Snapshot,
     ) -> io::Result<Self> {
         let root = root.canonicalize()?;
@@ -694,7 +697,7 @@ impl Workers {
                 api: api.clone(),
                 voice,
                 snapshot,
-                ready: AtomicBool::new(false),
+                gateway,
                 stop: AtomicBool::new(false),
             }),
             threads: Vec::new(),
@@ -717,12 +720,9 @@ impl Workers {
         Ok(workers)
     }
 
-    pub(in crate::discord) fn set_ready(&self, ready: bool) {
-        self.shared.ready.store(ready, Ordering::Release);
-        if !ready {
-            for (writer, _) in &self.threads {
-                writer.history.invalidate();
-            }
+    pub(super) fn invalidate(&self) {
+        for (writer, _) in &self.threads {
+            writer.history.invalidate();
         }
     }
 
@@ -744,7 +744,7 @@ impl Workers {
 impl Drop for Workers {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        self.set_ready(false);
+        self.invalidate();
         for (writer, handle) in self.threads.drain(..) {
             drop(writer);
             let _ = handle.join();
@@ -842,7 +842,7 @@ impl Discussion {
             self.next_repair = Instant::now();
         }
         let authorized = || {
-            shared.ready.load(Ordering::Acquire)
+            shared.gateway.ready()
                 && !shared.stop.load(Ordering::Acquire)
                 && history.requested.load(Ordering::Acquire) == epoch
         };
@@ -1030,7 +1030,7 @@ impl Discussion {
     }
 
     fn tick(&mut self, shared: &Shared, cfg: &Config, dir: &Path) -> io::Result<()> {
-        if !shared.ready.load(Ordering::Acquire) {
+        if !shared.gateway.ready() {
             self.release(shared);
             return Ok(());
         }
@@ -1180,8 +1180,7 @@ fn run(
                     .and_then(|d| {
                         d.verify(&shared, &dir)?;
                         if epoch.is_some_and(|e| {
-                            !shared.ready.load(Ordering::Acquire)
-                                || history.current().ok() != Some(e)
+                            !shared.gateway.ready() || history.current().ok() != Some(e)
                         }) {
                             return Err(io::ErrorKind::WouldBlock.into());
                         }
@@ -1235,8 +1234,7 @@ fn run(
                             d.release(&shared);
                         }
                         let dispatcher = d.dispatcher.as_ref().filter(|_| healthy);
-                        let ready =
-                            shared.ready.load(Ordering::Acquire) && history.current().is_ok();
+                        let ready = shared.gateway.ready() && history.current().is_ok();
                         (shared.snapshot)(&cfg, &d.inbox, dispatcher, &mut d.tickets, ready);
                     }
                     Err(_) => {

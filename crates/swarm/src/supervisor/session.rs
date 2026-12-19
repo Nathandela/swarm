@@ -1901,8 +1901,31 @@ impl Session {
                 "invalid or stale provider semantic request",
             ));
         }
+        let lock_operation = || {
+            let digest = Sha256::digest(operation);
+            state.operation_locks[usize::from(digest[0]) % state.operation_locks.len()]
+                .lock()
+                .unwrap()
+        };
         if self.agent == "codex" || self.agent == "claude" && !self.manager.is_null() {
             let checked = self.check_manager_input(session, operation, body);
+            if self.is_discord_manager()
+                && self.manager["discussion_slot"] == self.agent
+                && let Err(err) = &checked
+                && err
+                    .get_ref()
+                    .is_some_and(|e| e.is::<codex_receipt::SelectedUnavailable>())
+            {
+                let _op = lock_operation();
+                return codex_receipt::reject_selected(
+                    &state.root,
+                    &self.dir,
+                    operation,
+                    session,
+                    instance,
+                    body,
+                );
+            }
             if body["origin"]["decision"].is_object() && self.is_discord_manager() {
                 let stale = match checked {
                     Err(err)
@@ -1932,12 +1955,7 @@ impl Session {
                 };
                 if stale {
                     // Bind a refusal only while the original operation is still provably unused.
-                    use sha2::{Digest, Sha256};
-                    let digest = Sha256::digest(operation);
-                    let _op = state.operation_locks
-                        [usize::from(digest[0]) % state.operation_locks.len()]
-                    .lock()
-                    .unwrap();
+                    let _op = lock_operation();
                     return codex_receipt::reject_choice(
                         &state.root,
                         &self.dir,
@@ -1989,12 +2007,7 @@ impl Session {
             codex_receipt::hash(text)
         };
         {
-            use sha2::{Digest, Sha256};
-            let digest = Sha256::digest(operation);
-            let _operation = state.operation_locks
-                [usize::from(digest[0]) % state.operation_locks.len()]
-            .lock()
-            .unwrap();
+            let _operation = lock_operation();
             if worker_origin {
                 codex_receipt::bind_intent(&state.root, operation, session, instance, &intent)?;
             } else {

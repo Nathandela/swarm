@@ -33,6 +33,7 @@ fn fixture() -> Place {
 
 #[derive(Default)]
 struct Remote {
+    held: Option<std::sync::mpsc::SyncSender<(u64, TcpStream, Value)>>,
     command: Value,
     changes: Vec<String>,
     lose: &'static str,
@@ -43,6 +44,8 @@ struct Remote {
     upsert: bool,
     acknowledgements: Vec<Value>,
     failed_callback: bool,
+    deny_voice: bool,
+    permission_checks: usize,
     notices: Vec<Value>,
     source: Value,
 }
@@ -88,6 +91,14 @@ fn response(request: &str, data: Value, remote: &mut Remote, dir: &Path) -> Opti
         remote.changes.push(verb.to_owned());
     }
     let body = match (verb, path) {
+        ("GET", "/channels/566") => {
+            remote.permission_checks += 1;
+            json!({"id":"566","guild_id":"455","type":2})
+        }
+        ("GET", "/channels/566/permissions/member/122") => {
+            json!({"permissions":if remote.deny_voice { "0" } else { "3146752" }})
+        }
+        ("GET", "/channels/566/permissions/member/233") => json!({"permissions":"8"}),
         ("GET", "/users/@me") => json!({"id":"122","bot":true,"username":"bot"}),
         ("GET", "/channels/344") => json!({"id":"344","type":1,
             "recipients":[{"id": if remote.wrong_dm {"7"} else {"233"}}]}),
@@ -213,6 +224,23 @@ impl Bot {
                 else {
                     continue;
                 };
+                if status == 204 && request.starts_with("POST /interactions/")
+                    || request == "GET /channels/344/messages/101"
+                {
+                    let remote = state.lock().unwrap();
+                    if let Some(tx) = &remote.held {
+                        let (id, text) = if status == 204 {
+                            (
+                                request.split('/').nth(2).unwrap().parse().unwrap(),
+                                remote.acknowledgements.last().unwrap().clone(),
+                            )
+                        } else {
+                            (0, body)
+                        };
+                        tx.try_send((id, stream, text)).unwrap();
+                        continue;
+                    }
+                }
                 let body = if status == 204 {
                     String::new()
                 } else {

@@ -1,9 +1,11 @@
 //! Gateway-to-receipt tests with a real private enrollment, reader and HTTP transport.
 use super::*;
+mod pressure;
+mod voice;
 use crate::discord::{
     call_room::Continuity,
     call_runtime,
-    controls::{Personal, schema},
+    controls::{Personal, callbacks::Handler, schema},
     gateway,
     receipt::Inbox,
 };
@@ -40,6 +42,11 @@ impl Harness {
         cfg.0.as_object_mut().unwrap().shift_remove("calls");
         runtime::write_json(&bot.place.dir.join(config::CONFIG), &cfg.0)?;
         bot.cmd("install")?;
+        Self::installed(bot)
+    }
+
+    fn installed(bot: Bot) -> io::Result<Self> {
+        let cfg = bot.place.load()?;
         let leases = bot.place.claim(&cfg)?;
         let api = Discord::connect(&cfg)?;
         let grant = verified(&bot.place, &cfg, &api)?.unwrap();
@@ -338,5 +345,41 @@ fn a_plain_dm_enrollment_sends_one_quiet_hint_on_an_unverifiable_reply() -> io::
         crate::discord::controls::REPLY_GUIDANCE
     );
     assert_eq!(inbox.pending_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn late_epoch_updates_cannot_reopen_or_revoke_a_new_connection() -> io::Result<()> {
+    let mut h = Harness::new()?;
+    h.controls.ready();
+    let state = h.controls.endpoint.state.clone();
+    let first = h.controls.epoch;
+    let (release, wait) = std::sync::mpsc::channel();
+    let past = state.clone();
+    let delayed = thread::spawn(move || {
+        wait.recv().unwrap();
+        past.restore(first);
+        past.gateway
+            .repaired
+            .fetch_max(first, std::sync::atomic::Ordering::Release);
+        past.unverified(first);
+    });
+    h.controls.disconnect();
+    assert!(!state.gateway.ready());
+    let _next = h.controls.connect(false)?;
+    release.send(()).unwrap();
+    delayed.join().unwrap();
+    assert!(!state.gateway.ready());
+    state.restore(h.controls.epoch);
+    assert!(
+        !state.gateway.ready(),
+        "old history repair must not make the new session ready"
+    );
+    h.controls.ready();
+    assert!(state.gateway.ready());
+    state.unverified(first);
+    h.controls.endpoint.disconnected(first);
+    assert!(state.gateway.ready());
+    assert_eq!(state.voice.epoch(), h.controls.epoch);
     Ok(())
 }

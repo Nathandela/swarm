@@ -381,13 +381,20 @@ impl Manager {
         Ok(status.clone())
     }
 
+    #[cfg(test)]
     pub(super) fn composer(
         &self,
         input: &Value,
         runtime: &Value,
         starting_prompt: &str,
     ) -> io::Result<Value> {
-        self.composer_noted(input, runtime, starting_prompt, "")
+        self.composer_noted(
+            input,
+            runtime,
+            starting_prompt,
+            "",
+            crate::manager_prompt::rendering_version(&runtime["binding"]),
+        )
     }
 
     pub(super) fn composer_noted(
@@ -396,6 +403,7 @@ impl Manager {
         runtime: &Value,
         starting_prompt: &str,
         note: &str,
+        rendering_version: u64,
     ) -> io::Result<Value> {
         let binding = &runtime["binding"];
         let actor = field(&input["author"], "id");
@@ -429,7 +437,7 @@ impl Manager {
             starting_prompt,
             field(input, "text"),
             self.cfg.text("project_access") == "vm",
-            crate::manager_prompt::rendering_version(binding),
+            rendering_version,
             note,
         )?;
         let mut composer = json!({

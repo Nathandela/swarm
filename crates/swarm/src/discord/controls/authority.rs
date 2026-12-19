@@ -85,16 +85,25 @@ pub(super) fn live(place: &Path, generation: &str) -> io::Result<()> {
     )
 }
 
-pub(in crate::discord) fn verify_selected(scope: &Value) -> io::Result<()> {
+pub(in crate::discord) fn verify_selected(scope: &Value, input: &Value) -> io::Result<()> {
     let slot = scope["discussion_slot"]
         .as_str()
         .filter(|slot| matches!(*slot, "claude" | "codex"))
         .ok_or_else(stale)?;
     let generation = scope["control_generation"].as_str().ok_or_else(stale)?;
     let dir = Path::new(scope["call_place"].as_str().ok_or_else(stale)?);
+    let origin = &input["composer"]["origin"];
+    let source = crate::ipc::field(input, "source_id");
+    // A verified live transcript is independent of an outstanding edit to a text card.
+    let speech = crate::discord::call_origin::key(source)
+        && origin["request_id"] == source
+        && origin["voice"]["target"]["slot"] == slot
+        && origin["voice"]["target"]["registration"] == generation
+        && origin["decision"].is_null()
+        && input["worker_wake"].is_null();
     request(
         dir,
-        &json!({"active":generation,"discussion":slot}),
+        &json!({"active":generation,"discussion":slot,"speech":speech}),
         None,
         Instant::now() + TIMEOUT,
     )
@@ -216,17 +225,19 @@ impl Listener {
         }
         let packet: Value = serde_json::from_slice(&body)?;
         let allow = if packet == json!({"active":state.registration.generation}) {
-            let epoch = state.epoch.load(Ordering::Acquire);
+            let epoch = state.gateway.epoch.load(Ordering::Acquire);
             state.current(epoch, &state.registration.generation)
         } else if let Some(slot) = packet["discussion"].as_str() {
-            let epoch = state.epoch.load(Ordering::Acquire);
-            packet == json!({"active":state.registration.generation,"discussion":slot})
+            let epoch = state.gateway.epoch.load(Ordering::Acquire);
+            let speech = packet["speech"] == true;
+            packet
+                == json!({"active":state.registration.generation,"discussion":slot,"speech":speech})
                 && state.current(epoch, &state.registration.generation)
-                && state.ready.load(Ordering::Acquire)
+                && state.gateway.ready()
                 && state.slots.get().is_some_and(|slots| {
                     slots
                         .writer(slot)
-                        .is_ok_and(|writer| writer.history_ready())
+                        .is_ok_and(|writer| writer.history_ready(speech))
                 })
         } else {
             state

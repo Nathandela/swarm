@@ -26,8 +26,7 @@ pub(super) fn authority(state: Arc<State>) {
     while !state.stopped.load(Ordering::Acquire) {
         if !state.local_grant() {
             state.authorized.store(false, Ordering::Release);
-            state.set_ready(false);
-            state.voice.revoke();
+            state.unverified(state.gateway.epoch.load(Ordering::Acquire));
             break;
         }
         thread::park_timeout(INBOX_WAIT);
@@ -47,19 +46,17 @@ pub(super) fn remote(s: Arc<State>) {
     let mut next = Instant::now() + Duration::from_secs(60);
     let mut seen = 0;
     while !s.stopped.load(Ordering::Acquire) && s.authorized.load(Ordering::Acquire) {
-        let epoch = s.epoch.load(Ordering::Acquire);
-        let active = s.verified_epoch.load(Ordering::Acquire);
+        let epoch = s.gateway.epoch.load(Ordering::Acquire);
+        let active = s.gateway.verified.load(Ordering::Acquire);
         if epoch != 0 && (Instant::now() >= next || (seen != epoch && active == 0)) {
             seen = if active == 0 { epoch } else { 0 };
             if active == 0 {
-                if verified(&s) && s.epoch.load(Ordering::Acquire) == epoch && s.local_grant() {
+                if verified(&s)
+                    && s.gateway.epoch.load(Ordering::Acquire) == epoch
+                    && s.local_grant()
+                {
                     seen = 0;
-                    if s.verified_epoch
-                        .compare_exchange(0, epoch, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        s.set_ready(true);
-                    }
+                    s.restore(epoch);
                 }
             } else if registration::verify_command(&s.place, &s.cfg, &s.api, &s.registration)
                 .is_err()
@@ -67,7 +64,7 @@ pub(super) fn remote(s: Arc<State>) {
                 s.unverified(epoch);
             }
             next = Instant::now()
-                + Duration::from_secs(if s.verified_epoch.load(Ordering::Acquire) == 0 {
+                + Duration::from_secs(if s.gateway.verified.load(Ordering::Acquire) == 0 {
                     10
                 } else {
                     60
@@ -220,14 +217,11 @@ fn arm(s: &State, job: &mut Job) -> io::Result<String> {
         guard.deadline.remaining()?,
     )?;
     s.check(event)?;
-    if !s.voice.current(start) || !s.ready.load(Ordering::Acquire) {
+    if !s.voice.current(start) || !s.gateway.ready() {
         return Err(stale());
     }
     let scope = writer.start(&guard, start)?;
-    if !s.current(event.epoch, &event.generation)
-        || !s.ready.load(Ordering::Acquire)
-        || !s.local_grant()
-    {
+    if !s.current(event.epoch, &event.generation) || !s.gateway.ready() || !s.local_grant() {
         return Err(stale());
     }
     s.voice.arm(start, scope)?;
@@ -314,7 +308,7 @@ pub(super) fn apply(
     let event = &job.event;
     s.check_command(event)?;
     let target = job.target.as_ref().ok_or_else(stale)?;
-    if !s.ready.load(Ordering::Acquire) || slots::slot(cfg) != target.slot {
+    if !s.gateway.ready() || slots::slot(cfg) != target.slot {
         return Err(stale());
     }
     let dir = inbox.place_dir().to_path_buf();
@@ -322,7 +316,7 @@ pub(super) fn apply(
     let authorize = || {
         let guard = registration::lock_presentation(&dir, cfg, generation)?;
         s.check(event)?;
-        if !s.ready.load(Ordering::Acquire) {
+        if !s.gateway.ready() {
             return Err(stale());
         }
         Ok(guard)

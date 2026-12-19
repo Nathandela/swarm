@@ -813,3 +813,29 @@ fn gateway_hangup_fences_automatic_media_before_callback_and_requires_another_en
     assert_eq!(callbacks.missed(), 5);
     assert!(!driver.disconnected());
 }
+
+// Permission probes run off the Gateway on another thread. Route that thread to the same fixture.
+impl VoiceControl {
+    pub(in crate::discord) fn use_loopback_permissions(&self) {
+        use crate::discord::rest::LOOPBACK_FIXTURE_PORT;
+        let setup = &mut self.lock().setup;
+        Arc::get_mut(setup.as_mut().unwrap()).unwrap().permissions = |cfg| {
+            let file = std::path::Path::new(cfg.text("work_dir")).join("voice-port");
+            let port = serde_json::from_value(runtime::read_json(&file).unwrap()).unwrap();
+            let old = LOOPBACK_FIXTURE_PORT.replace(Some(port));
+            let ok = super::permissions(cfg);
+            LOOPBACK_FIXTURE_PORT.set(old);
+            ok
+        };
+    }
+}
+
+// Use the existing synthetic room fixture only to seed a pending, unconfirmed voice reservation.
+impl VoiceControl {
+    pub(in crate::discord) fn setup_witness(&self) -> impl Drop {
+        let mut fixture = Fixture::open();
+        fixture.voice = self.clone();
+        fixture.connect(self.epoch());
+        fixture
+    }
+}

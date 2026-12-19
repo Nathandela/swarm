@@ -97,6 +97,24 @@ impl Readouts {
         self.0.lock().unwrap().matches(coordinate)
     }
 
+    pub(super) fn superseded(&self, origin: &Value) -> bool {
+        let Some(id) = origin["voice"]["call_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+        else {
+            return false;
+        };
+        let Some(generation) = origin["voice"]["generation"].as_u64() else {
+            return false;
+        };
+        self.0
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .is_none_or(|(current, epoch)| current != id || *epoch != generation)
+    }
+
     pub(super) fn try_send(&self, readout: Readout) -> Result<(), ()> {
         let mut state = self.0.lock().unwrap();
         let origin = match &readout {
@@ -2233,4 +2251,18 @@ while read -r command; do :; done
         assert!(!dir.join(CALL_SOCKET).exists());
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_negative_voice_receipt_only_retires_an_old_call() {
+    let readouts = Readouts::default();
+    let origin = json!({"voice":{"call_id":"owned","generation":2}});
+    assert!(!readouts.superseded(&Value::Null));
+    readouts.bind(Some(("owned".into(), 2)));
+    assert!(!readouts.superseded(&origin));
+    readouts.bind(Some(("owned".into(), 3)));
+    assert!(readouts.superseded(&origin));
+    readouts.bind(None);
+    assert!(readouts.superseded(&origin));
 }

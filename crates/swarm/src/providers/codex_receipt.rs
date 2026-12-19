@@ -124,7 +124,95 @@ impl std::fmt::Display for StaleChoice {
 }
 impl std::error::Error for StaleChoice {}
 
+#[derive(Debug)]
+pub(crate) struct SelectedUnavailable;
+impl std::fmt::Display for SelectedUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("selected discussion awaiting verified history")
+    }
+}
+impl std::error::Error for SelectedUnavailable {}
+
 const STALE_CHOICE: &str = "unadmitted_choice_v1";
+const SELECTED_UNAVAILABLE: &str = "unadmitted_selected_v1";
+
+#[derive(Clone, Copy)]
+enum Refusal {
+    Direct,
+    StaleChoice,
+    SelectedUnavailable,
+}
+
+// Called under the same operation lock as normal admission. A missing receipt
+// alone says nothing about submission. Reject any evidence of dispatch or
+// native preparation before permanently excluding this operation from bind().
+pub(crate) fn reject_selected(
+    root: &Path,
+    dir: &Path,
+    operation: &str,
+    session: &str,
+    instance: &str,
+    composer: &Value,
+) -> io::Result<Value> {
+    let admission = &composer["manager_admission"];
+    let binding = &admission["binding"];
+    let nonce = crate::ipc::field(admission, "nonce");
+    let evidence = super::codex_proof::Ledger::snapshot(dir, binding)?;
+    let pending = match runtime::read_json(&dir.join("semantic/pending.json")) {
+        Ok(value) => value
+            .as_str()
+            .is_none_or(|id| id == operation || issued(id).is_none()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    if composer["session_instance"] != instance
+        || composer["session"] != session
+        || binding["session"] != session
+        || binding["session_instance"] != instance
+        || !matches!(binding["provider"].as_str(), Some("claude" | "codex"))
+        || !composer["origin"]["worker_wake"].is_null()
+        || nonce.len() != 64
+        || !nonce.bytes().all(hex)
+        || pending
+        || path(dir, operation)?.try_exists()?
+        || manager_dispatch_path(dir, operation)?.try_exists()?
+        || evidence["external_input"] != admission["expected_external_input"]
+        || evidence["externally_steered"] == true
+        || !evidence["turns"].is_object()
+        || evidence["prepared"].as_object().is_none_or(|rows| {
+            rows.contains_key(nonce) || rows.values().any(|row| row["operation_id"] == operation)
+        })
+        || super::codex_proof::input_status(&evidence, nonce)["state"] != "unknown"
+    {
+        return Err(io::Error::other(
+            "selected input may already have reached its provider",
+        ));
+    }
+    bind_operation(
+        root,
+        operation,
+        session,
+        instance,
+        &hash(&serde_json::to_string(composer)?),
+        Some((instance, Refusal::SelectedUnavailable)),
+    )?;
+    unadmitted_rejection(root, operation, session)?
+        .ok_or_else(|| io::Error::other("missing selected discussion refusal"))
+}
+
+pub(crate) fn exact_selected_rejection(
+    operation: &str,
+    composer: &Value,
+    receipt: &Value,
+) -> io::Result<bool> {
+    Ok(issued(operation).is_some()
+        && receipt["rejection_code"] == SELECTED_UNAVAILABLE
+        && receipt
+            == &json!({"operation_id":operation,"session":composer["session"],
+            "session_instance":composer["session_instance"],"state":"rejected",
+            "rejection_code":SELECTED_UNAVAILABLE,
+            "composer_hash":hash(&serde_json::to_string(composer)?)}))
+}
 
 pub(crate) fn reject_choice(
     root: &Path,
@@ -151,7 +239,7 @@ pub(crate) fn reject_choice(
         session,
         instance,
         &hash(&serde_json::to_string(composer)?),
-        Some((instance, true)),
+        Some((instance, Refusal::StaleChoice)),
     )?;
     unadmitted_rejection(root, operation, session)?
         .ok_or_else(|| io::Error::other("missing choice refusal"))
@@ -184,7 +272,7 @@ pub(crate) fn reject_unadmitted(
         session,
         instance,
         &hash(&serde_json::to_string(body)?),
-        Some((current_instance, false)),
+        Some((current_instance, Refusal::Direct)),
     )
 }
 
@@ -205,7 +293,19 @@ pub(crate) fn unadmitted_rejection(
             }
             let mut result = json!({"operation_id":operation,"session":session,
                 "session_instance":binding["instance"],"state":"rejected"});
-            if binding["choice_refusal"] == true {
+            if let Some(code) = binding.get("selected_refusal") {
+                if code != SELECTED_UNAVAILABLE
+                    || binding
+                        != json!({
+                            "operation":operation,"session":session,"instance":binding["instance"],
+                            "intent":binding["intent"],"unadmitted_dispatcher":true,"selected_refusal":code
+                        })
+                {
+                    return Err(io::Error::other("damaged selected discussion refusal"));
+                }
+                result["rejection_code"] = code.clone();
+                result["composer_hash"] = binding["intent"].clone();
+            } else if binding["choice_refusal"] == true {
                 result["rejection_code"] = json!(STALE_CHOICE);
                 result["composer_hash"] = binding["intent"].clone();
             }
@@ -228,7 +328,7 @@ fn bind_operation(
     target: &str,
     incarnation: &str,
     intent: &str,
-    unadmitted: Option<(&str, bool)>,
+    unadmitted: Option<(&str, Refusal)>,
 ) -> io::Result<()> {
     if !timely(operation) {
         return Err(io::Error::other("invalid semantic operation ID"));
@@ -239,10 +339,14 @@ fn bind_operation(
     let path = operation_path(root, operation);
     let mut binding =
         json!({"operation":operation,"session":target,"instance":incarnation,"intent":intent});
-    if let Some((_, choice)) = unadmitted {
+    if let Some((_, reason)) = unadmitted {
         binding["unadmitted_dispatcher"] = json!(true);
-        if choice {
-            binding["choice_refusal"] = json!(true);
+        match reason {
+            Refusal::Direct => {}
+            Refusal::StaleChoice => binding["choice_refusal"] = json!(true),
+            Refusal::SelectedUnavailable => {
+                binding["selected_refusal"] = json!(SELECTED_UNAVAILABLE)
+            }
         }
     }
     match runtime::read_json(&path) {
@@ -576,6 +680,92 @@ pub(crate) fn load_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_refusal_is_permanent_and_only_precedes_native_admission() -> io::Result<()> {
+        for agent in ["codex", "claude"] {
+            let root = crate::test_temp::root().join(runtime::random_id()?);
+            let dir = root.join("dispatcher");
+            runtime::private_dir(&root)?;
+            runtime::private_dir(&dir)?;
+            runtime::private_dir(&dir.join("semantic"))?;
+            let session = "ep/dispatcher";
+            let instance = provider_instance(agent, "token");
+            let binding = json!({"session":session,"session_instance":instance,"provider":agent});
+            let mut ledger = super::super::codex_proof::Ledger::open(&dir, &binding)?;
+            let nonce = "a".repeat(64);
+            let composer = json!({"session":session,"session_instance":instance,"text":"reply",
+                "manager_admission":{"binding":binding,"nonce":nonce,"expected_external_input":0},
+                "origin":{"request_id":"original","revision":"revision","decision":{"option":1}}});
+            let refuse = |op: &str| reject_selected(&root, &dir, op, session, &instance, &composer);
+            let op = operation()?;
+            let receipt = refuse(&op)?;
+            let saved = std::fs::read(operation_path(&root, &op))?;
+            assert_eq!(refuse(&op)?, receipt);
+            assert_eq!(
+                unadmitted_rejection(&root, &op, session)?,
+                Some(receipt.clone())
+            );
+            assert!(exact_selected_rejection(&op, &composer, &receipt)?);
+            assert!(!exact_choice_rejection(&op, &composer, &receipt)?);
+            assert!(!exact_selected_rejection(
+                &operation()?,
+                &composer,
+                &receipt
+            )?);
+            for (field, value) in [
+                ("state", "outcome_unknown"),
+                ("session", "other"),
+                ("session_instance", "other"),
+                ("composer_hash", "other"),
+                ("native_input_id", "possible"),
+                ("native_turn_id", "possible"),
+                ("rejection_code", STALE_CHOICE),
+            ] {
+                let mut uncertain = receipt.clone();
+                uncertain[field] = json!(value);
+                assert!(
+                    !exact_selected_rejection(&op, &composer, &uncertain)?,
+                    "{field}"
+                );
+            }
+            let mut changed = composer.clone();
+            changed["origin"]["decision"]["option"] = json!(2);
+            assert!(!exact_selected_rejection(&op, &changed, &receipt)?);
+            assert!(reject_selected(&root, &dir, &op, session, &instance, &changed).is_err());
+            assert!(reject_choice(&root, &dir, &op, session, &instance, &composer).is_err());
+            assert!(bind(&root, &op, session, &instance, "reply").is_err());
+            assert!(manager_dispatch(&dir, &op, &composer, false).is_err());
+            assert_eq!(std::fs::read(operation_path(&root, &op))?, saved);
+
+            let bound = operation()?;
+            bind(&root, &bound, session, &instance, "reply")?;
+            let dispatched = operation()?;
+            runtime::write_json(
+                &manager_dispatch_path(&dir, &dispatched)?,
+                &json!({"state":"dispatching"}),
+            )?;
+            let submitted = operation()?;
+            save(
+                &dir,
+                &submitted,
+                &hash("reply"),
+                &json!({"state":"submitted"}),
+            )?;
+            let fenced = operation()?;
+            runtime::write_json(&dir.join("semantic/pending.json"), &json!(fenced))?;
+            let prepared = operation()?;
+            ledger.prepare(&prepared, &"b".repeat(64), "reply", 0)?;
+            for possible in [bound, dispatched, submitted, fenced, prepared] {
+                assert!(refuse(&possible).is_err());
+                assert!(unadmitted_rejection(&root, &possible, session)?.is_none());
+            }
+            ledger.prepare(&operation()?, &nonce, "reply", 0)?;
+            assert!(refuse(&operation()?).is_err());
+            std::fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn dispatcher_draft_receipt_cannot_overwrite_a_possible_native_effect() {

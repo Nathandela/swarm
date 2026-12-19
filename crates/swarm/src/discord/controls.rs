@@ -36,6 +36,25 @@ use std::{
     time::Duration,
 };
 
+// All writers observe the same three stamps. A late callback cannot mark another
+// Gateway ready. The reader only clears its own epoch and never waits for a probe.
+#[derive(Default)]
+pub(in crate::discord) struct Gateway {
+    epoch: AtomicU64,
+    verified: AtomicU64,
+    repaired: AtomicU64,
+}
+
+impl Gateway {
+    fn ready(&self) -> bool {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        epoch != 0
+            && self.verified.load(Ordering::Acquire) == epoch
+            && self.repaired.load(Ordering::Acquire) == epoch
+            && self.epoch.load(Ordering::Acquire) == epoch
+    }
+}
+
 struct State {
     place: Place,
     cfg: Config,
@@ -44,13 +63,11 @@ struct State {
     voice: VoiceControl,
     slots: OnceLock<Arc<slots::Workers>>,
     cache: Cache,
-    epoch: AtomicU64,
-    verified_epoch: AtomicU64,
-    repaired_epoch: AtomicU64,
+    gateway: Arc<Gateway>,
+    transition: std::sync::Mutex<()>,
     permit: authority::Permit,
     stopped: AtomicBool,
     authorized: AtomicBool,
-    ready: AtomicBool,
     notices: mpsc::SyncSender<Notice>,
 }
 
@@ -73,23 +90,37 @@ enum Notice {
 
 impl State {
     fn current(&self, epoch: u64, generation: &str) -> bool {
-        self.local_epoch(epoch, generation) && self.verified_epoch.load(Ordering::Acquire) == epoch
+        self.local_epoch(epoch, generation)
+            && self.gateway.verified.load(Ordering::Acquire) == epoch
     }
     fn local_epoch(&self, epoch: u64, generation: &str) -> bool {
         !self.stopped.load(Ordering::Acquire)
             && epoch != 0
-            && self.epoch.load(Ordering::Acquire) == epoch
+            && self.gateway.epoch.load(Ordering::Acquire) == epoch
             && self.registration.generation == generation
             && self.authorized.load(Ordering::Acquire)
     }
-    fn set_ready(&self, ready: bool) {
-        let epoch = self.epoch.load(Ordering::Acquire);
-        let ready = ready
-            && self.repaired_epoch.load(Ordering::Acquire) == epoch
-            && self.current(epoch, &self.registration.generation);
-        self.ready.store(ready, Ordering::Release);
+    fn activate(&self, epoch: u64, verified: bool) {
+        let _transition = self.transition.lock().unwrap();
         if let Some(workers) = self.slots.get() {
-            workers.set_ready(ready);
+            workers.invalidate();
+        }
+        self.voice.connect(epoch);
+        self.gateway.verified.store(
+            if verified && self.authorized.load(Ordering::Acquire) {
+                epoch
+            } else {
+                0
+            },
+            Ordering::Release,
+        );
+        self.gateway.epoch.store(epoch, Ordering::Release);
+    }
+
+    fn restore(&self, epoch: u64) {
+        let _transition = self.transition.lock().unwrap();
+        if self.local_epoch(epoch, &self.registration.generation) {
+            self.gateway.verified.store(epoch, Ordering::Release);
         }
     }
     fn vm(&self) -> bool {
@@ -136,12 +167,18 @@ impl State {
             .ok_or_else(stale)
     }
     fn unverified(&self, epoch: u64) {
-        if self
-            .verified_epoch
-            .compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        let _transition = self.transition.lock().unwrap();
+        if epoch != 0
+            && self.gateway.epoch.load(Ordering::Acquire) == epoch
+            && self
+                .gateway
+                .verified
+                .compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
         {
-            self.set_ready(false);
+            if let Some(workers) = self.slots.get() {
+                workers.invalidate();
+            }
             self.voice.revoke();
         }
     }
@@ -235,11 +272,11 @@ impl Handler for Endpoint {
     }
     fn disconnected(&self, epoch: u64) {
         let s = &self.state;
-        if s.epoch
+        if s.gateway
+            .epoch
             .compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            s.set_ready(false);
             s.voice.disconnect(epoch);
         }
     }
@@ -253,12 +290,8 @@ impl Handler for Endpoint {
         } else {
             "off"
         };
-        s.cache.read(
-            &event.command,
-            voice,
-            s.ready.load(Ordering::Acquire),
-            s.vm(),
-        )
+        s.cache
+            .read(&event.command, voice, s.gateway.ready(), s.vm())
     }
     fn reserve(&self, event: &Event) -> Result<Reservation, &'static str> {
         let s = &self.state;
@@ -273,7 +306,7 @@ impl Handler for Endpoint {
             {
                 Err("Set up a private room and enable command voice locally. No agent started.")
             }
-            _ if !s.ready.load(Ordering::Acquire) => {
+            _ if !s.gateway.ready() => {
                 Err("Message history is still being checked. No action taken.")
             }
             Command::Voice { agent } => {
@@ -343,13 +376,11 @@ impl Personal {
             voice: VoiceControl::new(continuity),
             slots: OnceLock::new(),
             cache: Cache::new(cfg, registration.generation.clone()),
-            epoch: AtomicU64::new(0),
-            verified_epoch: AtomicU64::new(0),
-            repaired_epoch: AtomicU64::new(0),
+            gateway: Default::default(),
+            transition: Default::default(),
             permit: Default::default(),
             stopped: AtomicBool::new(false),
             authorized: AtomicBool::new(true),
-            ready: AtomicBool::new(false),
             registration,
             notices,
         });
@@ -407,6 +438,7 @@ impl Personal {
             &s.cfg,
             &s.api,
             s.voice.clone(),
+            s.gateway.clone(),
             Arc::new(move |cfg, inbox, dispatcher, tickets, history_ready| {
                 if let Some(s) = weak.upgrade() {
                     s.cache.capture(
@@ -414,7 +446,7 @@ impl Personal {
                         inbox,
                         dispatcher,
                         tickets,
-                        s.ready.load(Ordering::Acquire) && history_ready,
+                        s.gateway.ready() && history_ready,
                         !history_ready,
                     );
                 }
@@ -455,10 +487,7 @@ impl Personal {
             .epoch
             .checked_add(1)
             .ok_or_else(|| invalid("Discord epoch overflow"))?;
-        s.voice.connect(self.epoch);
-        s.verified_epoch
-            .store(if verified { self.epoch } else { 0 }, Ordering::Release);
-        s.epoch.store(self.epoch, Ordering::Release);
+        s.activate(self.epoch, verified);
         let callbacks = Arc::new(Callbacks::start(
             &s.cfg,
             s.api.clone(),
@@ -472,7 +501,7 @@ impl Personal {
     }
 
     pub(super) fn connected(&self) -> bool {
-        self.endpoint.state.epoch.load(Ordering::Acquire) == self.epoch
+        self.endpoint.state.gateway.epoch.load(Ordering::Acquire) == self.epoch
     }
     pub(super) fn supervisor_update(&self, required: bool) {
         self.endpoint
@@ -494,7 +523,7 @@ impl Personal {
             inbox,
             dispatcher,
             &mut self.tickets,
-            s.ready.load(Ordering::Acquire),
+            s.gateway.ready(),
             held,
         );
     }
@@ -508,8 +537,7 @@ impl Personal {
     pub(super) fn ready(&self) {
         let s = &self.endpoint.state;
         if self.connected() && s.authorized.load(Ordering::Acquire) {
-            s.repaired_epoch.store(self.epoch, Ordering::Release);
-            s.set_ready(true);
+            s.gateway.repaired.fetch_max(self.epoch, Ordering::Release);
         }
     }
 
@@ -517,7 +545,7 @@ impl Personal {
         let s = &self.endpoint.state;
         json!({"supported":true,"generation":s.registration.generation,
             "active":s.current(self.epoch,&s.registration.generation),
-            "ready":s.current(self.epoch,&s.registration.generation) && s.ready.load(Ordering::Acquire),
+            "ready":s.current(self.epoch,&s.registration.generation) && s.gateway.ready(),
             "quiescent":s.voice.quiescent(),
             "missed":self.callbacks.as_ref().map_or(0,|c|c.missed())})
     }
@@ -564,7 +592,7 @@ impl Personal {
             inbox,
             dispatcher,
             &mut self.tickets,
-            s.ready.load(Ordering::Acquire),
+            s.gateway.ready(),
             held,
         );
         Ok(())

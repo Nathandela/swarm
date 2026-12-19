@@ -417,12 +417,6 @@ pub(crate) fn verify_connector_input(
     supervisor_root: Option<&Path>,
 ) -> io::Result<()> {
     let live = current_manager_scope(scope, supervisor_root)?;
-    if scope["discussion_slot"].is_string() {
-        controls::verify_selected(
-            live.as_ref()
-                .ok_or_else(|| invalid("selected input requires a native owner"))?,
-        )?;
-    }
     let data = connector_intent(scope)?;
     let manager = &data["manager"];
     let input = &manager["input"];
@@ -505,13 +499,28 @@ pub(crate) fn verify_connector_input(
             "semantic request does not match the exact connector cutover",
         ));
     }
+    // The supervisor may record this refusal only for the exact cutover proven above.
+    let unavailable = || {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            crate::providers::codex_receipt::SelectedUnavailable,
+        )
+    };
+    let selected = scope["discussion_slot"].is_string();
     if decision {
         receipt::presentation::verify_answer_input(
             &data,
             scope,
             supervisor_root.ok_or_else(|| invalid("missing decision supervisor custody"))?,
             composer,
-        )?;
+        )
+        .map_err(|e| {
+            if selected && e.kind() == io::ErrorKind::WouldBlock {
+                unavailable()
+            } else {
+                e
+            }
+        })?;
     }
     if !source["received_files"].is_null() {
         let place = Path::new(ipc::field(&scope["launch"]["manager"], "auth_file"))
@@ -530,8 +539,25 @@ pub(crate) fn verify_connector_input(
         .and_then(Path::parent)
         .ok_or_else(|| invalid("invalid connector custody directory"))?;
         let call_place = scope["call_place"].as_str().map(Path::new).unwrap_or(place);
-        call_runtime::verify_live(call_place, origin)
-            .map_err(|_| invalid(call_runtime::WITHDRAWN))?;
+        call_runtime::verify_live(call_place, origin).map_err(|_| {
+            if selected {
+                unavailable()
+            } else {
+                invalid(call_runtime::WITHDRAWN)
+            }
+        })?;
+    }
+    if selected {
+        let selected = live
+            .as_ref()
+            .ok_or_else(|| invalid("selected input requires a native owner"))?;
+        controls::verify_selected(selected, input).map_err(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                unavailable()
+            } else {
+                e
+            }
+        })?;
     }
     Ok(())
 }

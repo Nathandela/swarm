@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const BRIDGE_RESPONSE_LIMIT: usize = 16_384;
 
-const TURN_GUIDANCE: &str = "Lead with the result or hold. For personal controls use presentation v1 for explicit worker watches and one decision per action. Keep paid work, deletion and tool permissions manual. A progress reply does not finish the current turn. After a direct reply or a handoff to a linked worker, finish the turn so later Discord messages can be delivered. When work is delegated, let worker mailbox notes wake you instead of repeatedly polling for them. For a voice request, start the final reply with one short, self-contained plain sentence on its own line, including any essential qualification. Keep code, links and logs in later lines. Never include credentials or private identifiers in speech.";
+const TURN_GUIDANCE: &str = "Lead with a result or blocker. Skip routine check-ins. Ask only when a specific answer would change what you do. When the current input says personal DM controls are available, use presentation v1 for requested watches and one decision per action. Keep paid work, deletion and tool permissions manual. A progress reply does not finish the current turn. After a direct reply or a handoff to a linked worker, finish the turn so later Discord messages can be delivered. When work is delegated, let worker mailbox notes wake you instead of repeatedly polling for them. For a voice request, start the final reply with one short, self-contained plain sentence on its own line, including any essential qualification. Keep code, links and logs in later lines. Never include credentials or private identifiers in speech.";
 
 pub(crate) fn run(args: &[String]) -> u8 {
     match args {
@@ -69,7 +69,7 @@ fn serve(socket: &Path, auth: &Path, conversation: &str, session: &str) -> io::R
                     "serverInfo":{"name":"swarm_voice","version":"1"},"instructions":TURN_GUIDANCE}})
             }
             Some("tools/list") => json!({"result":{"tools":[{
-                "name":"publish", "description":"Publish to the discussion. Acknowledge longer work with final=false. Use a distinct output_id and increasing sequence for each post, and final=true for the last reply before finishing the turn. Reuse the original arguments on an exact retry. Select file_ids from the exact worker completion you read. In a linked guild text discussion, use recipient_id for a direct reply and include the verified participant's recipient_message_id if they did not start this turn.",
+                "name":"publish", "description":"Publish to the discussion. Use final=false only for a material update. A saved indicator already acknowledges a personal request. Use a distinct output_id and increasing sequence for each post, and final=true for the last reply before finishing the turn. Reuse the original arguments on an exact retry. Select file_ids from the exact worker completion you read. In a linked guild text discussion, use recipient_id for a direct reply and include the verified participant's recipient_message_id if they did not start this turn.",
                 "inputSchema":{"type":"object","additionalProperties":false,
                     "properties":{"output_id":{"type":"string"},"sequence":{"type":"integer","minimum":1},
                         "text":{"type":"string"},"final":{"type":"boolean"},

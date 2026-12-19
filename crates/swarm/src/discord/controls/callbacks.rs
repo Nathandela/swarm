@@ -682,9 +682,9 @@ mod tests {
             }
         }
         assert_eq!(f.missed(), 3);
-        eprintln!(
-            "Gateway to local callback response in μs {samples:?}, slowest synchronous hangup {slowest:?}"
-        );
+        let sample = json!({"latency_us":samples.into_iter().collect::<std::collections::BTreeMap<_,_>>(),
+            "slowest_hangup_us":slowest.as_micros(),"overflow_rejections":f.missed()});
+        eprintln!("DISCORD_SAMPLE {sample}");
         assert_eq!(f.owner.slots.load(Ordering::Acquire), 2);
         gateway::send(&mut peer, json!({"op":1})).unwrap();
         assert!(cursor.event(&mut socket).unwrap().is_none());

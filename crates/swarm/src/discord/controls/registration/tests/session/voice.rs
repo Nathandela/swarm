@@ -1,0 +1,337 @@
+//! Real owner callbacks, control grant, guarded RPC, slot writers and room. Only the peers are synthetic.
+use super::*;
+use crate::{
+    ipc::guarded::{Guard, LAUNCH, Outcome},
+    supervisor::late_mail_peer,
+};
+use std::{
+    env,
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+struct Peer {
+    stop: Arc<AtomicBool>,
+    task: Option<thread::JoinHandle<io::Result<Vec<String>>>>,
+}
+
+impl Peer {
+    fn start(dir: &Path) -> io::Result<Self> {
+        let socket = dir.join("daemon.sock");
+        let listener = runtime::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let lock = dir.join(".rust-state-writer.lock");
+        let lease = runtime::lock(&lock)?;
+        let pin = late_mail_peer::route(dir, &socket)?;
+        let pid = std::process::id();
+        runtime::write_json(
+            &dir.join(".rust-late-mail-owner-v1.json"),
+            &json!({
+                "route":pin,"pid":pid,"birth":runtime::birth(pid)?,"socket":late_mail_peer::socket_identity(&socket)?,
+                "lock":runtime::held_lock_identity(&lock)?
+            }),
+        )?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = stop.clone();
+        let root = dir.to_owned();
+        let task = thread::spawn(move || {
+            let _lease = lease;
+            let endpoint = field(&pin, "endpoint");
+            let mut rows: Vec<Value> = Vec::new();
+            let mut runtimes = std::collections::HashMap::new();
+            let mut launched = Vec::new();
+            while !done.load(Ordering::Acquire) {
+                let (mut peer, _) = match listener.accept() {
+                    Ok(next) => next,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::park_timeout(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                peer.set_nonblocking(false)?;
+                peer.set_read_timeout(Some(WAIT))?;
+                let hello = runtime::read_control(&mut peer)?;
+                assert_eq!(hello["op"], "hello");
+                runtime::write_control(
+                    &mut peer,
+                    &json!({"op":"hello","protocol_version":1,
+                    "endpoint_id":endpoint,"late_mail_route":pin,"capabilities":hello["capabilities"]}),
+                )?;
+                let Ok(request) = runtime::read_control(&mut peer) else {
+                    continue;
+                };
+                let op = field(&request, "op");
+                let mut response = match op {
+                    LAUNCH => {
+                        let guard: Guard = serde_json::from_value(request["guard"].clone())?;
+                        let agent = &guard.agent;
+                        assert_eq!(request["request_hash"], guard.fingerprint("", "")?);
+                        let dir = slots::directory(&root, agent)?;
+                        let state = runtime::read_json(&dir.join("rust-text-v1.json"))?;
+                        let manager = &state["manager"];
+                        assert_eq!(manager["voice_launch"], request["guard"]);
+                        let launch = &manager["launch"];
+                        let scope = crate::discord::native_manager_enrollment_at(&root, launch)?;
+                        assert_eq!(scope["discussion_slot"], *agent);
+                        assert_eq!(scope["launch"], *launch);
+                        let call_auth = || -> io::Result<Vec<u8>> {
+                            let mut socket = UnixStream::connect(root.join("call-auth.sock"))?;
+                            socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+                            socket
+                                .write_all(&serde_json::to_vec(&json!({"voice_launch":guard}))?)?;
+                            socket.shutdown(Shutdown::Write)?;
+                            let mut reply = Vec::new();
+                            socket.take(2).read_to_end(&mut reply)?;
+                            Ok(reply)
+                        };
+                        assert_eq!(call_auth()?, b"y");
+                        assert!(call_auth()?.is_empty());
+                        let id = format!("{endpoint}/{}", runtime::random_id()?);
+                        let instance = runtime::random_id()?;
+                        let m = &launch["manager"];
+                        let binding = json!({"session":id,"session_instance":instance,"provider":agent,
+                            "conversation_id":m["conversation_id"],"native_session_id":runtime::random_id()?,
+                            "native_generation":"native","observation_generation":"observed","login_epoch":"account"});
+                        rows.push(json!({"id":id,"endpoint_id":endpoint,"role":"manager","agent":agent,
+                            "cwd":root,"manager_conversation_id":m["conversation_id"],
+                            "status":{"Process":"running"},"capabilities":{"session_instance":instance}}));
+                        runtimes.insert(
+                            id.clone(),
+                            json!({"binding":binding,"native_cli":true,
+                            "bridge_socket":m["bridge_socket"],"auth_file":m["auth_file"],
+                            "ready_for_input":true,"turn":{"state":"idle","external_input":0}}),
+                        );
+                        launched.push(agent.clone());
+                        json!({"guard":guard,"request_hash":request["request_hash"],"operation_outcome":Outcome::Applied(id)})
+                    }
+                    "manager_runtime" => {
+                        let id = field(&request, "session_id");
+                        let status = &runtimes[id];
+                        assert_eq!(
+                            request["manager_runtime_request"]["session_instance"],
+                            status["binding"]["session_instance"]
+                        );
+                        json!({"session_id":id,"manager_runtime":status})
+                    }
+                    "list" => json!({"sessions":rows}),
+                    _ => panic!("unexpected supervisor operation {op}"),
+                };
+                response["op"] = json!(op);
+                response["endpoint_id"] = json!(endpoint);
+                runtime::write_control(&mut peer, &response)?;
+            }
+            Ok(launched)
+        });
+        Ok(Self {
+            task: Some(task),
+            stop,
+        })
+    }
+
+    fn finish(&mut self) -> io::Result<Vec<String>> {
+        self.stop.store(true, Ordering::Release);
+        let task = self.task.take().unwrap();
+        task.thread().unpark();
+        task.join()
+            .map_err(|_| io::Error::other("voice supervisor fixture panicked"))?
+    }
+}
+impl Drop for Peer {
+    fn drop(&mut self) {
+        if self.task.is_some() {
+            let _ = self.finish();
+        }
+    }
+}
+
+fn voice(h: &mut Harness, agent: &str) {
+    let text = h.command("voice", json!([{"name":"agent","type":3,"value":agent}]));
+    assert!(text.starts_with("Received."), "{text}");
+}
+fn notice(h: &Harness, n: usize) -> String {
+    eventually(|| h.bot.remote.lock().unwrap().notices.len() > n);
+    h.bot.remote.lock().unwrap().notices[n]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn dispatch(h: &mut Harness, kind: &str, data: Value) -> io::Result<()> {
+    h.sequence += 1;
+    gateway::send(
+        &mut h.gateway,
+        json!({"op":0,"t":kind,"s":h.sequence,"d":data}),
+    )
+}
+
+fn presence(h: &mut Harness, user: &str, entered: bool) -> io::Result<()> {
+    dispatch(
+        h,
+        "VOICE_STATE_UPDATE",
+        json!({
+            "guild_id":"455","channel_id":entered.then_some("566"),"user_id":user,
+            "session_id":format!("session-{user}"), "member":{"user":{"id":user,"bot":user=="122"}},
+            "mute":false,"deaf":false,"self_mute":false,"self_deaf":false,"suppress":false,
+        }),
+    )
+}
+
+fn expect_move(h: &mut Harness, channel: Option<&str>) {
+    let event: Value = serde_json::from_str(h.gateway.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(event["op"], 4);
+    assert_eq!(event["d"]["guild_id"], "455");
+    assert_eq!(event["d"]["channel_id"], json!(channel));
+}
+
+#[test]
+fn private_voice_starts_verified_slots_and_clears_failed_setup() -> io::Result<()> {
+    // Claude runtime verification reads process HOME and PATH. Isolate both from the owner.
+    if env::var_os("SWARM_TEST_VOICE_PEER").is_none() {
+        let dir = crate::test_temp::root().join(runtime::random_id()?);
+        runtime::private_dir(&dir)?;
+        for (binary, version) in [
+            ("codex", "codex-cli 0.179.0"),
+            ("claude", "2.1.353 (Claude Code)"),
+        ] {
+            let path = dir.join(binary);
+            fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\ncase \"$*\" in\n--version) echo '{version}';;\n'login status'|'auth status') exit 0;;\n*) exit 1;;\nesac\n"
+                ),
+            )?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        let result = Command::new(env::current_exe()?)
+            .env_clear()
+            .env("TMPDIR", crate::test_temp::root())
+            .env("HOME", &dir)
+            .env("PATH", &dir)
+            .env("SWARM_TEST_VOICE_PEER", "1")
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::private_voice_starts_verified_slots_and_clears_failed_setup"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+                "--nocapture",
+            ])
+            .status();
+        let completed = dir.join("complete").is_file();
+        fs::remove_dir_all(dir)?;
+        assert!(result?.success() && completed);
+        return Ok(());
+    }
+    let home = env::var("HOME").unwrap();
+    assert_eq!(env::var("PATH").unwrap(), home);
+    let bot = Bot::new();
+    let dir = bot.place.dir.clone();
+    runtime::write_atomic(&dir.join("daemon.env"), |file| {
+        writeln!(file, "PATH={home}\nHOME={home}")
+    })?;
+    runtime::write_json(
+        &dir.join("voice-port"),
+        &json!(LOOPBACK_FIXTURE_PORT.get().unwrap()),
+    )?;
+    let mut cfg = bot.place.load()?;
+    let helper = dir.join("helper");
+    fs::write(
+        &helper,
+        r#"test "$3" = "--check" && exit 0
+read -r start
+printf '%s\n' '{"type":"gateway","data":{"op":4,"d":{"guild_id":"455","channel_id":"566","self_deaf":false,"self_mute":false}}}'
+read -r first
+read -r second
+printf '%s\n' '{"type":"ready"}'
+while read -r frame; do
+    case "$frame" in *'"type":"play"'*) : > "$0.cue";; esac
+done
+"#,
+    )?;
+    cfg.0["calls"]["helper_path"] = json!(helper);
+    runtime::write_json(&dir.join(config::CONFIG), &cfg.0)?;
+    bot.cmd("install --voice-command")?;
+    let mut h = Harness::installed(bot)?;
+    let mut peer = Peer::start(&dir)?;
+    h.controls.endpoint.state.voice.use_loopback_permissions();
+    let mut inbox = Inbox::open(&dir, &h.cfg)?;
+    inbox.enable_replies("100")?;
+    h.controls.open_slots()?;
+    h.controls.ready();
+    h.controls.tick(&mut inbox, None, true)?;
+    let _blocked_primary = inbox.late_writer()?;
+    dispatch(
+        &mut h,
+        "GUILD_CREATE",
+        json!({"id":"455","channels":[{"id":"566","type":2}],"voice_states":[]}),
+    )?;
+    h.heartbeat();
+    h.bot.remote.lock().unwrap().failed_callback = true;
+    voice(&mut h, "codex");
+    eventually(|| h.controls.status()["missed"] == 1 && h.controls.status()["quiescent"] == true);
+    assert_eq!(h.bot.remote.lock().unwrap().permission_checks, 0);
+    assert!(h.bot.remote.lock().unwrap().notices.is_empty());
+    h.bot.remote.lock().unwrap().deny_voice = true;
+    voice(&mut h, "codex");
+    assert!(notice(&h, 0).contains("Voice could not start"));
+    assert!(
+        h.command("status", json!([]))
+            .contains("Voice could not start")
+    );
+    assert!(!dir.join("v-c").exists());
+    assert_eq!(h.bot.remote.lock().unwrap().permission_checks, 1);
+    h.bot.remote.lock().unwrap().deny_voice = false;
+    for (index, agent) in ["codex", "claude", "codex"].into_iter().enumerate() {
+        voice(&mut h, agent);
+        let receipt = notice(&h, index + 1);
+        assert!(
+            receipt.contains(&format!("{agent} is ready")) && receipt.contains("<#566>"),
+            "{receipt}"
+        );
+        let status = h.command("status", json!([]));
+        assert!(
+            status.contains("Voice · armed") && !status.contains("Voice could not start"),
+            "{status}"
+        );
+        let ledger = runtime::read_json(&slots::directory(&dir, agent)?.join("rust-text-v1.json"))?;
+        assert_eq!(ledger["manager"]["binding"]["provider"], agent);
+        // Do not provide audio or invoke hosted speech. The helper only sinks the local ready cue.
+        if index < 2 {
+            presence(&mut h, "233", true)?;
+            expect_move(&mut h, Some("566"));
+            presence(&mut h, "122", true)?;
+            dispatch(
+                &mut h,
+                "VOICE_SERVER_UPDATE",
+                json!({"guild_id":"455","endpoint":"voice.invalid","token":"synthetic"}),
+            )?;
+            eventually(|| dir.join("helper.cue").is_file());
+            assert!(
+                h.command("status", json!([]))
+                    .contains("Voice · encrypted ready")
+            );
+        }
+        assert!(h.command("hangup", json!([])).contains("Voice stopped"));
+        if index < 2 {
+            expect_move(&mut h, None);
+            presence(&mut h, "122", false)?;
+            presence(&mut h, "233", false)?;
+            h.heartbeat();
+            fs::remove_file(dir.join("helper.cue"))?;
+        }
+        eventually(|| h.controls.status()["quiescent"] == true);
+        assert!(h.command("status", json!([])).contains("Voice · waiting"));
+        h.heartbeat();
+    }
+    assert!(inbox.manager().is_null());
+    assert_eq!(peer.finish()?, ["codex", "claude"]);
+    assert_eq!(h.controls.status()["missed"], 1);
+    fs::write(Path::new(&home).join("complete"), b"")?;
+    Ok(())
+}

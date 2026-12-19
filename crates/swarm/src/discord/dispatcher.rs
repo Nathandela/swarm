@@ -746,6 +746,7 @@ impl Dispatcher {
             self.idle_since.set(None);
             let had_turn = !state["input"]["turn_id"].is_null();
             let input = &state["input"];
+            let mut selected_refusal = None;
             if !late_wake
                 && !had_turn
                 && input["draft_retry"] != "prepared"
@@ -764,10 +765,23 @@ impl Dispatcher {
                     inbox.set_manager(state)?;
                     return Ok(());
                 }
+                if let Some(scope) = &self.slot_scope {
+                    selected_refusal = Some((scope, receipt));
+                }
             }
             let observation = self.reconcile_input(inbox, &mut state)?;
             let phase = field(&observation, "state");
             let input = &state["input"];
+            let retry_live_voice = if let Some((scope, receipt)) = selected_refusal {
+                match consume_selected_refusal(scope, inbox, &state, &receipt, &observation, calls)?
+                {
+                    SelectedRefusal::Reconcile => false,
+                    SelectedRefusal::Settled => return Ok(()),
+                    SelectedRefusal::VerifyVoice => true,
+                }
+            } else {
+                false
+            };
             *permission = phase == "running"
                 && row["status"]["Interaction"] == "permission"
                 && input["worker_wake"].is_null()
@@ -831,7 +845,8 @@ impl Dispatcher {
             if !late_wake
                 && phase == "unknown"
                 && status["ready_for_input"] == true
-                && state["input"]["draft_retry"] == "prepared"
+                && (retry_live_voice || state["input"]["draft_retry"] == "prepared")
+                && (self.slot_scope.is_none() || observation["native_turn_id"] == "")
             {
                 let input = &state["input"];
                 let id = field(input, "source_id");
@@ -873,9 +888,15 @@ impl Dispatcher {
                     }
                 }
                 if let Some(scope) = &self.slot_scope {
-                    super::controls::verify_selected(scope)?;
+                    super::controls::verify_selected(scope, &state["input"])?;
                 }
-                state = if origin["decision"].is_object() {
+                state = if retry_live_voice {
+                    // A voice retry must never outlive its call as a queued draft.
+                    state["input"]["operation"] = json!(operation("semantic")?);
+                    state["input"]["draft_retry"] = json!("executing");
+                    inbox.set_manager(state.clone())?;
+                    state
+                } else if origin["decision"].is_object() {
                     let generation =
                         match inbox.check_choice_cutover(&self.owner, inbox.message(id)) {
                             Ok(generation) => generation,
@@ -1049,6 +1070,12 @@ impl Dispatcher {
         }
     }
 
+    fn has_personal_controls(cfg: &Config, inbox: &Inbox) -> bool {
+        cfg.text("mode") == "personal"
+            && registration::presentation_generation(inbox.place_dir(), cfg)
+                .is_ok_and(|grant| grant.is_some())
+    }
+
     fn dispatch(
         &self,
         cfg: &Config,
@@ -1106,9 +1133,24 @@ impl Dispatcher {
         if state["resume_recovery"]["attempt"] == 2 && note.is_empty() {
             return self.hold_launch("resume_unverified", None);
         }
-        let composer = self
-            .owner
-            .composer_noted(current, status, &starting_prompt, &note)?;
+        let rendering_version = if !voice
+            && current["decision_origin"].is_null()
+            && Self::has_personal_controls(cfg, inbox)
+        {
+            crate::manager_prompt::with_controls(
+                rendering_version,
+                budget - body.len() - crate::manager_prompt::note_len(&note),
+            )
+        } else {
+            rendering_version
+        };
+        let composer = self.owner.composer_noted(
+            current,
+            status,
+            &starting_prompt,
+            &note,
+            rendering_version,
+        )?;
         let semantic = operation("semantic")?;
         state["input"] = json!({"operation":semantic,"composer":composer,"source_id":id,"starting_prompt":starting_prompt,"rendering_version":rendering_version});
         if !note.is_empty() {
@@ -1123,7 +1165,7 @@ impl Dispatcher {
             state["input"]["worker_actions"] = json!({});
         }
         if let Some(scope) = &self.slot_scope {
-            super::controls::verify_selected(scope)?;
+            super::controls::verify_selected(scope, &state["input"])?;
         }
         if current["decision_origin"].is_object() {
             let generation = match inbox.check_choice_cutover(&self.owner, current) {
@@ -1831,6 +1873,12 @@ impl Dispatcher {
             wake_input["revision"] = json!(key);
             let starting_prompt = crate::manager_prompt::load(&root)?;
             let rendering_version = crate::manager_prompt::rendering_version(binding);
+            let rendering_version =
+                if !late && !voice.is_object() && Self::has_personal_controls(cfg, inbox) {
+                    crate::manager_prompt::with_controls(rendering_version, usize::MAX)
+                } else {
+                    rendering_version
+                };
             wake_input["text"] = json!(mail_wake::text(
                 &note,
                 crate::manager_prompt::input_budget_version(
@@ -1840,7 +1888,13 @@ impl Dispatcher {
                     rendering_version,
                 )
             )?);
-            let mut composer = self.owner.composer(&wake_input, status, &starting_prompt)?;
+            let mut composer = self.owner.composer_noted(
+                &wake_input,
+                status,
+                &starting_prompt,
+                "",
+                rendering_version,
+            )?;
             let semantic = operation("semantic")?;
             let mut wake = json!({"key":key,"binding":mail_wake::identity(&note),"id":note["ID"],"owner_revision":accepted_revision,
                 "note_digest":mail_wake::note_digest(&note)?});
@@ -3029,6 +3083,101 @@ fn exact_draft_refusal(input: &Value, receipt: &Value) -> bool {
                 == composer["manager_admission"]["binding"]["native_generation"])
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum SelectedRefusal {
+    Reconcile,
+    Settled,
+    VerifyVoice,
+}
+
+fn consume_selected_refusal(
+    scope: &Value,
+    inbox: &mut Inbox,
+    state: &Value,
+    receipt: &Value,
+    observation: &Value,
+    calls: Option<(&Path, &super::call_runtime::Readouts)>,
+) -> io::Result<SelectedRefusal> {
+    let input = &state["input"];
+    let composer = &input["composer"];
+    let admission = &composer["manager_admission"];
+    let origin = &composer["origin"];
+    let id = field(input, "source_id");
+    let row = inbox.message(id);
+    let exact = crate::providers::codex_receipt::exact_selected_rejection(
+        field(input, "operation"),
+        composer,
+        receipt,
+    )? && inbox.manager() == state
+        && state["handoff"].is_null()
+        && state["session"] == composer["session"]
+        && state["binding"] == admission["binding"]
+        && state["binding"]["provider"] == scope["discussion_slot"]
+        && state["binding"]["session"] == composer["session"]
+        && state["binding"]["session_instance"] == composer["session_instance"]
+        && input["worker_wake"].is_null()
+        && input["turn_id"].is_null()
+        && input["final_nonce"].is_null()
+        && input["publication_nonces"].is_null()
+        && (input["draft_retry"].is_null() || input["draft_retry"] == "executing")
+        && row["state"] == "sending"
+        && row["replayed_from"].is_null()
+        && row["native_turn_id"].is_null()
+        && row["native_completion"].is_null()
+        && row["native_binding"] == state["binding"]
+        && row["native_input_id"] == admission["nonce"]
+        && row["operation_id"] == origin["request_id"]
+        && row["revision"] == origin["revision"]
+        && observation["state"] == "unknown"
+        && observation["native_turn_id"] == ""
+        && observation["native_input_id"] == admission["nonce"]
+        && observation["external_input"] == admission["expected_external_input"]
+        && observation["externally_steered"] != true
+        && composer["text"]
+            == crate::manager_prompt::saved_input(
+                input,
+                field(row, "text"),
+                scope["launch"]["manager"]["native_cli"] == true,
+            )?
+        && if super::call_origin::key(id) {
+            row["voice_origin"] == *origin
+                && origin["request_id"] == id
+                && super::call_origin::matches_binding(origin, &state["binding"])
+        } else if presentation::answer_id(id) {
+            origin["voice"].is_null()
+                && origin["request_id"] == id
+                && origin["decision"].is_object()
+                && row["decision_origin"] == origin["decision"]
+        } else {
+            super::config::snowflake(id)
+                && row["route"]["message_id"] == id
+                && origin["message_id"] == id
+                && origin["voice"].is_null()
+                && origin["decision"].is_null()
+        };
+    if !exact {
+        return Ok(SelectedRefusal::Reconcile);
+    }
+    if origin["voice"].is_null() {
+        let mut next = state.clone();
+        next["input"]["operation"] = json!(operation("semantic")?);
+        next["input"]["draft_retry"] = json!("prepared");
+        inbox.set_manager(next)?;
+    } else if calls.is_some_and(|(place, _)| scope["call_place"] != json!(place)) {
+        return Ok(SelectedRefusal::Reconcile);
+    } else if calls.is_none_or(|(_, driver)| driver.superseded(origin))
+        || origin["voice"]["target"]["registration"] != scope["control_generation"]
+    {
+        // Only the selected discussion's writer supplies these readouts.
+        // No target means that its old arm has already been released.
+        inbox.abort_voice(id)?;
+    } else {
+        // Keep the immutable refusal until this call can be verified again.
+        return Ok(SelectedRefusal::VerifyVoice);
+    }
+    Ok(SelectedRefusal::Settled)
+}
+
 fn settle_worker_send(action: &mut Value, result: Value) {
     if result["state"] == "pending" {
         action["state"] = json!("queued");
@@ -4075,6 +4224,135 @@ mod tests {
     }
 
     #[test]
+    fn selected_refusal_survives_restart_and_only_renews_unsubmitted_text() -> io::Result<()> {
+        use crate::providers::{codex_proof, codex_receipt};
+        for voice in [false, true] {
+            let root = crate::test_temp::root().join(runtime::random_id()?);
+            let dir = root.join("selected");
+            runtime::private_dir(&root)?;
+            runtime::private_dir(&dir)?;
+            let parent = Config(
+                json!({"enabled":true,"mode":"personal","installation_id":"fixture",
+                "owner_id":"300","application_id":"200","dm_channel_id":"400","manager_cli":"claude",
+                "project_access":"vm","daemon_socket":root.join("daemon.sock"),
+                "supervisor":{"state_dir":root},"calls":{"mode":"personal-command"}}),
+            );
+            let cfg = slots::select(&parent, "codex")?;
+            let owner = Manager::new(&cfg)?;
+            let session = "ep/manager";
+            let instance = codex_receipt::instance("token");
+            let binding = json!({"session":session,"session_instance":instance,"provider":"codex",
+                "conversation_id":format!("discord-teammate-{}",slots::discussion(&cfg)?)});
+            let generation = runtime::random_id()?;
+            let scope = json!({"application_id":"200","owner_id":"300","channel_id":"400",
+                "installation_id":"fixture","supervisor_socket":cfg.text("daemon_socket"),
+                "discussion_slot":"codex","binding":binding,"call_place":root,
+                "launch":{"agent":"codex","manager":{"native_cli":true,"conversation_id":binding["conversation_id"]}},
+                "control_generation":generation,"voice_arm":{"registration":generation,"endpoint":"ep",
+                    "guild_id":"500","room_id":"600","id":runtime::random_id()?}});
+            let mut inbox = Inbox::open(&dir, &cfg)?;
+            inbox.checkpoint("100")?;
+            let row = if voice {
+                let origin =
+                    crate::discord::call_origin::origin(&scope, &"1".repeat(32), 1, 1, "hello")?;
+                inbox.admit_voice(&scope, origin, "hello")?
+            } else {
+                inbox.admit(&source(&cfg, "101"))?.unwrap()
+            };
+            let id = if voice {
+                field(&row, "operation_id")
+            } else {
+                "101"
+            };
+            let composer = owner.composer(
+                &row,
+                &json!({"ready_for_input":true,"binding":binding,
+                "turn":{"external_input":0,"state":"idle"}}),
+                "",
+            )?;
+            let op = operation("semantic")?;
+            let manager = json!({"session":session,"binding":binding,"input":{
+                "operation":op,"source_id":id,"composer":composer}});
+            inbox.cutover(id, field(&row, "revision"), manager.clone())?;
+            codex_proof::Ledger::open(&dir, &binding)?;
+            codex_receipt::reject_selected(&root, &dir, &op, session, &instance, &composer)?;
+            drop(inbox);
+            let mut inbox = Inbox::open(&dir, &cfg)?;
+            let receipt = codex_receipt::unadmitted_rejection(&root, &op, session)?.unwrap();
+            let observed = codex_proof::input_status(
+                &codex_proof::Ledger::snapshot(&dir, &binding)?,
+                field(&composer["manager_admission"], "nonce"),
+            );
+            let check = |inbox: &mut Inbox, proof: &Value, status: &Value| {
+                consume_selected_refusal(&scope, inbox, &manager, proof, status, None)
+            };
+            for (key, value) in [
+                ("state", "prepared"),
+                ("state", "running"),
+                ("native_input_id", "other"),
+                ("native_turn_id", "possible"),
+            ] {
+                let mut uncertain = observed.clone();
+                uncertain[key] = json!(value);
+                assert_eq!(
+                    check(&mut inbox, &receipt, &uncertain)?,
+                    SelectedRefusal::Reconcile
+                );
+            }
+            let mut changed = receipt.clone();
+            changed["composer_hash"] = json!("changed");
+            assert_eq!(
+                check(&mut inbox, &changed, &observed)?,
+                SelectedRefusal::Reconcile
+            );
+            assert_eq!(inbox.manager(), &manager);
+            assert_eq!(inbox.message(id)["state"], "sending");
+            if voice {
+                let readouts = crate::discord::call_runtime::Readouts::default();
+                assert_eq!(
+                    consume_selected_refusal(
+                        &scope,
+                        &mut inbox,
+                        &manager,
+                        &receipt,
+                        &observed,
+                        Some((&dir, &readouts)),
+                    )?,
+                    SelectedRefusal::Reconcile
+                );
+                assert_eq!(inbox.manager(), &manager);
+            }
+            assert_eq!(
+                check(&mut inbox, &receipt, &observed)?,
+                SelectedRefusal::Settled
+            );
+            let mut inbox = Inbox::open(&dir, &cfg)?;
+            assert_eq!(
+                check(&mut inbox, &receipt, &observed)?,
+                SelectedRefusal::Reconcile
+            );
+            if voice {
+                assert!(inbox.manager()["input"].is_null());
+                assert_eq!(inbox.message(id)["state"], "withdrawn");
+                assert!(inbox.message(id)["text"].is_null());
+            } else {
+                let retry = inbox.manager().clone();
+                assert_eq!(retry["input"]["composer"], composer);
+                assert_ne!(retry["input"]["operation"], op);
+                assert_eq!(retry["input"]["draft_retry"], "prepared");
+                assert_eq!(inbox.message(id)["state"], "sending");
+                assert_eq!(
+                    inbox.begin_draft_retry(&retry)?["input"]["draft_retry"],
+                    "executing"
+                );
+                assert!(inbox.begin_draft_retry(&retry).is_err());
+            }
+            fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_an_exact_pre_effect_draft_refusal_renews_a_cutover() {
         let mut input = json!({"operation":"original","composer":{
             "session":"ep/dispatcher","session_instance":"instance",
@@ -4227,6 +4505,7 @@ mod tests {
         startup_receipt: Option<Value>,
         provider: &'static str,
         note: String,
+        controls: bool,
     }
 
     impl Record {
@@ -4309,7 +4588,7 @@ mod tests {
                             &"P".repeat(800),
                             "hello",
                             false,
-                            1,
+                            if self.controls { 3 } else { 1 },
                             &self.note
                         )
                         .unwrap()
@@ -4468,6 +4747,7 @@ mod tests {
         let listener = runtime::bind(&socket).unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(Record {
+            controls: false,
             row: Value::Null,
             binding: Value::Null,
             launch: Value::Null,
@@ -4589,7 +4869,7 @@ mod tests {
         );
 
         done.store(true, Ordering::Relaxed);
-        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
         server.join().unwrap();
         drop(dispatcher);
         drop(inbox);
@@ -4624,6 +4904,7 @@ mod tests {
         let listener = runtime::bind(&socket).unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(Record {
+            controls: false,
             row: Value::Null,
             binding: Value::Null,
             launch: Value::Null,
@@ -4725,7 +5006,7 @@ mod tests {
         drop(observed);
 
         done.store(true, Ordering::Relaxed);
-        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
         server.join().unwrap();
         drop(dispatcher);
         drop(inbox);
@@ -4860,7 +5141,7 @@ mod tests {
         assert_eq!(launches.lock().unwrap().len(), 3);
 
         done.store(true, Ordering::Relaxed);
-        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
         server.join().unwrap();
         drop(dispatcher);
         drop(inbox);
@@ -4987,7 +5268,7 @@ mod tests {
         assert!(api.posted.borrow().is_empty());
         dispatcher.fixture_reply_clock(None);
         done.store(true, Ordering::Relaxed);
-        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
         server.join().unwrap();
         drop(dispatcher);
         fs::remove_dir_all(dir).unwrap();
@@ -5061,7 +5342,7 @@ mod tests {
         dispatcher.fixture_reply_clock(None);
 
         done.store(true, Ordering::Relaxed);
-        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
         server.join().unwrap();
         drop(dispatcher);
         drop(inbox);
@@ -5116,7 +5397,7 @@ mod tests {
         dispatcher.fixture_reply_clock(None);
 
         done.store(true, Ordering::Relaxed);
-        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
         server.join().unwrap();
         drop(dispatcher);
         drop(inbox);
@@ -5182,7 +5463,7 @@ mod tests {
         );
 
         done.store(true, Ordering::Relaxed);
-        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
         server.join().unwrap();
         drop(dispatcher);
         drop(inbox);
@@ -5216,6 +5497,7 @@ mod tests {
         let listener = runtime::bind(&socket).unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(Record {
+            controls: false,
             row: Value::Null,
             binding: Value::Null,
             launch: Value::Null,
@@ -5323,7 +5605,7 @@ mod tests {
         drop(observed);
 
         done.store(true, Ordering::Relaxed);
-        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
         server.join().unwrap();
         drop(dispatcher);
         drop(inbox);
@@ -6372,6 +6654,7 @@ mod tests {
         let listener = runtime::bind(&socket).unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(Record {
+            controls: matches!(fixture, ReplyFixture::Presentation(_)),
             row: Value::Null,
             binding: Value::Null,
             launch: Value::Null,
@@ -6498,7 +6781,7 @@ mod tests {
             assert_eq!(state.lock().unwrap().sends, 0);
             assert!(api.posted.borrow().is_empty());
             done.store(true, Ordering::Relaxed);
-            let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            let _ = std::os::unix::net::UnixStream::connect(&socket);
             server.join().unwrap();
             drop(dispatcher);
             fs::remove_dir_all(dir).unwrap();
@@ -6561,7 +6844,7 @@ mod tests {
                 "sending",
             ));
             done.store(true, Ordering::Relaxed);
-            let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            let _ = std::os::unix::net::UnixStream::connect(&socket);
             server.join().unwrap();
             drop(dispatcher);
             fs::remove_dir_all(dir).unwrap();
@@ -6936,7 +7219,7 @@ mod tests {
             }
         }
         done.store(true, Ordering::Relaxed);
-        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
         server.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }

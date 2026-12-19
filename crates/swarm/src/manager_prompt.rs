@@ -14,6 +14,28 @@ const VM: &str = "Send messages to this discussion through publish. Use swarm di
 
 const VM_LATE_MAIL: &str = "Send Discord messages through publish. Use swarm dispatcher-guide. Delegate new work with swarm spawn. Inspect an existing Antigravity worker with swarm_mailbox. Offer or revoke only on the exact owner DM command. Check the returned operation receipt. Let the worker accept in its own tool shell. Read and answer late worker notes by exact attempt and note ID.\n\n";
 
+const PERSONAL: &str = "Personal DM controls available. Lead with one result, hold or decision. Keep routine replies under 350 characters. Use publish.presentation v1 for requested watches and decisions. Keep permissions, payment and deletion manual.\n\n";
+
+// Versions 1 and 2 are already sealed into previous admissions.
+pub(crate) fn with_controls(version: u64, remaining: usize) -> u64 {
+    if remaining < PERSONAL.len() {
+        return version;
+    }
+    match version {
+        1 => 3,
+        2 => 4,
+        _ => version,
+    }
+}
+
+fn controls(version: u64) -> &'static str {
+    if matches!(version, 3 | 4) {
+        PERSONAL
+    } else {
+        ""
+    }
+}
+
 pub(crate) fn rendering_version(binding: &serde_json::Value) -> u64 {
     if binding["late_mail"] == crate::supervisor::late_mail_peer::CAP {
         2
@@ -53,11 +75,13 @@ pub(crate) fn input_budget_version(
     native_cli: bool,
     version: u64,
 ) -> usize {
-    let budget = input_budget(prompt).saturating_sub(if native_cli {
-        vm_guidance(version).len()
-    } else {
-        0
-    });
+    let budget = input_budget(prompt)
+        .saturating_sub(controls(version).len())
+        .saturating_sub(if native_cli {
+            vm_guidance(version).len()
+        } else {
+            0
+        });
     if provider == "claude" {
         budget.saturating_sub(crate::providers::codex_proof::claude::ENVELOPE_OVERHEAD)
     } else {
@@ -71,7 +95,11 @@ pub(crate) fn render_dispatch(prompt: &str, input: &str, native_cli: bool) -> io
 }
 
 fn vm_guidance(version: u64) -> &'static str {
-    if version == 2 { VM_LATE_MAIL } else { VM }
+    if matches!(version, 2 | 4) {
+        VM_LATE_MAIL
+    } else {
+        VM
+    }
 }
 
 const NOTE_LIMIT: usize = 500;
@@ -125,13 +153,14 @@ pub(crate) fn render_noted(
     validate_note(note)?;
     let rendered = render(prompt, input)?;
     let vm = if native_cli { vm_guidance(version) } else { "" };
-    if vm.len() + note_len(note) + rendered.len() > 4096 {
+    let personal = controls(version);
+    if vm.len() + personal.len() + note_len(note) + rendered.len() > 4096 {
         return Err(io::Error::other(
             "manager VM input exceeds native dispatch limit",
         ));
     }
     let gap = if note.is_empty() { "" } else { NOTE_GAP };
-    Ok(format!("{vm}{note}{gap}{rendered}"))
+    Ok(format!("{vm}{personal}{note}{gap}{rendered}"))
 }
 
 #[cfg(test)]
@@ -267,6 +296,8 @@ pub(crate) fn saved_input(
     {
         None | Some(Some(1)) => 1,
         Some(Some(2)) if native_cli => 2,
+        Some(Some(3)) => 3,
+        Some(Some(4)) if native_cli => 4,
         _ => {
             return Err(io::Error::other(
                 "unknown saved manager prompt rendering version",
@@ -308,6 +339,28 @@ mod tests {
             rendered
         );
         assert_ne!(render_dispatch(prompt, &input, false).unwrap(), rendered);
+    }
+
+    #[test]
+    fn controls_hint_is_replayable_and_cannot_displace_owner_text() {
+        for (native, previous) in [(true, 1), (true, 2), (false, 1)] {
+            assert_eq!(with_controls(previous, PERSONAL.len() - 1), previous);
+            let version = with_controls(previous, PERSONAL.len());
+            for provider in ["codex", "claude"] {
+                let old = input_budget_version(provider, "Owner", native, previous);
+                let new = input_budget_version(provider, "Owner", native, version);
+                assert_eq!(old, new + PERSONAL.len());
+                let text = "x".repeat(new);
+                let saved =
+                    serde_json::json!({"starting_prompt":"Owner","rendering_version":version});
+                let rendered = saved_input(&saved, &text, native).unwrap();
+                assert!(rendered.contains(PERSONAL) && rendered.ends_with(&text));
+                assert_eq!(
+                    rendered.replace(PERSONAL, ""),
+                    render_version("Owner", &text, native, previous).unwrap()
+                );
+            }
+        }
     }
 
     #[test]
