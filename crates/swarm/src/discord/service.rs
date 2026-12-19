@@ -18,6 +18,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod owner_spike;
 mod routes;
 
 const STOP_WAIT: Duration = Duration::from_secs(2);

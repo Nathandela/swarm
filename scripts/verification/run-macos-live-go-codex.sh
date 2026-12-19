@@ -4,7 +4,7 @@ set -eu
 test "$#" -ge 1 && test "$#" -le 3
 mode=${2:-}
 case "$mode" in
-  --cross-provider|--cross-provider-codex) test "$#" -eq 3 ;;
+  --cross-provider|--cross-provider-codex|--discord-voice) test "$#" -eq 3 ;;
   ""|--relocation|--stopped-resume) test "$#" -le 2 ;;
   *) exit 2 ;;
 esac
@@ -23,7 +23,7 @@ case "$mode" in
   --cross-provider-codex) source_agent=codex ;;
   *) source_agent= ;;
 esac
-if [ -z "$source_agent" ]; then
+if [ -z "$source_agent" ] && [ "$mode" != --discord-voice ]; then
   git -C "$repo" archive "$oracle" | tar -x -C "$build/go"
 fi
 git -C "$repo" archive HEAD | tar -x -C "$build/rust"
@@ -35,7 +35,7 @@ base = Path(sys.argv[1])
 go = base / "go/internal/daemon/identity.go"
 rust = base / "rust/crates/swarm/src/supervisor/session.rs"
 cross_provider = bool(sys.argv[2])
-if not cross_provider:
+if go.exists():
     source = go.read_text()
     signature = "func generateID() string {"
     assert source.count(signature) == 1
@@ -55,6 +55,10 @@ rust.write_text(source.replace(allocation, f'''let id = match std::env::var("{va
 PY
 target=$build/target
 (cd "$build/rust" && CARGO_TARGET_DIR="$target" cargo build --offline --locked -p swarm)
+if [ "$mode" = --discord-voice ]; then
+  exec python3 -Bu "$repo/scripts/verification/discord_codex_voice.py" \
+    "$target/debug/swarm" "$vendor" "$3" "$run"
+fi
 if [ -n "$source_agent" ]; then
   exec python3 -Bu "$repo/scripts/verification/rust_cross_provider_handoff.py" \
     "$target/debug/swarm" "$3" "$vendor" --source "$source_agent"

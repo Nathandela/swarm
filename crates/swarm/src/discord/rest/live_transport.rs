@@ -330,3 +330,114 @@ fn personal_guild_text_and_attachment() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "posts and edits ONE silent, synthetic test in the exact approved personal bot DM"]
+fn personal_owner_card() -> io::Result<()> {
+    if configured("SWARM_LIVE_DM_PROBE")? != "one-silent-card" {
+        return Err(invalid("explicit live DM test authorization required"));
+    }
+    let place = Place::resolve(None)?;
+    let cfg = place.load()?;
+    let dm = &configured("SWARM_LIVE_DM_ID")?;
+    let bot = &configured("SWARM_LIVE_BOT_NAME")?;
+    let api = Discord::connect(&cfg)?;
+    let app = cfg.text("application_id");
+    let check = || -> io::Result<()> {
+        place.verify_selection()?;
+        let status = local::call(&place.dir, "status", "", None)?;
+        if cfg.text("mode") != "personal"
+            || !cfg.enabled()
+            || cfg.text("dm_channel_id") != dm
+            || status["connected"] != true
+            || status["installation_id"] != cfg.text("installation_id")
+            || place.load()?.0 != cfg.0
+            || api.verify_app(&cfg)? != *bot
+        {
+            return Err(invalid("active owner DM enrollment changed"));
+        }
+        api.verify_credential(&cfg)?;
+        api.verify_dm(&cfg, Some(dm))?;
+        Ok(())
+    };
+    check()?;
+    let root = PathBuf::from(configured("SWARM_LIVE_EVIDENCE_DIR")?).canonicalize()?;
+    runtime::private_dir(&root)?;
+    let _lease = runtime::lock(&root.join("card.lock"))?;
+    let receipt = root.join("card.json");
+    let start =
+        "**Swarm · Personal DM test**\nChecking a single quiet status message. No action needed.";
+    let done = "**Swarm · Personal DM test complete**\nOne status message updated in place. The audio checks used synthetic samples and local test servers. No microphone or live call was opened.";
+    let path = format!("/channels/{dm}/messages");
+    let message = |complete| {
+        let mut payload =
+            json!({"content": if complete {done} else {start}, "allowed_mentions":{"parse":[]}});
+        payload["components"] = json!([{"type":1,"components":[{"type":2,
+            "style":2,"label":if complete {"Test finished"} else {"Testing"},"disabled":true,
+            "custom_id":"fixture.closed"}]}]);
+        payload
+    };
+    let mut state = match runtime::read_json(&receipt) {
+        Ok(state) => state,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut claim = json!({"app":app,"dm":dm,"nonce":runtime::random_id()?});
+            runtime::write_json(&receipt, &claim)?;
+            let mut payload = message(false);
+            payload["flags"] = json!(4096);
+            payload["nonce"] = claim["nonce"].clone();
+            payload["enforce_nonce"] = json!(true);
+            let posted = api.request(&path, Some(&payload))?;
+            claim["message"] = json!(id(&posted)?);
+            runtime::write_json(&receipt, &claim)?;
+            claim
+        }
+        Err(e) => return Err(e),
+    };
+    if state["app"] != app || state["dm"] != *dm {
+        return Err(invalid("different test audience"));
+    }
+    let mid = state["message"]
+        .as_str()
+        .filter(|s| snowflake(s))
+        .ok_or_else(|| invalid("prior post unconfirmed, do not resend"))?;
+    let target = format!("{path}/{mid}");
+    let verify = |row: &Value, final_card: bool| -> io::Result<()> {
+        let expect = message(final_card);
+        let btn = &row["components"][0]["components"][0];
+        if row["id"] != mid
+            || row["channel_id"] != *dm
+            || !row["guild_id"].is_null()
+            || row["author"]["id"] != app
+            || row["author"]["bot"] != true
+            || row["mention_everyone"] != false
+            || !array(&row["mentions"])?.is_empty()
+            || row["content"] != expect["content"]
+            || btn["disabled"] != true
+            || btn["custom_id"] != "fixture.closed"
+            || btn["label"] != expect["components"][0]["components"][0]["label"]
+            || row["flags"].as_u64().unwrap_or(0) & 4096 == 0
+        {
+            return Err(invalid("personal DM test readback mismatch"));
+        }
+        Ok(())
+    };
+    let current = api.request(&target, None)?;
+    if current["content"] != done {
+        verify(&current, false)?;
+        check()?;
+        // Editing the same id to the same value is idempotent. A lost POST is never retried.
+        api.agent
+            .patch(format!("{API}{target}"))
+            .header("Authorization", &api.authorization)
+            .send_json(message(true))
+            .map_err(|_| invalid("test card edit unconfirmed"))?;
+    }
+    verify(&api.request(&target, None)?, true)?;
+    check()?;
+    state["verified"] = json!(true);
+    runtime::write_json(&receipt, &state)?;
+    println!(
+        "Verified one silent, edited owner DM with disabled controls and no mentions. No second Gateway."
+    );
+    Ok(())
+}

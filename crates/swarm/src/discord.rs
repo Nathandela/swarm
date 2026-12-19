@@ -18,6 +18,8 @@ mod call_origin;
 mod call_room;
 
 mod config;
+#[cfg(test)]
+mod decision_spike;
 mod dispatcher;
 mod doctor;
 pub(crate) mod enrolled_worker;
