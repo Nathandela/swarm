@@ -11,6 +11,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+const PLATFORM: &str = if cfg!(target_os = "macos") {
+    "darwin"
+} else {
+    std::env::consts::OS
+};
 const ENTRY: &str = "swarm-discord-voice";
 const SOURCE: &str = include_str!("../../../../services/discord-voice/swarm-discord-voice");
 const MEDIA: &str = include_str!("../../../../services/discord-voice/media.mjs");
@@ -81,12 +86,7 @@ impl Helper {
 
     pub(super) fn bundled() -> io::Result<Self> {
         let exe = fs::canonicalize(std::env::current_exe()?)?;
-        let os = if cfg!(target_os = "macos") {
-            "darwin"
-        } else {
-            std::env::consts::OS
-        };
-        let platform = format!("{os}-{}", std::env::consts::ARCH);
+        let platform = format!("{PLATFORM}-{}", std::env::consts::ARCH);
         let pins: BTreeMap<String, BTreeMap<String, String>> =
             serde_json::from_slice(crate::release::MEDIA)?;
         let expected = pins
@@ -132,31 +132,25 @@ impl Helper {
         Ok(helper)
     }
 
-    pub(super) fn check(&self) -> io::Result<()> {
-        let mut child = self
-            .command()?
-            .env_clear()
-            .args(["--", ENTRY, "--check"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-            }
+    // Cold runtime translation is installation work. Live calls get only the normal media check.
+    pub(super) fn check_packaged() -> io::Result<()> {
+        let helper = Self::bundled()?;
+        let version = option_env!("SWARM_BUILD_NODE_VERSION")
+            .ok_or_else(|| invalid("missing packaged Node version"))?;
+        match &helper {
+            Self::Pinned(pinned) => pinned.check_runtime(version)?,
+            #[cfg(test)]
+            Self::Fixture(_) => unreachable!(),
         }
-        Err(invalid("codec, cipher or DAVE self-check failed"))
+        helper.check()
+    }
+
+    pub(super) fn check(&self) -> io::Result<()> {
+        run_check(
+            self.command()?.args(["--", ENTRY, "--check"]),
+            Duration::from_secs(3),
+            "codec, cipher or DAVE self-check",
+        )
     }
 
     pub(super) fn pinned(path: &Path, node: PathBuf) -> io::Result<Self> {
@@ -203,7 +197,24 @@ impl Helper {
 }
 
 impl Pinned {
-    fn command(&self) -> io::Result<Command> {
+    fn check_runtime(&self, version: &str) -> io::Result<()> {
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "x64",
+            _ => return Err(invalid("unsupported packaged Node architecture")),
+        };
+        run_check(
+            self.node_command()?.args([
+                "--eval",
+                "if (process.versions.node !== process.argv[1] || process.platform !== process.argv[2] || process.arch !== process.argv[3]) process.exitCode = 1",
+                "--", version, PLATFORM, arch,
+            ]),
+            Duration::from_secs(30),
+            "packaged Node identity check",
+        )
+    }
+
+    fn node_command(&self) -> io::Result<Command> {
         let root = trusted_dir(&self.root)?;
         if fs::canonicalize(self.path.parent().unwrap())? != self.root
             || Identity::of(&root.metadata()?) != self.root_identity
@@ -213,19 +224,49 @@ impl Pinned {
         {
             return Err(invalid("pinned call helper installation changed"));
         }
+        let mut command = Command::new(&self.node);
+        command.arg("--permission");
+        enter_bundle(&mut command, root, crate::upgrade::media_admission()?);
+        Ok(command)
+    }
+
+    fn command(&self) -> io::Result<Command> {
+        let mut command = self.node_command()?;
         // Execute the exact embedded sources, never reopen a checked script after
         // validation. Imports resolve from the held dependency directory.
         let media_body = MEDIA.split_once('\n').unwrap().1;
         let source = SOURCE.replace(MEDIA_IMPORT, media_body);
-        let mut command = Command::new(&self.node);
         command
-            .arg("--permission")
             .arg(format!("--allow-fs-read={}", self.root.display()))
             .arg("--allow-addons")
             .args(["--input-type=module", "--eval", &source]);
-        let admission = crate::upgrade::media_admission()?;
-        enter_bundle(&mut command, root, admission);
         Ok(command)
+    }
+}
+
+fn run_check(command: &mut Command, timeout: Duration, label: &str) -> io::Result<()> {
+    let mut child = command
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => return Err(invalid(&format!("{label} failed"))),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            result => {
+                let _ = child.kill();
+                child.wait()?;
+                result?;
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{label} timed out"),
+                ));
+            }
+        }
     }
 }
 
@@ -337,6 +378,45 @@ mod tests {
     use super::*;
     use crate::supervisor::runtime;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn distinguishes_a_failed_check_from_a_stalled_child() {
+        let run = |program: &str, timeout| {
+            run_check(
+                Command::new("/bin/sh").args(["-c", program]),
+                timeout,
+                "probe",
+            )
+        };
+        run("exit 0", Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            run("exit 1", Duration::from_secs(3))
+                .unwrap_err()
+                .to_string(),
+            "probe failed"
+        );
+        assert_eq!(
+            run("exec /bin/sleep 10", Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a packaged Node matching this test process and a pinned version"]
+    fn packaged_node_identity_matches_only_the_exact_version() -> io::Result<()> {
+        let root = PathBuf::from(std::env::var_os("SWARM_TEST_HELPER_ROOT").unwrap());
+        let node = fs::canonicalize(std::env::var_os("SWARM_TEST_HELPER_NODE").unwrap())?;
+        let version = std::env::var("SWARM_TEST_NODE_VERSION").unwrap();
+        let Helper::Pinned(pinned) = Helper::pinned(&root.join(ENTRY), node)? else {
+            unreachable!()
+        };
+        pinned.check_runtime(&version)?;
+        let mismatch = pinned.check_runtime("0.0.0").unwrap_err();
+        assert_eq!(mismatch.to_string(), "packaged Node identity check failed");
+        Ok(())
+    }
 
     #[test]
     fn media_child_keeps_admission_until_it_exits() -> io::Result<()> {

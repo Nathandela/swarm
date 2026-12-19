@@ -74,7 +74,7 @@ pub(crate) const SHIM_UPGRADE: &str =
     "refresh the bound session to support personal Discord inbox v4";
 
 pub(crate) fn check_packaged_media() -> u8 {
-    match call_helper::Helper::bundled().and_then(|helper| helper.check()) {
+    match call_helper::Helper::check_packaged() {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("swarm: packaged media: {error}");

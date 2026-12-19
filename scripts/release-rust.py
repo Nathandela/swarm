@@ -283,6 +283,7 @@ def build(args):
         env = {
             **os.environ, "CARGO_TARGET_DIR": str(args.target_dir), "SWARM_BUILD_VERSION": version,
             "SWARM_BUILD_COMMIT": source, "SWARM_BUILD_MEDIA_PINS": str(pins_file),
+            "SWARM_BUILD_NODE_VERSION": NODE_VERSION,
             "SOURCE_DATE_EPOCH": output("git", "show", "-s", "--format=%ct", source),
             "MACOSX_DEPLOYMENT_TARGET": "12.0",
         }
