@@ -2,6 +2,8 @@
 
 [Design and exit criteria](../specifications/production/README.md) · Beads `agents-tracker-xq9q`
 
+[Personal Discord 1.1.0](personal-discord-1.1.0.md) records the 19 December design reviews, the owner’s mixed-run waiver, the 1.0.22 baseline and candidate evidence.
+
 ## Intake on 2026-12-12
 
 Rust 1.0.15 at `4ec6ba07` is the signed baseline. The checkout at intake was `c2a11b1a`. A fresh local native installation on the 16 GiB arm64 Mac used the verified 98,873,562-byte Darwin archive with the pinned public key. A single `/usr/bin/time -l` sample of `swarm upgrade install` into an empty private prefix reported 370,966,528 bytes maximum RSS and 33.64 seconds elapsed. This is a calibration sample on a busy host. It cannot establish the 10-run gate. The designated Linux x86-64 host was reachable and had about 7 GiB available on its 49 GiB volume. Recheck headroom before each run.
