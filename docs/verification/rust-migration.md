@@ -1,5 +1,13 @@
 # Rust migration qualification
 
+## December 19 · Kill, resume and reattach
+
+On Linux x86_64, `8580f0ec` passed formatting, the locked workspace build, warnings-denied Clippy and 549 default tests. The suite skipped 31 opt-in cases. These results cover the [session continuity changes](../specifications/rust-migration/session-continuity.md).
+
+* The unmodified supervisor showed five rows for two saved Codex conversations. The new supervisor showed two on the same inputs. A separate native trial kept two identically named conversations distinct through six launches, a branch switch in a dirty worktree, an external reattach and daemon restarts. Both retained one user turn.
+* Two simultaneous Codex resume requests admitted one writer. With the exit record deliberately unwritable, `parity_runtime.py --exit-receipt-fault` held the kill acknowledgement until storage recovered. The board, Pilot and CLI checks covered a legacy thread marker with agreeing records and refusal after a confirmed primary thread change.
+* Keyboard resume and history checks passed with Codex 0.151.0 and 0.179.0. Isolated Codex 0.179.0 and Claude 2.1.353 trials covered relocation. A managed upgrade rehearsal from 1.0.21 and a subsequent crash restore kept the original conversations, names and tags, and left an intentionally stopped agent down. The trial used a local candidate and loopback providers. It did not publish a release or qualify macOS.
+
 ## Approved parity corrections
 
 Nathan approved preserving the combining accent after reattach, delivering exactly one XTerm mouse-mode reply while preserving unsolicited and pasted input, and using numeric prerelease ordering to keep an `rc.10` daemon running under an `rc.2` dashboard with the newer-daemon notice. Prerelease approval is recorded in Discord message `1575388077306810399`. The native test targets are this Darwin arm64 Mac and the Linux x86_64 VM reached by SSH as `tf_nathan`. Translated and virtualized architecture evidence identifies its execution environment. [Release contracts](../specifications/rust-migration/qualification.md)

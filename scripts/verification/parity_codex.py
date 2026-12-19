@@ -22,6 +22,9 @@ import time
 sys.dont_write_bytecode = True
 from parity_runtime import attach, control, fixtures, read_control, read_frame
 
+TASK = "Return the fixed local fixture response."
+GUARD_TASK = "Warm up the isolated context guard fixture."
+
 
 def model_fixture(root, alternate_check, guard_check=False, *, answer_for_input=None,
                   native_publication=False, fixture_tool=None):
@@ -51,7 +54,13 @@ def model_fixture(root, alternate_check, guard_check=False, *, answer_for_input=
             continuation="This session's context was automatically compacted" in joined
             pressure="A synthetic context pressure turn." in joined
             high=guard_check and pressure and not any(row["high"] for row in history)
-            history.append(dict(path=self.path,continuation=continuation,high=high))
+            # The CLI can also ask the model to title the thread after the first answer.
+            task = any(
+                part.get("text") == (GUARD_TASK if guard_check else TASK)
+                for item in body.get("input", []) if isinstance(item, dict) and item.get("role") == "user"
+                for part in item.get("content") or [] if isinstance(part, dict)
+            )
+            history.append(dict(path=self.path,continuation=continuation,high=high,task=task))
             if high:
                 release_pressure.wait(timeout=8)
             index = len(replies) + 1
@@ -204,9 +213,11 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
                 options = {"resume_from":from_id} if from_id else {"sandbox":"read-only"}
                 request = {"agent": "codex", "name": "codex fixture", "cwd": str(root / "work"),
                     "cols": 100, "rows": 30, "options": options}
-                if guard_check and not from_id:
-                    request["initial_prompt"]="Warm up the isolated context guard fixture."
-                    request["options"]={}
+                if loopback and not from_id:
+                    # A paste during TUI startup can leave the task in the composer.
+                    request["initial_prompt"] = GUARD_TASK if guard_check else TASK
+                    if guard_check:
+                        request["options"] = {}
                 if overrides:
                     request["env"]=[f"{key}={value}" for key,value in {**env,**overrides}.items()]
                 control(conn,"launch",endpoint_id=endpoint,launch=request)
@@ -319,8 +330,6 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
                     return json.loads(observation.read_text()).get("conversation_id")
                 return None
 
-            if loopback and not guard_check:
-                invoke("send",identity,"--text","Return the fixed local fixture response.")
             try:
                 thread = fixtures.wait_for(observed, "exact app-server thread", timeout=10)
             except RuntimeError:
@@ -333,8 +342,8 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
                 assert observed_row["status"]["Turn"] == "idle"
             if loopback:
                 fixtures.wait_for(lambda: replies and b"Native loopback reply." in invoke("peek",identity),"native local provider response",timeout=20)
-                assert replies == [1], f"expected one model request, saw {len(replies)}"
-                print("installed native CLI rendered the unique loopback Responses answer in one request")
+                assert sum(row["task"] for row in model.history) == 1, model.history
+                print("installed native CLI sent the fixture task once and rendered the loopback answer")
             print("managed Codex", session["provider"]["version"], "joined one exact app-server thread")
 
             def fake_http(method, path):
@@ -475,7 +484,7 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
                 assert reply["item"]["text"]=="Native loopback reply."
                 older = history_page(before=reply["item"]["item_id"])
                 user, = older["journal"]
-                assert older["history_floor"] and user["item"]["text"]=="Return the fixed local fixture response."
+                assert older["history_floor"] and user["item"]["text"]==TASK
                 assert user["cursor"] < reply["cursor"]
                 missing = history_page(before="forged-item")
                 assert missing["history_floor"] and missing["journal"] == []
@@ -604,6 +613,7 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
                 assert restored["id"] == recovered and set(restored["supersedes"]) == {identity, resumed}
                 proof = resumed_state.parent / recovered.split("/")[1] / "observation.json"
                 assert json.loads(proof.read_text())["conversation_id"] == thread and native_turns() == 1
+                assert sum(row["task"] for row in model.history) == 1, model.history
                 invoke("kill", recovered)
                 if alternate_check:
                     args=("spawn","--cli","codex","--dir",str(root/"work"),"--name","alternate reliable","--prompt","A disposable reliable launch.")
