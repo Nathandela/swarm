@@ -4251,7 +4251,12 @@ mod tests {
     #[test]
     fn selected_refusal_survives_restart_and_only_renews_unsubmitted_text() -> io::Result<()> {
         use crate::providers::{codex_proof, codex_receipt};
-        for (voice, bound) in [(false, false), (true, false), (true, true)] {
+        for (voice, bound, selected) in [
+            (false, false, true),
+            (true, false, true),
+            (true, true, true),
+            (true, true, false),
+        ] {
             let root = crate::test_temp::root().join(runtime::random_id()?);
             let dir = root.join("selected");
             runtime::private_dir(&root)?;
@@ -4262,7 +4267,11 @@ mod tests {
                 "project_access":"vm","daemon_socket":root.join("daemon.sock"),
                 "supervisor":{"state_dir":root},"calls":{"mode":"personal-command"}}),
             );
-            let cfg = slots::select(&parent, "codex")?;
+            let cfg = if selected {
+                slots::select(&parent, "codex")?
+            } else {
+                parent
+            };
             let owner = Manager::new(&cfg)?;
             let session = "ep/manager";
             let instance = codex_receipt::instance("token");
@@ -4270,12 +4279,18 @@ mod tests {
                 "native_session_id":"019dc0a0-6bd5-71e1-9bd7-629de956bfe4",
                 "conversation_id":format!("discord-teammate-{}",slots::discussion(&cfg)?)});
             let generation = runtime::random_id()?;
-            let scope = json!({"application_id":"200","owner_id":"300","channel_id":"400",
+            let mut scope = json!({"application_id":"200","owner_id":"300","channel_id":"400",
                 "installation_id":"fixture","supervisor_socket":cfg.text("daemon_socket"),
                 "discussion_slot":"codex","binding":binding,"call_place":root,
                 "launch":{"agent":"codex","manager":{"native_cli":true,"conversation_id":binding["conversation_id"]}},
                 "control_generation":generation,"voice_arm":{"registration":generation,"endpoint":"ep",
                     "guild_id":"500","room_id":"600","id":runtime::random_id()?}});
+            if !selected {
+                scope
+                    .as_object_mut()
+                    .unwrap()
+                    .shift_remove("discussion_slot");
+            }
             let mut inbox = Inbox::open(&dir, &cfg)?;
             inbox.checkpoint("100")?;
             let row = if voice {
@@ -4306,14 +4321,21 @@ mod tests {
                 assert!(!codex_receipt::manager_dispatch(
                     &dir, &op, &composer, false
                 )?);
-                codex_receipt::reject_voice(
-                    io::Error::other(codex_receipt::VoiceWithdrawn),
-                    &dir,
-                    &mut proof,
-                    &op,
-                    &composer,
-                    None,
-                )?;
+                let file = dir
+                    .join("semantic")
+                    .join(format!("{:x}.json", Sha256::digest(&op)));
+                runtime::FAIL_WRITE.with(|f| f.replace(Some((file, false))));
+                assert!(
+                    codex_receipt::reject_voice(
+                        io::Error::other(codex_receipt::VoiceWithdrawn),
+                        &dir,
+                        &mut proof,
+                        &op,
+                        &composer,
+                        None,
+                    )
+                    .is_err()
+                );
             } else {
                 codex_receipt::reject_selected(&root, &dir, &op, session, &instance, &composer)?;
             }
@@ -4360,7 +4382,7 @@ mod tests {
             );
             assert_eq!(inbox.manager(), &manager);
             assert_eq!(inbox.message(id)["state"], "sending");
-            if voice {
+            if voice && selected {
                 let readouts = crate::discord::call_runtime::Readouts::default();
                 assert_eq!(
                     consume_selected_refusal(

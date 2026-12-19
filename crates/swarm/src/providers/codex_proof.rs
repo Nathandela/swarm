@@ -165,6 +165,7 @@ impl Ledger {
         operation: &str,
         composer: &Value,
         prepared: bool,
+        certificate: &Value,
     ) -> io::Result<()> {
         let admission = &composer["manager_admission"];
         let nonce = field(admission, "nonce");
@@ -175,30 +176,36 @@ impl Ledger {
         });
         if self.file != dir.join("manager-proof.json")
             || read_evidence(&self.file)? != self.data
-            || self.data["blocked"] != false
-            || self.data["system_error"] == true
-            || self.data["externally_steered"] == true
+            || !voice_unsubmitted(&self.data, operation, nonce)
             || self.data["binding"] != admission["binding"]
             || self.data["external_input"] != admission["expected_external_input"]
-            || !is_hash(nonce)
             || self.data["prepared"].get(nonce) != prior.as_ref()
-            || self.data["prepared"]
-                .as_object()
-                .unwrap()
-                .iter()
-                .any(|(id, row)| id != nonce && row["operation_id"] == operation)
-            || !field(&input_status(&self.data, nonce), "native_turn_id").is_empty()
-            || self.data["messages"]
-                .as_object()
-                .unwrap()
-                .values()
-                .any(|message| message == nonce || message[1] == nonce)
         {
             return Err(refusal("voice input may already have reached its provider"));
         }
         let mut next = self.data.clone();
-        next["prepared"][nonce] = json!({"operation_id":operation,"voice_withdrawn":true});
+        next["prepared"][nonce] = withdrawal_marker(&self.data, operation, certificate)?;
         self.commit(next)
+    }
+
+    pub(super) fn voice_certificate(
+        dir: &Path,
+        operation: &str,
+        nonce: &str,
+    ) -> io::Result<Option<Value>> {
+        let data = read_evidence(&dir.join("manager-proof.json"))?;
+        let marker = &data["prepared"][nonce];
+        if marker["voice_withdrawn"] != true {
+            return Ok(None);
+        }
+        let certificate = &marker["certificate"];
+        if !certificate.is_object()
+            || !voice_unsubmitted(&data, operation, nonce)
+            || *marker != withdrawal_marker(&data, operation, certificate)?
+        {
+            return Err(refusal("voice withdrawal no longer matches native custody"));
+        }
+        Ok(Some(certificate.clone()))
     }
 
     pub(crate) fn observe(&mut self, message: &Value) -> io::Result<()> {
@@ -345,6 +352,32 @@ impl Ledger {
         self.data = next;
         Ok(())
     }
+}
+
+fn withdrawal_marker(data: &Value, operation: &str, certificate: &Value) -> io::Result<Value> {
+    Ok(
+        json!({"operation_id":operation,"voice_withdrawn":true,"certificate":certificate,
+        "binding_hash":canonical_hash(&data["binding"])?,"external_input":data["external_input"]}),
+    )
+}
+
+fn voice_unsubmitted(data: &Value, operation: &str, nonce: &str) -> bool {
+    data["schema"] == 1
+        && data["blocked"] == false
+        && data["system_error"] != true
+        && data["externally_steered"] != true
+        && data["external_input"].is_u64()
+        && is_hash(nonce)
+        && data["prepared"].as_object().is_some_and(|rows| {
+            rows.iter()
+                .all(|(id, row)| id == nonce || row["operation_id"] != operation)
+        })
+        && data["turns"]
+            .as_object()
+            .is_some_and(|rows| rows.values().all(|row| row["nonce"] != nonce))
+        && data["messages"]
+            .as_object()
+            .is_some_and(|rows| rows.values().all(|msg| msg != nonce && msg[1] != nonce))
 }
 
 fn read_evidence(file: &Path) -> io::Result<Value> {
@@ -556,6 +589,42 @@ fn refusal(reason: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_certificate_requires_unchanged_custody_and_no_native_effect() -> io::Result<()> {
+        let root = crate::test_temp::root().join(runtime::random_id()?);
+        let dir = root.join("session");
+        let (_, composer, operation) = codex_receipt::voice_fixture(&root, "codex")?;
+        let admission = &composer["manager_admission"];
+        let nonce = field(admission, "nonce");
+        let mut proof = Ledger::open(&dir, &admission["binding"])?;
+        let receipt = codex_receipt::reject_voice(
+            io::Error::other(codex_receipt::VoiceWithdrawn),
+            &dir,
+            &mut proof,
+            &operation,
+            &composer,
+            None,
+        )?;
+        let read = || Ledger::voice_certificate(&dir, &operation, nonce);
+        assert_eq!(read()?.unwrap()["receipt"], receipt);
+        let mut different = proof.binding().clone();
+        different["native_generation"] = json!("b".repeat(32));
+        for (key, value) in [
+            ("binding", different),
+            ("external_input", json!(1)),
+            ("blocked", json!(true)),
+            ("turns", json!({"t1":{"nonce":nonce,"closed":true}})),
+            ("messages", json!({"m1":["t1",nonce,"hash"]})),
+        ] {
+            let mut changed = proof.data.clone();
+            changed[key] = value;
+            save_evidence(&proof.file, &changed)?;
+            assert!(read().is_err(), "{key}");
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn claude_is_exhausted_only_by_an_observed_rate_limit_on_its_closed_turn() {

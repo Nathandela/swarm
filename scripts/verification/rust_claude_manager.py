@@ -462,6 +462,21 @@ os.execv(executable, [executable, *args])
     return guard, [sys.executable, "-c", launcher]
 
 
+def codex_fixture(root, state, tools, server):
+    mac_guard = None
+    local_codex = tools / "native-codex"
+    shutil.copyfile(server.codex, local_codex)
+    local_codex.chmod(0o700)
+    command = [str(local_codex)]
+    if sys.platform == "darwin":
+        mac_guard, command = macos_worker_command(root, state, local_codex, server.server_port)
+    codex_wrapper = tools / "codex"
+    codex_wrapper.write_text("#!/bin/sh\nexec " + shlex.join(command)
+       + ' "$@" 2>>' + shlex.quote(str(root / "codex.log")) + "\n")
+    codex_wrapper.chmod(0o700)
+    return mac_guard, codex_wrapper
+
+
 def stop_fixture_sessions(roster, stop):
     failures = {}
     requested = set()
@@ -579,16 +594,7 @@ def verify(swarm, provider, test, root, server):
         save(profile_path, profile)
         if server.codex:
             env["SWARM_CLAUDE_MANAGER_FIXTURE_CODEX"] = "1"
-            local_codex = tools / "native-codex"
-            shutil.copyfile(server.codex, local_codex)
-            local_codex.chmod(0o700)
-            command = [str(local_codex)]
-            if sys.platform == "darwin":
-                mac_guard, command = macos_worker_command(root, state, local_codex, server.server_port)
-            codex_wrapper = tools / "codex"
-            codex_wrapper.write_text("#!/bin/sh\nexec " + shlex.join(command)
-               + ' "$@" 2>>' + shlex.quote(str(root / "codex.log")) + "\n")
-            codex_wrapper.chmod(0o700)
+            mac_guard, codex_wrapper = codex_fixture(root, state, tools, server)
             native_home = home / ".codex"
             native_home.mkdir(mode=0o700)
             (native_home / "config.toml").write_text(
@@ -617,13 +623,7 @@ def verify(swarm, provider, test, root, server):
     if server.failover:
         # The fallback Codex dispatcher holds a synthetic ChatGPT account on the same loopback.
         env["SWARM_CLAUDE_MANAGER_FIXTURE_FAILOVER"] = "1"
-        local_codex = tools / "native-codex"
-        shutil.copyfile(server.codex, local_codex)
-        local_codex.chmod(0o700)
-        codex_wrapper = tools / "codex"
-        codex_wrapper.write_text("#!/bin/sh\nexec " + shlex.quote(str(local_codex))
-                                 + ' "$@" 2>>' + shlex.quote(str(root / "codex.log")) + "\n")
-        codex_wrapper.chmod(0o700)
+        mac_guard, codex_wrapper = codex_fixture(root, state, tools, server)
         native_home = home / ".codex"
         native_home.mkdir(mode=0o700)
         (native_home / "config.toml").write_text(

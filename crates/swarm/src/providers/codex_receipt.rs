@@ -209,11 +209,8 @@ pub(crate) fn reject_voice(
         field(composer, "session_instance"),
         &intent,
     )?;
-    let fenced = match runtime::read_json(&dir.join("semantic/pending.json")) {
-        Ok(id) if id.as_str().and_then(issued).is_some() => id == operation,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-        _ => return Err(io::Error::other("unverified voice operation fence")),
-    };
+    let fence = voice_fence(dir)?;
+    let dispatch = runtime::read_json(&manager_dispatch_path(dir, operation)?)?;
     let saved = match runtime::read_json(&path(dir, operation)?) {
         Ok(value) => Some(value),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -225,21 +222,78 @@ pub(crate) fn reject_voice(
         || !matches!(field(binding, "provider"), "codex" | "claude")
         || binding["session"] != composer["session"]
         || binding["session_instance"] != composer["session_instance"]
-        || fenced != pending.is_some()
+        || (fence == operation) != pending.is_some()
         || pending.is_some_and(|value| *value != voice_result(operation, composer))
         || saved != pending.map(|value| json!({"intent":intent,"receipt":value}))
-        || runtime::read_json(&manager_dispatch_path(dir, operation)?)?
+        || dispatch
             != json!({
                 "operation_id":operation,"session":composer["session"],"session_instance":composer["session_instance"],
                 "intent":intent,"composer_hash":refusal["composer_hash"],
+                "voice_nonce":composer["manager_admission"]["nonce"],
                 "origin_hash":hash(&serde_json::to_string(origin)?),"state":"dispatching"
             })
     {
         return Err(io::Error::other("unverified voice cutover"));
     }
-    proof.withdraw_voice(dir, operation, composer, pending.is_some())?;
+    // The native write is the commit point. Receipt reads can finish this
+    // exact refusal if the process stops before the second file is published.
+    let certificate = json!({"receipt":refusal,"fence":fence,
+        "dispatch_hash":hash(&serde_json::to_string(&dispatch)?),
+        "prior_hash":saved.as_ref().map(|row| hash(&row.to_string()))});
+    proof.withdraw_voice(dir, operation, composer, pending.is_some(), &certificate)?;
     save(dir, operation, &intent, &refusal)?;
     Ok(refusal)
+}
+
+fn voice_fence(dir: &Path) -> io::Result<Value> {
+    match runtime::read_json(&dir.join("semantic/pending.json")) {
+        Ok(id) if id.as_str().and_then(issued).is_some() => Ok(id),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
+        _ => Err(io::Error::other("unverified voice operation fence")),
+    }
+}
+
+fn recover_voice(dir: &Path, operation: &str, saved: Option<Value>) -> io::Result<Option<Value>> {
+    use crate::ipc::field;
+    let dispatch = match runtime::read_json(&manager_dispatch_path(dir, operation)?) {
+        Ok(record) if record["voice_nonce"].is_string() => record,
+        Ok(_) => return Ok(saved),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(saved),
+        Err(err) => return Err(err),
+    };
+    let Some(certificate) = super::codex_proof::Ledger::voice_certificate(
+        dir,
+        operation,
+        field(&dispatch, "voice_nonce"),
+    )?
+    else {
+        return Ok(saved);
+    };
+    let receipt = &certificate["receipt"];
+    if receipt["state"] != "rejected"
+        || receipt["rejection_code"] != VOICE_WITHDRAWN
+        || receipt["composer_hash"] != dispatch["composer_hash"]
+        || dispatch["operation_id"] != operation
+        || dispatch["session"] != receipt["session"]
+        || dispatch["session_instance"] != receipt["session_instance"]
+        || dispatch["state"] != "dispatching"
+        || certificate["dispatch_hash"] != hash(&serde_json::to_string(&dispatch)?)
+        || certificate.get("fence") != Some(&voice_fence(dir)?)
+        || saved
+            .as_ref()
+            .is_some_and(|prior| certificate["prior_hash"] != hash(&prior.to_string()))
+    {
+        return Err(io::Error::other("conflicting voice withdrawal evidence"));
+    }
+    verify_binding(
+        dir.parent()
+            .ok_or_else(|| io::Error::other("missing semantic root"))?,
+        operation,
+        field(receipt, "session"),
+        field(receipt, "session_instance"),
+        field(&dispatch, "intent"),
+    )?;
+    Ok(Some(json!({"intent":dispatch["intent"],"receipt":receipt})))
 }
 
 const STALE_CHOICE: &str = "unadmitted_choice_v1";
@@ -539,6 +593,14 @@ pub(crate) fn manager_dispatch(
             {
                 return Err(io::Error::other("dispatcher origin changed"));
             }
+            if let Some(nonce) = saved
+                .as_object_mut()
+                .and_then(|obj| obj.shift_remove("voice_nonce"))
+                && (!composer["origin"]["voice"].is_object()
+                    || nonce != composer["manager_admission"]["nonce"])
+            {
+                return Err(io::Error::other("dispatcher voice nonce changed"));
+            }
             if saved != record {
                 return Err(io::Error::other(
                     "dispatcher operation has a different composer",
@@ -569,6 +631,9 @@ pub(crate) fn manager_dispatch(
         ));
     }
     record["origin_hash"] = json!(hash(&serde_json::to_string(&composer["origin"])?));
+    if !held && composer["origin"]["voice"].is_object() {
+        record["voice_nonce"] = composer["manager_admission"]["nonce"].clone();
+    }
     record["state"] = json!(if held { "rejected" } else { "dispatching" });
     durable_dir(path.parent().unwrap())?;
     runtime::write_json(&path, &record)?;
@@ -769,9 +834,21 @@ pub(crate) fn load_for(
     thread: &str,
     agent: &str,
 ) -> io::Result<Option<Value>> {
-    match runtime::read_json(&path(dir, operation)?) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Ok(record)
+    let mut saved = match runtime::read_json(&path(dir, operation)?) {
+        Ok(record) => Some(record),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if matches!(agent, "codex" | "claude")
+        && saved
+            .as_ref()
+            .is_none_or(|record| record["receipt"]["state"] == "outcome_unknown")
+    {
+        saved = recover_voice(dir, operation, saved)?;
+    }
+    match saved {
+        None => Ok(None),
+        Some(record)
             if valid(&record, operation, session, token, thread, agent)
                 && match agent {
                     "claude" => claude_origin(dir, &record)?,
@@ -781,8 +858,7 @@ pub(crate) fn load_for(
         {
             Ok(Some(record))
         }
-        Ok(_) => Err(io::Error::other("damaged semantic receipt")),
-        Err(error) => Err(error),
+        Some(_) => Err(io::Error::other("damaged semantic receipt")),
     }
 }
 
@@ -836,6 +912,109 @@ pub(crate) fn voice_fixture(root: &Path, agent: &str) -> io::Result<(Value, Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_withdrawal_survives_stop_before_receipt_commit() -> io::Result<()> {
+        use crate::{
+            ipc::field,
+            providers::codex_proof::{Ledger, input_status},
+        };
+        for agent in ["codex", "claude"] {
+            for prepared in [false, true] {
+                let root = crate::test_temp::root().join(runtime::random_id()?);
+                let dir = root.join("session");
+                let (_, composer, op) = voice_fixture(&root, agent)?;
+                let admission = &composer["manager_admission"];
+                let nonce = field(admission, "nonce");
+                let binding = &admission["binding"];
+                let native = field(binding, "native_session_id");
+                let session = field(binding, "session");
+                let mut proof = Ledger::open(&dir, binding)?;
+                let old = voice_result(&op, &composer);
+                if prepared {
+                    assert!(proof.prepare(&op, nonce, "hello", 0)?);
+                    fence_for(&dir, &op, session, "fixture", native, agent)?;
+                    save(&dir, &op, &hash("hello"), &old)?;
+                }
+                let expected = voice_rejection(&op, &composer)?;
+                let file = path(&dir, &op)?;
+                runtime::FAIL_WRITE.with(|f| f.replace(Some((file.clone(), false))));
+                let failure = reject_voice(
+                    io::Error::other(VoiceWithdrawn),
+                    &dir,
+                    &mut proof,
+                    &op,
+                    &composer,
+                    prepared.then_some(&old),
+                )
+                .unwrap_err();
+                assert_eq!(failure.to_string(), "injected durable write failure");
+                drop(proof);
+                let mut proof = Ledger::open(&dir, binding)?;
+                let read = || load_for(&dir, &op, session, "fixture", native, agent);
+                let recovered = read()?.unwrap();
+                assert_eq!(recovered["receipt"], expected);
+                assert!(exact_voice_rejection(
+                    &op,
+                    &composer,
+                    &expected,
+                    &input_status(&Ledger::snapshot(&dir, binding)?, nonce)
+                )?);
+                require_resolved(&dir, session, "fixture", native, agent)?;
+                assert_eq!(file.try_exists()?, prepared);
+                if prepared {
+                    assert_eq!(runtime::read_json(&file)?["receipt"], old);
+                }
+                assert!(load_for(&dir, &op, session, "other", native, agent).is_err());
+
+                let dispatch_file = manager_dispatch_path(&dir, &op)?;
+                let dispatch = runtime::read_json(&dispatch_file)?;
+                let mut changed = dispatch.clone();
+                changed["origin_hash"] = json!("changed");
+                runtime::write_json(&dispatch_file, &changed)?;
+                assert!(read().is_err());
+                let mut changed = dispatch.clone();
+                changed.as_object_mut().unwrap().shift_remove("voice_nonce");
+                runtime::write_json(&dispatch_file, &changed)?;
+                assert!(read()?.is_none_or(|r| r["receipt"] == old));
+                runtime::write_json(&dispatch_file, &dispatch)?;
+                let operation_file = operation_path(&root, &op);
+                let original = runtime::read_json(&operation_file)?;
+                runtime::write_json(&operation_file, &json!({}))?;
+                assert!(read().is_err());
+                runtime::write_json(&operation_file, &original)?;
+                let pointer = dir.join("semantic/pending.json");
+                runtime::write_json(&pointer, &json!(operation()?))?;
+                assert!(read().is_err());
+                if prepared {
+                    runtime::write_json(&pointer, &json!(op))?;
+                } else {
+                    std::fs::remove_file(&pointer)?;
+                }
+                let mut conflict = old.clone();
+                conflict["possible_effect"] = json!(true);
+                save(&dir, &op, &hash("hello"), &conflict)?;
+                assert!(read().is_err());
+                let mut positive = old.clone();
+                if agent == "codex" {
+                    positive["state"] = json!("native_accepted");
+                    positive["native_turn_id"] = json!("accepted");
+                } else {
+                    positive["state"] = json!("submitted");
+                }
+                save(&dir, &op, &hash("hello"), &positive)?;
+                assert_eq!(read()?.unwrap()["receipt"], positive);
+                std::fs::remove_file(&file)?;
+                assert_eq!(read()?.unwrap(), recovered);
+                assert!(proof.prepare(&op, nonce, "hello", 0).is_err());
+                let next = operation()?;
+                assert!(proof.prepare(&next, &"d".repeat(64), "next", 0)?);
+                fence_for(&dir, &next, session, "fixture", native, agent)?;
+                std::fs::remove_dir_all(root)?;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn voice_withdrawal_cannot_promote_a_peer_error_or_replace_any_effect() -> io::Result<()> {
