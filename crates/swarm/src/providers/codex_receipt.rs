@@ -133,6 +133,115 @@ impl std::fmt::Display for SelectedUnavailable {
 }
 impl std::error::Error for SelectedUnavailable {}
 
+#[derive(Debug)]
+pub(crate) struct VoiceWithdrawn;
+impl std::fmt::Display for VoiceWithdrawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("voice cutover lacked current room authority")
+    }
+}
+impl std::error::Error for VoiceWithdrawn {}
+
+const VOICE_WITHDRAWN: &str = "unsubmitted_voice_v1";
+
+fn voice_result(operation: &str, composer: &Value) -> Value {
+    let binding = &composer["manager_admission"]["binding"];
+    let mut result = json!({"operation_id":operation,"session":composer["session"],
+        "session_instance":composer["session_instance"],"native_session_id":binding["native_session_id"],
+        "agent":binding["provider"],"state":"outcome_unknown"});
+    if binding["provider"] == "claude" {
+        result["native_generation"] = binding["native_generation"].clone();
+        result["origin"] = composer["origin"].clone();
+    }
+    result
+}
+
+fn voice_rejection(operation: &str, composer: &Value) -> io::Result<Value> {
+    let mut result = voice_result(operation, composer);
+    result["state"] = json!("rejected");
+    result["rejection_code"] = json!(VOICE_WITHDRAWN);
+    result["composer_hash"] = json!(hash(&serde_json::to_string(composer)?));
+    Ok(result)
+}
+
+pub(crate) fn exact_voice_rejection(
+    operation: &str,
+    composer: &Value,
+    receipt: &Value,
+    observation: &Value,
+) -> io::Result<bool> {
+    let admission = &composer["manager_admission"];
+    Ok(receipt["rejection_code"] == VOICE_WITHDRAWN
+        && issued(operation).is_some()
+        && composer["origin"]["voice"].is_object()
+        && *receipt == voice_rejection(operation, composer)?
+        && observation
+            == &json!({"state":"withdrawn","operation_id":operation,
+            "native_input_id":admission["nonce"],"native_turn_id":"",
+            "external_input":admission["expected_external_input"]}))
+}
+
+// The live provider still owns this request. Never infer non-submission from
+// persisted outcome_unknown alone, a timeout, or an error returned by a peer.
+pub(crate) fn reject_voice(
+    error: io::Error,
+    dir: &Path,
+    proof: &mut super::codex_proof::Ledger,
+    operation: &str,
+    composer: &Value,
+    pending: Option<&Value>,
+) -> io::Result<Value> {
+    use crate::ipc::field;
+    if !error.get_ref().is_some_and(|e| e.is::<VoiceWithdrawn>()) {
+        return Err(error);
+    }
+    let binding = proof.binding();
+    let origin = &composer["origin"];
+    let intent = hash(field(composer, "text"));
+    let refusal = voice_rejection(operation, composer)?;
+    let root = dir
+        .parent()
+        .ok_or_else(|| io::Error::other("missing semantic root"))?;
+    verify_binding(
+        root,
+        operation,
+        field(composer, "session"),
+        field(composer, "session_instance"),
+        &intent,
+    )?;
+    let fenced = match runtime::read_json(&dir.join("semantic/pending.json")) {
+        Ok(id) if id.as_str().and_then(issued).is_some() => id == operation,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        _ => return Err(io::Error::other("unverified voice operation fence")),
+    };
+    let saved = match runtime::read_json(&path(dir, operation)?) {
+        Ok(value) => Some(value),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    if !origin["voice"].is_object()
+        || !origin["worker_wake"].is_null()
+        || !origin["decision"].is_null()
+        || !matches!(field(binding, "provider"), "codex" | "claude")
+        || binding["session"] != composer["session"]
+        || binding["session_instance"] != composer["session_instance"]
+        || fenced != pending.is_some()
+        || pending.is_some_and(|value| *value != voice_result(operation, composer))
+        || saved != pending.map(|value| json!({"intent":intent,"receipt":value}))
+        || runtime::read_json(&manager_dispatch_path(dir, operation)?)?
+            != json!({
+                "operation_id":operation,"session":composer["session"],"session_instance":composer["session_instance"],
+                "intent":intent,"composer_hash":refusal["composer_hash"],
+                "origin_hash":hash(&serde_json::to_string(origin)?),"state":"dispatching"
+            })
+    {
+        return Err(io::Error::other("unverified voice cutover"));
+    }
+    proof.withdraw_voice(dir, operation, composer, pending.is_some())?;
+    save(dir, operation, &intent, &refusal)?;
+    Ok(refusal)
+}
+
 const STALE_CHOICE: &str = "unadmitted_choice_v1";
 const SELECTED_UNAVAILABLE: &str = "unadmitted_selected_v1";
 
@@ -678,8 +787,133 @@ pub(crate) fn load_for(
 }
 
 #[cfg(test)]
+pub(crate) fn voice_fixture(root: &Path, agent: &str) -> io::Result<(Value, Value, String)> {
+    runtime::private_dir(root)?;
+    let dir = root.join("session");
+    runtime::private_dir(&dir)?;
+    let session = "ep/manager";
+    let instance = provider_instance(agent, "fixture");
+    let scope = json!({"installation_id":"install","owner_id":"300","application_id":"200",
+        "channel_id":"400","supervisor_socket":"fixture.sock","launch":{"agent":agent,
+        "manager":{"conversation_id":"discord-teammate-fixture","auth_file":root.join("manager-v1/bridge.auth")}}});
+    let binding = json!({"session":session,"session_instance":instance,"provider":agent,
+        "native_session_id":"019dc0a0-6bd5-71e1-9bd7-629de956bfe4","native_generation":"a".repeat(32),
+        "conversation_id":"discord-teammate-fixture"});
+    let call = "b".repeat(32);
+    let id = format!(
+        "dv_{}",
+        &hash(&json!(["install", call, 1]).to_string())[..32]
+    );
+    let revision = hash(&json!("hello").to_string());
+    let origin = json!({"kind":"owner_direct","installation_id":"install","discussion_id":"fixture",
+        "actor_id":"300","requester_id":"300","channel_id":"400","request_id":id,"revision":revision,
+        "voice":{"body_hash":revision,"call_id":call,"generation":1,"turn_id":1,
+            "speaker_id":"300","supervisor_socket":"fixture.sock"}});
+    let nonce = crate::discord::manager_nonce(
+        "fixture",
+        &json!(id),
+        &json!(revision),
+        &binding,
+        &json!(0),
+    )?;
+    let composer = json!({"session":session,"session_instance":instance,"text":"hello","origin":origin,
+        "manager_admission":{"nonce":nonce,"binding":binding,"expected_external_input":0}});
+    let op = operation()?;
+    let input = json!({"composer":composer,"source_id":id,"operation":op});
+    runtime::write_json(
+        &root.join("rust-text-v1.json"),
+        &json!({"version":4,
+        "identity":["install","200","300","400","fixture.sock"],"outbox":{},
+        "manager":{"generation":1,"launch":scope["launch"],"binding":binding,"session":session,"input":input},
+        "messages":{(id.as_str()):{"operation_id":id,"revision":revision,"text":"hello","voice_origin":origin,
+            "state":"sending","native_input_id":nonce,"native_binding":binding}}}),
+    )?;
+    bind(root, &op, session, &instance, "hello")?;
+    assert!(!manager_dispatch(&dir, &op, &composer, false)?);
+    Ok((scope, composer, op))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_withdrawal_cannot_promote_a_peer_error_or_replace_any_effect() -> io::Result<()> {
+        use crate::ipc::field;
+        for agent in ["codex", "claude"] {
+            let root = crate::test_temp::root().join(runtime::random_id()?);
+            let dir = root.join("session");
+            let (_, composer, op) = voice_fixture(&root, agent)?;
+            let admission = &composer["manager_admission"];
+            let nonce = field(admission, "nonce");
+            let binding = &admission["binding"];
+            let mut proof = super::super::codex_proof::Ledger::open(&dir, binding)?;
+            let refusal = || io::Error::other(VoiceWithdrawn);
+            assert!(
+                reject_voice(
+                    io::Error::other(VoiceWithdrawn.to_string()),
+                    &dir,
+                    &mut proof,
+                    &op,
+                    &composer,
+                    None
+                )
+                .is_err()
+            );
+            assert!(!path(&dir, &op)?.try_exists()?);
+            assert!(proof.prepare(&op, nonce, "hello", 0)?);
+            assert!(reject_voice(refusal(), &dir, &mut proof, &op, &composer, None).is_err());
+            let pending = voice_result(&op, &composer);
+            fence_for(
+                &dir,
+                &op,
+                "ep/manager",
+                "fixture",
+                field(binding, "native_session_id"),
+                agent,
+            )?;
+            for key in [
+                "state",
+                "operation_id",
+                "native_session_id",
+                "native_turn_id",
+            ] {
+                let mut changed = pending.clone();
+                changed[key] = json!("submitted");
+                save(&dir, &op, &hash("hello"), &changed)?;
+                assert!(
+                    reject_voice(refusal(), &dir, &mut proof, &op, &composer, Some(&pending))
+                        .is_err()
+                );
+                assert_eq!(runtime::read_json(&path(&dir, &op)?)?["receipt"], changed);
+            }
+            save(&dir, &op, &hash("hello"), &pending)?;
+            let mut changed = composer.clone();
+            changed["origin"]["voice"]["generation"] = json!(2);
+            assert!(
+                reject_voice(refusal(), &dir, &mut proof, &op, &changed, Some(&pending)).is_err()
+            );
+            if agent == "claude" {
+                proof.claude_guard(
+                    "swarm-manager-input-fixture",
+                    "/manager-prompt",
+                    &json!({"text":super::super::codex_proof::claude::envelope(nonce,"hello")?}),
+                )?;
+                assert!(
+                    reject_voice(refusal(), &dir, &mut proof, &op, &composer, Some(&pending))
+                        .is_err()
+                );
+            } else {
+                let result =
+                    reject_voice(refusal(), &dir, &mut proof, &op, &composer, Some(&pending))?;
+                assert_eq!(result["state"], "rejected");
+                assert!(proof.prepare(&op, nonce, "hello", 0).is_err());
+                assert!(proof.prepare(&operation()?, nonce, "hello", 0).is_err());
+            }
+            std::fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn selected_refusal_is_permanent_and_only_precedes_native_admission() -> io::Result<()> {

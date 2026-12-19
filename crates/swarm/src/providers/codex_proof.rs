@@ -74,10 +74,12 @@ impl Ledger {
                 .as_object()?
                 .values()
                 .any(|call| call["closed"] != true)
-            || self.data["prepared"]
-                .as_object()?
-                .keys()
-                .any(|nonce| input_status(&self.data, nonce)["state"] != "completed")
+            || self.data["prepared"].as_object()?.keys().any(|nonce| {
+                !matches!(
+                    input_status(&self.data, nonce)["state"].as_str(),
+                    Some("completed" | "withdrawn")
+                )
+            })
         {
             return None;
         }
@@ -124,7 +126,7 @@ impl Ledger {
         nonce: &str,
         text: &str,
         external: u64,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         if self.data["blocked"] != false
             || self.data["system_error"] == true
             || self.data["external_input"] != external
@@ -137,7 +139,7 @@ impl Ledger {
         let key = json!({"operation_id":operation,"text_hash":codex_receipt::hash(text),"external_input":external});
         if let Some(prior) = self.data["prepared"].get(nonce) {
             if prior == &key {
-                return Ok(());
+                return Ok(false);
             }
             return Err(refusal("manager input nonce already binds another effect"));
         }
@@ -151,6 +153,51 @@ impl Ledger {
         }
         let mut next = self.data.clone();
         next["prepared"][nonce] = key;
+        self.commit(next)?;
+        Ok(true)
+    }
+
+    // Only the provider that still owns the unsubmitted request may retire it.
+    // Preserve the nonce and operation fence, but remove native prompt authority.
+    pub(super) fn withdraw_voice(
+        &mut self,
+        dir: &Path,
+        operation: &str,
+        composer: &Value,
+        prepared: bool,
+    ) -> io::Result<()> {
+        let admission = &composer["manager_admission"];
+        let nonce = field(admission, "nonce");
+        let prior = prepared.then(|| {
+            json!({"operation_id":operation,
+            "text_hash":codex_receipt::hash(field(composer,"text")),
+            "external_input":admission["expected_external_input"]})
+        });
+        if self.file != dir.join("manager-proof.json")
+            || read_evidence(&self.file)? != self.data
+            || self.data["blocked"] != false
+            || self.data["system_error"] == true
+            || self.data["externally_steered"] == true
+            || self.data["binding"] != admission["binding"]
+            || self.data["external_input"] != admission["expected_external_input"]
+            || !is_hash(nonce)
+            || self.data["prepared"].get(nonce) != prior.as_ref()
+            || self.data["prepared"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .any(|(id, row)| id != nonce && row["operation_id"] == operation)
+            || !field(&input_status(&self.data, nonce), "native_turn_id").is_empty()
+            || self.data["messages"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|message| message == nonce || message[1] == nonce)
+        {
+            return Err(refusal("voice input may already have reached its provider"));
+        }
+        let mut next = self.data.clone();
+        next["prepared"][nonce] = json!({"operation_id":operation,"voice_withdrawn":true});
         self.commit(next)
     }
 
@@ -327,11 +374,15 @@ pub(crate) fn input_status(evidence: &Value, nonce: &str) -> Value {
     let (turn, state) = match coordinate {
         Some((turn, entry)) if entry["closed"] == true => (turn.as_str(), "completed"),
         Some((turn, _)) => (turn.as_str(), "running"),
+        None if evidence["prepared"][nonce]["voice_withdrawn"] == true => ("", "withdrawn"),
         None if !evidence["prepared"][nonce].is_null() => ("", "prepared"),
         None => ("", "unknown"),
     };
     let mut result = json!({"native_input_id":nonce,"native_turn_id":turn,
         "state":state,"external_input":evidence["external_input"]});
+    if state == "withdrawn" {
+        result["operation_id"] = evidence["prepared"][nonce]["operation_id"].clone();
+    }
     if evidence["externally_steered"] == true || externally_steered(evidence) {
         result["externally_steered"] = json!(true);
     }

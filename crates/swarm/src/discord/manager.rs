@@ -3382,12 +3382,22 @@ done
         let manager = Manager::new(&cfg).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if manager.verify_supervisor().is_ok() {
+            if rust.is_none() {
+                if let Ok(client) = Client::dial(&socket, CAPS) {
+                    cfg.check_supervisor(&client, CAPS).unwrap();
+                    assert!(!client.supports(super::super::INBOX_V4));
+                    assert_eq!(
+                        manager.verify_supervisor().unwrap_err().to_string(),
+                        super::super::config::INBOX_UPGRADE
+                    );
+                    break;
+                }
+            } else if manager.verify_supervisor().is_ok() {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "pinned Go owner endpoint did not negotiate manager capability: {:?}. {}",
+                "pinned owner endpoint did not negotiate manager capability: {:?}. {}",
                 manager.verify_supervisor(),
                 fs::read_to_string(root.join("startup.log")).unwrap_or_default()
             );
@@ -3414,6 +3424,18 @@ done
                 .as_millis(),
             1
         );
+        if rust.is_none() {
+            // The Go oracle speaks the old manager protocol. No v4 status or send is safe.
+            for error in [
+                manager.launch_status(&operation).unwrap_err(),
+                manager
+                    .launch(&operation, &request, &Value::Null)
+                    .unwrap_err(),
+            ] {
+                assert_eq!(error.to_string(), super::super::config::INBOX_UPGRADE);
+            }
+            return;
+        }
         assert_eq!(
             manager.launch_status(&operation).unwrap()["state"],
             "unknown_operation"
@@ -3619,18 +3641,29 @@ done
                 let mut changed = original.clone();
                 changed["tokens"]["account_id"] = json!("another-fixture-account");
                 runtime::write_json(&auth_file, &changed).unwrap();
-                let denied = dispatcher.tick(&cfg, &mut inbox, &fake).unwrap_err();
-                assert!(
-                    denied.to_string().contains("different native account"),
-                    "{denied}"
-                );
+                let saved = inbox.manager().clone();
+                dispatcher.tick(&cfg, &mut inbox, &fake).unwrap();
+                assert_eq!(dispatcher.launch_hold(), Some(("resume_unverified", None)));
+                assert_eq!(inbox.manager(), &saved);
                 assert!(inbox.manager()["session"].is_null());
+                assert!(
+                    manager
+                        .dial()
+                        .unwrap()
+                        .sessions()
+                        .unwrap()
+                        .iter()
+                        .all(
+                            |row| row["role"] != "manager" || row["status"]["Process"] != "running"
+                        )
+                );
                 runtime::write_json(&auth_file, &original).unwrap();
                 loop {
                     let tick = dispatcher.tick(&cfg, &mut inbox, &fake);
                     let current = inbox.manager();
                     if current["generation"] == 2 && current["binding"].is_object() {
                         assert_ne!(current["session"], id);
+                        assert!(dispatcher.launch_hold().is_none());
                         assert_eq!(
                             current["binding"]["login_epoch"],
                             native["binding"]["login_epoch"]

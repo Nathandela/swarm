@@ -416,7 +416,19 @@ pub(crate) fn verify_connector_input(
     composer: &Value,
     supervisor_root: Option<&Path>,
 ) -> io::Result<()> {
-    check_input(scope, operation, composer, supervisor_root, false)
+    check_input(
+        scope,
+        operation,
+        composer,
+        supervisor_root,
+        InputStage::Admission,
+    )
+}
+
+enum InputStage<'a> {
+    Admission,
+    Bound,
+    Prepared(&'a Path),
 }
 
 // Only provider delivery after a durable supervisor binding can survive a transient history gap.
@@ -426,8 +438,41 @@ pub(crate) fn verify_bound_connector_input(
     composer: &Value,
     supervisor_root: Option<&Path>,
 ) -> io::Result<()> {
+    check_input(
+        scope,
+        operation,
+        composer,
+        supervisor_root,
+        InputStage::Bound,
+    )
+}
+
+pub(crate) fn verify_prepared_connector_input(
+    scope: &Value,
+    operation: &str,
+    composer: &Value,
+    supervisor_root: Option<&Path>,
+    dir: &Path,
+) -> io::Result<()> {
+    check_input(
+        scope,
+        operation,
+        composer,
+        supervisor_root,
+        InputStage::Prepared(dir),
+    )
+}
+
+fn check_input(
+    scope: &Value,
+    operation: &str,
+    composer: &Value,
+    supervisor_root: Option<&Path>,
+    stage: InputStage<'_>,
+) -> io::Result<()> {
     let selected = scope["discussion_slot"].is_string();
-    if selected {
+    let bound = selected && !matches!(stage, InputStage::Admission);
+    if bound {
         let root = supervisor_root.ok_or_else(|| invalid("missing selected supervisor"))?;
         crate::providers::codex_receipt::verify_binding(
             &root.join("rust-v1"),
@@ -437,16 +482,6 @@ pub(crate) fn verify_bound_connector_input(
             &crate::providers::codex_receipt::hash(ipc::field(composer, "text")),
         )?;
     }
-    check_input(scope, operation, composer, supervisor_root, selected)
-}
-
-fn check_input(
-    scope: &Value,
-    operation: &str,
-    composer: &Value,
-    supervisor_root: Option<&Path>,
-    bound: bool,
-) -> io::Result<()> {
     let live = current_manager_scope(scope, supervisor_root)?;
     let data = connector_intent(scope)?;
     let manager = &data["manager"];
@@ -463,13 +498,19 @@ fn check_input(
         let root = supervisor_root
             .ok_or_else(|| invalid("worker wake requires local supervisor custody"))?;
         mail_wake::verify(&data, scope, root, composer)?;
-        // Wakes are resumable by note identity. Even a late note needs current history.
-        if scope["discussion_slot"].is_string() {
-            controls::verify_selected(
-                live.as_ref()
-                    .ok_or_else(|| invalid("missing selected worker route"))?,
-                input,
-            )?;
+        if selected {
+            // A new wake requires current history through native preparation. From then
+            // on its exact queued note and native record prove this same admission.
+            match stage {
+                InputStage::Prepared(dir) => {
+                    mail_wake::verify_prepared(root, dir, operation, composer)?
+                }
+                _ => controls::verify_selected(
+                    live.as_ref()
+                        .ok_or_else(|| invalid("missing selected worker route"))?,
+                    input,
+                )?,
+            }
         }
         return Ok(());
     }
@@ -546,7 +587,6 @@ fn check_input(
             crate::providers::codex_receipt::SelectedUnavailable,
         )
     };
-    let selected = scope["discussion_slot"].is_string();
     if decision {
         receipt::presentation::verify_answer_input(
             &data,
@@ -584,7 +624,10 @@ fn check_input(
             if selected && !bound {
                 unavailable()
             } else {
-                invalid(call_runtime::WITHDRAWN)
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    crate::providers::codex_receipt::VoiceWithdrawn,
+                )
             }
         })?;
     }

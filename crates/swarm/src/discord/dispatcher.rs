@@ -746,7 +746,7 @@ impl Dispatcher {
             self.idle_since.set(None);
             let had_turn = !state["input"]["turn_id"].is_null();
             let input = &state["input"];
-            let mut selected_refusal = None;
+            let mut admission_refusal = None;
             if !late_wake
                 && !had_turn
                 && input["draft_retry"] != "prepared"
@@ -765,16 +765,22 @@ impl Dispatcher {
                     inbox.set_manager(state)?;
                     return Ok(());
                 }
-                if let Some(scope) = &self.slot_scope {
-                    selected_refusal = Some((scope, receipt));
+                if self.slot_scope.is_some() || input["composer"]["origin"]["voice"].is_object() {
+                    admission_refusal = Some(receipt);
                 }
             }
             let observation = self.reconcile_input(inbox, &mut state)?;
             let phase = field(&observation, "state");
             let input = &state["input"];
-            let retry_live_voice = if let Some((scope, receipt)) = selected_refusal {
-                match consume_selected_refusal(scope, inbox, &state, &receipt, &observation, calls)?
-                {
+            let retry_live_voice = if let Some(receipt) = admission_refusal {
+                match consume_selected_refusal(
+                    &self.scope(cfg),
+                    inbox,
+                    &state,
+                    &receipt,
+                    &observation,
+                    calls,
+                )? {
                     SelectedRefusal::Reconcile => false,
                     SelectedRefusal::Settled => return Ok(()),
                     SelectedRefusal::VerifyVoice => true,
@@ -3107,15 +3113,27 @@ fn consume_selected_refusal(
     let origin = &composer["origin"];
     let id = field(input, "source_id");
     let row = inbox.message(id);
-    let exact = crate::providers::codex_receipt::exact_selected_rejection(
+    let selected = scope["discussion_slot"].is_string();
+    let withdrawn = crate::providers::codex_receipt::exact_voice_rejection(
         field(input, "operation"),
         composer,
         receipt,
-    )? && inbox.manager() == state
+        observation,
+    )?;
+    let refused = withdrawn
+        || selected
+            && observation["state"] == "unknown"
+            && crate::providers::codex_receipt::exact_selected_rejection(
+                field(input, "operation"),
+                composer,
+                receipt,
+            )?;
+    let exact = refused
+        && inbox.manager() == state
         && state["handoff"].is_null()
         && state["session"] == composer["session"]
         && state["binding"] == admission["binding"]
-        && state["binding"]["provider"] == scope["discussion_slot"]
+        && (!selected || state["binding"]["provider"] == scope["discussion_slot"])
         && state["binding"]["session"] == composer["session"]
         && state["binding"]["session_instance"] == composer["session_instance"]
         && input["worker_wake"].is_null()
@@ -3131,7 +3149,6 @@ fn consume_selected_refusal(
         && row["native_input_id"] == admission["nonce"]
         && row["operation_id"] == origin["request_id"]
         && row["revision"] == origin["revision"]
-        && observation["state"] == "unknown"
         && observation["native_turn_id"] == ""
         && observation["native_input_id"] == admission["nonce"]
         && observation["external_input"] == admission["expected_external_input"]
@@ -3145,7 +3162,12 @@ fn consume_selected_refusal(
         && if super::call_origin::key(id) {
             row["voice_origin"] == *origin
                 && origin["request_id"] == id
-                && super::call_origin::matches_binding(origin, &state["binding"])
+                && if selected {
+                    super::call_origin::matches_binding(origin, &state["binding"])
+                        && calls.is_none_or(|(place, _)| scope["call_place"] == json!(place))
+                } else {
+                    origin["voice"]["target"].is_null()
+                }
         } else if presentation::answer_id(id) {
             origin["voice"].is_null()
                 && origin["request_id"] == id
@@ -3161,13 +3183,13 @@ fn consume_selected_refusal(
     if !exact {
         return Ok(SelectedRefusal::Reconcile);
     }
-    if origin["voice"].is_null() {
+    if withdrawn {
+        inbox.abort_voice(id)?;
+    } else if origin["voice"].is_null() {
         let mut next = state.clone();
         next["input"]["operation"] = json!(operation("semantic")?);
         next["input"]["draft_retry"] = json!("prepared");
         inbox.set_manager(next)?;
-    } else if calls.is_some_and(|(place, _)| scope["call_place"] != json!(place)) {
-        return Ok(SelectedRefusal::Reconcile);
     } else if calls.is_none_or(|(_, driver)| driver.superseded(origin))
         || origin["voice"]["target"]["registration"] != scope["control_generation"]
     {
@@ -4229,7 +4251,7 @@ mod tests {
     #[test]
     fn selected_refusal_survives_restart_and_only_renews_unsubmitted_text() -> io::Result<()> {
         use crate::providers::{codex_proof, codex_receipt};
-        for voice in [false, true] {
+        for (voice, bound) in [(false, false), (true, false), (true, true)] {
             let root = crate::test_temp::root().join(runtime::random_id()?);
             let dir = root.join("selected");
             runtime::private_dir(&root)?;
@@ -4245,6 +4267,7 @@ mod tests {
             let session = "ep/manager";
             let instance = codex_receipt::instance("token");
             let binding = json!({"session":session,"session_instance":instance,"provider":"codex",
+                "native_session_id":"019dc0a0-6bd5-71e1-9bd7-629de956bfe4",
                 "conversation_id":format!("discord-teammate-{}",slots::discussion(&cfg)?)});
             let generation = runtime::random_id()?;
             let scope = json!({"application_id":"200","owner_id":"300","channel_id":"400",
@@ -4277,11 +4300,38 @@ mod tests {
             let manager = json!({"session":session,"binding":binding,"input":{
                 "operation":op,"source_id":id,"composer":composer}});
             inbox.cutover(id, field(&row, "revision"), manager.clone())?;
-            codex_proof::Ledger::open(&dir, &binding)?;
-            codex_receipt::reject_selected(&root, &dir, &op, session, &instance, &composer)?;
+            let mut proof = codex_proof::Ledger::open(&dir, &binding)?;
+            if bound {
+                codex_receipt::bind(&root, &op, session, &instance, field(&composer, "text"))?;
+                assert!(!codex_receipt::manager_dispatch(
+                    &dir, &op, &composer, false
+                )?);
+                codex_receipt::reject_voice(
+                    io::Error::other(codex_receipt::VoiceWithdrawn),
+                    &dir,
+                    &mut proof,
+                    &op,
+                    &composer,
+                    None,
+                )?;
+            } else {
+                codex_receipt::reject_selected(&root, &dir, &op, session, &instance, &composer)?;
+            }
             drop(inbox);
             let mut inbox = Inbox::open(&dir, &cfg)?;
-            let receipt = codex_receipt::unadmitted_rejection(&root, &op, session)?.unwrap();
+            let receipt = if bound {
+                codex_receipt::load(
+                    &dir,
+                    &op,
+                    session,
+                    "token",
+                    field(&binding, "native_session_id"),
+                )?
+                .unwrap()["receipt"]
+                    .clone()
+            } else {
+                codex_receipt::unadmitted_rejection(&root, &op, session)?.unwrap()
+            };
             let observed = codex_proof::input_status(
                 &codex_proof::Ledger::snapshot(&dir, &binding)?,
                 field(&composer["manager_admission"], "nonce"),

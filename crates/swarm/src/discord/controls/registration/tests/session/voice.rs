@@ -205,27 +205,28 @@ fn private_voice_starts_verified_slots_and_clears_failed_setup() -> io::Result<(
             )?;
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         }
-        let result = Command::new(env::current_exe()?)
-            .env_clear()
-            .env("TMPDIR", crate::test_temp::root())
-            .env("HOME", &dir)
-            .env("PATH", &dir)
-            .env("SWARM_TEST_VOICE_PEER", "1")
-            .args([
-                "--exact",
-                concat!(
-                    module_path!(),
-                    "::private_voice_starts_verified_slots_and_clears_failed_setup"
-                )
-                .split_once("::")
-                .unwrap()
-                .1,
-                "--nocapture",
-            ])
-            .status();
-        let completed = dir.join("complete").is_file();
+        for stage in ["bound", "prepared"] {
+            let result = Command::new(env::current_exe()?)
+                .env_clear()
+                .env("TMPDIR", crate::test_temp::root())
+                .env("HOME", &dir)
+                .env("PATH", &dir)
+                .env("SWARM_TEST_VOICE_PEER", stage)
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::private_voice_starts_verified_slots_and_clears_failed_setup"
+                    )
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+                    "--nocapture",
+                ])
+                .status();
+            assert!(result?.success() && fs::read_to_string(dir.join("complete"))? == stage);
+        }
         fs::remove_dir_all(dir)?;
-        assert!(result?.success() && completed);
         return Ok(());
     }
     let home = env::var("HOME").unwrap();
@@ -333,15 +334,19 @@ done
     // Keep the first writer paused at its card edit until the second sees disconnect.
     let (arrived, wait) = std::sync::mpsc::channel();
     let (release, paused) = std::sync::mpsc::channel();
-    let codex = handoff_after_binding(&h, "codex", Some((arrived, paused)))?;
+    let stage = env::var("SWARM_TEST_VOICE_PEER").unwrap();
+    let prepared = stage == "prepared";
+    let codex = handoff_after_binding(&h, "codex", Some((arrived, paused)), prepared)?;
     wait.recv_timeout(WAIT).unwrap();
-    let claude = handoff_after_binding(&h, "claude", None)?.join().unwrap();
+    let claude = handoff_after_binding(&h, "claude", None, prepared)?
+        .join()
+        .unwrap();
     drop(release);
     codex.join().unwrap()?;
     claude?;
     assert_eq!(peer.finish()?, ["codex", "claude"]);
     assert_eq!(h.controls.status()["missed"], 1);
-    fs::write(Path::new(&home).join("complete"), b"")?;
+    fs::write(Path::new(&home).join("complete"), stage)?;
     Ok(())
 }
 
@@ -351,11 +356,13 @@ fn handoff_after_binding(
     h: &Harness,
     agent: &'static str,
     pause: Option<Pause>,
+    prepared: bool,
 ) -> io::Result<thread::JoinHandle<io::Result<Value>>> {
+    use crate::discord::verify_prepared_connector_input;
     use crate::discord::{
         mail_wake, manager::Manager, verify_bound_connector_input, verify_connector_input,
     };
-    use crate::providers::codex_receipt;
+    use crate::providers::{codex_proof, codex_receipt};
     use crate::supervisor::{mail, mail_store};
     let endpoint = h.controls.endpoint.clone();
     let epoch = h.controls.epoch;
@@ -385,18 +392,23 @@ fn handoff_after_binding(
             )
         };
         bind(&op, &request)?;
-        // The supervisor bound the turn. Interrupt the route before a provider checks it.
-        if pause.is_none() {
-            endpoint.disconnected(epoch);
-        } else {
-            signal.request_repair()?;
+        let interrupt = || -> io::Result<()> {
+            if pause.is_none() {
+                endpoint.disconnected(epoch);
+            } else {
+                signal.request_repair()?;
+            }
+            Ok(())
+        };
+        if !prepared {
+            interrupt()?;
+            let denied = verify_connector_input(&scope, &op, &request, Some(&root)).unwrap_err();
+            assert!(
+                denied
+                    .get_ref()
+                    .is_some_and(|e| e.is::<codex_receipt::SelectedUnavailable>())
+            );
         }
-        let denied = verify_connector_input(&scope, &op, &request, Some(&root)).unwrap_err();
-        assert!(
-            denied
-                .get_ref()
-                .is_some_and(|e| e.is::<codex_receipt::SelectedUnavailable>())
-        );
         verify_bound_connector_input(&scope, &op, &request, Some(&root))?;
         let mut changed = request.clone();
         changed["text"] = json!("different");
@@ -408,7 +420,7 @@ fn handoff_after_binding(
 
         // The worker note remains queued. Reading it is deferred until history is repaired.
         let binding = &manager["binding"];
-        let (ep, parent) = field(binding, "session").split_once('/').unwrap();
+        let (ep, parent) = field(&request, "session").split_once('/').unwrap();
         let worker = json!({"Discussion":binding["conversation_id"],"Parent":parent,
             "Session":format!("{ep}/worker-{agent}"),"Instance":"worker","Attempt":format!("job-{agent}"),
             "Agent":"codex","Project":"private","ParentInputHash":mail::parent_hash(field(&request["manager_admission"],"nonce"))});
@@ -429,9 +441,48 @@ fn handoff_after_binding(
                 "owner_revision":row["revision"],"note_digest":mail_wake::note_digest(&note)?}});
         inbox.set_manager(manager)?;
         mail_wake::verify(inbox.late_data(), &scope, &root, &wake)?;
+        if prepared {
+            verify_connector_input(&scope, &op, &wake, Some(&root))?;
+        }
+        bind(&op, &wake)?;
+        if prepared {
+            verify_bound_connector_input(&scope, &op, &wake, Some(&root))?;
+            let native = root.join("rust-v1").join(parent);
+            runtime::private_dir(&native)?;
+            let binding = &wake["manager_admission"]["binding"];
+            let mut ledger = codex_proof::Ledger::open(&native, binding)?;
+            let admitted =
+                || verify_prepared_connector_input(&scope, &op, &wake, Some(&root), &native);
+            assert!(
+                admitted().is_err(),
+                "operation binding alone is insufficient"
+            );
+            let nonce = field(&wake["manager_admission"], "nonce");
+            let text = field(&wake, "text");
+            ledger.prepare(&op, nonce, text, 0)?;
+            codex_receipt::fence_for(
+                &native,
+                &op,
+                field(&wake, "session"),
+                "fixture",
+                field(binding, "native_session_id"),
+                agent,
+            )?;
+            let marker = json!({"operation_id":op,"state":"outcome_unknown","session":wake["session"],
+                "session_instance":wake["session_instance"],"native_session_id":binding["native_session_id"],"agent":agent});
+            codex_receipt::save(&native, &op, &codex_receipt::hash(text), &marker)?;
+            interrupt()?;
+            admitted()?;
+            assert!(
+                verify_prepared_connector_input(&scope, &op, &wake, Some(&root), &root).is_err()
+            );
+            assert_eq!(
+                mail_store::lookup(&root, &worker, field(&note, "ID"))?["State"],
+                "queued"
+            );
+        }
         let error = verify_connector_input(&scope, &op, &wake, Some(&root)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        bind(&op, &wake)?;
         assert_eq!(
             verify_bound_connector_input(&scope, &op, &wake, Some(&root))
                 .unwrap_err()

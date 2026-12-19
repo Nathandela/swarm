@@ -896,12 +896,21 @@ fn submit(
         let external = admission["expected_external_input"]
             .as_u64()
             .ok_or_else(|| io::Error::other("manager admission lacks external input evidence"))?;
-        crate::discord::verify_bound_connector_input(
+        if let Err(error) = crate::discord::verify_bound_connector_input(
             target.manager,
             &action.operation,
             &action.composer,
             root.parent(),
-        )?;
+        ) {
+            return codex_receipt::reject_voice(
+                error,
+                target.dir,
+                proof,
+                &action.operation,
+                &action.composer,
+                None,
+            );
+        }
         if let Some(wake) = crate::discord::late_mail::wake_intent(
             target.manager,
             &action.operation,
@@ -929,7 +938,11 @@ fn submit(
             )?;
             late_intent = Some(intent);
         }
-        proof.prepare(&action.operation, nonce, &action.text, external)?;
+        if !proof.prepare(&action.operation, nonce, &action.text, external)?
+            && action.composer["origin"]["voice"].is_object()
+        {
+            return Err(io::Error::other("voice input was already prepared"));
+        }
     }
     let _enrolled = if action.enrolled.is_null() {
         None
@@ -981,12 +994,25 @@ fn submit(
         return Ok(receipt);
     }
     if manager_nonce.is_some() {
-        crate::discord::verify_bound_connector_input(
+        if let Err(error) = crate::discord::verify_prepared_connector_input(
             target.manager,
             &action.operation,
             &action.composer,
             root.parent(),
-        )?;
+            target.dir,
+        ) {
+            return codex_receipt::reject_voice(
+                error,
+                target.dir,
+                observation
+                    .proof
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("missing manager proof"))?,
+                &action.operation,
+                &action.composer,
+                Some(&receipt),
+            );
+        }
         if action.composer["text"] != action.text || action.composer["session"] != action.session {
             return Err(io::Error::other(
                 "manager shim input differs from the authorized composer",
@@ -1015,11 +1041,12 @@ fn submit(
         {
             return Ok(receipt);
         }
-        crate::discord::verify_bound_connector_input(
+        crate::discord::verify_prepared_connector_input(
             target.manager,
             &action.operation,
             &action.composer,
             Some(supervisor),
+            target.dir,
         )?;
         intent["effect"] = json!(true);
         crate::discord::late_mail::save_native_intent(target.dir, &action.operation, &intent)?;
@@ -1405,6 +1432,92 @@ pub(super) fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_withdrawal_before_or_after_prepare_never_sends_turn_start() -> io::Result<()> {
+        use std::io::{Read, Write};
+        for prepared in [false, true] {
+            let root = crate::test_temp::root().join(runtime::random_id()?);
+            let dir = root.join("session");
+            let (manager, composer, operation) = codex_receipt::voice_fixture(&root, "codex")?;
+            let admission = &composer["manager_admission"];
+            let binding = &admission["binding"];
+            let native = field(binding, "native_session_id");
+            let nonce = field(admission, "nonce");
+            let session = field(&composer, "session");
+            let mut observation = Observation {
+                joined: true,
+                idle: true,
+                thread: native.into(),
+                proof: Some(codex_proof::Ledger::open(&dir, binding)?),
+                ..Default::default()
+            };
+            let target = SemanticTarget {
+                dir: &dir,
+                manager: &manager,
+                token: "fixture",
+                schedule: None,
+                state: None,
+                cwd: &root,
+            };
+            let (a, b) = UnixStream::pair()?;
+            let peer = thread::spawn(move || tungstenite::accept(b).unwrap());
+            let (mut ws, _) = tungstenite::client("ws://fixture.invalid", a).unwrap();
+            let peer = peer.join().unwrap();
+            let action = SemanticAction {
+                operation: operation.clone(),
+                session: session.into(),
+                text: "hello".into(),
+                schedule_attempt: None,
+                composer: composer.clone(),
+                enrolled: Value::Null,
+                answer: std::sync::mpsc::sync_channel(1).0,
+                not_after: Instant::now() + Duration::from_secs(5),
+            };
+            if prepared {
+                let listener = runtime::bind(&root.join("call-auth.sock"))?;
+                // The first exact check succeeds. The call ends before the second.
+                thread::spawn(move || {
+                    let (mut peer, _) = listener.accept().unwrap();
+                    let mut body = Vec::new();
+                    peer.read_to_end(&mut body).unwrap();
+                    drop(listener);
+                    peer.write_all(b"y").unwrap();
+                });
+            }
+            let _lost_reply = submit(&mut ws, &mut observation, 7, &action, &target)?;
+            assert!(observation.idle);
+            assert_eq!(dir.join("semantic/pending.json").try_exists()?, prepared);
+            let stored =
+                codex_receipt::load(&dir, &operation, session, "fixture", native)?.unwrap();
+            let status =
+                codex_proof::input_status(&codex_proof::Ledger::snapshot(&dir, binding)?, nonce);
+            assert!(codex_receipt::exact_voice_rejection(
+                &operation,
+                &composer,
+                &stored["receipt"],
+                &status
+            )?);
+            assert_eq!(
+                submit(&mut ws, &mut observation, 8, &action, &target)?,
+                stored["receipt"]
+            );
+            peer.get_ref().set_nonblocking(true)?;
+            assert_eq!(
+                peer.get_ref().read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            codex_receipt::fence(
+                &dir,
+                &codex_receipt::operation()?,
+                session,
+                "fixture",
+                native,
+            )?;
+            std::fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_an_exact_uncontested_missing_rollout_is_a_resume_refusal() {

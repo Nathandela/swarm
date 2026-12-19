@@ -341,18 +341,23 @@ impl Broker {
             }
             let nonce = field(admission, "nonce");
             codex_proof::claude::envelope(nonce, text)?;
-            crate::discord::verify_bound_connector_input(
+            if let Err(error) = crate::discord::verify_bound_connector_input(
                 &self.manager,
                 operation,
                 &composer,
                 Some(&self.supervisor),
-            )?;
-            proof.prepare(
+            ) {
+                return receipt::reject_voice(error, &self.dir, proof, operation, &composer, None);
+            }
+            if !proof.prepare(
                 operation,
                 nonce,
                 text,
                 field_number(admission, "expected_external_input")?,
-            )?;
+            )? && origin["voice"].is_object()
+            {
+                return Err(refused());
+            }
         } else {
             crate::discord::verify_connector_worker_input(
                 &self.supervisor,
@@ -526,11 +531,12 @@ impl Broker {
                                 == Some(input)
                     })
                     .ok_or_else(refused)?;
-                crate::discord::verify_bound_connector_input(
+                crate::discord::verify_prepared_connector_input(
                     &self.manager,
                     operation,
                     &entry.composer,
                     Some(&self.supervisor),
+                    &self.dir,
                 )?;
             }
             let proof = joined.proof.as_mut().ok_or_else(refused)?;
@@ -691,17 +697,38 @@ impl Broker {
             } else {
                 (|| {
                     let lock = crate::discord::lock_manager_mail_effect(&self.manager)?;
-                    crate::discord::verify_bound_connector_input(
+                    crate::discord::verify_prepared_connector_input(
                         &self.manager,
                         operation,
                         &entry.composer,
                         Some(&self.supervisor),
+                        &self.dir,
                     )?;
                     Ok(Effect::Manager { _lock: lock })
                 })()
             };
             let Ok(guard) = guard else {
                 let operation = operation.clone();
+                if let Err(error) = guard
+                    && !self.manager.is_null()
+                    && error
+                        .get_ref()
+                        .is_some_and(|e| e.is::<receipt::VoiceWithdrawn>())
+                {
+                    // Still under the joined lock, before delivering any envelope.
+                    // Remove it even if recording the refusal fails.
+                    let entry = joined.operations.remove(&operation).ok_or_else(refused)?;
+                    self.progress.notify_all();
+                    receipt::reject_voice(
+                        error,
+                        &self.dir,
+                        joined.proof.as_mut().ok_or_else(refused)?,
+                        &operation,
+                        &entry.composer,
+                        Some(&entry.result),
+                    )?;
+                    return Ok(Value::Null);
+                }
                 self.settle(entry, "rejected")?;
                 joined.operations.remove(&operation);
                 self.progress.notify_all();
@@ -815,6 +842,87 @@ fn read_request(reader: &mut impl BufRead, auth: &str) -> io::Result<(String, Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_withdrawal_at_exchange_only_retires_the_unclaimed_envelope() -> io::Result<()> {
+        for claimed in [false, true] {
+            let root = crate::test_temp::root().join(runtime::random_id()?);
+            let dir = root.join("session");
+            let (manager, composer, op) = receipt::voice_fixture(&root, "claude")?;
+            let admission = &composer["manager_admission"];
+            let binding = &admission["binding"];
+            let native = field(binding, "native_session_id");
+            let nonce = field(admission, "nonce");
+            let session = field(&composer, "session");
+            let mut proof = codex_proof::Ledger::open(&dir, binding)?;
+            assert!(proof.prepare(&op, nonce, "hello", 0)?);
+            let intent = receipt::hash("hello");
+            let result = json!({"operation_id":op,"session":session,"session_instance":composer["session_instance"],
+                "state":"outcome_unknown","agent":"claude","native_session_id":native,
+                "native_generation":binding["native_generation"],"origin":composer["origin"]});
+            receipt::fence_for(&dir, &op, session, "fixture", native, "claude")?;
+            receipt::save(&dir, &op, &intent, &result)?;
+            let pending = Pending {
+                composer: composer.clone(),
+                intent,
+                result: result.clone(),
+                claimed,
+                hold: None,
+            };
+            let worker = json!({"native_session_id":native,"generation":"9ee3ad51-2785-46aa-a173-9da51d2c61fd","version":"2.1.329"});
+            let mut guard: Worker = serde_json::from_value(worker.clone())?;
+            guard.generation = "e39c2a76-8551-4ef2-9da3-be5ee2db0dba".into();
+            let broker = Arc::new(Broker {
+                dir: dir.clone(),
+                supervisor: root.clone(),
+                owner_socket: String::new(),
+                installation: "install".into(),
+                token: "fixture".into(),
+                auth: String::new(),
+                generation: field(binding, "native_generation").into(),
+                provider_version: "2.1.329".into(),
+                session: "manager".into(),
+                manager,
+                sender_name: SENDER.into(),
+                progress: Condvar::new(),
+                joined: Mutex::new(Joined {
+                    guard: Some((guard, Instant::now())),
+                    proof: Some(proof),
+                    operations: BTreeMap::from([(op.clone(), pending)]),
+                    ..Default::default()
+                }),
+            });
+            let request = json!({"worker":worker,"generation":broker.generation});
+            for _ in 0..2 {
+                assert_eq!(broker.exchange("/exchange", &request)?, Value::Null);
+            }
+            assert_eq!(
+                broker.joined.lock().unwrap().operations.contains_key(&op),
+                claimed
+            );
+            let stored =
+                receipt::load_for(&dir, &op, session, "fixture", native, "claude")?.unwrap();
+            let status =
+                codex_proof::input_status(&codex_proof::Ledger::snapshot(&dir, binding)?, nonce);
+            if claimed {
+                assert_eq!(stored["receipt"], result);
+                assert_eq!(status["state"], "prepared");
+            } else {
+                assert!(receipt::exact_voice_rejection(
+                    &op,
+                    &composer,
+                    &stored["receipt"],
+                    &status
+                )?);
+            }
+            assert_eq!(
+                receipt::require_resolved(&dir, session, "fixture", native, "claude").is_ok(),
+                !claimed
+            );
+            fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn native_input_requires_two_distinct_live_roles_and_stays_retired() {

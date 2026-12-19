@@ -93,6 +93,38 @@ pub(super) fn anchor(data: &Value, binding: &Value, note: &Value) -> Option<(Str
     })
 }
 
+pub(super) fn verify_prepared(
+    root: &Path,
+    dir: &Path,
+    operation: &str,
+    composer: &Value,
+) -> io::Result<()> {
+    let admission = &composer["manager_admission"];
+    let binding = &admission["binding"];
+    let local = field(composer, "session")
+        .split_once('/')
+        .map(|(_, id)| id)
+        .filter(|id| crate::supervisor::runtime::valid_id(id))
+        .ok_or_else(|| invalid("missing selected worker session"))?;
+    if dir != root.join("rust-v1").join(local)
+        || binding["session"] != composer["session"]
+        || binding["session_instance"] != composer["session_instance"]
+    {
+        return Err(invalid("worker note belongs to another session"));
+    }
+    let proof = crate::providers::codex_proof::Ledger::snapshot(dir, binding)?;
+    let entry = &proof["prepared"][field(admission, "nonce")];
+    if entry["operation_id"] != operation
+        || entry["text_hash"] != crate::providers::codex_receipt::hash(field(composer, "text"))
+        || entry["external_input"] != admission["expected_external_input"]
+        || proof["external_input"] != admission["expected_external_input"]
+        || proof["externally_steered"] == true
+    {
+        return Err(invalid("worker note lacks its original native preparation"));
+    }
+    Ok(())
+}
+
 pub(super) fn verify(data: &Value, scope: &Value, root: &Path, composer: &Value) -> io::Result<()> {
     let native_cli = scope["launch"]["manager"]["native_cli"] == true;
     let manager = &data["manager"];
