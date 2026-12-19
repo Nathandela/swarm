@@ -926,15 +926,13 @@ impl Dispatcher {
                         .send_on(&mut native, field(input, "operation"), &input["composer"]);
             }
             let publications = self.deliver(cfg, inbox, api, &state, observed_at)?;
-            // Runtime is read before input status. A newer close must not erase the
-            // only replayable input before the matching exhaustion checkpoint.
             if phase == "completed"
-                && publications.is_empty()
-                && !confirmed_completion(&status, &observation)
-            {
-                return Ok(());
-            }
-            if phase == "completed"
+                && can_retire_turn(
+                    &status,
+                    &observation,
+                    !publications.is_empty(),
+                    self.slot_scope.is_some() && calls.is_some(),
+                )
                 && publications.iter().all(|nonce| {
                     matches!(
                         field(&inbox.publication(nonce), "state"),
@@ -3056,9 +3054,20 @@ fn sensitive_word(word: &str) -> bool {
         )
 }
 
-fn confirmed_completion(status: &Value, observation: &Value) -> bool {
+fn can_retire_turn(
+    status: &Value,
+    observation: &Value,
+    published: bool,
+    selected_call: bool,
+) -> bool {
+    // An unanswered input needs matching observations before it can leave quota recovery.
+    // During a call, retain the binding through readout even after written delivery.
+    if !selected_call && published {
+        return true;
+    }
     let turn = &status["turn"];
-    turn["state"] == "completed"
+    (!selected_call || status["ready_for_input"] == true)
+        && turn["state"] == "completed"
         && status["completion_pending"] != true
         && observation["completion_pending"] != true
         && turn["native_input_id"] == observation["native_input_id"]
@@ -4767,6 +4776,24 @@ mod tests {
     #[test]
     fn owner_dm_runs_through_bound_manager_and_exact_reply_once() {
         owner_dm_after_draft(ReplyFixture::Final);
+    }
+
+    #[test]
+    fn a_sent_voice_result_waits_for_its_own_idle_turn_before_readout() {
+        let mut observed = json!({"state":"completed","native_input_id":"mine","native_turn_id":"main","external_input":0});
+        let mut status = json!({"turn":observed,"ready_for_input":false,"completion_pending":true});
+        assert!(!can_retire_turn(&status, &observed, true, true));
+        assert!(can_retire_turn(&status, &observed, true, false));
+        status["completion_pending"] = json!(false);
+        assert!(!can_retire_turn(&status, &observed, true, true));
+        status["ready_for_input"] = json!(true);
+        assert!(can_retire_turn(&status, &observed, true, true));
+        assert!(can_retire_turn(&status, &observed, false, false));
+        observed["completion_pending"] = json!(true);
+        assert!(!can_retire_turn(&status, &observed, true, true));
+        observed["completion_pending"] = json!(false);
+        observed["native_turn_id"] = json!("another");
+        assert!(!can_retire_turn(&status, &observed, true, true));
     }
 
     #[test]

@@ -948,6 +948,12 @@ fn readiness(
             && turn["native_input_id"] == *nonce
             && (input["turn_id"].is_null() || input["turn_id"] == turn["native_turn_id"])
         {
+            // A closed turn may precede its idle signal. Keep the existing lease only.
+            if turn["state"] == "completed"
+                && (status["completion_pending"] == true || status["ready_for_input"] != true)
+            {
+                return Ok(VoiceReadiness::Pending);
+            }
             return Ok(VoiceReadiness::OwnTurn);
         }
         // A submitted voice input can precede its first native turn event.

@@ -66,6 +66,30 @@ fn observed(status: &Value, state: &Value, row: &Value) -> io::Result<VoiceReadi
 }
 
 #[test]
+fn a_confirmed_voice_final_waits_for_idle_without_extending_the_call() -> io::Result<()> {
+    let row = json!({"status":{"Interaction":"none"}});
+    for provider in ["codex", "claude"] {
+        let binding = json!({"session":"ep/one","session_instance":"instance","provider":provider});
+        let mut state = json!({"binding":binding,"input":{"turn_id":"main","final_nonce":"sent",
+            "composer":{"manager_admission":{"binding":binding,"nonce":"mine","expected_external_input":0}}}});
+        let mut status = json!({"binding":binding,"native_cli":true,"ready_for_input":false,
+            "completion_pending":true,"turn":{"state":"completed","native_input_id":"mine",
+            "native_turn_id":"main","external_input":0}});
+        assert_eq!(observed(&status, &state, &row)?, VoiceReadiness::Pending);
+        let mut foreign = status.clone();
+        foreign["turn"]["native_turn_id"] = json!("different");
+        assert!(observed(&foreign, &state, &row).is_err());
+        status["completion_pending"] = json!(false);
+        assert_eq!(observed(&status, &state, &row)?, VoiceReadiness::Pending);
+        status["ready_for_input"] = json!(true);
+        assert_eq!(observed(&status, &state, &row)?, VoiceReadiness::OwnTurn);
+        state["input"] = Value::Null;
+        assert_eq!(observed(&status, &state, &row)?, VoiceReadiness::Idle);
+    }
+    Ok(())
+}
+
+#[test]
 fn only_own_exact_native_turn_can_keep_a_call_alive() -> io::Result<()> {
     let binding = json!({"session":"ep/one","session_instance":"birth","provider":"codex"});
     let mut state = json!({"binding":binding});
