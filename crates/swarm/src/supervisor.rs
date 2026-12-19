@@ -1,5 +1,6 @@
 mod claude_takeover;
 pub(crate) mod context_guard;
+mod discussions;
 pub(crate) mod handoff;
 pub(crate) use handoff::verify_handoff_artifact;
 mod late_mail;
@@ -239,8 +240,17 @@ impl State {
     }
 
     fn rows(&self) -> Vec<Value> {
-        let sessions = self.sessions.read().unwrap();
-        let mut rows: Vec<_> = sessions.values().map(|s| s.view(&self.endpoint)).collect();
+        let sessions: Vec<_> = self.sessions.read().unwrap().values().cloned().collect();
+        self.project_rows(&sessions, None, None)
+    }
+
+    fn project_rows(
+        &self,
+        sessions: &[Arc<Session>],
+        extra_row: Option<Value>,
+        extra_session: Option<&Session>,
+    ) -> Vec<Value> {
+        let mut rows: Vec<_> = sessions.iter().map(|s| s.view(&self.endpoint)).collect();
         if let Some(store) = &self.stopped_go {
             rows.extend(store.rows(&self.endpoint).into_iter().map(|mut row| {
                 if self.go_hermes.is_some() && row["provider_mode"] == "shared-native" {
@@ -253,7 +263,67 @@ impl State {
         } else {
             rows.sort_by(|a, b| field(b, "created_at").cmp(field(a, "created_at")));
         }
+        if let Some(row) = extra_row {
+            let id = field(&row, "id");
+            if !id.is_empty() && !rows.iter().any(|existing| field(existing, "id") == id) {
+                rows.push(row);
+            }
+        }
+        let linked = discussions::linked_locals(&self.endpoint, &rows);
+        if !linked.is_empty() {
+            let mut by_local = std::collections::HashMap::with_capacity(linked.len());
+            for session in sessions {
+                if linked.contains(&session.id) {
+                    by_local.insert(session.id.as_str(), session.as_ref());
+                }
+            }
+            if let Some(session) = extra_session
+                && linked.contains(&session.id)
+            {
+                by_local.entry(session.id.as_str()).or_insert(session);
+            }
+            let mut hints = std::collections::HashMap::with_capacity(by_local.len());
+            for row in &rows {
+                if let Some(local) = discussions::local_id(&self.endpoint, field(row, "id"))
+                    && let Some(session) = by_local.get(local)
+                {
+                    hints.insert(local.to_owned(), session.discussion_hint(row));
+                }
+            }
+            discussions::project(&self.endpoint, &mut rows, &hints);
+        } else if rows.iter().any(|row| row["roster_hidden"] == true) {
+            discussions::project(&self.endpoint, &mut rows, &std::collections::HashMap::new());
+        }
         rows
+    }
+
+    fn projected_row(&self, mut row: Value, extra_session: Option<&Session>) -> Value {
+        let id = field(&row, "id").to_owned();
+        if id.is_empty() {
+            return row;
+        }
+        let sessions: Vec<_> = self.sessions.read().unwrap().values().cloned().collect();
+        let current = self.project_rows(&sessions, None, None);
+        if let Some(existing) = current
+            .iter()
+            .find(|candidate| field(candidate, "id") == id)
+        {
+            return existing.clone();
+        }
+        // A deleted source's buffered running event must not invent a second
+        // live actor beside a replacement that already supersedes it.
+        if let Some(successor) = discussions::existing_successor(&self.endpoint, &current, &id) {
+            if let Some(object) = row.as_object_mut() {
+                object.remove("supersedes");
+                object.insert("superseded_by".into(), json!(successor));
+            }
+            return row;
+        }
+        let projected = self.project_rows(&sessions, Some(row.clone()), extra_session);
+        projected
+            .into_iter()
+            .find(|candidate| field(candidate, "id") == id)
+            .unwrap_or(row)
     }
 
     fn live_go(&self, request: &Value) -> Option<Arc<stopped_go::live::Owner>> {
@@ -281,10 +351,16 @@ impl State {
     fn publish(&self, session: &Session) {
         self.pilot_refresh(session);
         let _ = self.handoff_wake.try_send(());
-        self.publish_row(session.view(&self.endpoint));
+        let row = self.projected_row(session.view(&self.endpoint), Some(session));
+        self.broadcast_row(row);
     }
 
     fn publish_row(&self, row: Value) {
+        let row = self.projected_row(row, None);
+        self.broadcast_row(row);
+    }
+
+    fn broadcast_row(&self, row: Value) {
         let event = json!({
             "op": "event", "endpoint_id": self.endpoint, "session": row
         });
@@ -886,8 +962,11 @@ impl State {
         };
         session.start(&log)?;
         session.await_ready()?;
-        self.publish(session);
-        Ok(session.view(&self.endpoint))
+        self.pilot_refresh(session);
+        let _ = self.handoff_wake.try_send(());
+        let view = self.projected_row(session.view(&self.endpoint), Some(session));
+        self.broadcast_row(view.clone());
+        Ok(view)
     }
 }
 
