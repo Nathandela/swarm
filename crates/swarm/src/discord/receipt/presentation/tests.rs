@@ -305,6 +305,7 @@ fn fifteen_worker_turns_settle_locally_across_restart_with_one_quiet_view() {
     let mut ledger = f.inbox.data.clone();
     retention::retire_settled_publications(&mut ledger, now_ms());
     assert_eq!(rows(&ledger["outbox"]).count(), 0);
+    assert!(super::super::quiet_reply::silent_primary(&ledger, now_ms()).is_none());
     assert!(f.watch_action(GENERATION, &code, "changes").is_err());
 }
 

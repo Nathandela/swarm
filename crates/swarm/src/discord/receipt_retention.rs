@@ -13,8 +13,8 @@ pub(super) fn retire_settled_publications(next: &mut Value, now: u64) {
             rows.iter().find_map(|(nonce, entry)| {
                 (entry["proof"]["source_id"] == source
                     && entry["proof"]["arguments"]["final"] == true
-                    && (confirmed(entry) || entry["state"] == "aggregated"))
-                    .then(|| nonce.clone())
+                    && confirmed(entry))
+                .then(|| nonce.clone())
             })
         });
         let unsent_notices: Vec<Value> = rows

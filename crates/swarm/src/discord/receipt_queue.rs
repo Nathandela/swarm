@@ -595,7 +595,7 @@ mod tests {
     fn a_later_reply_suppresses_recovery_through_compaction_and_the_next_turn() -> io::Result<()> {
         let mut q = Queue::new();
         let now = crate::ipc::spawn::now_ms();
-        complete(&mut q.inbox, "101", now - 1, &[])?;
+        complete(&mut q.inbox, "101", now, &[])?;
         let (nonce, proof) = fixture_publication("worker result");
         let mut data = q.inbox.data.clone();
         data["outbox"][&nonce] = json!({"proof":proof,"proof_digest":hash(&proof)?,"body":proof["body"],
@@ -609,10 +609,17 @@ mod tests {
         retention::retire_settled_publications(&mut expired, now + reply_notice::WINDOW_MS);
         assert!(expired["outbox"][&nonce].is_null());
         q.inbox.admit(&source("102"))?;
+        // Equal completion timestamps use the larger Discord snowflake.
         complete(&mut q.inbox, "102", now, &["reply".into()])?;
-        retention::retire_settled_publications(&mut q.inbox.data, now);
+        let mut data = q.inbox.data.clone();
+        retention::retire_settled_publications(&mut data, now);
+        q.inbox.save(data)?;
         assert!(q.inbox.publication(&nonce).is_null());
         assert!(q.view().recent_without_reply.is_none());
+        q.inbox.withdraw("102")?;
+        q.reopen();
+        assert!(q.view().recent_without_reply.is_none());
+        assert!(q.inbox.history_references().is_empty());
         Ok(())
     }
 

@@ -308,22 +308,25 @@ pub(super) fn silent_primary(data: &Value, now: u64) -> Option<&str> {
     if data["identity"].as_array()?.len() != 5 || !data["team_discussion"].is_null() {
         return None;
     }
-    let (at, _, id, row) = data["messages"]
-        .as_object()?
-        .iter()
-        .filter_map(|(id, row)| {
-            if row["state"] != "accepted" {
-                return None;
-            }
-            let at = row["native_completion"]["proof"]["completed_at"].as_u64()?;
-            Some((at, id.parse::<u64>().ok()?, id, row))
-        })
-        .max_by_key(|(at, id, ..)| (*at, *id))?;
+    let mut latest = None;
+    for (id, row) in data["messages"].as_object()? {
+        let completion = &row["native_completion"];
+        if !completion.is_null() {
+            let at = completion["proof"]["completed_at"].as_u64()?;
+            latest = latest.max(Some((at, id.parse::<u64>().ok()?, id)));
+        }
+    }
+    let (at, _, id) = latest?;
+    let row = &data["messages"][id];
     let receipt = &row["native_completion"];
     let proof = &receipt["proof"];
     (now.checked_sub(at)? < reply_notice::WINDOW_MS
         && proof["publications"].as_array()?.is_empty()
         && data["late_invalidations"][id].is_null()
+        // A worker watch outlives this window, including after the owner stops it.
+        && !data["watches"].as_object().is_some_and(|watches| {
+            watches.values().any(|watch| watch["source_id"] == *id)
+        })
         && receipt["digest"] == hash(proof).ok()?
         && completion_matches(id, row, proof, data["identity"][0].as_str()?))
     .then_some(id)
