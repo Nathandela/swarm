@@ -536,7 +536,7 @@ fn submitted_voice_waits_for_its_native_turn_without_renewing_authority() -> io:
     let nonce = "a".repeat(64);
     let composer = json!({"session":binding["session"],"session_instance":binding["session_instance"],
         "manager_admission":{"binding":binding,"expected_external_input":0,"nonce":nonce},"origin":origin});
-    let state = json!({"binding":binding,"input":{"source_id":id,"composer":composer}});
+    let state = json!({"binding":binding,"input":{"operation":"request","source_id":id,"composer":composer}});
     inbox.cutover(id, field(&origin, "revision"), state.clone())?;
     let message = inbox.message(id);
     let row = json!({"status":{"Interaction":"none"}});
@@ -547,7 +547,7 @@ fn submitted_voice_waits_for_its_native_turn_without_renewing_authority() -> io:
     let check = |status: &Value, state: &Value, row: &Value, message: &Value, proof: &Value| {
         readiness(status, state, row, message, |observed| {
             assert_eq!(observed, &composer);
-            Ok(proof.clone())
+            Ok((proof.clone(), Value::Null))
         })
     };
     let pending = VoiceReadiness::Pending;
@@ -609,6 +609,33 @@ fn submitted_voice_waits_for_its_native_turn_without_renewing_authority() -> io:
         ))
         .is_err()
     );
+    status["ready_for_input"] = json!(false);
+    let receipt = json!({"operation_id":"request","agent":"codex","state":"native_accepted",
+        "session":binding["session"],"session_instance":binding["session_instance"],
+        "native_session_id":binding["native_session_id"],"native_turn_id":"own"});
+    let accepted = |proof: &Value, receipt: &Value| {
+        readiness(&status, &state, &row, message, |_| {
+            Ok((proof.clone(), receipt.clone()))
+        })
+    };
+    assert_eq!(accepted(&proof, &receipt)?, pending);
+    assert_eq!(accepted(&raced, &receipt)?, pending);
+    for key in [
+        "operation_id",
+        "agent",
+        "state",
+        "session",
+        "session_instance",
+        "native_session_id",
+        "native_turn_id",
+    ] {
+        let mut changed = receipt.clone();
+        changed[key] = json!("other");
+        assert!(accepted(&raced, &changed).is_err(), "{key}");
+    }
+    let mut stale = receipt.clone();
+    stale["native_turn_id"] = json!("last");
+    assert!(accepted(&proof, &stale).is_err());
     status["turn"] = raced;
     assert_eq!(observed(&status, &state, &row)?, VoiceReadiness::OwnTurn);
     Ok(())

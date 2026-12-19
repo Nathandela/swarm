@@ -84,6 +84,21 @@ impl Inbox {
         self.write_locked(next)
     }
 
+    pub(super) fn recent_without_reply(&self, id: &str, now: u64) -> bool {
+        let row = self.message(id);
+        let receipt = &row["native_completion"];
+        let proof = &receipt["proof"];
+        proof["publications"].as_array().is_some_and(Vec::is_empty)
+            && proof["completed_at"]
+                .as_u64()
+                .and_then(|at| now.checked_sub(at))
+                .is_some_and(|age| age < reply_notice::WINDOW_MS)
+            && self.data["late_invalidations"][id].is_null()
+            && hash(proof).is_ok_and(|digest| receipt["digest"] == digest)
+            && completion_matches(id, row, proof, self.identity()[0])
+            && !self.final_reply_exists(id)
+    }
+
     fn next_quiet_reply(
         &self,
         conversation: &str,

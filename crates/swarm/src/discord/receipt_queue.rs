@@ -30,6 +30,7 @@ pub(in crate::discord) struct View {
     pub(in crate::discord) waiting: usize,
     pub(in crate::discord) unconfirmed: usize,
     pub(in crate::discord) oldest_age_ms: Option<u64>,
+    pub(in crate::discord) recent_without_reply: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -253,7 +254,14 @@ impl Tickets {
         let mut used: HashSet<_> = self.by_message.values().map(|t| t.code.clone()).collect();
         let claimed = claimed(inbox);
         let mut view = View::default();
+        let mut last_completed = 0;
         for (id, row) in messages {
+            if slot == "primary"
+                && row["state"] == "accepted"
+                && row["native_completion"].is_object()
+            {
+                last_completed = last_completed.max(id.parse::<u64>().unwrap_or_default());
+            }
             let phase = match field(row, "state") {
                 "prepared" => Phase::Saved,
                 "sending" => Phase::Sending,
@@ -314,6 +322,14 @@ impl Tickets {
                 phase,
                 code,
             });
+        }
+        // Recovery is read-only. A silent turn is never put back in the work queue.
+        if last_completed != 0 {
+            let id = last_completed.to_string();
+            let row = inbox.message(&id);
+            if owner_source(inbox, &id, row)? && inbox.recent_without_reply(&id, now) {
+                view.recent_without_reply = Some(id);
+            }
         }
         view.items
             .sort_unstable_by_key(|item| item.message_id.parse::<u64>().unwrap());
@@ -512,6 +528,46 @@ mod tests {
             Outcome::Stale
         );
         assert_eq!(std::fs::read(&q.inbox.file).unwrap(), before);
+    }
+
+    #[test]
+    fn no_written_reply_is_a_recent_verified_observation_and_never_work() -> io::Result<()> {
+        let mut q = Queue::new();
+        let row = q.inbox.message("101");
+        let rev = field(row, "revision").to_owned();
+        let binding = json!({"conversation_id":"discord-teammate-first","provider":"codex"});
+        let origin = json!({"message_id":"101","installation_id":"fixture","kind":"owner_direct","actor_id":"300",
+            "requester_id":"300","channel_id":"400","discussion_id":"first",
+            "revision":rev,"request_id":row["operation_id"]});
+        let nonce = crate::discord::manager_nonce(
+            "first",
+            &origin["request_id"],
+            &origin["revision"],
+            &binding,
+            &json!(0),
+        )?;
+        let mut manager = json!({"binding":binding,"input":{"source_id":"101",
+            "composer":{"origin":origin,"manager_admission":{"nonce":nonce,"binding":binding,"expected_external_input":0}}}});
+        q.inbox.cutover("101", &rev, manager.clone())?;
+        manager["input"]["turn_id"] = json!("turn");
+        q.inbox.settled_input("101", manager.clone())?;
+        let observation = json!({"state":"completed","native_input_id":nonce,"native_turn_id":"turn","external_input":0});
+        let now = crate::ipc::spawn::now_ms();
+        q.inbox
+            .retire_completed_input(manager, &observation, now, &[], false)?;
+        q.reopen();
+        let before = runtime::read_json(&q.inbox.file)?;
+        let view = q.view();
+        assert!(view.items.is_empty() && view.waiting == 0 && view.unconfirmed == 0);
+        assert_eq!(view.recent_without_reply.as_deref(), Some("101"));
+        assert_eq!(runtime::read_json(&q.inbox.file)?, before);
+        assert!(
+            !q.inbox
+                .recent_without_reply("101", now + reply_notice::WINDOW_MS)
+        );
+        q.inbox.data["messages"]["101"]["native_completion"]["digest"] = json!("changed");
+        assert!(q.view().recent_without_reply.is_none());
+        Ok(())
     }
 
     #[test]

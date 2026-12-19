@@ -916,7 +916,7 @@ fn readiness(
     state: &Value,
     row: &Value,
     message: &Value,
-    observe: impl FnOnce(&Value) -> io::Result<Value>,
+    observe: impl FnOnce(&Value) -> io::Result<(Value, Value)>,
 ) -> io::Result<VoiceReadiness> {
     let turn = &status["turn"];
     if status["binding"] != state["binding"]
@@ -958,8 +958,11 @@ fn readiness(
         }
         // A submitted voice input can precede its first native turn event.
         // A previous idle snapshot cannot renew the lease or admit another input.
+        let codex_start = binding["provider"] == "codex"
+            && status["ready_for_input"] == false
+            && matches!(field(turn, "state"), "idle" | "completed");
         if exact
-            && idle
+            && (idle || codex_start)
             && status["claude_hold"].is_null()
             && turn["external_input"].is_u64()
             && turn["native_input_id"] != *nonce
@@ -980,8 +983,22 @@ fn readiness(
             && message["native_input_id"] == *nonce
             && message["native_turn_id"].is_null()
         {
-            let proof = observe(composer)?;
-            if proof["native_input_id"] == *nonce
+            let (proof, receipt) = observe(composer)?;
+            // Codex marks ingress busy before turn/started. Only its exact turn/start
+            // acknowledgement can explain that gap while the runtime still shows idle.
+            let accepted = receipt["state"] == "native_accepted"
+                && receipt["agent"] == "codex"
+                && input["operation"].is_string()
+                && receipt["operation_id"] == input["operation"]
+                && receipt["session"] == binding["session"]
+                && receipt["session_instance"] == binding["session_instance"]
+                && receipt["native_session_id"] == binding["native_session_id"]
+                && !field(&receipt, "native_turn_id").is_empty()
+                && receipt["native_turn_id"] != turn["native_turn_id"]
+                && (proof["state"] == "prepared"
+                    || proof["native_turn_id"] == receipt["native_turn_id"]);
+            if (!codex_start || accepted)
+                && proof["native_input_id"] == *nonce
                 && proof["external_input"] == turn["external_input"]
                 && proof["externally_steered"] != true
                 && match field(&proof, "state") {
@@ -1060,7 +1077,17 @@ impl Discussion {
             state,
             &row,
             self.inbox.message(field(&state["input"], "source_id")),
-            |composer| dispatcher.owner.input_status(composer),
+            |composer| {
+                let proof = dispatcher.owner.input_status(composer)?;
+                let receipt = if status["ready_for_input"] == false {
+                    dispatcher
+                        .owner
+                        .semantic_receipt(field(&state["input"], "operation"), session)?
+                } else {
+                    Value::Null
+                };
+                Ok((proof, receipt))
+            },
         )?;
         if checked.elapsed() > Duration::from_secs(5) {
             return Err(unavailable());

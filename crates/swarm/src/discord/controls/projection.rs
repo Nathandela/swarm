@@ -426,6 +426,14 @@ impl Cache {
                     } else if recover {
                         out.push_str("\nNo current hold on the primary discussion.");
                     }
+                    if recover
+                        && !incomplete
+                        && primary.at.elapsed() <= FRESH
+                        && let Some(id) = &primary.queue.recent_without_reply
+                        && snowflake(id)
+                    {
+                        out.push_str(&format!("\nNo written reply recorded for [this request](https://discord.com/channels/@me/{}/{id}). Check the session before retrying.", self.channel));
+                    }
                 } else {
                     out.push_str("\nThe dispatcher has not reported its state yet.");
                 }
@@ -468,6 +476,42 @@ fn values(value: &Value) -> impl Iterator<Item = &Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_recovery_links_a_recent_unanswered_turn_with_complete_history() {
+        let cfg = Config(json!({"name":"Private","dm_channel_id":"500"}));
+        let cache = Cache::new(&cfg, "grant".into());
+        let row = Discussion {
+            at: Instant::now(),
+            route: json!({"history_ready":true}),
+            queue: queue::View {
+                recent_without_reply: Some("101".into()),
+                ..Default::default()
+            },
+            cards: Value::Null,
+        };
+        cache
+            .discussions
+            .lock()
+            .unwrap()
+            .insert("primary".into(), Arc::new(row));
+        let link = "https://discord.com/channels/@me/500/101";
+        assert!(
+            cache
+                .read(&Command::Recover, "off", true, false)
+                .contains(link)
+        );
+        assert!(
+            !cache
+                .read(&Command::Recover, "off", false, false)
+                .contains(link)
+        );
+        assert!(
+            !cache
+                .read(&Command::Status, "off", true, false)
+                .contains(link)
+        );
+    }
 
     #[test]
     fn pending_links_a_missing_card_to_its_source_and_hides_unsafe_headings() {
