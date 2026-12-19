@@ -226,7 +226,10 @@ def drive(root, guard, exit_receipt_fault=False):
             assert json.loads(invoke("watch", identity, "--until", "needs_input", "--timeout", "4s"))["status"]["Interaction"] == "permission"
             fire("Notification", notification_type="unrecognized")
             assert json.loads(invoke("ls", "--json"))[0]["status"]["Interaction"] == "permission"
-            fire("Stop", expected=1, session_id="a903fef7-3d8d-4ae3-b86c-d8631eaf90de")
+            # Ordinary viewers accept status updates but flag a changed conversation as ambiguous.
+            fire("Stop", session_id="a903fef7-3d8d-4ae3-b86c-d8631eaf90de")
+            changed = json.loads((state / "claude-thread-changed.json").read_text())
+            assert changed == {"token": json.loads((state / "session.json").read_text())["token"]}
             fire("Stop")
             assert json.loads(invoke("watch", identity, "--until", "ready_for_review", "--timeout", "4s"))["group"] == "ready_for_review"
             assert json.loads((state / "observation.json").read_text())["conversation_id"] == native
@@ -307,15 +310,20 @@ def drive(root, guard, exit_receipt_fault=False):
                 original = (state / "session.json").read_bytes()
                 state.chmod(0o500)
                 try:
-                    invoke("kill", identity)
+                    pending = subprocess.Popen([*command, "kill", identity], env=env, cwd=root / "work",
+                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     fixtures.wait_for(lambda: fixtures.generation(worker) is None, "provider reaped with receipt blocked")
                     time.sleep(0.15)
+                    assert pending.poll() is None, "kill acknowledged before shutdown was confirmed"
                     assert not (state / "exit.json").exists()
                     assert shim_birth is not None and fixtures.generation(owner["pid"]) == shim_birth
                 finally:
                     state.chmod(0o700)
+                _, error = pending.communicate(timeout=7)
+                assert pending.returncode == 0, error
             else:
                 invoke("kill", identity)
+            assert json.loads(invoke("ls", "--json"))[0]["status"]["Process"] == "exited"
             assert json.loads(invoke("watch", identity, "--until", "completed", "--timeout", "4s"))["group"] == "completed"
             if exit_receipt_fault:
                 exit_report = json.loads((state / "exit.json").read_text())

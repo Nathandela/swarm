@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub(super) struct Hint {
     pub(super) conversation_id: String,
     pub(super) prelaunch_failed: bool,
+    pub(super) unconfirmed: bool,
 }
 
 type Node = (String, String);
@@ -192,6 +193,8 @@ pub(super) fn project(endpoint: &str, rows: &mut [Value], hints: &HashMap<String
             && let Some(parent) = local_ref(endpoint, field(row, "resumed_from"))
             && parent != local
             && agents.get(parent).is_none_or(|other| other == agent)
+            && !hints.get(local).is_some_and(|hint| hint.unconfirmed)
+            && !hints.get(parent).is_some_and(|hint| hint.unconfirmed)
         {
             let target = (agent.to_owned(), parent.to_owned());
             union_edge(&mut parents, &mut identities, &current, &target);
@@ -489,7 +492,7 @@ mod tests {
                             local_id("ep", field(row, "id")).unwrap().to_owned(),
                             Hint {
                                 conversation_id: (*conv).to_owned(),
-                                prelaunch_failed: false,
+                                ..Hint::default()
                             },
                         )
                     })
@@ -517,7 +520,7 @@ mod tests {
                 "a".into(),
                 Hint {
                     conversation_id: "thread-1".into(),
-                    prelaunch_failed: false,
+                    ..Hint::default()
                 },
             ),
             (
@@ -525,6 +528,7 @@ mod tests {
                 Hint {
                     conversation_id: "thread-1".into(),
                     prelaunch_failed: true,
+                    ..Hint::default()
                 },
             ),
         ]);
@@ -540,6 +544,23 @@ mod tests {
         assert_eq!(by_id(&rows, "c")["supersedes"], json!(["ep/a", "ep/b"]));
         assert_eq!(by_id(&rows, "a")["superseded_by"], json!("ep/c"));
         assert_eq!(by_id(&rows, "b")["superseded_by"], json!("ep/c"));
+    }
+
+    #[test]
+    fn lost_viewer_with_a_possible_writer_stays_visible() {
+        let mut rows = vec![row("a", "", 1, false), row("b", "a", 2, true)];
+        rows[0]["status"]["Process"] = json!("lost");
+        let hints = HashMap::from([(
+            "a".into(),
+            Hint {
+                unconfirmed: true,
+                ..Hint::default()
+            },
+        )]);
+        project("ep", &mut rows, &hints);
+        assert_eq!(visible_ids(&rows), ["ep/a", "ep/b"]);
+        project("ep", &mut rows, &HashMap::new());
+        assert_eq!(visible_ids(&rows), ["ep/b"]);
     }
 
     #[test]

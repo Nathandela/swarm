@@ -23,8 +23,18 @@ Transcript reviews of Claude and Codex sessions found the same manual remedies a
 | 1 | Codex resume and relocation compare configuration presence, not content. Claude resume no longer compares the `settings.json` digest. A `.codex` regular file counts as absent configuration. Credential routing still refuses: both profiles record a digest of the routing keys only (Codex `model_provider`, `model_providers`, base URLs and forced login; Claude routing `env` keys and forced login). Profiles from 1.0.11 lack the digest and resume when the config files are unchanged or the current routing is the default. |
 | 2 | A writer without an exit record releases its conversation once its shim is gone (PID and start time), its provider worker and the worker's process group are gone, and any Codex app-server it recorded is gone with its group and no longer answers on the session socket within 0.5 s. An unknown worker identity holds. Identities recorded under another boot id count as gone; records without a boot id rely on PID and start time. The hold checks and the Claude and Codex resume preconditions share this rule. |
 | 3 | Codex `thread/resume` allows 60 s inside the 85 s owner wait and the 100 s client wait. Named constants and a unit test keep the order. |
-| 4 | `resume_from` carries the name, tag and lineage. `swarm reattach` and raw relaunches with `resume_conversation_id` still create unrelated sessions. |
+| 4 | The dashboard, `swarm ls` and Pilot show the current attempt of a resumed conversation. A Codex reattachment inherits the name and tag of a stopped ordinary viewer when the thread and native rollout match. |
 | 5 | The board opens the relocation prompt only for a relocation or a missing source directory, and otherwise shows `Resume failed: <error>`. The daemon logs `daemon: resume refused for "<source>": <error>`, with the source quoted, for every resume that fails to reserve or start. |
+
+## Stopping and reopening a discussion
+
+After a successful `swarm kill`, press `r` on the stopped row to continue. The daemon waits for the exit record and the original shim process to disappear before acknowledging termination. If it cannot confirm shutdown within six seconds, it reports an unknown outcome. Shared-native Hermes cancellation retains its separate native completion rules.
+
+A branch switch or detached HEAD in a Swarm worktree is acceptable on resume when the physical checkout, Git registration, repository and ownership marker still match. Swarm leaves the current branch and local changes in place. Launch and deletion keep their own checks.
+
+Codex subagent starts do not switch the viewer's primary thread. An older, token-only change marker is recoverable for a previously resumed viewer when its reservation, observation and native history agree on the original thread and rollout. A recorded primary switch or conflicting evidence still requires selecting the intended conversation. Without a saved observation, an existing reservation must pin the exact rollout, including its header, and there must be no change marker.
+
+The supervisor groups explicit resume links within a provider and endpoint. It also reconstructs older Codex imports from matching native history. Names and directories alone never group rows. Live writers remain visible. An unsuccessful launch leaves the clean source available. The raw list and exact session IDs retain prior attempts for history, worktree ownership and diagnostics. Deleting the newest attempt can reveal its predecessor.
 
 ## Compatible live-switch activation and upgrade carry
 
@@ -59,6 +69,6 @@ After a crash or reboot the killed successors have no exit record. Rule 2 releas
 
 Starting with 1.0.14, Swarm records a macOS volume UUID alongside the device and inode when the filesystem supplies it. The shared checkout check and Codex continuity checks can then recognize the same file on the same volume after a reboot renumbers devices. Existing records without this evidence still require the original device number. A changed inode or volume fails verification.
 
-For a stopped Codex conversation that cannot resume from an old record, check the original working directory and use [targeted reattach](../../verification/rust-codex-reattach.md). The optional `--restore-zstd` flag handles a single compressed rollout. Confirm the successor has the intended conversation before deleting the old board entry.
+For a stopped Codex conversation that cannot resume from an old record, check the original working directory and use [targeted reattach](../../verification/rust-codex-reattach.md). The optional `--restore-zstd` flag handles a single compressed rollout. A matched predecessor stays on disk and disappears from the dashboard automatically.
 
 If the shim died before recording an exit, deletion checks that the original writer is gone. Swarm retains the entry if it cannot establish shutdown or if the missing exit report is needed to remove a managed checkout. Deleting an ordinary lost entry leaves the provider conversation on disk.

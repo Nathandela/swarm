@@ -180,7 +180,7 @@ impl Session {
             ));
         }
         if claim["relocated"] != true {
-            self.verify_effective()?;
+            self.resume_directory()?;
         }
         Ok(())
     }

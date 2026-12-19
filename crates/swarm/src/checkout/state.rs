@@ -297,9 +297,7 @@ fn rust_row(dir: &Path, id: &str, endpoint: &str, record: &Value) -> io::Result<
         resume: "none_recorded".into(),
         hidden: record["roster_hidden"] == true,
         spawned_from: qualified(endpoint, field(&record["lineage"], "spawned_from")),
-        resumed_from: ["agy_launch", "opencode_resume", "claude_resume"]
-            .into_iter()
-            .find_map(|key| record[key]["resumed_from"].as_str())
+        resumed_from: session::resume_source(record)
             .map(|id| qualified(endpoint, id))
             .unwrap_or_default(),
         discussion: record["manager"]["launch"]["manager"]["conversation_id"]

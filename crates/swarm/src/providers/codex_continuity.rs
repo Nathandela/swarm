@@ -648,6 +648,51 @@ pub(crate) fn matches_rollout(anchor: &Value, current: &Value) -> bool {
         && (anchor["header"].is_null() || anchor["header"] == current["header"])
 }
 
+/// Select only the recorded thread. The caller revalidates both anchors against native history.
+pub(crate) fn resume_thread(
+    session: &Path,
+    token: &str,
+    previous: &Value,
+) -> io::Result<(String, Value)> {
+    use crate::supervisor::runtime;
+    let saved = previous
+        .get("external_rollout")
+        .unwrap_or(&previous["rollout"]);
+    let pinned = field(previous, "thread");
+    let observed = match runtime::read_json(&session.join("observation.json")) {
+        Ok(record) if record["token"] == token => record,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && saved["header"].is_string() => {
+            json!({"conversation_id":pinned})
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {
+            return Err(io::Error::other(
+                "source has no verified Codex conversation",
+            ));
+        }
+    };
+    let thread = field(&observed, "conversation_id");
+    if !codex_receipt::canonical_thread(thread) || !previous.is_null() && pinned != thread {
+        return Err(io::Error::other("unverified Codex thread identity"));
+    }
+    match runtime::read_json(&session.join("codex-thread-changed.json")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        // Older shims also wrote this token-only marker for subagents.
+        Ok(marker)
+            if marker == json!({"token":token})
+                && pinned == thread
+                && saved["header"].is_string()
+                && matches_rollout(saved, &observed["rollout"]) => {}
+        Ok(_) => {
+            return Err(io::Error::other(
+                "Codex conversation changed in the viewer; reattach the intended thread by ID",
+            ));
+        }
+    }
+    Ok((thread.to_owned(), observed["rollout"].clone()))
+}
+
 pub(crate) fn verify_observed_rollout(
     session: &Path,
     token: &str,
@@ -1442,6 +1487,43 @@ mod tests {
         }
         fs::remove_dir_all(home)?;
         Ok(())
+    }
+
+    #[test]
+    fn legacy_helper_marker_needs_two_matching_anchors_and_a_known_primary_change_refuses() {
+        let root = crate::test_temp::root().join(runtime::random_id().unwrap());
+        runtime::private_dir(&root).unwrap();
+        let token = "fixture";
+        let thread = "01a21552-fdc6-7e60-94f0-3311a05424eb";
+        let file = json!({"path":"/rollout","identity":[1,2],"header":"original"});
+        let known = json!({"thread":thread,"external_rollout":file});
+        let observation = root.join("observation.json");
+        let marker = root.join("codex-thread-changed.json");
+        let read = || resume_thread(&root, token, &known);
+        assert_eq!(read().unwrap(), (thread.into(), Value::Null));
+        assert!(resume_thread(&root, token, &Value::Null).is_err());
+        runtime::write_json(&marker, &json!({"token":token})).unwrap();
+        assert!(read().is_err());
+        let mut record = json!({"token":token,"conversation_id":thread,"rollout":file});
+        runtime::write_json(&observation, &record).unwrap();
+        assert_eq!(read().unwrap(), (thread.into(), file));
+        assert!(resume_thread(&root, token, &Value::Null).is_err());
+        for bad in [
+            json!({"token":"other"}),
+            json!({"token":token,"primary_changed":true}),
+        ] {
+            runtime::write_json(&marker, &bad).unwrap();
+            assert!(read().is_err());
+        }
+        runtime::write_json(&marker, &json!({"token":token})).unwrap();
+        record["rollout"]["identity"] = json!([1, 3]);
+        runtime::write_json(&observation, &record).unwrap();
+        assert!(read().is_err());
+        fs::remove_file(marker).unwrap();
+        record["conversation_id"] = json!("01a21552-fdc6-7e60-94f0-3311a05424ec");
+        runtime::write_json(&observation, &record).unwrap();
+        assert!(read().is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

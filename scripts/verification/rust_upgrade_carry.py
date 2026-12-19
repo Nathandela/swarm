@@ -209,6 +209,7 @@ def verify(old, new, installed, codex, root, server):
     assert not (install / "inflight" / "2147483647-1").exists(), "dead writer marker was reaped"
     after = live()
     assert set(after) == set(tags), after
+    assert set(before.values()).isdisjoint(rows()), "old viewers remained on the board after carry"
     assert all(after[name]["tag"] == tag for name, tag in tags.items()), after
     for name, original in before.items():
         assert after[name]["resumed_from"] == original, after[name]
@@ -234,6 +235,7 @@ def verify(old, new, installed, codex, root, server):
     assert "skipped" in report and "carry fresh" in report, report
     again = live()
     assert set(again) == {"carry claude", "carry codex"}, again
+    assert {after[name]["id"] for name in before}.isdisjoint(rows()), "crashed viewers remained on the board"
     outcomes = {e["name"]: e for e in json.loads(cli("upgrade", "status"))["carry"]["sessions"]}
     for name in before:
         assert again[name]["tag"] == tags[name] and again[name]["cwd"] == str(work), again[name]

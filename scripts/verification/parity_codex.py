@@ -268,8 +268,12 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
                 assert observed_turns==1
                 invoke(*cmd,"--take-over",expected=1)
                 invoke("kill",identity)
-                invoke("watch",identity,"--until","completed","--timeout","4s")
-                print("external native CLI stopped before reattach; dry-run, archive refusal, exact old thread, and duplicate writer fence passed")
+                invoke(*cmd, "--take-over")
+                replacement, = json.loads(invoke("ls", "--json"))
+                assert replacement["resumed_from"] == identity and replacement["supersedes"] == [identity]
+                assert replacement["status"]["Process"] == "running"
+                invoke("kill", replacement["id"])
+                print("external native CLI retained one viewer across immediate reattachment and refused a concurrent writer")
                 return
             if not native:
                 operation = invoke("spawn", "--new-operation-id").decode().strip()
@@ -542,7 +546,19 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
                     board.close()
                 resumed_state=root/"state/rust-v1"/resumed.split("/")[1]
                 assert json.loads((resumed_state/"observation.json").read_text())["conversation_id"]==thread
-                assert any(row["id"]==resumed and row["resumed_from"]==identity for row in json.loads(invoke("ls","--json")))
+                def one_viewer(process):
+                    rows = json.loads(invoke("ls", "--json"))
+                    viewer, = [row for row in rows if row["id"] in (identity, resumed)]
+                    assert viewer["id"] == resumed and viewer["resumed_from"] == identity
+                    assert viewer["status"]["Process"] == process
+                    assert identity in viewer["supersedes"]
+                    pilot = json.loads(invoke("--pilot"))
+                    try:
+                        assert [row["id"] for row in pilot["worker_data"]
+                                if row["id"] in (identity, resumed)] == [resumed]
+                    finally:
+                        invoke("pilot", "--context", pilot["context"], "exit")
+                one_viewer("running")
                 assert b"resume accepted native configuration drift" in (root/"daemon.log").read_bytes()
                 fixtures.wait_for(lambda: b"Native loopback reply." in invoke("peek",resumed),"resumed native viewer displays prior reply",timeout=15)
                 assert native_turns() == 1, "resuming must not replay the original user turn"
@@ -570,7 +586,25 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
                         policy.unlink()
                         shutil.rmtree(denied)
                 invoke("kill",resumed)
+                one_viewer("exited")
                 invoke("watch",resumed,"--until","completed","--timeout","4s")
+                daemon.terminate()
+                daemon.wait(timeout=5)
+                daemon = start(log)
+                one_viewer("exited")
+                marker = resumed_state / "codex-thread-changed.json"
+                token = json.loads((resumed_state / "session.json").read_text())["token"]
+                marker.write_text(json.dumps({"token": token, "primary_changed": True}))
+                marker.chmod(0o600)
+                assert "changed in the viewer" in launch(resumed, "error")["error"]
+                marker.write_text(json.dumps({"token": token}))
+                recovered = launch(resumed)
+                restored, = [row for row in json.loads(invoke("ls", "--json"))
+                             if row["id"] in (identity, resumed, recovered)]
+                assert restored["id"] == recovered and set(restored["supersedes"]) == {identity, resumed}
+                proof = resumed_state.parent / recovered.split("/")[1] / "observation.json"
+                assert json.loads(proof.read_text())["conversation_id"] == thread and native_turns() == 1
+                invoke("kill", recovered)
                 if alternate_check:
                     args=("spawn","--cli","codex","--dir",str(root/"work"),"--name","alternate reliable","--prompt","A disposable reliable launch.")
                     operation=invoke("spawn","--new-operation-id").decode().strip()
