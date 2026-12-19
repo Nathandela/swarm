@@ -36,9 +36,8 @@ pub(super) struct Live {
 }
 
 impl Live {
-    pub(super) fn start(key: String) -> Self {
+    pub(super) fn start(key: String, cancel: Arc<RenderCancel>) -> Self {
         let (send, receive) = mpsc::sync_channel(4);
-        let cancel = Arc::new(RenderCancel::default());
         let failed = Arc::new(AtomicBool::new(false));
         let live = Self {
             send,
@@ -52,11 +51,11 @@ impl Live {
         };
         let worker_cancel = live.cancel.clone();
         let worker_failed = live.failed.clone();
-        if std::thread::Builder::new()
-            .spawn(move || {
-                let _permit = permit;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        if live
+            .cancel
+            .spawn(permit, deadline, move || {
                 let result = (|| {
-                    let deadline = Instant::now() + Duration::from_secs(15);
                     let mut socket = speech_socket(ENDPOINT, &key, &worker_cancel, deadline)?;
                     const POLL: Duration = Duration::from_millis(100);
                     match socket.get_mut() {
@@ -69,11 +68,13 @@ impl Live {
                         _ => return Err(invalid("unsupported GPT-Live socket")),
                     }
                     startup(&mut socket, deadline, &worker_cancel)?;
+                    worker_cancel.live_ready()?;
                     pump(&mut socket, receive, &worker_cancel)
                 })();
-                if result.is_err() && !worker_cancel.canceled() {
+                if result.is_err() {
                     worker_failed.store(true, Ordering::Release);
                 }
+                None
             })
             .is_err()
         {
@@ -237,6 +238,9 @@ fn startup(
     deadline: Instant,
     cancel: &RenderCancel,
 ) -> io::Result<()> {
+    if cancel.canceled() || Instant::now() >= deadline {
+        return Err(invalid("GPT-Live startup was withdrawn"));
+    }
     let config = json!({"model":"gpt-live-1",
         "instructions":"Delegate each complete caller request to the client. Never perform work or invent results or confirmations.",
         "audio":{"format":{"type":"audio/pcm","rate":24000},"output":{"voice":"marin"}},

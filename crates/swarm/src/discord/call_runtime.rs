@@ -443,18 +443,22 @@ impl Call {
         {
             live.commentary(turn, &text);
         }
-        let cancel = Arc::new(call_speech::RenderCancel::default());
+        let cancel = self.transcriber.renderer();
         self.output.epoch += 1;
         self.output.started = Some(now);
         self.output.ack_until = deadline;
         self.output.cancel = Some(cancel.clone());
         let (generation, epoch) = (self.generation, self.output.epoch);
         let (key, tx) = (key.to_owned(), tx.clone());
-        if thread::Builder::new()
-            .spawn(move || {
-                let audio = (backends.render)(&cancel, &key, &text);
-                drop(permit);
-                let _ = tx.send(Speech::Render(generation, epoch, audio));
+        if cancel
+            .clone()
+            .spawn(permit, now + call_speech::RENDER_TIMEOUT, move || {
+                let audio = if cancel.canceled() {
+                    Err(invalid("call readout was withdrawn"))
+                } else {
+                    (backends.render)(&cancel, &key, &text)
+                };
+                Some((tx, Speech::Render(generation, epoch, audio)))
             })
             .is_err()
         {
@@ -465,6 +469,7 @@ impl Call {
 
 impl Drop for Call {
     fn drop(&mut self) {
+        self.transcriber.revoke();
         self.publications.bind(None);
         if let Some(live) = &self.live {
             live.cancel();
@@ -502,7 +507,7 @@ struct Calls {
     backends: Backends,
 }
 
-enum Speech {
+pub(super) enum Speech {
     Text(u64, u64, Utterance, io::Result<String>),
     Render(u64, u64, io::Result<Vec<u8>>),
 }
@@ -591,13 +596,13 @@ impl Calls {
     }
 
     fn end(&mut self, socket: &mut gateway::Connection) -> io::Result<()> {
+        self.current.take();
         if self.status.load(Ordering::Acquire) != SUSPENDED {
             self.status.store(
                 if self.key_valid { WAITING } else { UNAVAILABLE },
                 Ordering::Release,
             );
         }
-        self.current.take();
         if let Some(leave) = self.room.leave() {
             gateway::send(socket, leave)?;
         }
@@ -630,6 +635,10 @@ impl Calls {
     fn permitted(&self, now: Instant, ready: &AtomicBool) -> bool {
         ready.load(Ordering::Acquire)
             && self.key_valid
+            && !self
+                .current
+                .as_ref()
+                .is_some_and(|call| call.transcriber.revoked())
             && (!self.room.is_team() || self.approved.is_some_and(|(_, until)| now < until))
     }
 
@@ -640,7 +649,8 @@ impl Calls {
         publications: &Arc<Readouts>,
         ready: &AtomicBool,
     ) -> io::Result<()> {
-        let discussion_ready = ready.load(Ordering::Acquire);
+        let speech_ready = call_speech::healthy();
+        let discussion_ready = speech_ready && ready.load(Ordering::Acquire);
         let now = Instant::now();
         if now >= self.next_key_check {
             self.key_valid = load_token(&self.key_file).is_ok_and(|key| key == self.key);
@@ -673,7 +683,8 @@ impl Calls {
         }
         let pending = self.read_auth(socket)?;
         let now = Instant::now();
-        if self.permitted(now, ready)
+        if speech_ready
+            && self.permitted(now, ready)
             && let Some((generation, speakers)) = self.room.begin_verified(
                 now,
                 crate::ipc::spawn::now_ms(),
@@ -758,7 +769,10 @@ impl Calls {
                     call.output.play = Some((cue(), 0, now));
                     call.output.started = Some(now);
                     if self.backends.live {
-                        call.live = Some(super::call_live::Live::start(self.key.clone()));
+                        call.live = Some(super::call_live::Live::start(
+                            self.key.clone(),
+                            call.transcriber.renderer(),
+                        ));
                     }
                 }
                 Ok(Some(Event::Audio { speaker, pcm })) => {
@@ -1038,16 +1052,17 @@ impl Calls {
         let (key, tx) = (self.key.clone(), self.tx.clone());
         let transcriber = call.transcriber.clone();
         let transcribe = self.backends.transcribe;
-        if thread::Builder::new()
-            .spawn(move || {
-                let text = if turn.last_voice.elapsed() > Duration::from_secs(2) {
+        if call
+            .transcriber
+            .spawn(permit, move || {
+                let text = if transcriber.check().is_err()
+                    || turn.last_voice.elapsed() > Duration::from_secs(2)
+                {
                     Err(invalid("call transcription expired before dispatch"))
                 } else {
                     transcribe(&transcriber, &key, &turn.pcm)
                 };
-                // Receiving this result can immediately start the waiting utterance.
-                drop(permit);
-                let _ = tx.send(Speech::Text(generation, sequence, turn, text));
+                Some((tx, Speech::Text(generation, sequence, turn, text)))
             })
             .is_err()
         {
@@ -1109,6 +1124,8 @@ impl Calls {
 
 impl Drop for Calls {
     fn drop(&mut self) {
+        self.current.take();
+        call_speech::quiescent();
         if self.status.load(Ordering::Acquire) != SUSPENDED {
             self.status.store(UNAVAILABLE, Ordering::Release);
         }

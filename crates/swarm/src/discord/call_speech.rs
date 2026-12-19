@@ -1,19 +1,18 @@
 //! Separate speech transport. Transcripts never get authority from generated audio.
 use super::call_floor::FRAME_BYTES;
+use super::call_runtime::{Permit, Speech};
 use super::config::invalid;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::{Message, client_tls_with_config, protocol::WebSocketConfig};
 use ureq::unversioned::{
-    resolver::DefaultResolver,
+    resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
     transport::{
         Buffers, ConnectionDetails, Connector, NextTimeout, RustlsConnector, TcpConnector,
         Transport,
@@ -25,20 +24,193 @@ const TRANSCRIBE: &str = "https://api.openai.com/v1/audio/transcriptions";
 const RENDER: &str = "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini";
 const MAX_AUDIO_EVENT: usize = 128 * 1024;
 const MAX_READOUT: usize = 12 * 24_000 * 2;
+const TRANSCRIPTION: Duration = Duration::from_secs(8);
+pub(super) const RENDER_TIMEOUT: Duration = Duration::from_secs(12);
+const RESOLVE: Duration = Duration::from_secs(3);
+
+// All three transports share the call fence. Interrupting a readout only closes its request.
+#[derive(Debug, Default)]
+struct Generation {
+    revoked: bool,
+    in_flight: usize,
+}
+
+#[derive(Debug, Default)]
+struct Request {
+    canceled: bool,
+    deadline: Option<Instant>,
+    resolving_until: Option<Instant>,
+}
+
+impl Request {
+    fn expired(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|end| now >= end)
+            || self.resolving_until.is_some_and(|end| now >= end)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Grant {
+    generation: Arc<Mutex<Generation>>,
+    request: Arc<Mutex<Request>>,
+}
+
+impl Grant {
+    fn child(&self) -> Self {
+        Self {
+            generation: self.generation.clone(),
+            request: Arc::default(),
+        }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        self.live().map(drop)
+    }
+
+    fn live(&self) -> io::Result<MutexGuard<'_, Generation>> {
+        let generation = self.generation.lock().unwrap();
+        let request = self.request.lock().unwrap();
+        if generation.revoked || request.canceled || request.expired(Instant::now()) {
+            return Err(invalid("speech was withdrawn"));
+        }
+        Ok(generation)
+    }
+
+    // Reserve this transport write under the revocation lock. Never hold it during I/O.
+    fn authorize(&self, bytes: usize) -> io::Result<WriteGrant<'_>> {
+        self.live()?.in_flight += bytes;
+        Ok(WriteGrant { grant: self, bytes })
+    }
+
+    fn cancel(&self) {
+        let _generation = self.generation.lock().unwrap();
+        let mut request = self.request.lock().unwrap();
+        request.canceled = true;
+        // Live has no request deadline after startup. Bound its final socket shutdown.
+        request
+            .deadline
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+    }
+
+    fn revoke(&self) {
+        self.generation.lock().unwrap().revoked = true;
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.request.lock().unwrap().expired(now)
+    }
+
+    fn lookup<T, E: From<io::Error>>(
+        &self,
+        resolve: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.check()?;
+        self.request.lock().unwrap().resolving_until = Some(Instant::now() + RESOLVE);
+        let result = resolve();
+        self.check()?;
+        self.request.lock().unwrap().resolving_until = None;
+        result
+    }
+}
+
+struct WriteGrant<'a> {
+    grant: &'a Grant,
+    bytes: usize,
+}
+
+impl Drop for WriteGrant<'_> {
+    fn drop(&mut self) {
+        self.grant.generation.lock().unwrap().in_flight -= self.bytes;
+    }
+}
+
+// The connector can replace its Gateway while a canceled worker is still in DNS or TLS.
+static WORKERS: Workers = Workers(Mutex::new(Vec::new()));
+
+#[derive(Default)]
+struct Workers(Mutex<Vec<Worker>>);
+
+type Delivery = Option<(mpsc::Sender<Speech>, Speech)>;
+
+struct Worker {
+    permit: Permit,
+    grant: Grant,
+    handle: JoinHandle<Delivery>,
+}
+
+impl Workers {
+    fn spawn(
+        &self,
+        permit: Permit,
+        grant: &Grant,
+        deadline: Instant,
+        run: impl FnOnce() -> Delivery + Send + 'static,
+    ) -> io::Result<()> {
+        let mut workers = self.0.lock().unwrap();
+        grant.request.lock().unwrap().deadline = Some(deadline);
+        grant.check()?;
+        let entry = grant.clone();
+        let handle = thread::Builder::new().spawn(move || {
+            entry.check().ok()?;
+            let delivery = run();
+            // The Gateway can be offline when this exits. Discard revoked PCM here.
+            entry.check().ok()?;
+            delivery
+        })?;
+        workers.push(Worker {
+            permit,
+            grant: grant.clone(),
+            handle,
+        });
+        Ok(())
+    }
+
+    fn reap(&self, now: Instant) -> (bool, bool) {
+        let mut workers = self.0.lock().unwrap();
+        let mut healthy = true;
+        for index in (0..workers.len()).rev() {
+            if workers[index].handle.is_finished() {
+                let worker = workers.swap_remove(index);
+                let result = worker.handle.join();
+                drop(worker.permit);
+                if worker.grant.generation.lock().unwrap().revoked
+                    || worker.grant.request.lock().unwrap().canceled
+                {
+                    continue;
+                }
+                if worker.grant.expired(now.max(Instant::now())) || result.is_err() {
+                    worker.grant.revoke();
+                    healthy = false;
+                } else if let Ok(Some((tx, event))) = result {
+                    let _ = tx.send(event);
+                }
+            } else if workers[index].grant.expired(now) {
+                workers[index].grant.revoke();
+                healthy = false;
+            }
+        }
+        (healthy, workers.is_empty())
+    }
+}
+
+pub(super) fn healthy() -> bool {
+    WORKERS.reap(Instant::now()).0
+}
+
+pub(super) fn quiescent() -> bool {
+    WORKERS.reap(Instant::now()).1
+}
 
 // A TLS handshake can outlive the room, so check every underlying write too.
 #[derive(Debug, Clone)]
 pub(super) struct Guarded<T> {
     pub(super) inner: T,
-    revoked: Arc<AtomicBool>,
+    grant: Grant,
 }
 
 impl<T> Guarded<T> {
-    fn check(&self) -> io::Result<()> {
-        if self.revoked.load(Ordering::Acquire) {
-            return Err(invalid("speech was withdrawn"));
-        }
-        Ok(())
+    pub(super) fn check(&self) -> io::Result<()> {
+        self.grant.check()
     }
 }
 
@@ -55,7 +227,7 @@ impl Connector for Guarded<TcpConnector> {
         self.check()?;
         Ok(connection.map(|inner| Guarded {
             inner,
-            revoked: self.revoked.clone(),
+            grant: self.grant.clone(),
         }))
     }
 }
@@ -66,7 +238,7 @@ impl<T: Transport> Transport for Guarded<T> {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        self.check()?;
+        let _write = self.grant.authorize(amount)?;
         self.inner.transmit_output(amount, timeout)
     }
 
@@ -89,7 +261,7 @@ impl<T: Read> Read for Guarded<T> {
 
 impl<T: Write> Write for Guarded<T> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.check()?;
+        let _write = self.grant.authorize(bytes.len())?;
         self.inner.write(bytes)
     }
 
@@ -102,9 +274,51 @@ impl<T: Write> Write for Guarded<T> {
 pub(super) type Transcriber = Guarded<ureq::Agent>;
 
 impl Transcriber {
+    pub(super) fn revoke(&self) {
+        self.grant.revoke();
+    }
+
+    pub(super) fn revoked(&self) -> bool {
+        self.grant.generation.lock().unwrap().revoked
+    }
+
+    pub(super) fn spawn(
+        &self,
+        permit: Permit,
+        run: impl FnOnce() -> Delivery + Send + 'static,
+    ) -> io::Result<()> {
+        WORKERS.spawn(permit, &self.grant, Instant::now() + TRANSCRIPTION, run)
+    }
+
+    pub(super) fn renderer(&self) -> Arc<RenderCancel> {
+        Arc::new(RenderCancel {
+            grant: self.grant.child(),
+            socket: Mutex::default(),
+        })
+    }
+
     pub(super) fn shutdown(&self) {
-        self.revoked.store(true, Ordering::Release);
+        self.revoke();
         self.inner.clone().shutdown();
+    }
+}
+
+impl<R: Resolver> Resolver for Guarded<R> {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let start = Instant::now();
+        // A timed DefaultResolver detaches a lookup thread. Keep DNS on our tracked worker.
+        let addresses = self
+            .grant
+            .lookup(|| self.inner.resolve(uri, config, NextTimeout::default()))?;
+        if start.elapsed() >= *timeout.after {
+            return Err(ureq::Error::Timeout(timeout.reason));
+        }
+        Ok(addresses)
     }
 }
 
@@ -113,22 +327,25 @@ pub(super) fn transcription_session() -> Transcriber {
         .https_only(true)
         .max_redirects(0)
         .proxy(None)
-        .timeout_global(Some(Duration::from_secs(8)))
-        .timeout_resolve(Some(Duration::from_secs(3)))
+        .timeout_global(Some(TRANSCRIPTION))
+        .timeout_resolve(Some(RESOLVE))
         .timeout_connect(Some(Duration::from_secs(3)))
         .build();
-    let revoked = Arc::new(AtomicBool::new(false));
+    let grant = Grant::default();
     let tcp = Guarded {
         inner: TcpConnector::default(),
-        revoked: revoked.clone(),
+        grant: grant.clone(),
     };
     Guarded {
         inner: ureq::Agent::with_parts(
             config,
             tcp.chain(RustlsConnector::default()),
-            DefaultResolver::default(),
+            Guarded {
+                inner: DefaultResolver::default(),
+                grant: grant.clone(),
+            },
         ),
-        revoked,
+        grant,
     }
 }
 
@@ -196,27 +413,46 @@ fn transcription_body(boundary: &str, pcm: &[u8]) -> Vec<u8> {
 
 #[derive(Default)]
 pub(super) struct RenderCancel {
-    revoked: Arc<AtomicBool>,
+    grant: Grant,
     socket: Mutex<Option<TcpStream>>,
 }
 
 impl RenderCancel {
+    pub(super) fn spawn(
+        &self,
+        permit: Permit,
+        deadline: Instant,
+        run: impl FnOnce() -> Delivery + Send + 'static,
+    ) -> io::Result<()> {
+        WORKERS.spawn(permit, &self.grant, deadline, run)
+    }
+
+    pub(super) fn live_ready(&self) -> io::Result<()> {
+        self.grant.check()?;
+        let mut request = self.grant.request.lock().unwrap();
+        if request.canceled || request.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(invalid("speech session startup expired"));
+        }
+        request.deadline = None;
+        Ok(())
+    }
+
     pub(super) fn cancel(&self) {
-        self.revoked.store(true, Ordering::Release);
+        self.grant.cancel();
         if let Some(socket) = self.socket.lock().unwrap().take() {
             let _ = socket.shutdown(Shutdown::Both);
         }
     }
 
     pub(super) fn canceled(&self) -> bool {
-        self.revoked.load(Ordering::Acquire)
+        self.grant.check().is_err()
     }
 
     fn connect(&self, stream: TcpStream) -> io::Result<Guarded<TcpStream>> {
         let mut registered = self.socket.lock().unwrap();
         let socket = Guarded {
             inner: stream,
-            revoked: self.revoked.clone(),
+            grant: self.grant.clone(),
         };
         socket.check()?;
         *registered = Some(socket.inner.try_clone()?);
@@ -233,7 +469,7 @@ pub(super) fn render(cancel: &RenderCancel, key: &str, text: &str) -> io::Result
     {
         return Err(invalid("invalid call publication readout"));
     }
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + RENDER_TIMEOUT;
     let mut socket = speech_socket(RENDER, key, cancel, deadline)?;
     let command = json!({
         "type":"response.create", "response":{
@@ -243,6 +479,7 @@ pub(super) fn render(cancel: &RenderCancel, key: &str, text: &str) -> io::Result
             "audio":{"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"marin"}}
         }
     });
+    cancel.grant.check()?;
     socket
         .send(Message::Text(command.to_string().into()))
         .map_err(|_| invalid("speech readout request failed"))?;
@@ -280,7 +517,8 @@ pub(super) fn speech_socket(
         return Err(invalid("invalid speech credential"));
     }
     let mut stream = None;
-    for address in (API, 443).to_socket_addrs()? {
+    let addresses = cancel.grant.lookup(|| (API, 443).to_socket_addrs())?;
+    for address in addresses {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || cancel.canceled() {
             break;
@@ -293,12 +531,14 @@ pub(super) fn speech_socket(
         }
     }
     let stream = stream.ok_or_else(|| invalid("speech TCP connection failed"))?;
+    cancel.grant.check()?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let stream = cancel.connect(stream)?;
     let mut request = endpoint
         .into_client_request()
         .map_err(|_| invalid("speech WebSocket request failed"))?;
+    cancel.grant.check()?;
     request.headers_mut().insert(
         "Authorization",
         format!("Bearer {key}")
@@ -406,6 +646,206 @@ fn exactly_one(value: &Value) -> Option<&Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    #[test]
+    fn revocation_fences_all_three_transports_before_shutdown() -> io::Result<()> {
+        let owner = transcription_session();
+        let first = owner.renderer();
+        let live = owner.renderer();
+        first.cancel();
+        assert!(!live.canceled());
+        assert!(owner.check().is_ok());
+        let render = owner.renderer();
+        let (release, barrier) = mpsc::channel();
+        let held = owner.clone();
+        let (left, mut peer) = UnixStream::pair()?;
+        let worker = thread::spawn(move || {
+            barrier.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(held.check().is_err());
+            for grant in [&render.grant, &live.grant] {
+                let mut socket = Guarded {
+                    inner: &left,
+                    grant: grant.clone(),
+                };
+                assert!(socket.write_all(b"credentials").is_err());
+                assert!(socket.write_all(b"commentary").is_err());
+            }
+        });
+        owner.revoke();
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(peer.read(&mut [0])?, 0);
+        assert!(owner.renderer().canceled());
+        assert!(transcription_session().check().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_dns_retains_the_permit_and_blocks_overdue_media_until_exit() -> io::Result<()> {
+        static SLOTS: AtomicU8 = AtomicU8::new(0);
+        let workers = Workers::default();
+        let owner = transcription_session();
+        let held = owner.clone();
+        let (paused, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (resolved, outcome) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let deadline = Instant::now() + TRANSCRIPTION;
+        workers.spawn(
+            Permit::take(&SLOTS).unwrap(),
+            &owner.grant,
+            deadline,
+            move || {
+                let lookup = held.grant.lookup(|| -> io::Result<()> {
+                    paused.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Ok(())
+                });
+                resolved.send(lookup.is_err()).unwrap();
+                Some((tx, Speech::Render(1, 1, Ok(vec![42]))))
+            },
+        )?;
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        let until = owner.grant.request.lock().unwrap().resolving_until.unwrap();
+        assert!(until < deadline);
+        let successor = Permit::take(&SLOTS).unwrap();
+        assert!(Permit::take(&SLOTS).is_none());
+        assert_eq!(
+            workers.reap(until - Duration::from_millis(1)),
+            (true, false)
+        );
+        assert_eq!(workers.reap(until), (false, false));
+        assert!(owner.revoked());
+        assert_eq!(SLOTS.load(Ordering::Acquire), 2);
+        release.send(()).unwrap();
+        assert!(outcome.recv_timeout(Duration::from_secs(2)).unwrap());
+        while !workers.reap(Instant::now()).1 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(SLOTS.load(Ordering::Acquire), 1);
+        drop(successor);
+        assert_eq!(SLOTS.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn canceled_live_read_keeps_its_slot_but_cannot_deliver_into_the_next_call() -> io::Result<()> {
+        static SLOTS: AtomicU8 = AtomicU8::new(0);
+        let workers = Workers::default();
+        let owner = transcription_session();
+        let live = owner.renderer();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let mut socket = live.connect(TcpStream::connect(listener.local_addr()?)?)?;
+        socket
+            .inner
+            .set_read_timeout(Some(Duration::from_secs(3)))?;
+        let _peer = listener.accept()?;
+        let (tx, rx) = mpsc::channel();
+        let stale = tx.clone();
+        let (paused, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let deadline = Instant::now() + RENDER_TIMEOUT;
+        workers.spawn(
+            Permit::take(&SLOTS).unwrap(),
+            &live.grant,
+            deadline,
+            move || {
+                paused.send(()).unwrap();
+                assert!(!matches!(socket.read(&mut [0]), Ok(1)));
+                resume.recv_timeout(Duration::from_secs(3)).unwrap();
+                Some((stale, Speech::Render(1, 1, Ok(vec![1]))))
+            },
+        )?;
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        live.live_ready()?;
+        assert_eq!(workers.reap(deadline), (true, false));
+        owner.revoke();
+        live.cancel();
+        assert_eq!(workers.reap(deadline), (false, false));
+        let next = transcription_session();
+        workers.spawn(
+            Permit::take(&SLOTS).unwrap(),
+            &next.renderer().grant,
+            deadline,
+            move || Some((tx, Speech::Render(2, 1, Ok(vec![2])))),
+        )?;
+        while SLOTS.load(Ordering::Acquire) == 2 {
+            assert!(Instant::now() < deadline);
+            assert!(workers.reap(Instant::now()).0);
+            thread::yield_now();
+        }
+        assert!(matches!(rx.try_recv(), Ok(Speech::Render(2, 1, Ok(_)))));
+        release.send(()).unwrap();
+        while !workers.reap(Instant::now()).1 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(SLOTS.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn revocation_interrupts_multipart_upload_between_writes() -> io::Result<()> {
+        #[derive(Debug)]
+        struct Upload(UnixStream, Vec<u8>);
+        impl Transport for Upload {
+            fn buffers(&mut self) -> &mut dyn Buffers {
+                unreachable!()
+            }
+            fn transmit_output(
+                &mut self,
+                amount: usize,
+                _: NextTimeout,
+            ) -> Result<(), ureq::Error> {
+                self.0.write_all(&self.1[..amount])?;
+                self.0.read_exact(&mut [0])?;
+                Ok(())
+            }
+            fn await_input(&mut self, _: NextTimeout) -> Result<bool, ureq::Error> {
+                unreachable!()
+            }
+            fn is_open(&mut self) -> bool {
+                true
+            }
+        }
+        let (pipe, mut peer) = UnixStream::pair()?;
+        pipe.set_read_timeout(Some(Duration::from_secs(2)))?;
+        peer.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let owner = transcription_session();
+        let body = transcription_body("fixture", &[3; 2 * FRAME_BYTES]);
+        let mut upload = Guarded {
+            inner: Upload(pipe, body.clone()),
+            grant: owner.grant.clone(),
+        };
+        let worker = thread::spawn(move || {
+            upload
+                .transmit_output(FRAME_BYTES, NextTimeout::default())
+                .unwrap();
+            assert!(
+                upload
+                    .transmit_output(FRAME_BYTES, NextTimeout::default())
+                    .is_err()
+            );
+        });
+        let mut before = [0; FRAME_BYTES];
+        peer.read_exact(&mut before)?;
+        assert_eq!(before, body[..FRAME_BYTES]);
+        owner.revoke();
+        assert_eq!(
+            owner.grant.generation.lock().unwrap().in_flight,
+            FRAME_BYTES
+        );
+        peer.write_all(&[1])?;
+        worker.join().unwrap();
+        assert_eq!(peer.read(&mut [0])?, 0);
+        assert_eq!(owner.grant.generation.lock().unwrap().in_flight, 0);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "billed synthetic speech round trip, requires SWARM_LIVE_SPEECH_DIR"]
@@ -433,9 +873,8 @@ mod tests {
 
     #[test]
     fn revoked_transcription_does_not_dial_after_resolution() {
-        use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
         #[derive(Debug)]
-        struct RevokeAfterLookup(Arc<AtomicBool>);
+        struct RevokeAfterLookup(Grant);
 
         impl Resolver for RevokeAfterLookup {
             fn resolve(
@@ -444,15 +883,16 @@ mod tests {
                 config: &ureq::config::Config,
                 timeout: NextTimeout,
             ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+                assert!(timeout.after.is_not_happening());
                 let addr = DefaultResolver::default().resolve(uri, config, timeout)?;
-                self.0.store(true, Ordering::Release);
+                self.0.cancel();
                 Ok(addr)
             }
         }
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let revoked = Arc::new(AtomicBool::new(false));
+        let grant = Grant::default();
         let agent = ureq::Agent::with_parts(
             ureq::Agent::config_builder()
                 .proxy(None)
@@ -460,13 +900,16 @@ mod tests {
                 .build(),
             Guarded {
                 inner: TcpConnector::default(),
-                revoked: revoked.clone(),
+                grant: grant.clone(),
             },
-            RevokeAfterLookup(revoked.clone()),
+            Guarded {
+                inner: RevokeAfterLookup(grant.clone()),
+                grant: grant.clone(),
+            },
         );
         let url = format!("http://{}/", listener.local_addr().unwrap());
         assert!(agent.post(url).send("test").is_err());
-        assert!(revoked.load(Ordering::Acquire));
+        assert!(grant.check().is_err());
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -525,7 +968,7 @@ mod tests {
         let held = owner.clone();
         let mut upload = Guarded {
             inner: Recorded::default(),
-            revoked: held.revoked.clone(),
+            grant: held.grant.clone(),
         };
         upload.transmit_output(123, NextTimeout::default()).unwrap();
         owner.shutdown();
@@ -537,7 +980,7 @@ mod tests {
         let cancel = RenderCancel::default();
         let mut socket = Guarded {
             inner: Vec::new(),
-            revoked: cancel.revoked.clone(),
+            grant: cancel.grant.clone(),
         };
         socket.write_all(b"handshake").unwrap();
         cancel.cancel();
