@@ -84,19 +84,9 @@ impl Inbox {
         self.write_locked(next)
     }
 
-    pub(super) fn recent_without_reply(&self, id: &str, now: u64) -> bool {
-        let row = self.message(id);
-        let receipt = &row["native_completion"];
-        let proof = &receipt["proof"];
-        proof["publications"].as_array().is_some_and(Vec::is_empty)
-            && proof["completed_at"]
-                .as_u64()
-                .and_then(|at| now.checked_sub(at))
-                .is_some_and(|age| age < reply_notice::WINDOW_MS)
-            && self.data["late_invalidations"][id].is_null()
-            && hash(proof).is_ok_and(|digest| receipt["digest"] == digest)
-            && completion_matches(id, row, proof, self.identity()[0])
-            && !self.final_reply_exists(id)
+    pub(super) fn recent_without_reply(&self, now: u64) -> Option<&str> {
+        let id = silent_primary(&self.data, now)?;
+        (!self.final_reply_exists(id)).then_some(id)
     }
 
     fn next_quiet_reply(
@@ -310,6 +300,33 @@ impl Inbox {
         }
         true
     }
+}
+
+// An older Discord request can finish last after cancellation and a new edit.
+// Pick the latest completion before checking for a reply. Never fall back to an older one.
+pub(super) fn silent_primary(data: &Value, now: u64) -> Option<&str> {
+    if data["identity"].as_array()?.len() != 5 || !data["team_discussion"].is_null() {
+        return None;
+    }
+    let (at, _, id, row) = data["messages"]
+        .as_object()?
+        .iter()
+        .filter_map(|(id, row)| {
+            if row["state"] != "accepted" {
+                return None;
+            }
+            let at = row["native_completion"]["proof"]["completed_at"].as_u64()?;
+            Some((at, id.parse::<u64>().ok()?, id, row))
+        })
+        .max_by_key(|(at, id, ..)| (*at, *id))?;
+    let receipt = &row["native_completion"];
+    let proof = &receipt["proof"];
+    (now.checked_sub(at)? < reply_notice::WINDOW_MS
+        && proof["publications"].as_array()?.is_empty()
+        && data["late_invalidations"][id].is_null()
+        && receipt["digest"] == hash(proof).ok()?
+        && completion_matches(id, row, proof, data["identity"][0].as_str()?))
+    .then_some(id)
 }
 
 fn quiet_first_due(proof: &Value) -> Option<u64> {

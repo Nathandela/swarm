@@ -254,14 +254,7 @@ impl Tickets {
         let mut used: HashSet<_> = self.by_message.values().map(|t| t.code.clone()).collect();
         let claimed = claimed(inbox);
         let mut view = View::default();
-        let mut last_completed = 0;
         for (id, row) in messages {
-            if slot == "primary"
-                && row["state"] == "accepted"
-                && row["native_completion"].is_object()
-            {
-                last_completed = last_completed.max(id.parse::<u64>().unwrap_or_default());
-            }
             let phase = match field(row, "state") {
                 "prepared" => Phase::Saved,
                 "sending" => Phase::Sending,
@@ -324,12 +317,11 @@ impl Tickets {
             });
         }
         // Recovery is read-only. A silent turn is never put back in the work queue.
-        if last_completed != 0 {
-            let id = last_completed.to_string();
-            let row = inbox.message(&id);
-            if owner_source(inbox, &id, row)? && inbox.recent_without_reply(&id, now) {
-                view.recent_without_reply = Some(id);
-            }
+        if slot == "primary"
+            && let Some(id) = inbox.recent_without_reply(now)
+            && owner_source(inbox, id, inbox.message(id))?
+        {
+            view.recent_without_reply = Some(id.to_owned());
         }
         view.items
             .sort_unstable_by_key(|item| item.message_id.parse::<u64>().unwrap());
@@ -530,13 +522,12 @@ mod tests {
         assert_eq!(std::fs::read(&q.inbox.file).unwrap(), before);
     }
 
-    #[test]
-    fn no_written_reply_is_a_recent_verified_observation_and_never_work() -> io::Result<()> {
-        let mut q = Queue::new();
-        let row = q.inbox.message("101");
+    fn complete(inbox: &mut Inbox, id: &str, now: u64, publications: &[String]) -> io::Result<()> {
+        let turn = format!("turn-{id}");
+        let row = inbox.message(id);
         let rev = field(row, "revision").to_owned();
         let binding = json!({"conversation_id":"discord-teammate-first","provider":"codex"});
-        let origin = json!({"message_id":"101","installation_id":"fixture","kind":"owner_direct","actor_id":"300",
+        let origin = json!({"message_id":id,"installation_id":"fixture","kind":"owner_direct","actor_id":"300",
             "requester_id":"300","channel_id":"400","discussion_id":"first",
             "revision":rev,"request_id":row["operation_id"]});
         let nonce = crate::discord::manager_nonce(
@@ -546,15 +537,21 @@ mod tests {
             &binding,
             &json!(0),
         )?;
-        let mut manager = json!({"binding":binding,"input":{"source_id":"101",
+        let mut manager = json!({"binding":binding,"input":{"source_id":id,
             "composer":{"origin":origin,"manager_admission":{"nonce":nonce,"binding":binding,"expected_external_input":0}}}});
-        q.inbox.cutover("101", &rev, manager.clone())?;
-        manager["input"]["turn_id"] = json!("turn");
-        q.inbox.settled_input("101", manager.clone())?;
-        let observation = json!({"state":"completed","native_input_id":nonce,"native_turn_id":"turn","external_input":0});
+        inbox.cutover(id, &rev, manager.clone())?;
+        manager["input"]["turn_id"] = json!(turn);
+        inbox.settled_input(id, manager.clone())?;
+        let observation = json!({"state":"completed","native_input_id":nonce,"native_turn_id":turn,"external_input":0});
+
+        inbox.retire_completed_input(manager, &observation, now, publications, false)
+    }
+
+    #[test]
+    fn no_written_reply_is_a_recent_verified_observation_and_never_work() -> io::Result<()> {
+        let mut q = Queue::new();
         let now = crate::ipc::spawn::now_ms();
-        q.inbox
-            .retire_completed_input(manager, &observation, now, &[], false)?;
+        complete(&mut q.inbox, "101", now, &[])?;
         q.reopen();
         let before = runtime::read_json(&q.inbox.file)?;
         let view = q.view();
@@ -562,10 +559,59 @@ mod tests {
         assert_eq!(view.recent_without_reply.as_deref(), Some("101"));
         assert_eq!(runtime::read_json(&q.inbox.file)?, before);
         assert!(
-            !q.inbox
-                .recent_without_reply("101", now + reply_notice::WINDOW_MS)
+            q.inbox
+                .recent_without_reply(now + reply_notice::WINDOW_MS)
+                .is_none()
         );
         q.inbox.data["messages"]["101"]["native_completion"]["digest"] = json!("changed");
+        assert!(q.view().recent_without_reply.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn recover_tracks_the_last_completed_edit_and_rechecks_its_source() -> io::Result<()> {
+        let mut q = Queue::new();
+        let now = crate::ipc::spawn::now_ms();
+        let code = q.code();
+        assert_eq!(q.cancel(&code, Some(source("101")))?, Outcome::Cancelled);
+        q.inbox.admit(&source("102"))?;
+        complete(&mut q.inbox, "102", now - 1, &[])?;
+        let mut edited = source("101");
+        edited["edited_timestamp"] = json!("2026-12-19T10:30:00Z");
+        edited["content"] = json!("new request");
+        q.inbox.admit(&edited)?;
+        complete(&mut q.inbox, "101", now, &[])?;
+        q.reopen();
+        assert_eq!(q.view().recent_without_reply.as_deref(), Some("101"));
+        assert_eq!(q.inbox.history_references(), [101].into());
+        q.inbox.refresh_personal("101", None, |_| unreachable!())?;
+        q.reopen();
+        assert!(q.inbox.history_references().is_empty());
+        assert!(q.view().recent_without_reply.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_reply_suppresses_recovery_through_compaction_and_the_next_turn() -> io::Result<()> {
+        let mut q = Queue::new();
+        let now = crate::ipc::spawn::now_ms();
+        complete(&mut q.inbox, "101", now - 1, &[])?;
+        let (nonce, proof) = fixture_publication("worker result");
+        let mut data = q.inbox.data.clone();
+        data["outbox"][&nonce] = json!({"proof":proof,"proof_digest":hash(&proof)?,"body":proof["body"],
+            "state":"sent","rest_acknowledged":true,"message_id":"4001"});
+        retention::retire_settled_publications(&mut data, now);
+        q.inbox.save(data)?;
+        q.reopen();
+        assert!(q.view().recent_without_reply.is_none());
+        assert!(q.inbox.history_references().is_empty());
+        let mut expired = q.inbox.data.clone();
+        retention::retire_settled_publications(&mut expired, now + reply_notice::WINDOW_MS);
+        assert!(expired["outbox"][&nonce].is_null());
+        q.inbox.admit(&source("102"))?;
+        complete(&mut q.inbox, "102", now, &["reply".into()])?;
+        retention::retire_settled_publications(&mut q.inbox.data, now);
+        assert!(q.inbox.publication(&nonce).is_null());
         assert!(q.view().recent_without_reply.is_none());
         Ok(())
     }

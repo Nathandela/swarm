@@ -53,6 +53,9 @@ impl Inbox {
                 retain(&watch["source_id"]);
             }
         }
+        if let Some(id) = self.recent_without_reply(crate::ipc::spawn::now_ms()) {
+            retain(&self.message(id)["route"]["message_id"]);
+        }
         ids
     }
 

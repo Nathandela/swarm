@@ -7,6 +7,16 @@ use crate::ipc::field;
 pub(super) fn retire_settled_publications(next: &mut Value, now: u64) {
     let mut outbox = next["outbox"].take();
     if let Some(rows) = outbox.as_object_mut() {
+        // A worker can answer after the original turn ended without any publications.
+        // Keep at most one such final until Recover moves on or its window closes.
+        let later_reply = quiet_reply::silent_primary(next, now).and_then(|source| {
+            rows.iter().find_map(|(nonce, entry)| {
+                (entry["proof"]["source_id"] == source
+                    && entry["proof"]["arguments"]["final"] == true
+                    && (confirmed(entry) || entry["state"] == "aggregated"))
+                    .then(|| nonce.clone())
+            })
+        });
         let unsent_notices: Vec<Value> = rows
             .values()
             .filter(|entry| {
@@ -15,7 +25,8 @@ pub(super) fn retire_settled_publications(next: &mut Value, now: u64) {
             .map(|entry| entry["proof"]["source_id"].clone())
             .collect();
         rows.retain(|nonce, entry| {
-            !settled(next, nonce, entry, now, &unsent_notices)
+            later_reply.as_ref() == Some(nonce)
+                || !settled(next, nonce, entry, now, &unsent_notices)
                 || !replies::remember_publication(next, nonce, entry)
         });
     }
