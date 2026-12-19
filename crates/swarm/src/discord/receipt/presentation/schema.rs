@@ -127,6 +127,10 @@ pub(in crate::discord) fn valid(p: &Value) -> bool {
                     (2..=4).contains(&options.len())
                         && options.iter().enumerate().all(|(n, v)| {
                             safe(v, 36)
+                                && !v
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .eq_ignore_ascii_case("Decline")
                                 && !options[..n].iter().any(|prior| {
                                     prior
                                         .as_str()

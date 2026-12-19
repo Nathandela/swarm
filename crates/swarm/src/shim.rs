@@ -1551,7 +1551,7 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
         &mut stream,
         &json!({
             "type": "hello", "wire_version": SHIM_VERSION, "token": state.token,
-            "capabilities": [crate::supervisor::late_mail_peer::CAP]
+            "capabilities": [crate::supervisor::late_mail_peer::CAP, crate::discord::INBOX_V4]
         }),
     )?;
     let request = runtime::read_control(&mut stream)?;

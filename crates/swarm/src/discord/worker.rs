@@ -253,7 +253,9 @@ pub(super) fn tick(
         return Ok(());
     }
     let mut caps = CAPS.to_vec();
-    if cfg.text("mode") != "personal" {
+    if cfg.text("mode") == "personal" {
+        caps.push(super::INBOX_V4);
+    } else {
         caps.push("worker-discord-guild-origin-v1");
     }
     let Ok(transport) = Client::dial(Path::new(cfg.text("daemon_socket")), &caps) else {

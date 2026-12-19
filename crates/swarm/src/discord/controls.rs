@@ -1,5 +1,7 @@
 //! Owner controls share the personal Gateway and never require a manager turn.
 mod actions;
+mod authority;
+pub(crate) use authority::authorize_control_start;
 pub(in crate::discord) mod callbacks;
 mod launch;
 mod projection;
@@ -42,19 +44,36 @@ struct State {
     slots: OnceLock<Arc<slots::Workers>>,
     cache: Cache,
     epoch: AtomicU64,
+    verified_epoch: AtomicU64,
+    permit: authority::Permit,
     stopped: AtomicBool,
     authorized: AtomicBool,
     ready: AtomicBool,
     notices: mpsc::SyncSender<Notice>,
 }
 
+pub(super) const ANSWER_RECEIPT: &str = "Answer saved. Check /swarm pending for delivery.";
+pub(super) const REPLY_GUIDANCE: &str =
+    "I couldn’t verify the original message. Send a new DM with your request.";
+
 enum Notice {
     Saved(String),
-    Message { key: u64, text: String },
+    Message {
+        key: u64,
+        text: String,
+    },
+    Arm {
+        key: u64,
+        start: VoiceStart,
+        text: String,
+    },
 }
 
 impl State {
     fn current(&self, epoch: u64, generation: &str) -> bool {
+        self.local_epoch(epoch, generation) && self.verified_epoch.load(Ordering::Acquire) == epoch
+    }
+    fn local_epoch(&self, epoch: u64, generation: &str) -> bool {
         !self.stopped.load(Ordering::Acquire)
             && epoch != 0
             && self.epoch.load(Ordering::Acquire) == epoch
@@ -89,6 +108,25 @@ impl State {
             Err(invalid("Expired Discord interaction"))
         } else {
             Ok(())
+        }
+    }
+    fn check_command(&self, event: &Event) -> io::Result<()> {
+        self.check(event)?;
+        if let Err(error) =
+            registration::verify_command(&self.place, &self.cfg, &self.api, &self.registration)
+        {
+            self.unverified(event.epoch);
+            return Err(error);
+        }
+        self.check(event)
+    }
+    fn unverified(&self, epoch: u64) {
+        if self
+            .verified_epoch
+            .compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.voice.revoke();
         }
     }
     fn local_grant(&self) -> bool {
@@ -176,7 +214,8 @@ struct Endpoint {
 
 impl Handler for Endpoint {
     fn current(&self, epoch: u64, generation: &str) -> bool {
-        self.state.current(epoch, generation)
+        // A held remote check still permits a safe status reply and immediate hangup.
+        self.state.local_epoch(epoch, generation)
     }
     fn disconnected(&self, epoch: u64) {
         let s = &self.state;
@@ -190,10 +229,11 @@ impl Handler for Endpoint {
     }
     fn read(&self, event: &Event) -> String {
         let s = &self.state;
-        let voice = if s.registration.command_voice {
+        if !s.current(event.epoch, &event.generation) {
+            return "Controls paused while Discord registration is checked. Text messages still work. Check swarm discord controls show locally.".into();
+        }
+        let voice = if s.cfg.0["calls"].is_object() {
             s.voice.status()
-        } else if s.cfg.0["calls"].is_object() {
-            "automatic"
         } else {
             "off"
         };
@@ -273,6 +313,7 @@ impl Personal {
         api: &Discord,
         registration: Registration,
         continuity: &Continuity,
+        lease: &std::fs::File,
     ) -> io::Result<Self> {
         let (notices, mail) = mpsc::sync_channel(32);
         let (launch, launch_jobs) = Lane::new(1);
@@ -287,6 +328,8 @@ impl Personal {
             slots: OnceLock::new(),
             cache: Cache::new(cfg, registration.generation.clone()),
             epoch: AtomicU64::new(0),
+            verified_epoch: AtomicU64::new(0),
+            permit: Default::default(),
             stopped: AtomicBool::new(false),
             authorized: AtomicBool::new(true),
             ready: AtomicBool::new(false),
@@ -308,7 +351,10 @@ impl Personal {
             callbacks: None,
             epoch: 0,
         };
+        let listener = authority::Listener::open(&place.dir, lease)?;
+        this.spawn("controls-permit", move |s| listener.serve(s))?;
         this.spawn("controls-grant", actions::authority)?;
+        this.spawn("controls-remote", actions::remote)?;
         this.spawn("controls-roster", actions::roster)?;
         this.spawn("controls-sends", move |s| actions::notices(s, mail))?;
         this.spawn("controls-launch", move |s| {
@@ -344,25 +390,48 @@ impl Personal {
             &s.cfg,
             &s.api,
             s.voice.clone(),
-            Arc::new(move |cfg, inbox, dispatcher, tickets| {
+            Arc::new(move |cfg, inbox, dispatcher, tickets, history_ready| {
                 if let Some(s) = weak.upgrade() {
                     s.cache.capture(
                         cfg,
                         inbox,
                         dispatcher,
                         tickets,
-                        s.ready.load(Ordering::Acquire),
-                        false,
+                        s.ready.load(Ordering::Acquire) && history_ready,
+                        !history_ready,
                     );
                 }
             }),
         )?;
         s.slots
             .set(Arc::new(slots))
-            .map_err(|_| invalid("duplicate Discord slot owner"))
+            .map_err(|_| invalid("duplicate Discord slot owner"))?;
+        let weak = Arc::downgrade(s);
+        s.voice
+            .set_transcript_handler(Arc::new(move |agent, origin, text| {
+                let s = weak.upgrade().ok_or_else(stale)?;
+                let result = s
+                    .slots
+                    .get()
+                    .ok_or_else(stale)?
+                    .writer(agent)?
+                    .transcript(origin, text);
+                if result.is_err() {
+                    let text =
+                        "Voice stopped. The last utterance wasn’t saved. Please send it in a DM."
+                            .to_owned();
+                    s.cache.result(text.clone());
+                    let _ = s.notices.try_send(Notice::Message {
+                        key: crate::ipc::spawn::now_ms(),
+                        text,
+                    });
+                }
+                result
+            }));
+        Ok(())
     }
 
-    pub(super) fn connect(&mut self) -> io::Result<(VoiceControl, Arc<Callbacks>)> {
+    pub(super) fn connect(&mut self, verified: bool) -> io::Result<(VoiceControl, Arc<Callbacks>)> {
         self.disconnect();
         let s = &self.endpoint.state;
         self.epoch = self
@@ -370,6 +439,8 @@ impl Personal {
             .checked_add(1)
             .ok_or_else(|| invalid("Discord epoch overflow"))?;
         s.voice.connect(self.epoch);
+        s.verified_epoch
+            .store(if verified { self.epoch } else { 0 }, Ordering::Release);
         s.epoch.store(self.epoch, Ordering::Release);
         let callbacks = Arc::new(Callbacks::start(
             &s.cfg,
@@ -386,8 +457,15 @@ impl Personal {
     pub(super) fn connected(&self) -> bool {
         self.endpoint.state.epoch.load(Ordering::Acquire) == self.epoch
     }
-    pub(super) fn revoke_voice(&self) {
-        self.endpoint.state.voice.revoke();
+    pub(super) fn supervisor_update(&self, required: bool) {
+        self.endpoint
+            .state
+            .cache
+            .update_required
+            .store(required, Ordering::Release);
+    }
+    pub(super) fn verify_remote(&self) -> bool {
+        actions::verified(&self.endpoint.state)
     }
     pub(super) fn project_routes(&self, status: &mut Value) {
         self.endpoint.state.cache.project_routes(status);
@@ -412,7 +490,7 @@ impl Personal {
 
     pub(super) fn ready(&self) {
         let s = &self.endpoint.state;
-        if s.current(self.epoch, &s.registration.generation) {
+        if self.connected() && s.authorized.load(Ordering::Acquire) {
             s.set_ready(true);
         }
     }
@@ -420,8 +498,8 @@ impl Personal {
     pub(super) fn status(&self) -> Value {
         let s = &self.endpoint.state;
         json!({"supported":true,"generation":s.registration.generation,
-            "active":s.authorized.load(Ordering::Acquire),
-            "ready":s.ready.load(Ordering::Acquire),
+            "active":s.current(self.epoch,&s.registration.generation),
+            "ready":s.current(self.epoch,&s.registration.generation) && s.ready.load(Ordering::Acquire),
             "quiescent":s.voice.quiescent(),
             "missed":self.callbacks.as_ref().map_or(0,|c|c.missed())})
     }
@@ -446,13 +524,21 @@ impl Personal {
             );
             inbox.ensure_healthy()?;
         }
+        if let Some(id) = inbox.take_reply_acknowledgement()?
+            && let Ok(key) = id.parse()
+        {
+            s.cache.result(ANSWER_RECEIPT.to_owned());
+            let _ = s.notices.try_send(Notice::Message {
+                key,
+                text: ANSWER_RECEIPT.to_owned(),
+            });
+        }
         if let Some(id) = inbox.take_reply_guidance()?
             && let Ok(key) = id.parse()
         {
             let _ = s.notices.try_send(Notice::Message {
                 key,
-                text: "I couldn’t verify the original message. Send a new DM with your request."
-                    .into(),
+                text: REPLY_GUIDANCE.into(),
             });
         }
         s.cache.capture(
@@ -473,20 +559,6 @@ impl Personal {
             .notices
             .try_send(Notice::Saved(id.to_owned()));
     }
-
-    pub(super) fn command_voice(&self) -> bool {
-        self.endpoint.state.registration.command_voice
-    }
-    pub(super) fn transcript(&self, origin: Value, text: String) -> io::Result<()> {
-        let s = &self.endpoint.state;
-        let scope = s.voice.scope().ok_or_else(stale)?;
-        let slot = field(&scope["launch"], "agent");
-        s.slots
-            .get()
-            .ok_or_else(stale)?
-            .writer(slot)?
-            .transcript(origin, text)
-    }
 }
 
 impl Drop for Personal {
@@ -505,45 +577,63 @@ fn stale() -> io::Error {
 }
 
 impl PersonalTargets for Option<Personal> {
-    fn pending(&self) -> io::Result<Vec<String>> {
-        let Some(slots) = self.as_ref().and_then(|p| p.endpoint.state.slots.get()) else {
-            return Ok(vec![]);
-        };
+    fn pending(&self, primary: &Inbox) -> io::Result<Vec<String>> {
         let mut ids = Vec::new();
         for slot in ["codex", "claude"] {
-            if let Some(writer) = slots.retained(slot)? {
-                let rows = writer.apply(|_, inbox, _, _| {
-                    Ok(json!(
-                        inbox
-                            .pending_ids()
-                            .into_iter()
-                            .map(|id| id.to_string())
-                            .collect::<Vec<_>>()
-                    ))
-                })?;
-                ids.extend(serde_json::from_value::<Vec<String>>(rows)?);
+            // The slot writer independently checks decisions, watches, sends and their sources.
+            // Only a changed human revision needs a new intake pin in primary.
+            let Ok(Some(data)) = primary.selected_snapshot(slot) else {
+                continue;
+            };
+            for (id, row) in data["messages"].as_object().unwrap() {
+                if matches!(field(row, "state"), "prepared" | "cancelled")
+                    && row["reply_target"].is_object()
+                    && primary.late_data()["reply_routes"][id]["slot"] == slot
+                {
+                    ids.push(id.clone());
+                }
             }
         }
         Ok(ids)
     }
 
-    fn locate(&self, id: &str) -> io::Result<Option<(String, Value)>> {
-        let Some(slots) = self.as_ref().and_then(|p| p.endpoint.state.slots.get()) else {
-            return Ok(None);
-        };
+    fn locate(&self, primary: &Inbox, id: &str) -> io::Result<Option<(String, Value)>> {
         let mut found = None;
         for slot in ["codex", "claude"] {
-            if let Some(writer) = slots.retained(slot)? {
-                let id = id.to_owned();
-                let original = writer.apply(move |_, inbox, _, _| {
-                    Ok(receipt::reply_original(inbox.late_data(), &id)?.unwrap_or_default())
-                })?;
-                if !original.is_null() && found.replace((slot.into(), original)).is_some() {
-                    return Err(stale());
-                }
+            if let Some(data) = primary.selected_snapshot(slot)?
+                && let Some(original) = receipt::reply_original(&data, id)?
+                && found.replace((slot.into(), original)).is_some()
+            {
+                return Err(stale());
             }
         }
         Ok(found)
+    }
+
+    fn changed(&self, primary: &Inbox, id: &str) {
+        let Some(slots) = self.as_ref().and_then(|p| p.endpoint.state.slots.get()) else {
+            return;
+        };
+        for slot in ["codex", "claude"] {
+            if let Ok(Some(writer)) = slots.retained(slot)
+                && primary.selected_snapshot(slot).map_or(true, |data| {
+                    data.is_some_and(|d| {
+                        !d["messages"][id].is_null()
+                            || receipt::presentation::reserved(&d, id)
+                            || d["messages"]
+                                .as_object()
+                                .unwrap()
+                                .values()
+                                .any(|row| row["reply_target"]["message_id"] == id)
+                            || d["decisions"].as_object().is_some_and(|rows| {
+                                rows.values().any(|card| card["answer"]["id"] == id)
+                            })
+                    })
+                })
+            {
+                let _ = writer.request_repair();
+            }
+        }
     }
 
     fn admit(&self, slot: &str, source: &Value, target: &Value) -> io::Result<Option<Value>> {
@@ -554,7 +644,7 @@ impl PersonalTargets for Option<Personal> {
             .retained(slot)?
             .ok_or_else(stale)?;
         let (source, target) = (source.clone(), target.clone());
-        let row = writer.apply(move |cfg, inbox, api, _| {
+        let row = writer.repair(move |cfg, inbox, api, _| {
             Ok(inbox
                 .admit_routed(&source, &target, |id| api.owner_message(cfg, id))?
                 .unwrap_or_default())
@@ -570,25 +660,24 @@ impl PersonalTargets for Option<Personal> {
             .retained(slot)?
             .ok_or_else(stale)?;
         let id = id.to_owned();
-        writer.apply(move |_, inbox, _, _| {
-            inbox.withdraw(&id)?;
+        writer.repair(move |_, inbox, _, _| {
+            if !inbox.refresh_personal(&id, None, |_| Ok(None))? {
+                inbox.withdraw(&id)?;
+            }
             Ok(Value::Null)
         })?;
         Ok(())
     }
 
-    fn observe(&self, message: &Value, via: Observation) -> io::Result<()> {
-        let Some(slots) = self.as_ref().and_then(|p| p.endpoint.state.slots.get()) else {
+    fn observe(&self, primary: &mut Inbox, message: &Value, via: Observation) -> io::Result<()> {
+        let Some(slot) = primary.pin_observation(message)? else {
             return Ok(());
         };
-        for slot in ["codex", "claude"] {
-            if let Some(writer) = slots.retained(slot)? {
-                let message = message.clone();
-                writer.apply(move |_, inbox, _, _| {
-                    inbox.observe(&message, via)?;
-                    Ok(Value::Null)
-                })?;
-            }
+        if let Some(slots) = self.as_ref().and_then(|p| p.endpoint.state.slots.get())
+            && let Ok(Some(writer)) = slots.retained(&slot)
+        {
+            // The durable nonce pin is released only on read-back by the intake writer.
+            let _ = writer.observe(message.clone(), via);
         }
         Ok(())
     }

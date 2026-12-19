@@ -35,6 +35,7 @@ use std::net::Shutdown;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -966,14 +967,15 @@ impl State {
     }
 
     fn start(&self, session: &Session) -> io::Result<Value> {
-        self.start_checked(session, || Ok(None))
+        let (mut shim, bootstrap) = self.prepare_shim(session, None)?;
+        self.finish_start(session, shim.spawn()?, &bootstrap)
     }
 
-    fn start_checked<'a>(
+    fn prepare_shim(
         &self,
         session: &Session,
-        authorize: impl FnOnce() -> io::Result<Option<guarded::Permit<'a>>>,
-    ) -> io::Result<Value> {
+        session_hash: Option<&str>,
+    ) -> io::Result<(Command, Value)> {
         let root = self
             .root
             .parent()
@@ -983,7 +985,16 @@ impl State {
         } else {
             crate::clean::DiagnosticLog::path(root)
         };
-        session.start(&log, authorize()?)?;
+        session.prepare_shim(&log, session_hash)
+    }
+
+    fn finish_start(
+        &self,
+        session: &Session,
+        child: Child,
+        bootstrap: &Value,
+    ) -> io::Result<Value> {
+        session.bootstrap(child, bootstrap)?;
         session.await_ready()?;
         self.pilot_refresh(session);
         let _ = self.handoff_wake.try_send(());
@@ -1367,7 +1378,7 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
         .flatten()
         .filter_map(Value::as_str)
         .filter(|cap| {
-            if *cap == crate::refresh::CAP {
+            if matches!(*cap, crate::refresh::CAP | ipc::guarded::CAP) {
                 return state.stopped_go.is_none();
             }
             if let Some(legacy) = &state.stopped_go {
@@ -1403,7 +1414,7 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
                         | "agy-permission-cli-v1"
                         | "subscribe"
                         | "owner-launch"
-                        | ipc::guarded::CAP
+                        | crate::discord::INBOX_V4
                         | "hands-off-handoff"
                         | "claude-batch-takeover-v1"
                         | context_guard::CAPABILITY
@@ -1798,12 +1809,17 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
             "manager_runtime" | "manager_input_status" | "manager_resolve_call"
                 if caps.contains(&"manager-provenance") => state.session(&request).and_then(|session| {
                     let result = (|| {
+                        if op == "manager_runtime" && caps.contains(&crate::discord::INBOX_V4) {
+                            session.require_discord_inbox()?;
+                        }
                         if op == "manager_runtime" && session.dispatcher_runtime_has_draft(&request)? {
                             return Ok(json!({"op":"error","error_code":manager_terminal::CODE,"error":manager_terminal::UNRESOLVED}));
                         }
                         session.manager_operation(&request)
                     })();
                     let body = match result {
+                        Err(error) if op == "manager_runtime" && error.kind() == io::ErrorKind::Unsupported =>
+                            json!({"op":"error","error_code":"capability_refused","error":crate::discord::SHIM_UPGRADE}),
                         Err(error) if op == "manager_runtime" && matches!(error.kind(),io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
                             json!({"op":"error","error_code":"temporarily_unavailable","error":"manager runtime snapshot is busy"}),
                         result => result?,
@@ -1955,6 +1971,9 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
                 reply(&writer,state,json!({"op":"native_decision_status","session_id":id,"operation_id":operation,"native_decision_receipt":result}))
             }),
             "semantic_target" if caps.contains(&"semantic-target") => state.session(&request).and_then(|session| {
+                if caps.contains(&crate::discord::INBOX_V4) {
+                    session.require_discord_inbox()?;
+                }
                 let instance = session.semantic_target()?;
                 reply(&writer,state,json!({"op":"semantic_target","session_id":request["session_id"],"semantic_target_instance":instance}))
             }),
@@ -1985,6 +2004,9 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
                     return reply(&writer,state,json!({"op":"error","error_code":"op_not_implemented","error":"requires manager provenance and message origin"}));
                 }
                 let body = &request["composer_send"];
+                if caps.contains(&crate::discord::INBOX_V4) && !body["origin"].is_null() {
+                    session.require_discord_inbox()?;
+                }
                 if session.is_discord_manager() && body["manager_admission"].is_null() {
                     let id = field(&request,"session_id");
                     let instance = field(body,"session_instance");

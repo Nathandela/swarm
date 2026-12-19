@@ -30,6 +30,7 @@ fn display(key: &str, watch: &Value) -> io::Result<Value> {
         .iter()
         .map(|(mode, label)| button(&ticket, label, mode, false))
         .collect::<io::Result<Vec<_>>>()?;
+    let content = labeled(&watch["discussion_slot"], content)?;
     Ok(message(&content, buttons, true))
 }
 
@@ -59,16 +60,37 @@ fn valid_watch(key: &str, watch: &Value) -> bool {
         && runtime::valid_id(field(watch, "generation"))
         && matches!(field(watch, "mode"), "changes" | "hourly" | "stop")
         && jobs.values().all(|job| {
+            let worker = &job["worker"];
             job["sequence"].as_u64().is_some_and(|s| s > 0)
-                && job["producer"].is_string()
-                && job["attempt"].is_string()
+                && job["sequence"] == worker["sequence"]
+                && job["attempt"] == worker["binding"]["Attempt"]
+                && !field(job, "attempt").is_empty()
+                && hash(&worker["binding"]).is_ok_and(|binding| job["producer"] == binding)
                 && matches!(field(job, "phase"), "running" | "waiting" | "finished")
         })
 }
 
+fn obligated(data: &Value, key: &str, watch: &Value) -> bool {
+    let Ok(expected) = (watch["mode"] != "stop")
+        .then(|| display(key, watch))
+        .transpose()
+    else {
+        return false;
+    };
+    watch["revision"].as_u64().is_some_and(|revision| {
+        views::obligated(
+            data,
+            key,
+            field(watch, "generation"),
+            revision,
+            expected.as_ref(),
+        )
+    })
+}
+
 pub(super) fn validate(data: &Value) -> io::Result<()> {
     if rows(&data["watches"]).count() > MAX_WATCHES
-        || rows(&data["watches"]).any(|(key, w)| !valid_watch(key, w))
+        || rows(&data["watches"]).any(|(key, w)| !valid_watch(key, w) || !obligated(data, key, w))
     {
         return Err(bad());
     }
@@ -77,13 +99,79 @@ pub(super) fn validate(data: &Value) -> io::Result<()> {
 
 pub(super) fn valid_view(data: &Value, key: &str, generation: &str, payload: &Value) -> bool {
     let watch = &data["watches"][key];
+    let id = field(watch, "source_id");
+    let row = &data["messages"][id];
+    let binding = &watch["binding"];
+    let parent = crate::supervisor::mail::parent_hash(field(row, "native_input_id"));
     watch["generation"] == generation
         && watch["mode"] != "stop"
         && valid_watch(key, watch)
-        && watch["binding"] == data["manager"]["binding"]
-        && data["messages"][field(watch, "source_id")]["state"] == "accepted"
-        && data["messages"][field(watch, "source_id")]["revision"] == watch["owner_revision"]
+        && binding == &data["manager"]["binding"]
+        && row["native_binding"] == *binding
+        && !field(row, "native_input_id").is_empty()
+        && data["manager"]["retirement"].is_null()
+        && row["state"] == "accepted"
+        && row["revision"] == watch["owner_revision"]
+        && row["authority"] == "owner_direct"
+        && row["author"]["id"] == data["identity"][2]
+        && data["late_invalidations"][id] != watch["owner_revision"]
+        && rows(&watch["jobs"]).all(|(_, job)| {
+            let worker = &job["worker"]["binding"];
+            worker["ParentInputHash"] == parent
+                && worker["Discussion"] == binding["conversation_id"]
+                && field(binding, "session").rsplit('/').next() == worker["Parent"].as_str()
+        })
         && display(key, watch).is_ok_and(|expected| expected == *payload)
+}
+
+// All remote and mailbox reads finish before the grant and inbox writer are taken.
+pub(in crate::discord::receipt) struct WatchSource {
+    digest: String,
+    owner: Value,
+    target: Option<Value>,
+}
+
+impl WatchSource {
+    pub(in crate::discord::receipt) fn read(
+        cfg: &Config,
+        watch: &Value,
+        mut read: impl FnMut(&str) -> io::Result<Option<Value>>,
+    ) -> io::Result<Self> {
+        let root = crate::discord::manager::Manager::new(cfg)?.mailbox_root()?;
+        for (_, job) in rows(&watch["jobs"]) {
+            let worker = &job["worker"];
+            let note = mail_store::lookup(&root, &worker["binding"], field(worker, "id"))?;
+            if !matches!(field(&note, "State"), "queued" | "ingested")
+                || note["Kind"] == "needs-input"
+                || !note["Files"].is_null()
+                || worker["binding"] != mail_wake::identity(&note)
+                || worker["sequence"] != note["Sequence"]
+                || worker["digest"] != mail_wake::note_digest(&note)?
+                || worker["key"] != mail_wake::key(&note)?
+            {
+                return Err(bad());
+            }
+        }
+        let owner = read(field(watch, "source_id"))?.ok_or_else(bad)?;
+        let target = super::super::replies::reply_reference(&owner)
+            .map(read)
+            .transpose()?
+            .flatten();
+        Ok(Self {
+            digest: field(watch, "digest").to_owned(),
+            owner,
+            target,
+        })
+    }
+
+    pub(in crate::discord::receipt) fn current(mut self, inbox: &Inbox, key: &str) -> bool {
+        let watch = &inbox.data["watches"][key];
+        let saved = inbox.message(field(watch, "source_id"));
+        watch["digest"] == self.digest
+            && inbox
+                .current_personal(saved, &self.owner, |_| Ok(self.target.take()))
+                .unwrap_or(false)
+    }
 }
 
 fn stage(data: &mut Value, key: &str, now: u64, immediate: bool) -> io::Result<()> {
@@ -141,11 +229,12 @@ pub(super) fn aggregate(data: &mut Value, nonce: &str, key: &str) -> io::Result<
         if rows(&data["watches"]).count() >= MAX_WATCHES {
             return Err(invalid("Discord watch capacity reached"));
         }
-        w = json!({"generation":c["generation"],"created":now,"mode":"changes","jobs":{},"revision":0,
+        w = json!({"generation":c["generation"],"discussion_slot":proof["discussion_slot"],"created":now,"mode":"changes","jobs":{},"revision":0,
             "binding":proof["binding"],"source_id":proof["source_id"],"owner_revision":c["owner_revision"],
             "batch_due":now.saturating_add(15_000),"next_hour":now.saturating_add(HOUR),"updated":now});
     }
-    if w["binding"] != proof["binding"]
+    if w["discussion_slot"] != proof["discussion_slot"]
+        || w["binding"] != proof["binding"]
         || w["source_id"] != proof["source_id"]
         || w["owner_revision"] != c["owner_revision"]
         || w["generation"] != c["generation"]
@@ -173,7 +262,7 @@ pub(super) fn aggregate(data: &mut Value, nonce: &str, key: &str) -> io::Result<
     let material = changed && (prior["phase"] != p["phase"] || p["material"] == true);
     let mut stage_view = false;
     if fresh {
-        w["jobs"][job] = json!({"sequence":sequence,"attempt":attempt,"producer":producer,
+        w["jobs"][job] = json!({"sequence":sequence,"attempt":attempt,"producer":producer,"worker":worker,
             "phase":p["phase"],"headline":p["headline"],"change":p["change"],"details":p["details"]});
         w["updated"] = json!(now);
         if changed && w["mode"] != "stop" && (material || w["mode"] == "hourly") {
@@ -231,8 +320,8 @@ pub(in crate::discord::receipt) fn settled_locally(data: &Value, entry: &Value) 
         && s["revision"]
             .as_u64()
             .is_some_and(|r| r > 0 && w["revision"].as_u64().is_some_and(|n| n >= r))
-        && (w["mode"] == "stop"
-            || s["muted"] == false && data["views"][field(s, "watch")].is_object())
+        && (w["mode"] == "stop" || s["muted"] == false)
+        && obligated(data, field(s, "watch"), w)
 }
 
 pub(in crate::discord::receipt) fn releasable(data: &Value, entry: &Value) -> bool {
@@ -285,21 +374,28 @@ fn details(w: &Value) -> String {
 pub(super) fn snapshot(data: &Value, generation: &str, _now: u64) -> Vec<Value> {
     rows(&data["watches"]).filter_map(|(key,w)| {
         if w["generation"]!=generation || w["mode"]=="stop" {return None;}
-        let payload=display(key,w).ok()?;
         let confirmed=views::confirmed(data,key);
-        let controls=MODES.iter().enumerate().map(|(i,(mode,_))|
-            json!({"mode":mode,"custom_id":payload["components"][0]["components"][i]["custom_id"]})).collect::<Vec<_>>();
-        Some(json!({"code":code(key,w).ok()?,"mode":w["mode"],"headline":w["headline"],"details":details(w),
+        let controls=confirmed.map(|receipt| {
+            let payload=&receipt["payload"];
+            let current=valid_view(data,key,generation,payload);
+            MODES.iter().enumerate().filter(|(_, (mode,_))|current || *mode=="stop")
+                .map(|(i,(mode,_))|json!({"mode":mode,"custom_id":payload["components"][0]["components"][i]["custom_id"]}))
+                .collect::<Vec<_>>()
+        }).unwrap_or_default();
+        Some(json!({"code":code(key,w).ok()?,"mode":w["mode"],
             "message_id":confirmed.map(|r|&r["message_id"]),"controls":controls}))
     }).collect()
 }
 
 impl Inbox {
-    pub(in crate::discord) fn watch_button(
+    pub(in crate::discord) fn watch_button<G>(
         &mut self,
         generation: &str,
         card: &Value,
         custom_id: &str,
+        cfg: &Config,
+        read: impl FnMut(&str) -> io::Result<Option<Value>>,
+        authorize: impl FnOnce() -> io::Result<G>,
     ) -> io::Result<String> {
         let (key, w) = rows(&self.data["watches"])
             .find(|(key, w)| {
@@ -325,19 +421,19 @@ impl Inbox {
         if mode != "stop" && !valid_view(&self.data, key, generation, &live["payload"]) {
             return Err(bad());
         }
-        self.watch_action(generation, &code, mode)
+        self.watch_action(generation, &code, mode, cfg, read, authorize)
     }
 
-    pub(in crate::discord) fn watch_action(
+    pub(in crate::discord) fn watch_action<G>(
         &mut self,
         generation: &str,
         ticket: &str,
         mode: &str,
+        cfg: &Config,
+        read: impl FnMut(&str) -> io::Result<Option<Value>>,
+        authorize: impl FnOnce() -> io::Result<G>,
     ) -> io::Result<String> {
-        let _writer = self.lock_writer()?;
-        if runtime::read_json(&self.file)? != self.data {
-            return Err(bad());
-        }
+        self.ensure_healthy()?;
         let mut matches = rows(&self.data["watches"]).filter(|(k, w)| {
             w["generation"] == generation
                 && w["mode"] != "stop"
@@ -348,9 +444,14 @@ impl Inbox {
             return Err(bad());
         }
         drop(matches);
-        if mode != "stop" && !valid_view(&self.data, key, generation, &display(key, w)?) {
+        if mode != "stop"
+            && (!valid_view(&self.data, key, generation, &display(key, w)?)
+                || !WatchSource::read(cfg, w, read)?.current(self, key))
+        {
             return Err(bad());
         }
+        let _grant = authorize()?;
+        let _writer = self.late_writer()?;
         if mode == "details" {
             return Ok(details(w));
         }

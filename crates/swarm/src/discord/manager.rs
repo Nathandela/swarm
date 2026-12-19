@@ -85,16 +85,12 @@ impl Manager {
     }
 
     pub(super) fn dial(&self) -> io::Result<Client> {
-        self.dial_with(self.cfg.manager_capabilities())
+        self.dial_with(Vec::new())
     }
 
     fn dial_with(&self, mut caps: Vec<&str>) -> io::Result<Client> {
+        caps.extend(self.cfg.manager_capabilities());
         let client = if self.cfg.0["discussion_slot"].is_string() {
-            for cap in self.cfg.manager_capabilities() {
-                if !caps.contains(&cap) {
-                    caps.push(cap);
-                }
-            }
             crate::supervisor::late_mail_peer::connect_with(
                 self.late_route()?,
                 &caps,
@@ -136,6 +132,9 @@ impl Manager {
     }
 
     fn recovery_client(&self, required: bool) -> io::Result<Client> {
+        if self.cfg.0["discussion_slot"].is_string() {
+            return self.dial_with(vec![crate::supervisor::manager::RESUME_RECOVERY_CAP]);
+        }
         let mut caps = self.cfg.manager_capabilities();
         caps.push(crate::supervisor::manager::RESUME_RECOVERY_CAP);
         let client = Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)?;
@@ -460,7 +459,15 @@ impl Manager {
     }
 
     pub(super) fn send(&self, operation: &str, composer: &Value) -> io::Result<()> {
-        let mut client = self.dial()?;
+        self.send_on(&mut self.dial()?, operation, composer)
+    }
+
+    pub(super) fn send_on(
+        &self,
+        client: &mut Client,
+        operation: &str,
+        composer: &Value,
+    ) -> io::Result<()> {
         if composer["manager_admission"]["binding"]["conversation_id"] != self.conversation {
             return Err(invalid("refusing unbound native manager input"));
         }
@@ -471,7 +478,7 @@ impl Manager {
             }),
             "ok",
         )?;
-        self.verify_endpoint(&client, &reply)?;
+        self.verify_endpoint(client, &reply)?;
         if reply["operation_id"] != operation {
             return Err(invalid(
                 "uncorrelated scoped manager admission acknowledgement",
@@ -596,11 +603,12 @@ impl Manager {
         Ok(proof.clone())
     }
 
+    pub(super) fn enrolled_client(&self) -> io::Result<Client> {
+        self.dial_with(vec![super::enrolled_worker::CAP])
+    }
+
     pub(super) fn enrolled_read(&self, session: &str, call: &Value) -> io::Result<Value> {
-        let mut caps = CAPS.to_vec();
-        caps.push(super::enrolled_worker::CAP);
-        let mut client = Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)?;
-        self.cfg.check_supervisor(&client, &caps)?;
+        let mut client = self.enrolled_client()?;
         let reply = client
             .request_body(
                 json!({"op":"manager_worker_read","body_version":1,
@@ -635,10 +643,7 @@ impl Manager {
                 "enrolled worker launch has no exact applied receipt",
             ));
         }
-        let mut caps = CAPS.to_vec();
-        caps.push(super::enrolled_worker::CAP);
-        let mut client = Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)?;
-        self.cfg.check_supervisor(&client, &caps)?;
+        let mut client = self.enrolled_client()?;
         let reply = client.request_body(json!({"op":"manager_worker_reply_evidence","body_version":1,
             "session_id":session,"manager_worker_reply_evidence":{
                 "source_id":source,"worker":worker["session"],"instance":worker["session_instance"],"attempt":worker["attempt_id"]
@@ -658,14 +663,11 @@ impl Manager {
 
     pub(super) fn enrolled_send(
         &self,
+        client: &mut Client,
         session: &str,
         action: &Value,
         submit: bool,
     ) -> io::Result<Value> {
-        let mut caps = CAPS.to_vec();
-        caps.push(super::enrolled_worker::CAP);
-        let mut client = Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)?;
-        self.cfg.check_supervisor(&client, &caps)?;
         let operation = &action["operation_id"];
         let reply = client.exchange(
             json!({
@@ -675,7 +677,7 @@ impl Manager {
             "manager_worker_send",
             std::time::Duration::from_secs(16),
         )?;
-        self.verify_endpoint(&client, &reply)?;
+        self.verify_endpoint(client, &reply)?;
         let value = &reply["worker_send"];
         let args = &action["arguments"];
         if reply["session_id"] != session || reply["operation_id"] != *operation {
@@ -706,6 +708,21 @@ impl Manager {
             ));
         }
         Ok(value.clone())
+    }
+
+    pub(super) fn verify_choice_worker(&self, worker: &Value) -> io::Result<()> {
+        if worker.is_null() {
+            return Ok(());
+        }
+        let mut client = self.dial().map_err(io::Error::other)?;
+        let rows = client.sessions().map_err(io::Error::other)?;
+        let binding = &worker["binding"];
+        if binding["Discussion"] != self.conversation
+            || !live_choice_worker(client.endpoint(), &rows, binding)
+        {
+            return Err(invalid("the original worker attempt is no longer active"));
+        }
+        Ok(())
     }
 
     pub(super) fn enrolled_send_target<'a>(
@@ -799,10 +816,7 @@ impl Manager {
     ) -> io::Result<Value> {
         let id = field(action, "operation_id");
         if launch {
-            let mut caps = CAPS.to_vec();
-            caps.push(super::enrolled_worker::CAP);
-            let mut client = Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)?;
-            self.cfg.check_supervisor(&client, &caps)?;
+            let mut client = self.enrolled_client()?;
             if let Ok(reply) = client.exchange(
                 json!({"op":"manager_worker_action","body_version":1,
                 "operation_id":id,"session_id":session,"manager_worker_action":action}),
@@ -850,6 +864,27 @@ impl Manager {
         }
         Ok(())
     }
+}
+
+pub(crate) fn live_choice_worker(endpoint: &str, rows: &[Value], binding: &Value) -> bool {
+    let mut matching = rows.iter().filter(|row| row["id"] == binding["Session"]);
+    let Some(row) = matching.next() else {
+        return false;
+    };
+    matching.next().is_none()
+        && field(binding, "Session").starts_with(&format!("{endpoint}/"))
+        && row["endpoint_id"] == endpoint
+        && row["role"] == "worker"
+        && row["status"]["Process"] == "running"
+        && row["roster_hidden"] != true
+        && field(row, "superseded_by").is_empty()
+        && ["Discussion", "Instance", "Attempt", "Agent"]
+            .iter()
+            .all(|key| valid(field(binding, key)))
+        && row["worker_discussion"] == binding["Discussion"]
+        && row["worker_instance"] == binding["Instance"]
+        && row["worker_attempt"] == binding["Attempt"]
+        && row["agent"] == binding["Agent"]
 }
 
 fn manager_row(

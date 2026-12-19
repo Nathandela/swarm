@@ -124,6 +124,11 @@ impl View<'_> {
     }
 }
 
+pub(in crate::discord) fn supervisor_update(route: &mut Value) {
+    route["last_failure"] = json!("supervisor_update");
+    route["next_action"] = json!(doctor::route_help("unavailable", "supervisor_update"));
+}
+
 pub(super) fn unconfirmed(inbox: &Inbox) -> usize {
     inbox.late_data()["outbox"]
         .as_object()

@@ -27,6 +27,19 @@ pub(super) fn route_action(state: &str) -> Option<&'static str> {
 }
 
 pub(super) fn route_help(state: &str, reason: &str) -> Option<&'static str> {
+    match reason {
+        "supervisor_update" => {
+            return Some(
+                "Update and restart the local supervisor. Saved messages will stay queued.",
+            );
+        }
+        "session_update" => {
+            return Some(
+                "Refresh the bound session locally to support this inbox. Saved messages will stay queued.",
+            );
+        }
+        _ => {}
+    }
     if !matches!(state, "reconciling" | "intervention") {
         return route_action(state);
     }

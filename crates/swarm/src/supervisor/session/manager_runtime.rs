@@ -13,12 +13,14 @@ impl Session {
             return Err(refuse("session is not an active enrolled manager"));
         }
         let current = crate::discord::native_manager_enrollment(&self.manager["launch"])?;
+        if !crate::discord::same_manager_enrollment(&current, &self.manager) {
+            return Err(refuse("manager enrollment is no longer current"));
+        }
         for key in [
             "launch",
             "installation_id",
             "application_id",
             "discussion_slot",
-            "control_generation",
             "owner_id",
             "channel_id",
             "guild_id",

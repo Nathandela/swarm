@@ -620,7 +620,7 @@ fn doctor_confirms_native_manager_login_only_for_the_selected_executable() {
             );
             let reply = serde_json::to_vec(&json!({"op":"hello","protocol_version":1,
                 "endpoint_id":endpoint,"capabilities":["owner-launch","manager-launch",
-                    "manager-provenance","semantic-send","message-origin"]}))
+                    "manager-provenance","semantic-send","message-origin","discord-inbox-v4"]}))
             .unwrap();
             peer.write_all(&((reply.len() + 1) as u32).to_be_bytes())
                 .unwrap();

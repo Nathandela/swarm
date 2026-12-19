@@ -202,6 +202,7 @@ pub(super) struct Dispatcher {
     idle_since: std::cell::Cell<Option<Instant>>,
     held_reason: std::cell::RefCell<String>,
     launch_hold: std::cell::Cell<Option<(&'static str, Option<u64>)>>,
+    protocol_hold: std::cell::Cell<Option<&'static str>>,
     blocked_since: std::cell::Cell<Option<Instant>>,
     claude_hold: std::cell::Cell<Option<(crate::providers::claude_input::ManagerHold, Instant)>>,
     parked: std::cell::Cell<bool>,
@@ -264,6 +265,7 @@ impl Dispatcher {
             idle_since: std::cell::Cell::new(None),
             held_reason: Default::default(),
             launch_hold: Default::default(),
+            protocol_hold: Default::default(),
             blocked_since: Default::default(),
             claude_hold: Default::default(),
             native_verified_at: Default::default(),
@@ -394,6 +396,15 @@ impl Dispatcher {
         let mut permission = false;
         self.parked.set(false);
         let result = self.advance(cfg, inbox, api, calls, &mut permission);
+        self.protocol_hold.set(match &result {
+            Err(error) if error.to_string() == super::config::INBOX_UPGRADE => {
+                Some("supervisor_update")
+            }
+            Err(error) if crate::ipc::refused_with(error, crate::discord::SHIM_UPGRADE) => {
+                Some("session_update")
+            }
+            _ => None,
+        });
         inbox.ensure_healthy()?;
         let permission = permission && result.is_ok();
         let held = result.is_err()
@@ -485,6 +496,11 @@ impl Dispatcher {
         }
         let mut state = inbox.manager().clone();
         if state.is_null() {
+            if cfg.text("mode") == "personal"
+                && (inbox.has_worker_work() || inbox.next_prepared().is_some())
+            {
+                self.owner.verify_supervisor()?;
+            }
             if self.slot_scope.is_some() || inbox.next_prepared().is_none() {
                 return Ok(());
             }
@@ -641,6 +657,9 @@ impl Dispatcher {
         }
         let status = match observation {
             Ok(status) => status,
+            Err(error) if crate::ipc::refused_with(&error, crate::discord::SHIM_UPGRADE) => {
+                return Err(error);
+            }
             Err(error)
                 if state["binding"].is_null()
                     && crate::ipc::refused_with(
@@ -735,12 +754,16 @@ impl Dispatcher {
                     field(input, "operation"),
                     field(&input["composer"], "session"),
                 )
-                && exact_draft_refusal(input, &receipt)
             {
-                state["input"]["operation"] = json!(operation("semantic")?);
-                state["input"]["draft_retry"] = json!("prepared");
-                inbox.set_manager(state)?;
-                return Ok(());
+                if inbox.consume_choice_refusal(&receipt)? {
+                    return Ok(());
+                }
+                if exact_draft_refusal(input, &receipt) {
+                    state["input"]["operation"] = json!(operation("semantic")?);
+                    state["input"]["draft_retry"] = json!("prepared");
+                    inbox.set_manager(state)?;
+                    return Ok(());
+                }
             }
             let observation = self.reconcile_input(inbox, &mut state)?;
             let phase = field(&observation, "state");
@@ -813,13 +836,17 @@ impl Dispatcher {
                 let input = &state["input"];
                 let id = field(input, "source_id");
                 let origin = &input["composer"]["origin"];
+                let mut native = self.owner.dial()?;
                 if input["worker_wake"].is_null() {
                     if origin["decision"].is_object() {
-                        if inbox
+                        if let Err(err) = inbox
                             .choice_current(cfg, inbox.message(id), |key| api.current(cfg, key))
-                            .is_err()
                         {
-                            return inbox.withdraw_draft_retry(id);
+                            return if err.kind() == io::ErrorKind::InvalidInput {
+                                inbox.withdraw_draft_retry(id)
+                            } else {
+                                Err(err)
+                            };
                         }
                     } else if origin["voice"].is_object() {
                         let Some((place, _)) = calls else {
@@ -845,13 +872,27 @@ impl Dispatcher {
                         }
                     }
                 }
-                state = inbox.begin_draft_retry(&state)?;
+                state = if origin["decision"].is_object() {
+                    let generation =
+                        match inbox.check_choice_cutover(&self.owner, inbox.message(id)) {
+                            Ok(generation) => generation,
+                            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                                return inbox.withdraw_draft_retry(id);
+                            }
+                            Err(error) => return Err(error),
+                        };
+                    let _grant =
+                        registration::lock_presentation(inbox.place_dir(), cfg, generation)?;
+                    inbox.begin_draft_retry(&state)?
+                } else {
+                    inbox.begin_draft_retry(&state)?
+                };
                 let input = &state["input"];
                 // The renewed operation crosses this boundary once. Only another exact
                 // durable pre-effect refusal can authorize another renewal.
-                let _ = self
-                    .owner
-                    .send(field(input, "operation"), &input["composer"]);
+                let _ =
+                    self.owner
+                        .send_on(&mut native, field(input, "operation"), &input["composer"]);
             }
             let publications = self.deliver(cfg, inbox, api, &state, observed_at)?;
             if phase == "completed"
@@ -1026,7 +1067,9 @@ impl Dispatcher {
             }
             inbox.set_manager(state)
         };
-        let starting_prompt = crate::manager_prompt::load(&self.owner.supervisor_root()?)?;
+        // Pin the negotiated peer across the durable cutover, including replay and voice.
+        let mut native = self.owner.dial()?;
+        let starting_prompt = crate::manager_prompt::load(&self.owner.mailbox_root()?)?;
         let provider = field(&status["binding"], "provider");
         let rendering_version = crate::manager_prompt::rendering_version(&status["binding"]);
         let body = field(current, "text");
@@ -1076,7 +1119,17 @@ impl Dispatcher {
             // This enrolled-only input starts with complete coverage of the scoped worker tool boundary.
             state["input"]["worker_actions"] = json!({});
         }
-        if replay {
+        if current["decision_origin"].is_object() {
+            let generation = match inbox.check_choice_cutover(&self.owner, current) {
+                Ok(generation) => generation,
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    return inbox.withdraw(id);
+                }
+                Err(error) => return Err(error),
+            };
+            let _grant = registration::lock_presentation(inbox.place_dir(), cfg, generation)?;
+            inbox.cutover(id, field(current, "revision"), state)?;
+        } else if replay {
             if let Some(fields) = state.as_object_mut() {
                 fields.shift_remove("handoff");
             }
@@ -1085,7 +1138,7 @@ impl Dispatcher {
             inbox.cutover(id, field(current, "revision"), state)?;
         }
         // Ambiguous sends are never retried. Only the native pre-effect authority refusal is safe.
-        match self.owner.send(&semantic, &composer) {
+        match self.owner.send_on(&mut native, &semantic, &composer) {
             Err(err) if voice && crate::ipc::refused_with(&err, super::call_runtime::WITHDRAWN) => {
                 inbox.abort_voice(id)
             }
@@ -1632,6 +1685,10 @@ impl Dispatcher {
             fields.shift_remove("reconstruct");
             fields.shift_remove("launch_after");
         }
+        if let Some(scope) = &self.slot_scope {
+            state["control_generation"] = scope["control_generation"].clone();
+            state["slot_authority"] = scope["slot_authority"].clone();
+        }
         if let Some(guard) = start {
             state["voice_launch"] = json!(guard);
             state["launch_operation"] = json!(guard.operation);
@@ -1786,6 +1843,7 @@ impl Dispatcher {
                 wake["voice_origin"] = voice;
             }
             state["input"] = json!({"operation":semantic,"composer":composer,"source_id":id,"worker_wake":wake,"starting_prompt":starting_prompt,"rendering_version":rendering_version});
+            let mut native = self.owner.dial()?;
             if late {
                 let scope = self.scope(cfg);
                 let _effect = match super::lock_manager_mail_effect(&scope) {
@@ -1818,7 +1876,11 @@ impl Dispatcher {
             } else {
                 None
             };
-            if self.owner.send(&semantic, &composer).is_err() {
+            if self
+                .owner
+                .send_on(&mut native, &semantic, &composer)
+                .is_err()
+            {
                 eprintln!("discord: worker mailbox wake awaits native admission reconciliation");
             }
             return Ok(());
@@ -2045,6 +2107,20 @@ impl Dispatcher {
         }
     }
 
+    fn publication_authority(&self, input: &Value) -> io::Result<()> {
+        let evidence = self.owner.input_status(&input["composer"])?;
+        if evidence["native_turn_id"] != input["turn_id"]
+            || evidence["external_input"]
+                != input["composer"]["manager_admission"]["expected_external_input"]
+            || !matches!(field(&evidence, "state"), "running" | "completed")
+        {
+            return Err(invalid(
+                "native publication authority changed immediately before delivery",
+            ));
+        }
+        Ok(())
+    }
+
     fn deliver(
         &self,
         cfg: &Config,
@@ -2085,16 +2161,7 @@ impl Dispatcher {
             }
             let input = &state["input"];
             Self::publication_source(cfg, inbox, api, input)?;
-            let evidence = self.owner.input_status(&input["composer"])?;
-            if evidence["native_turn_id"] != input["turn_id"]
-                || evidence["external_input"]
-                    != input["composer"]["manager_admission"]["expected_external_input"]
-                || !matches!(field(&evidence, "state"), "running" | "completed")
-            {
-                return Err(invalid(
-                    "native publication authority changed immediately before delivery",
-                ));
-            }
+            self.publication_authority(input)?;
             let body = field(&entry, "body");
             let file_source = &publication["file_source"];
             let (files, new_pin) = if file_source.is_null() {
@@ -2127,8 +2194,17 @@ impl Dispatcher {
                     let nonce = field(&input["composer"]["origin"]["decision"], "nonce");
                     field(&inbox.publication(nonce)["proof"]["control"], "generation").to_owned()
                 };
-                let _guard = registration::lock_presentation(inbox.place_dir(), cfg, &generation)?;
+                // Keep the short grant guard only across the final nonblocking ledger compare and write.
+                let mut guard = None;
                 inbox.claim_publication(nonce, state, &entry, |inbox| {
+                    Self::publication_source(cfg, inbox, api, input)?;
+                    self.publication_authority(input)?;
+                    inbox.recheck_publication_worker(&self.owner, input, publication)?;
+                    guard = Some(registration::lock_presentation(
+                        inbox.place_dir(),
+                        cfg,
+                        &generation,
+                    )?);
                     inbox.verify_control_claim(nonce, &entry, &generation)
                 })
             } else {
@@ -2298,7 +2374,12 @@ impl Dispatcher {
                 "rejected"
             });
         } else if action["state"] == "executing" {
-            if let Ok(result) = self.owner.enrolled_send(&session, &action, false) {
+            if let Ok(result) = self.owner.enrolled_send(
+                &mut self.owner.enrolled_client()?,
+                &session,
+                &action,
+                false,
+            ) {
                 settle_worker_send(&mut action, result);
             }
         } else if action["binding"] != state["binding"] {
@@ -2317,6 +2398,7 @@ impl Dispatcher {
                 });
             match source {
                 Ok(()) if self.send_issuer.borrow().is_object() => {
+                    let mut client = self.owner.enrolled_client()?;
                     action["state"] = json!("executing");
                     action["issuer"] = self.send_issuer.borrow().clone();
                     #[cfg(test)]
@@ -2326,7 +2408,10 @@ impl Dispatcher {
                     )?;
                     state["worker_actions"][key] = action.clone();
                     inbox.set_manager(state.clone())?;
-                    if let Ok(result) = self.owner.enrolled_send(&session, &action, true) {
+                    if let Ok(result) =
+                        self.owner
+                            .enrolled_send(&mut client, &session, &action, true)
+                    {
                         #[cfg(test)]
                         if result["state"] == "native_accepted"
                             && self.lose_enrolled_ack.replace(false)
@@ -2754,6 +2839,20 @@ impl Dispatcher {
                 json!({"id":selected_note["id"],"binding":selected_note["binding"],"files":picked});
         }
         let nonce = publication_nonce(&publication)?;
+        let mut order = inbox.turn_publications(&state)?;
+        let fresh = !order.contains(&nonce);
+        if fresh
+            && (!input["final_nonce"].is_null()
+                || !input["aggregated_nonce"].is_null()
+                || order.last().is_some_and(|prior| {
+                    let prior = inbox.publication(prior);
+                    args["sequence"].as_u64() <= prior["proof"]["arguments"]["sequence"].as_u64()
+                }))
+        {
+            return Err(invalid(
+                "publication must advance the sequence before the final reply",
+            ));
+        }
         let mut grant = None;
         if args.get("presentation").is_some() {
             if !self.owner.guild().is_empty()
@@ -2772,6 +2871,12 @@ impl Dispatcher {
             match inbox.prepare_presentation(&mut publication, input, &generation, &root, millis()?)
             {
                 Ok(true) => {
+                    if args["final"] == true {
+                        return Ok(
+                            json!({"output_id":output,"state":"refused","delivery":"none",
+                            "reason":"An unchanged update cannot close this turn. Publish a distinct closing answer with a new output_id and higher sequence."}),
+                        );
+                    }
                     return Ok(
                         json!({"output_id":output,"state":"unchanged","delivery":"no new message"}),
                     );
@@ -2784,19 +2889,7 @@ impl Dispatcher {
                 Err(err) => return Err(err),
             }
         }
-        let mut order = inbox.turn_publications(&state)?;
-        if !order.contains(&nonce) {
-            if !input["final_nonce"].is_null()
-                || !input["aggregated_nonce"].is_null()
-                || order.last().is_some_and(|prior| {
-                    let prior = inbox.publication(prior);
-                    args["sequence"].as_u64() <= prior["proof"]["arguments"]["sequence"].as_u64()
-                })
-            {
-                return Err(invalid(
-                    "publication must advance the sequence before the final reply",
-                ));
-            }
+        if fresh {
             if args.get("recipient_id").is_some() {
                 Self::publication_recipient(cfg, api, input, &publication)?;
                 Self::publication_source(cfg, inbox, api, input)?;
@@ -2808,6 +2901,9 @@ impl Dispatcher {
             if args["final"] == true {
                 state["input"]["final_nonce"] = json!(nonce);
             }
+        }
+        if fresh && grant.is_some() && args["presentation"]["kind"] == "decision" {
+            inbox.recheck_publication_worker(&self.owner, &state["input"], &publication)?;
         }
         let _guard = grant
             .as_deref()
@@ -3347,11 +3443,101 @@ pub(super) fn operation(kind: &str) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn personal_caps() -> Vec<&'static str> {
+        let mut caps = super::super::manager::CAPS.to_vec();
+        caps.push(crate::discord::INBOX_V4);
+        caps
+    }
     use crate::ipc::wire;
     use sha2::{Digest, Sha256};
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn old_supervisor_after_reconnect_keeps_personal_manager_and_worker_inputs_prepared()
+    -> io::Result<()> {
+        use crate::discord::{config::INBOX_UPGRADE, worker};
+        let dir = crate::test_temp::root().join(format!("mix-{}", &runtime::random_id()?[..8]));
+        runtime::private_dir(&dir)?;
+        let socket = dir.join("daemon.sock");
+        let endpoint = crate::supervisor::endpoint(&dir);
+        let token = dir.join("token");
+        runtime::write_atomic(&token, |f| f.write_all(b"synthetic"))?;
+        let cfg = Config(
+            json!({"version":1,"mode":"personal","enabled":true,"name":"fixture",
+          "manager_cli":"codex","project_access":"vm","work_dir":dir,"token_file":token,
+          "application_id":"200","owner_id":"300","installation_id":"fixture","dm_channel_id":"400",
+          "daemon_socket":socket,"supervisor":{"state_dir":dir}}),
+        );
+        let listener = runtime::bind(&socket)?;
+        let server = std::thread::spawn(move || {
+            for i in 0..5 {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let hello = runtime::read_control(&mut peer).unwrap();
+                assert_eq!(hello["op"], "hello");
+                let requested = hello["capabilities"].as_array().unwrap();
+                assert!(requested.contains(&json!(crate::discord::INBOX_V4)));
+                let caps: Vec<_> = requested
+                    .iter()
+                    .filter(|cap| i == 0 || **cap != crate::discord::INBOX_V4)
+                    .collect();
+                runtime::write_control(
+                    &mut peer,
+                    &json!({"op":"hello","protocol_version":1,
+                    "endpoint_id":endpoint,"capabilities":caps}),
+                )
+                .unwrap();
+                assert!(
+                    runtime::read_control(&mut peer).is_err(),
+                    "unexpected operation after hello"
+                );
+            }
+        });
+        let mut inbox = Inbox::open(&dir, &cfg)?;
+        inbox.enable_replies("99")?;
+        let dm = inbox.admit(&source(&cfg, "101"))?.unwrap();
+        let id = ((crate::ipc::spawn::now_ms() - 1_420_070_400_000) << 22).to_string();
+        let mut msg = source(&cfg, &id);
+        msg["content"] = json!("ep-1234abcd/1234567890abcdef12345678 private worker message");
+        inbox.admit(&msg)?.unwrap();
+        let saved = fs::read(dir.join("rust-text-v1.json"))?;
+        let dispatcher = Dispatcher::open(&cfg, &dir)?.unwrap();
+        let api = Discord::loopback_fixture(&cfg, 1)?;
+        let err = dispatcher.tick(&cfg, &mut inbox, &api).unwrap_err();
+        assert_eq!(err.to_string(), INBOX_UPGRADE);
+        let route = crate::discord::service::routes::entry(
+            &cfg,
+            &inbox,
+            true,
+            Some(&dispatcher),
+            true,
+            true,
+        );
+        assert_eq!(route["last_failure"], "supervisor_update");
+        assert!(field(&route, "next_action").contains("supervisor"));
+        let status = json!({"binding":{"conversation_id":dispatcher.launch()["manager"]["conversation_id"],
+             "provider":"codex","session":"ep/test","session_instance":"instance"},
+             "ready_for_input":true,"turn":{"state":"idle","external_input":0}});
+        let err = dispatcher
+            .dispatch(&cfg, &mut inbox, json!({}), &status, "101", &dm)
+            .unwrap_err();
+        assert_eq!(err.to_string(), INBOX_UPGRADE);
+        let mut flight = None;
+        worker::tick(&cfg, &mut inbox, &api, &mut None, &mut flight)?;
+        assert!(flight.is_none());
+        assert_eq!(inbox.pending_counts(), (2, 0));
+        assert_eq!(fs::read(dir.join("rust-text-v1.json"))?, saved);
+        assert_eq!(
+            Dispatcher::open(&cfg, &dir)?.err().unwrap(),
+            format!("native dispatcher disabled: {INBOX_UPGRADE}")
+        );
+        server.join().unwrap();
+        drop(dispatcher);
+        fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn only_speak_a_plain_first_sentence_from_a_sent_final() {
@@ -3926,6 +4112,19 @@ mod tests {
     }
 
     impl Audience for MockDiscord {
+        fn post_view(&self, cfg: &Config, nonce: &str, payload: &Value) -> Post {
+            match self.post(cfg, nonce, field(payload, "content"), None, &[]) {
+                Post::Acknowledged(mut msg) => {
+                    msg["type"] = json!(0);
+                    msg["components"] = payload["components"].clone();
+                    msg["flags"] = payload["flags"].clone();
+                    msg["embeds"] = json!([]);
+                    Post::Acknowledged(msg)
+                }
+                other => other,
+            }
+        }
+
         fn current(&self, cfg: &Config, id: &str) -> io::Result<Option<Value>> {
             let mut message = source(cfg, id);
             match self.source.get() {
@@ -4051,6 +4250,9 @@ mod tests {
                         "conversation_id":conversation,"provider":self.provider,"native_session_id":"provider-thread",
                         "native_generation":"native","observation_generation":"observed","login_epoch":"account"});
                     json!({"op":"launch","operation_id":request["operation_id"],"session":self.row})
+                }
+                "list" if self.row["choice_worker"].is_object() => {
+                    json!({"op":"list","sessions":[self.row,self.row["choice_worker"]]})
                 }
                 "list" => json!({"op":"list","sessions":[self.row]}),
                 "manager_retire_status" | "manager_retire" => {
@@ -4299,7 +4501,7 @@ mod tests {
                     assert_eq!(hello["op"], "hello");
                     send(
                         &mut socket,
-                        json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":super::super::manager::CAPS}),
+                        json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":personal_caps()}),
                     );
                     let Ok((_, raw)) = wire::read_frame(&mut socket) else {
                         continue;
@@ -4455,7 +4657,7 @@ mod tests {
                     assert_eq!(hello["op"], "hello");
                     send(
                         &mut socket,
-                        json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":super::super::manager::CAPS}),
+                        json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":personal_caps()}),
                     );
                     let Ok((_, raw)) = wire::read_frame(&mut socket) else {
                         continue;
@@ -4558,7 +4760,7 @@ mod tests {
                     assert_eq!(hello["op"], "hello");
                     send(
                         &mut socket,
-                        json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":super::super::manager::CAPS}),
+                        json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":personal_caps()}),
                     );
                     let Ok((_, raw)) = wire::read_frame(&mut socket) else {
                         continue;
@@ -5047,7 +5249,7 @@ mod tests {
                     assert_eq!(hello["op"], "hello");
                     send(
                         &mut socket,
-                        json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":super::super::manager::CAPS}),
+                        json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":personal_caps()}),
                     );
                     let Ok((_, raw)) = wire::read_frame(&mut socket) else {
                         continue;
@@ -5163,7 +5365,18 @@ mod tests {
         owner_dm_after_draft(ReplyFixture::RetiredReplay);
     }
 
+    #[test]
+    fn presentation_rechecks_the_owner_at_claim_and_rejects_duplicate_finals() {
+        owner_dm_after_draft(ReplyFixture::Presentation(false));
+    }
+
+    #[test]
+    fn a_429_cannot_retry_a_card_for_a_replaced_worker_with_the_same_note() {
+        owner_dm_after_draft(ReplyFixture::Presentation(true));
+    }
+
     enum ReplyFixture {
+        Presentation(bool),
         Final,
         BoundExit,
         Permission,
@@ -6103,6 +6316,33 @@ mod tests {
             "installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400",
             "daemon_socket":socket,"work_dir":dir,"manager_cli":"codex","supervisor":{"state_dir":dir}}),
         );
+        let _personal;
+        if matches!(fixture, ReplyFixture::Presentation(_)) {
+            use crate::discord::config::{CONFIG, OWNER, SELECTION};
+            cfg.0["token_file"] = json!(dir.join("token"));
+            cfg.0["supervisor"]["lock"] = json!(dir.join("lock"));
+            cfg.0["supervisor"]["log"] = json!(dir.join("log"));
+            runtime::write_atomic(&dir.join("token"), |file| file.write_all(b"fixture-token"))
+                .unwrap();
+            runtime::write_json(&dir.join(SELECTION), &json!(dir)).unwrap();
+            runtime::write_json(&dir.join(CONFIG), &cfg.0).unwrap();
+            runtime::write_json(&dir.join(OWNER), &json!("fixture")).unwrap();
+            let registration = registration::fixture_control_grant(&dir, "fixture").unwrap();
+            let place = crate::discord::Place::fixture(dir.clone());
+            let lease = runtime::lock(&dir.join("bridge.lock")).unwrap();
+            let api = crate::discord::rest::Discord::loopback_fixture(&cfg, 1).unwrap();
+            let mut personal = crate::discord::controls::Personal::start(
+                &place,
+                &cfg,
+                &api,
+                registration,
+                &Default::default(),
+                &lease,
+            )
+            .unwrap();
+            let connection = personal.connect(true).unwrap();
+            _personal = (connection, personal, lease);
+        }
         if matches!(fixture, ReplyFixture::Ordered(false)) {
             cfg.0["project_access"] = json!("enrolled");
         }
@@ -6112,7 +6352,7 @@ mod tests {
             cfg.0["trusted_webhook_ids"] = json!(["300", "401"]);
             cfg.0["team_discussion"] = json!({"guild_id":"2000","thread_id":"400"});
         }
-        let mut caps = super::super::manager::CAPS.to_vec();
+        let mut caps = personal_caps();
         if matches!(
             fixture,
             ReplyFixture::ExitAfterLostAck | ReplyFixture::ExitAfterThrottle
@@ -6337,6 +6577,173 @@ mod tests {
         state.lock().unwrap().input_observed = true;
         assert!(api.posted.borrow().is_empty());
         match fixture {
+            ReplyFixture::Presentation(worker) => {
+                let mut manager = inbox.manager().clone();
+                dispatcher
+                    .reconcile_input(&mut inbox, &mut manager)
+                    .unwrap();
+                if worker {
+                    let session = field(&manager["binding"], "session").to_owned();
+                    let (endpoint, parent) = session.split_once('/').unwrap();
+                    let target = format!("{endpoint}/worker");
+                    let binding = json!({"Discussion":manager["binding"]["conversation_id"],"Parent":parent,
+                        "Session":target,"Instance":"one","Attempt":"worker-attempt","Agent":"codex","Project":"fixture",
+                        "ParentInputHash":crate::supervisor::mail::parent_hash(field(inbox.message("101"),"native_input_id"))});
+                    let note =
+                        mail_store::fixture_submit(&dir, &binding, "note", "needs-input").unwrap();
+                    manager["input"]["worker_wake"] = json!({"id":"note","key":mail_wake::key(&note).unwrap(),
+                        "owner_revision":inbox.message("101")["revision"],"binding":binding,
+                        "note_digest":mail_wake::note_digest(&note).unwrap()});
+                    state.lock().unwrap().row["choice_worker"] = json!({"id":target,"endpoint_id":endpoint,
+                        "agent":"codex","role":"worker","worker_instance":"one","worker_attempt":"worker-attempt",
+                        "worker_discussion":binding["Discussion"],"status":{"Process":"running"}});
+                    inbox.set_manager(manager).unwrap();
+                }
+                let publish = |inbox: &mut Inbox, sequence: u64, final_reply: bool| {
+                    let id = format!("choice-{sequence}");
+                    publish_bridge(
+                        &dispatcher,
+                        &cfg,
+                        inbox,
+                        &api,
+                        json!({"output_id":id,"sequence":sequence,
+                        "text":"when","final":final_reply,"presentation":{"version":1,"kind":"decision","key":"date",
+                            "headline":"Date","change":"Waiting","scope":"Tests","action_kind":"steer","revision":1,
+                            "question":"Which day?","recommendation":"Friday","choices":["Friday","Monday"],"expires_in":600}}),
+                        &id,
+                    )
+                };
+                assert_eq!(publish(&mut inbox, 1, false)["data"]["state"], "prepared");
+                let m = inbox.manager().clone();
+                let before = api.source.clone();
+                super::super::receipt::fixture_before_claim(move || {
+                    before.set(LiveSource::Deleted)
+                });
+                assert!(
+                    dispatcher
+                        .deliver(&cfg, &mut inbox, &api, &m, u64::MAX)
+                        .is_err()
+                );
+                assert!(api.posted.borrow().is_empty());
+                api.source.set(LiveSource::Exact);
+                let order = dispatcher
+                    .deliver(&cfg, &mut inbox, &api, &m, u64::MAX)
+                    .unwrap();
+                let nonce = &order[0];
+                assert_eq!(api.posted.borrow().len(), 1);
+                assert!(inbox.publication(nonce)["retry_at"].is_u64());
+                api.outcome.replace(Post::Acknowledged(Value::Null));
+                if worker {
+                    let changed = state.clone();
+                    super::super::receipt::fixture_before_claim(move || {
+                        changed.lock().unwrap().row["choice_worker"]["worker_instance"] =
+                            json!("two");
+                    });
+                    assert!(
+                        dispatcher
+                            .deliver(&cfg, &mut inbox, &api, &m, u64::MAX)
+                            .is_err()
+                    );
+                    assert_eq!(api.posted.borrow().len(), 1);
+                    assert_eq!(inbox.publication(nonce)["state"], "prepared");
+                    state.lock().unwrap().row["choice_worker"]["worker_instance"] = json!("one");
+                    dispatcher
+                        .deliver(&cfg, &mut inbox, &api, &m, u64::MAX)
+                        .unwrap();
+                    let entry = inbox.publication(nonce);
+                    let mut card = presentation::payload(&entry).unwrap();
+                    card["type"] = json!(0);
+                    card["author"] = json!({"id":"200","bot":true});
+                    card["id"] = entry["message_id"].clone();
+                    card["channel_id"] = json!("400");
+                    card["attachments"] = json!([]);
+                    card["embeds"] = json!([]);
+                    assert_eq!(inbox.answer_preflight(&cfg, &card).unwrap(), "101");
+                    let original = source(&cfg, "101");
+                    let reply = json!({"type":19,"id":"808","channel_id":"400","author":{"id":"300"},"content":"choice 1",
+                        "attachments":[],"message_reference":{"message_id":card["id"],"channel_id":"400"}});
+                    // The worker can stop after the decision is displayed, even during the final GET.
+                    assert!(!inbox.answer_replied_card(&reply,&mut |id|{
+                        if id==card["id"] {
+                            state.lock().unwrap().row["choice_worker"]["status"]["Process"]=json!("exited");
+                            Ok(Some(card.clone()))
+                        }else if id=="808" { Ok(Some(reply.clone())) }else{Ok(Some(original.clone()))}
+                    }).unwrap());
+                    assert!(inbox.answer_preflight(&cfg, &card).is_err());
+                    state.lock().unwrap().row["choice_worker"]["status"]["Process"] =
+                        json!("running");
+                    assert!(
+                        inbox
+                            .answer_replied_card(&reply, &mut |id| Ok(Some(if id == card["id"] {
+                                card.clone()
+                            } else if id == "808" {
+                                reply.clone()
+                            } else {
+                                original.clone()
+                            })))
+                            .unwrap()
+                    );
+                    let row = inbox.next_prepared().unwrap();
+                    assert!(inbox.check_choice_cutover(&dispatcher.owner, &row).is_ok());
+                    state.lock().unwrap().row["choice_worker"]["status"]["Process"] =
+                        json!("exited");
+                    assert!(inbox.check_choice_cutover(&dispatcher.owner, &row).is_err());
+                    let id = field(&row, "operation_id");
+                    let ready = json!({"ready_for_input":true,"binding":m["binding"],"turn":{"state":"idle","external_input":0}});
+                    let composer = dispatcher.owner.composer(&row, &ready, "").unwrap();
+                    let mut held = m.clone();
+                    held["input"] = json!({"source_id":id,"composer":composer,"operation":operation("semantic").unwrap(),"draft_retry":"prepared"});
+                    inbox
+                        .cutover(id, field(&row, "revision"), held.clone())
+                        .unwrap();
+                    {
+                        let mut mock = state.lock().unwrap();
+                        mock.composer = composer;
+                        mock.input_observed = false;
+                    }
+                    api.source.set(LiveSource::Unavailable);
+                    assert!(dispatcher.tick(&cfg, &mut inbox, &api).is_err());
+                    assert_eq!(inbox.manager()["input"], held["input"]);
+                    assert_eq!(inbox.message(id)["state"], "sending");
+                    assert_eq!(state.lock().unwrap().sends, 2);
+                    assert!(
+                        inbox
+                            .choice_worker_reply(
+                                &cfg,
+                                &dir,
+                                &held["input"],
+                                &json!({"text":"Friday"})
+                            )
+                            .is_err()
+                    );
+                } else {
+                    let pending = state.clone();
+                    super::super::receipt::fixture_before_claim(move || {
+                        pending.lock().unwrap().input_observed = false
+                    });
+                    assert!(
+                        dispatcher
+                            .deliver(&cfg, &mut inbox, &api, &m, u64::MAX)
+                            .is_err()
+                    );
+                    assert_eq!(api.posted.borrow().len(), 1);
+                    state.lock().unwrap().input_observed = true;
+                    dispatcher
+                        .deliver(&cfg, &mut inbox, &api, &m, u64::MAX)
+                        .unwrap();
+                    assert_eq!(inbox.publication(nonce)["state"], "sent");
+                    let refused = publish(&mut inbox, 2, true);
+                    assert_eq!(refused["data"]["state"], "refused");
+                    assert!(inbox.manager()["input"]["final_nonce"].is_null());
+                    let closing = json!({"output_id":"done","sequence":3,"final":true,"text":"Waiting for a date."});
+                    assert_eq!(
+                        publish_bridge(&dispatcher, &cfg, &mut inbox, &api, closing, "done")["data"]
+                            ["state"],
+                        "prepared"
+                    );
+                    assert_eq!(publish(&mut inbox, 4, false)["error"], "unconfirmed");
+                }
+            }
             ReplyFixture::StartupExit => unreachable!("startup fixture ends before admission"),
             ReplyFixture::BoundExit => {
                 bound_exit_holds_receipts(&dispatcher, &cfg, inbox, &api, &state, &dir);

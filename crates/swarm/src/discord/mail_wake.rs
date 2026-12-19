@@ -116,7 +116,18 @@ pub(super) fn verify(data: &Value, scope: &Value, root: &Path, composer: &Value)
     let origin = &composer["origin"];
     let voice = super::call_origin::key(&source_id);
     if voice {
-        super::call_origin::validate(scope, &row["voice_origin"], field(&row, "text"))?;
+        let mut original = scope.clone();
+        if scope["discussion_slot"].is_string() {
+            // A mailbox result proves its accepted origin, never permission to speak now.
+            let origin = &row["voice_origin"];
+            if !super::call_origin::matches_binding(origin, &row["native_binding"]) {
+                return Err(invalid(
+                    "worker wake does not match the accepted voice binding",
+                ));
+            }
+            original["control_generation"] = origin["voice"]["target"]["registration"].clone();
+        }
+        super::call_origin::validate(&original, &row["voice_origin"], field(&row, "text"))?;
     }
     if !wake["note_digest"].is_null() && wake["note_digest"] != note_digest(&note)?
         || note["State"] != "queued"

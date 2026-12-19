@@ -3,6 +3,9 @@ use super::*;
 use crate::discord::{late_mail, received_files};
 use crate::ipc::field;
 
+#[path = "receipt_history.rs"]
+mod history;
+
 const FLOOR: &str = "replies_enabled_after_message_id";
 const MAX_DELIVERIES: usize = 256;
 const MAX_UNRESOLVED: usize = 64;
@@ -464,7 +467,8 @@ impl Inbox {
     }
 
     fn guidance(&mut self, source: &Value) -> io::Result<Option<Value>> {
-        if self.eligible_reply(source)
+        if self.data["identity"][6].is_null()
+            && self.eligible_reply(source)
             && source["type"] == 19
             && source["id"].as_str().is_some_and(snowflake)
             && boundary(&source["id"]) > boundary(&self.data["reply_guidance"]["id"])
@@ -568,9 +572,13 @@ impl Inbox {
         current: impl FnMut(&str) -> io::Result<Option<Value>>,
     ) -> io::Result<bool> {
         self.ensure_healthy()?;
-        Ok(matches_owner(&self.data["identity"], saved, fresh)?
-            && (saved["reply_target"].is_null()
-                || self.verified_target(fresh, current)?.as_ref() == Some(&saved["reply_target"])))
+        Ok(
+            !self.late_invalidated(field(&saved["route"], "message_id"), &saved["revision"])
+                && matches_owner(&self.data["identity"], saved, fresh)?
+                && (saved["reply_target"].is_null()
+                    || self.verified_target(fresh, current)?.as_ref()
+                        == Some(&saved["reply_target"])),
+        )
     }
 
     pub(in crate::discord) fn admit_personal(
@@ -602,8 +610,13 @@ impl Inbox {
             && reply_reference(source).is_some()
             && reserved(&self.data, id)
         {
+            if let Some(receipt) = presentation::recorded_reply(&self.data, source)? {
+                return Ok(Some(receipt));
+            }
             if self.answer_replied_card(source, &mut current)? {
-                return Ok(None);
+                return presentation::recorded_reply(&self.data, source)?
+                    .map(Some)
+                    .ok_or_else(|| invalid("missing recorded reply receipt"));
             }
             return self.guidance(source);
         }
@@ -617,17 +630,18 @@ impl Inbox {
 
 /// Implementations contact each discussion's existing writer, never while holding another inbox.
 pub(in crate::discord) trait PersonalTargets {
-    fn pending(&self) -> io::Result<Vec<String>> {
+    fn changed(&self, _: &Inbox, _: &str) {}
+    fn pending(&self, _: &Inbox) -> io::Result<Vec<String>> {
         Ok(Vec::new())
     }
-    fn locate(&self, id: &str) -> io::Result<Option<(String, Value)>>;
+    fn locate(&self, _: &Inbox, id: &str) -> io::Result<Option<(String, Value)>>;
     fn admit(&self, slot: &str, source: &Value, target: &Value) -> io::Result<Option<Value>>;
     fn withdraw(&self, slot: &str, id: &str) -> io::Result<()>;
-    fn observe(&self, message: &Value, via: Observation) -> io::Result<()>;
+    fn observe(&self, _: &mut Inbox, message: &Value, via: Observation) -> io::Result<()>;
 }
 
 impl PersonalTargets for () {
-    fn locate(&self, _: &str) -> io::Result<Option<(String, Value)>> {
+    fn locate(&self, _: &Inbox, _: &str) -> io::Result<Option<(String, Value)>> {
         Ok(None)
     }
     fn admit(&self, _: &str, _: &Value, _: &Value) -> io::Result<Option<Value>> {
@@ -636,7 +650,7 @@ impl PersonalTargets for () {
     fn withdraw(&self, _: &str, _: &str) -> io::Result<()> {
         Err(invalid("personal discussion unavailable"))
     }
-    fn observe(&self, _: &Value, _: Observation) -> io::Result<()> {
+    fn observe(&self, _: &mut Inbox, _: &Value, _: Observation) -> io::Result<()> {
         Ok(())
     }
 }
@@ -666,8 +680,46 @@ fn matches_slot(identity: &Value, slot: &str, target: &Value) -> bool {
                 && digest(&target["digest"]))
 }
 
+fn valid_nonce(nonce: &str) -> bool {
+    nonce.len() == 24 && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_answer_pin(id: &str, pin: &Value) -> bool {
+    let answer = &pin["decision_origin"];
+    pin["target"]["kind"] == "reserved"
+        && pin["acknowledge"].is_boolean()
+        && answer["source"] == "reply"
+        && answer["version"] == 1
+        && answer["id"] == id
+        && answer["card"] == pin["target"]["message_id"]
+        && answer["option"]
+            .as_u64()
+            .is_some_and(|i| (1..=4).contains(&i))
+        && valid_nonce(field(answer, "nonce"))
+        && digest(&answer["proof_digest"])
+        && hash(answer)
+            .is_ok_and(|h| pin["revision"] == h && pin["operation_id"] == format!("choice_{h}"))
+}
+
+fn current_answer(data: &Value, answer: &Value, operation: &str) -> bool {
+    let decision = &data["decisions"][field(answer, "nonce")];
+    let row = &data["messages"][operation];
+    decision["state"] == "recorded"
+        && decision["confirmed"].is_null()
+        && decision["answer_id"] == operation
+        && decision["answer"] == *answer
+        && answer["source"] == "reply"
+        && snowflake(field(answer, "id"))
+        && row["decision_origin"] == *answer
+        && matches!(field(row, "state"), "prepared" | "sending" | "accepted")
+        && hash(answer).is_ok_and(|h| row["revision"] == h && operation == format!("choice_{h}"))
+}
+
 fn unresolved(pin: &Value) -> bool {
-    matches!(field(pin, "state"), "locating" | "pending" | "withdrawing")
+    matches!(
+        field(pin, "state"),
+        "locating" | "pending" | "withdrawing" | "echo"
+    )
 }
 
 fn valid_routes(data: &Value, enabled: bool) -> bool {
@@ -688,9 +740,17 @@ fn valid_routes(data: &Value, enabled: bool) -> bool {
                 && id.parse::<u64>().is_ok_and(|id| {
                     id > boundary(&data[FLOOR]) && id > boundary(&target["message_id"])
                 })
-                && digest(&pin["source_digest"])
-                && if matches!(field(pin, "state"), "locating" | "blocked") {
+                && if pin["state"] == "echo" {
+                    valid_nonce(field(pin, "nonce"))
+                        && (pin["slot"].is_null()
+                            || matches!(field(pin, "slot"), "codex" | "claude"))
+                } else if !digest(&pin["source_digest"]) {
+                    false
+                } else if matches!(field(pin, "state"), "locating" | "blocked") {
                     target["message_id"].as_str().is_some_and(snowflake) && pin["slot"].is_null()
+                } else if pin["state"] == "answered" {
+                    matches_slot(&data["identity"], field(pin, "slot"), target)
+                        && valid_answer_pin(id, pin)
                 } else {
                     matches_slot(&data["identity"], field(pin, "slot"), target)
                         && operation(&target["identity"], id)
@@ -705,35 +765,57 @@ fn valid_routes(data: &Value, enabled: bool) -> bool {
 }
 
 impl Inbox {
-    pub(in crate::discord) fn history_references(&self) -> Vec<u64> {
-        let mut ids = Vec::new();
-        let mut retain = |v: &Value| {
-            if let Some(id) = v.as_str().filter(|id| snowflake(id)) {
-                ids.push(id.parse::<u64>().unwrap());
-            }
-        };
-        for row in self.data["messages"].as_object().unwrap().values() {
-            if row["state"] == "cancelled" {
-                retain(&row["route"]["message_id"]);
-            }
+    pub(in crate::discord) fn take_reply_acknowledgement(&mut self) -> io::Result<Option<String>> {
+        self.ensure_healthy()?;
+        if self.data["identity"][6].is_string() {
+            return Ok(None);
         }
-        for row in self.data["late_operations"]
+        // The marker is created only in the first answer commit. Earlier records stay silent.
+        if let Some((nonce, decision)) = self.data["decisions"]
             .as_object()
             .into_iter()
-            .flat_map(|rows| rows.values())
+            .flatten()
+            .find(|(_, d)| {
+                d["acknowledge"] == true
+                    && current_answer(&self.data, &d["answer"], field(d, "answer_id"))
+            })
         {
-            if row["terminal_at"].is_null() {
-                retain(&row["anchor"]["source"]);
-                retain(&row["anchor"]["approval"]["reply"]);
-                retain(&row["card"]);
-            }
+            let id = field(&decision["answer"], "id").to_owned();
+            let mut next = self.data.clone();
+            next["decisions"][nonce]
+                .as_object_mut()
+                .unwrap()
+                .shift_remove("acknowledge");
+            self.save(next)?;
+            return Ok(Some(id));
         }
-        for (nonce, card) in self.data["decisions"].as_object().into_iter().flatten() {
-            if matches!(field(card, "state"), "open" | "recorded") {
-                retain(&self.data["outbox"][nonce]["proof"]["source_id"]);
-            }
-        }
-        ids
+        let mut slots = std::collections::BTreeMap::new();
+        let Some((id, mut pin, live)) = self.data["reply_routes"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .find_map(|(id, pin)| {
+                if pin["state"] != "answered" || pin["acknowledge"] != true {
+                    return None;
+                }
+                let slot = field(pin, "slot");
+                let snapshot = slots
+                    .entry(slot)
+                    .or_insert_with(|| self.selected_snapshot(slot).ok().flatten())
+                    .as_ref()?;
+                let live = current_answer(
+                    snapshot,
+                    &pin["decision_origin"],
+                    field(pin, "operation_id"),
+                );
+                Some((id.clone(), pin.clone(), live))
+            })
+        else {
+            return Ok(None);
+        };
+        pin["acknowledge"] = json!(false);
+        self.pin_route(&id, pin)?;
+        Ok(live.then_some(id))
     }
 
     pub(in crate::discord) fn pending_routes(&self) -> Vec<String> {
@@ -751,6 +833,13 @@ impl Inbox {
             return Ok(());
         }
         let mut next = self.data.clone();
+        if pin["state"] == "declined"
+            && id
+                .parse::<u64>()
+                .is_ok_and(|id| id > boundary(&next["reply_guidance"]["id"]))
+        {
+            next["reply_guidance"] = json!({"id":id,"pending":true});
+        }
         next["reply_routes"][id] = pin;
         if !valid_routes(&next, self.replies_floor().is_some()) {
             return Err(invalid(
@@ -772,7 +861,11 @@ impl Inbox {
         let mut pin = self.data["reply_routes"][id].clone();
         match field(&pin, "state") {
             "" => return self.withdraw(id),
-            "withdrawn" | "blocked" => return Ok(()),
+            "withdrawn" | "blocked" | "echo" => return Ok(()),
+            "answered" => {
+                pin["acknowledge"] = json!(false);
+                return self.pin_route(id, pin);
+            }
             "locating" => {
                 pin["state"] = json!("blocked");
                 return self.pin_route(id, pin);
@@ -801,7 +894,28 @@ impl Inbox {
         if pin["state"] == "withdrawing" {
             return self.withdraw_personal(id, targets);
         }
-        match current(id)? {
+        if pin["state"] == "echo" {
+            if let Ok(Some(mut post)) = current(id)
+                && post["id"] == id
+            {
+                if post["nonce"].is_null() {
+                    post["nonce"] = pin["nonce"].clone();
+                }
+                targets.observe(self, &post, Observation::History)?;
+            }
+            return Ok(());
+        }
+        let source = match current(id) {
+            Ok(source) => source,
+            Err(_) if pin["slot"].is_string() => {
+                targets.changed(self, id);
+                let mut pin = pin.clone();
+                pin["state"] = json!("pending");
+                return self.pin_route(id, pin);
+            }
+            Err(error) => return Err(error),
+        };
+        match source {
             Some(row) if row["id"] == id => {
                 self.route_personal(&row, &mut current, targets).map(drop)
             }
@@ -856,6 +970,17 @@ impl Inbox {
         if !self.eligible_reply(&fresh) || seen != expected {
             return Ok(None);
         }
+        let source_id = field(&fresh, "id");
+        if matches!(
+            field(self.message(source_id), "state"),
+            "accepted" | "sending"
+        ) {
+            self.refresh_personal(source_id, Some(&fresh), &mut current)?;
+            let saved = self.message(source_id);
+            return Ok((!self.late_invalidated(source_id, &saved["revision"])
+                && saved["reply_target"] == *target)
+                .then(|| saved.clone()));
+        }
         self.admit_personal(&fresh, current)
     }
 
@@ -868,12 +993,24 @@ impl Inbox {
         self.ensure_healthy()?;
         let id = field(source, "id");
         let prior = &self.data["reply_routes"][id];
-        if matches!(field(prior, "state"), "withdrawn" | "blocked") {
+        if prior["state"] == "answered" {
+            if prior["acknowledge"] == true
+                && (!self.eligible_reply(source)
+                    || !source_digest(source).is_ok_and(|digest| prior["source_digest"] == digest))
+            {
+                self.withdraw_personal(id, targets)?;
+            }
+            return Ok(None);
+        }
+        if matches!(field(prior, "state"), "withdrawn" | "blocked" | "echo") {
             return Ok(None);
         }
         if prior["state"] == "withdrawing" {
             self.withdraw_personal(id, targets)?;
             return Ok(None);
+        }
+        if prior.is_null() && self.data["messages"][id]["reply_target"].is_object() {
+            return self.admit_personal(source, current);
         }
         if prior.is_null()
             && (source["type"] != 19
@@ -897,10 +1034,15 @@ impl Inbox {
         let Ok(source_digest) = source_digest(source) else {
             return self.guidance(source);
         };
-        if matches!(field(prior, "state"), "admitted" | "declined")
-            && prior["source_digest"] == source_digest
-        {
-            return Ok(None);
+        if prior["source_digest"] == source_digest {
+            if prior["state"] == "admitted" {
+                // An unchanged human message does not certify its original after a gap.
+                targets.changed(self, id);
+                return Ok(None);
+            }
+            if prior["state"] == "declined" {
+                return Ok(None);
+            }
         }
         let mut local = match self.reply_original(original) {
             Ok(target) => target,
@@ -909,10 +1051,11 @@ impl Inbox {
             }
             Err(error) => return Err(error),
         };
-        let mut extra = targets.locate(original);
+        let mut extra = targets.locate(self, original);
         // A reply may race the post acknowledgement and its Gateway echo.
         if local.is_none()
             && matches!(extra, Ok(None))
+            && !prior["slot"].is_string()
             && let Some(post) = current(original)?
             && post["id"] == original
             && post["author"]["id"] == self.data["identity"][1]
@@ -920,9 +1063,15 @@ impl Inbox {
             && post["nonce"].is_string()
         {
             self.observe(&post, Observation::Rest)?;
-            targets.observe(&post, Observation::Rest)?;
+            targets.observe(self, &post, Observation::Rest)?;
             local = self.reply_original(original)?;
-            extra = targets.locate(original);
+            extra = targets.locate(self, original);
+        }
+        if self.data["reply_routes"][original]["state"] == "echo" && matches!(extra, Ok(None)) {
+            extra = Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "waiting for the original publication",
+            ));
         }
         let prior = &self.data["reply_routes"][id];
         if prior["state"] == "locating"
@@ -950,8 +1099,9 @@ impl Inbox {
         };
         let Some((slot, target)) = extra else {
             if prior["slot"].is_string() {
-                self.withdraw_personal(id, targets)?;
-                return self.guidance(source);
+                // Missing authority is not evidence of deletion. Retain the exact route for retry.
+                self.pin_route(id,json!({"state":"pending","slot":prior["slot"],"operation_id":prior["operation_id"],"target":prior["target"],"source_digest":source_digest}))?;
+                return Ok(None);
             }
             let Some(target) = local else {
                 if prior["state"] == "locating" {
@@ -986,7 +1136,23 @@ impl Inbox {
         let Ok(receipt) = targets.admit(&slot, source, &target) else {
             return Ok(None);
         };
-        if let Some(receipt) = &receipt {
+        if let Some(receipt) = receipt
+            .as_ref()
+            .filter(|receipt| receipt["decision_origin"].is_object())
+        {
+            pin["operation_id"] = receipt["operation_id"].clone();
+            pin["revision"] = receipt["revision"].clone();
+            pin["decision_origin"] = receipt["decision_origin"].clone();
+            pin["state"] = json!("answered");
+            pin["acknowledge"] = json!(true);
+            if !valid_answer_pin(id, &pin)
+                || source["content"] != format!("choice {}", pin["decision_origin"]["option"])
+                || !source["edited_timestamp"].is_null()
+                || source["attachments"] != json!([])
+            {
+                return Err(invalid("personal choice receipt changed"));
+            }
+        } else if let Some(receipt) = &receipt {
             if receipt["operation_id"] != operation
                 || receipt["reply_target"] != target
                 || !digest(&receipt["revision"])

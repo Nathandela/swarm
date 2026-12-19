@@ -1,6 +1,5 @@
 //! One coalesced desire, one irreversible send claim and the last exact receipt per view.
 use super::*;
-use crate::discord::config::Place;
 pub(in crate::discord) use crate::discord::rest::views::matches;
 use crate::discord::rest::{
     Discord, Post,
@@ -204,6 +203,43 @@ pub(in crate::discord) fn confirmed<'a>(data: &'a Value, key: &str) -> Option<&'
         .filter(|receipt| receipt.is_object())
 }
 
+pub(super) fn obligated(
+    data: &Value,
+    key: &str,
+    generation: &str,
+    revision: u64,
+    payload: Option<&Value>,
+) -> bool {
+    let Ok(row) = View::load(data, key) else {
+        return false;
+    };
+    if row.generation != generation || row.card.is_some() {
+        return false;
+    }
+    match payload {
+        Some(payload) => {
+            !row.stopped
+                && row.number == revision
+                && row
+                    .desired
+                    .or(row.sending)
+                    .or(row.confirmed)
+                    .is_some_and(|r| r.number == revision && r.payload == *payload)
+        }
+        // Stopping increments the watch revision and cancels the pending display.
+        None => row.stopped && row.number.checked_add(1) == Some(revision),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn fixture_ack(data: &mut Value, key: &str, id: &str) {
+    let mut row = View::load(data, key).unwrap();
+    let mut revision = row.desired.take().unwrap();
+    revision.message_id = Some(id.to_owned());
+    row.confirmed = Some(revision);
+    row.store(data, key).unwrap();
+}
+
 pub(in crate::discord) fn reserved(data: &Value, id: &str) -> bool {
     data["views"].as_object().is_some_and(|rows| {
         rows.values()
@@ -304,4 +340,4 @@ pub(in crate::discord) fn retire(data: &mut Value, key: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

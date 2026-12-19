@@ -34,6 +34,49 @@ pub(super) fn authority(state: Arc<State>) {
     }
 }
 
+pub(super) fn verified(s: &State) -> bool {
+    registration::verified(&s.place, &s.cfg, &s.api)
+        .ok()
+        .flatten()
+        .as_ref()
+        == Some(&s.registration)
+}
+
+// Keep the cheap local revocation check independent of Discord and the message writer.
+pub(super) fn remote(s: Arc<State>) {
+    let mut next = Instant::now() + Duration::from_secs(60);
+    let mut seen = 0;
+    while !s.stopped.load(Ordering::Acquire) && s.authorized.load(Ordering::Acquire) {
+        let epoch = s.epoch.load(Ordering::Acquire);
+        let active = s.verified_epoch.load(Ordering::Acquire);
+        if epoch != 0 && (Instant::now() >= next || (seen != epoch && active == 0)) {
+            seen = if active == 0 { epoch } else { 0 };
+            if active == 0 {
+                if verified(&s) && s.epoch.load(Ordering::Acquire) == epoch && s.local_grant() {
+                    seen = 0;
+                    let _ = s.verified_epoch.compare_exchange(
+                        0,
+                        epoch,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+            } else if registration::verify_command(&s.place, &s.cfg, &s.api, &s.registration)
+                .is_err()
+            {
+                s.unverified(epoch);
+            }
+            next = Instant::now()
+                + Duration::from_secs(if s.verified_epoch.load(Ordering::Acquire) == 0 {
+                    10
+                } else {
+                    60
+                });
+        }
+        thread::park_timeout(INBOX_WAIT);
+    }
+}
+
 pub(super) fn roster(s: Arc<State>) {
     if !s.vm() {
         return;
@@ -80,7 +123,13 @@ pub(super) fn notices(s: Arc<State>, rx: mpsc::Receiver<Notice>) {
         }
         match notice {
             Notice::Saved(id) => s.api.saved_reaction(&s.cfg, &id),
-            Notice::Message { key, text } => {
+            Notice::Arm { ref start, .. }
+                if !s.voice.current(start)
+                    || !matches!(s.voice.status(), "armed" | "leave and re-enter") =>
+            {
+                continue;
+            }
+            Notice::Message { key, text } | Notice::Arm { key, text, .. } => {
                 // Every result has a durable owner or a status readback. Do not replay a lost POST.
                 let Ok(nonce) =
                     receipt::hash(&json!(["control", s.registration.generation, key, text]))
@@ -123,7 +172,7 @@ pub(super) fn launches(s: Arc<State>, rx: mpsc::Receiver<Job>) {
         }
         let response = match &mut journal {
             Some(journal) => {
-                let result = journal.submit(&s.place, &s.cfg, event);
+                let result = journal.submit(&s, event);
                 s.cache.launch_result(journal.summary());
                 match result {
                     Ok(message)=>message,
@@ -144,7 +193,7 @@ pub(super) fn launches(s: Arc<State>, rx: mpsc::Receiver<Job>) {
 
 fn arm(s: &State, job: &mut Job) -> io::Result<String> {
     let event = &job.event;
-    s.check(event)?;
+    s.check_command(event)?;
     let Command::Voice { agent } = &event.command else {
         return Err(stale());
     };
@@ -199,13 +248,24 @@ pub(super) fn voices(s: Arc<State>, rx: mpsc::Receiver<Job>) {
         let Ok(mut job) = rx.recv_timeout(INBOX_WAIT) else {
             continue;
         };
+        let start = job.arm.as_ref().and_then(|arm| arm.start.clone());
         let result = arm(&s, &mut job);
+        if let (Ok(text), Some(start)) = (&result, start) {
+            if s.current(job.event.epoch, &job.event.generation) && s.voice.current(&start) {
+                let _ = s.notices.try_send(Notice::Arm {
+                    key: job.event.id,
+                    start,
+                    text: text.clone(),
+                });
+            }
+            continue;
+        }
         if result.is_err()
             && job
                 .arm
                 .as_ref()
                 .and_then(|arm| arm.start.as_ref())
-                .is_some_and(|start| !s.voice.current(start))
+                .is_some_and(|start| s.voice.superseded(start))
         {
             continue;
         }
@@ -251,7 +311,7 @@ pub(super) fn apply(
     tickets: &mut Tickets,
 ) -> io::Result<String> {
     let event = &job.event;
-    s.check(event)?;
+    s.check_command(event)?;
     let target = job.target.as_ref().ok_or_else(stale)?;
     if !s.ready.load(Ordering::Acquire) || slots::slot(cfg) != target.slot {
         return Err(stale());
@@ -286,23 +346,27 @@ pub(super) fn apply(
             }
             .into())
         }
-        Command::Watch { code, mode } => {
-            let _grant = authorize()?;
-            inbox.watch_action(generation, code, mode)
-        }
+        Command::Watch { code, mode } => inbox.watch_action(
+            generation,
+            code,
+            mode,
+            cfg,
+            |id| api.owner_message(cfg, id),
+            authorize,
+        ),
         Command::Button {
             message_id,
             custom_id,
         } => {
-            let card = message(message_id)?;
             if let Some(id) = &target.source {
-                if inbox.answer_preflight(cfg, &card)? != *id {
-                    return Err(stale());
-                }
                 let original = message(id)?;
                 if !inbox.current_personal(inbox.message(id), &original, |key| {
                     api.owner_message(cfg, key)
                 })? {
+                    return Err(stale());
+                }
+                let card = message(message_id)?;
+                if inbox.answer_preflight(cfg, &card)? != *id {
                     return Err(stale());
                 }
                 let _grant = authorize()?;
@@ -318,8 +382,15 @@ pub(super) fn apply(
                     )
                     .map(str::to_owned)
             } else {
-                let _grant = authorize()?;
-                inbox.watch_button(generation, &card, custom_id)
+                let card = message(message_id)?;
+                inbox.watch_button(
+                    generation,
+                    &card,
+                    custom_id,
+                    cfg,
+                    |id| api.owner_message(cfg, id),
+                    authorize,
+                )
             }
         }
         _ => Err(invalid("Unsupported inbox action")),

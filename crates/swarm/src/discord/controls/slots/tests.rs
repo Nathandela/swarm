@@ -103,10 +103,17 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> io::Result<Self> {
+        Self::with_primary("codex")
+    }
+    fn with_primary(primary: &str) -> io::Result<Self> {
         let root = crate::test_temp::root().join(format!("vs-{}", &runtime::random_id()?[..10]));
         runtime::private_dir(&root)?;
         let place = Place::fixture(root.clone());
-        let cfg = parent(&root);
+        let mut cfg = parent(&root);
+        cfg.0["manager_cli"] = json!(primary);
+        if primary == "claude" {
+            cfg.0["manager_fallback"] = json!("");
+        }
         runtime::write_json(&root.join(config::CONFIG), &cfg.0)?;
         runtime::write_json(&root.join(config::OWNER), &cfg.0["installation_id"])?;
         runtime::write_json(&root.join(config::VM_GRANT), &place.vm_grant(&cfg)?)?;
@@ -140,6 +147,81 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn first_voice_can_verify_the_owner_before_a_slot_or_primary_manager_exists() -> io::Result<()> {
+    use crate::supervisor::late_mail_peer;
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::with_primary("claude")?;
+    let place = Place::fixture(f.root.clone());
+    let path = f.root.join("sock");
+    let listener = runtime::bind(&path)?;
+    let pins = late_mail_peer::route(&f.root, &path)?;
+    let lock = f.root.join(".rust-state-writer.lock");
+    let _writer = runtime::lock(&lock)?;
+    let pid = std::process::id();
+    runtime::write_json(
+        &f.root.join(".rust-late-mail-owner-v1.json"),
+        &json!({
+            "route":pins,"pid":pid,"birth":runtime::birth(pid)?,
+            "socket":late_mail_peer::socket_identity(&path)?, "lock":runtime::held_lock_identity(&lock)?
+        }),
+    )?;
+    let settings = f.root.join(".claude");
+    fs::create_dir(&settings)?;
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o775))?;
+    assert!(
+        crate::discord::manager_launch([(f.root.as_path(), &f.cfg)], f.cfg.text("daemon_socket"))
+            .is_err()
+    );
+    assert!(scope(&place, &f.cfg, "codex").is_err());
+    let server = thread::spawn(move || {
+        for full in [false, true] {
+            let (mut peer, _) = listener.accept().unwrap();
+            let hello = runtime::read_control(&mut peer).unwrap();
+            let requested = hello["capabilities"].as_array().unwrap();
+            for cap in [
+                late_mail_peer::CAP,
+                crate::ipc::guarded::CAP,
+                "owner-launch",
+                crate::discord::INBOX_V4,
+            ] {
+                assert!(requested.contains(&json!(cap)), "{cap}");
+            }
+            for cap in ["manager-launch", crate::supervisor::manager::NATIVE_CLI_CAP] {
+                assert_eq!(requested.contains(&json!(cap)), full, "{cap}");
+            }
+            runtime::write_control(
+                &mut peer,
+                &json!({"op":"hello","protocol_version":1,
+                "endpoint_id":pins["endpoint"],"late_mail_route":pins,"capabilities":requested}),
+            )
+            .unwrap();
+            assert!(runtime::read_control(&mut peer).is_err());
+        }
+    });
+    drop(super::super::launch::connect(&place, &f.cfg, true)?);
+    assert!(retained(&f.root, "codex")?.is_none());
+    let codex = f.root.join("codex");
+    fs::write(&codex,b"#!/bin/sh\ncase \"$*\" in\n--version) echo 'codex-cli 0.170.0';;\n'login status') exit 0;;\n*) exit 1;;\nesac\n")?;
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+    runtime::write_atomic(&f.root.join("daemon.env"), |file| {
+        writeln!(file, "PATH={}\nHOME={}", f.root.display(), f.root.display())
+    })?;
+    assert!(crate::providers::saved_manager_health("codex", &f.root)?.1);
+    drop(f.create("codex")?);
+    let cfg = select(&f.cfg, "codex")?;
+    let dir = directory(&f.root, "codex")?;
+    let dispatcher = Dispatcher::open(&cfg, &dir)?.map_err(io::Error::other)?;
+    let mut launch = dispatcher.launch();
+    assert_eq!(launch["agent"], "codex");
+    assert!(crate::discord::native_manager_enrollment_at(&f.root, &launch).is_ok());
+    launch["agent"] = json!("claude");
+    assert!(crate::discord::native_manager_enrollment_at(&f.root, &launch).is_err());
+    server.join().unwrap();
+    Ok(())
+}
+
+#[test]
 fn retained_slot_requires_current_enrollment_and_exact_storage() -> io::Result<()> {
     let f = Fixture::new()?;
     let root = &f.root;
@@ -148,18 +230,7 @@ fn retained_slot_requires_current_enrollment_and_exact_storage() -> io::Result<(
     let dir = retained(root, "codex")?.unwrap();
     let cfg = select(&f.cfg, "codex")?;
     let scope = open_scope(&cfg, &dir)?.unwrap();
-    let mut guard = Guard::fixture(
-        "codex",
-        Some(crate::ipc::guarded::Voice {
-            epoch: 1,
-            sequence: 1,
-            slot: "codex".into(),
-        }),
-    );
-    guard.installation_id = f.cfg.text("installation_id").into();
-    guard.generation = f.generation.clone();
-    let state = json!({"generation":1,"manager_cli":"codex","launch":scope["launch"],
-        "control_generation":f.generation,"voice_launch":guard, "launch_operation":guard.operation});
+    let state = f.state(&scope);
     assert!(pinned(&scope, &state));
     inbox.set_manager(state.clone())?;
     assert!(crate::discord::connector_intent(&scope).is_ok());
@@ -223,14 +294,14 @@ fn held_primary_and_one_stalled_slot_do_not_block_the_other_writer() -> io::Resu
         &f.cfg,
         &Discord::connect(&f.cfg)?,
         VoiceControl::new(&Default::default()),
-        Arc::new(|_, _, _, _| {}),
+        Arc::new(|_, _, _, _, _| {}),
     )?;
     let codex = workers.retained("codex")?.unwrap();
     let claude = workers.retained("claude")?.unwrap();
     let (started, running) = mpsc::sync_channel(1);
     let (finish, blocked) = mpsc::sync_channel(1);
     let task = thread::spawn(move || {
-        codex.apply(move |cfg, inbox, _, _| {
+        codex.repair(move |cfg, inbox, _, _| {
             assert_eq!(slot(cfg), "codex");
             started.send(()).unwrap();
             blocked.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -238,7 +309,7 @@ fn held_primary_and_one_stalled_slot_do_not_block_the_other_writer() -> io::Resu
         })
     });
     running.recv_timeout(Duration::from_secs(3)).unwrap();
-    let other = claude.apply(|cfg, inbox, _, _| {
+    let other = claude.repair(|cfg, inbox, _, _| {
         assert_eq!(slot(cfg), "claude");
         Ok(inbox.late_data()["identity"].clone())
     })?;
@@ -264,5 +335,345 @@ fn unconfirmed_voice_start_is_never_converted_to_a_plain_launch() -> io::Result<
     outcome(&mut inbox, state, Outcome::Absent, true)?;
     assert_eq!(inbox.manager()["voice_refused"], true);
     assert_eq!(inbox.manager()["voice_launch"]["operation"], "original");
+    Ok(())
+}
+
+impl Fixture {
+    fn shared(&self) -> io::Result<Shared> {
+        Ok(Shared {
+            root: self.root.clone(),
+            parent: self.cfg.clone(),
+            generation: enrolled(&self.root, &self.cfg)?.1,
+            api: Discord::connect(&self.cfg)?,
+            voice: VoiceControl::new(&Default::default()),
+            snapshot: Arc::new(|_, _, _, _, _| {}),
+            ready: AtomicBool::new(true),
+            stop: AtomicBool::new(false),
+        })
+    }
+
+    fn intent(&self, cfg: &Config) -> io::Result<Value> {
+        let (place, _) = enrolled(&self.root, &self.cfg)?;
+        Ok(
+            json!({"version":1,"creating":"100","identity":identity(cfg),
+            "parent":private(&self.root)?,"authority":authority(&place,cfg)?}),
+        )
+    }
+
+    fn state(&self, scope: &Value) -> Value {
+        let mut guard = Guard::fixture(
+            "codex",
+            Some(crate::ipc::guarded::Voice {
+                epoch: 1,
+                sequence: 1,
+                slot: "codex".into(),
+            }),
+        );
+        guard.installation_id = self.cfg.text("installation_id").into();
+        guard.generation = self.generation.clone();
+        json!({"generation":1,"manager_cli":"codex","launch":scope["launch"],
+            "control_generation":self.generation,"voice_launch":guard,"launch_operation":guard.operation,
+            "slot_authority":scope["slot_authority"]})
+    }
+}
+
+#[test]
+fn absent_slots_do_not_require_room_for_a_manager_socket() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let dir = f.root.join("p".repeat(86 - f.root.as_os_str().len()));
+    runtime::private_dir(&dir)?;
+    SocketAddr::from_pathname(dir.join("bridge.sock"))?;
+    assert!(directory(&dir, "codex").is_err());
+    assert!(retained(&dir, "codex")?.is_none());
+    assert!(retained(&dir, "claude")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn restart_completes_only_the_original_creation_across_each_durable_cut() -> io::Result<()> {
+    for step in 0..=5 {
+        for renamed in [false, true] {
+            let f = Fixture::new()?;
+            let shared = f.shared()?;
+            let cfg = select(&f.cfg, "codex")?;
+            let dir = directory(&f.root, "codex")?;
+            let marker_path = dir.with_extension("id");
+            let seed = dir.with_extension("seed");
+            let mut intent = f.intent(&cfg)?;
+            let empty = initial(&identity(&cfg), "100");
+            if step >= 1 {
+                runtime::write_json(&marker_path, &intent)?;
+            }
+            if step >= 2 {
+                runtime::private_dir(&dir)?;
+            }
+            if step >= 3 {
+                intent["directory"] = json!(private(&dir)?);
+                runtime::write_json(&marker_path, &intent)?;
+            }
+            if step == 4 {
+                runtime::write_json(&seed, &empty)?;
+            }
+            if step == 5 {
+                runtime::write_json(&dir.join(LEDGER), &empty)?;
+            }
+            let fail = if step == 3 {
+                seed.clone()
+            } else {
+                marker_path.clone()
+            };
+            runtime::FAIL_WRITE.with(|fault| fault.replace(Some((fail, renamed))));
+            assert!(Discussion::open(&shared, &cfg, &dir, true).is_err());
+            assert!(runtime::FAIL_WRITE.with(|fault| fault.take()).is_none());
+            if step == 0 && !renamed {
+                assert!(retained(&f.root, "codex")?.is_none());
+                assert!(Discussion::open(&shared, &cfg, &dir, false).is_err());
+            }
+            let recovered = Discussion::open(&shared, &cfg, &dir, step == 0 && !renamed)?;
+            assert_eq!(recovered.inbox.late_data(), &empty);
+            assert!(recovered.target.is_none() && recovered.dispatcher.is_none());
+            assert!(absent(&seed)?);
+            assert_eq!(retained(&f.root, "codex")?, Some(dir.clone()));
+            drop(recovered);
+            assert_eq!(
+                Discussion::open(&shared, &cfg, &dir, false)?
+                    .inbox
+                    .late_data(),
+                &empty
+            );
+            fs::remove_file(dir.join(LEDGER))?;
+            assert!(Discussion::open(&shared, &cfg, &dir, true).is_err());
+            assert!(absent(&dir.join(LEDGER))?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_creation_preserves_unknown_data_and_rejects_substitution() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let cfg = select(&f.cfg, "codex")?;
+    let dir = directory(&f.root, "codex")?;
+    let shared = f.shared()?;
+    runtime::private_dir(&dir)?;
+    assert!(Discussion::open(&shared, &cfg, &dir, true).is_err());
+    let mut intent = f.intent(&cfg)?;
+    runtime::write_json(&dir.with_extension("id"), &intent)?;
+    runtime::write_json(&dir.join("unexpected"), &json!("private"))?;
+    assert!(Discussion::open(&shared, &cfg, &dir, true).is_err());
+    assert_eq!(runtime::read_json(&dir.join("unexpected"))?, "private");
+    intent["directory"] = json!(private(&dir)?);
+    runtime::write_json(&dir.with_extension("id"), &intent)?;
+    fs::rename(&dir, f.root.join("previous"))?;
+    runtime::private_dir(&dir)?;
+    assert!(Discussion::open(&shared, &cfg, &dir, true).is_err());
+    assert!(absent(&dir.join(LEDGER))?);
+    intent["directory"] = json!(private(&dir)?);
+    runtime::write_json(&dir.with_extension("id"), &intent)?;
+    runtime::write_json(&dir.join(LEDGER), &json!({"unknown":true}))?;
+    assert!(Discussion::open(&shared, &cfg, &dir, true).is_err());
+    assert_eq!(
+        runtime::read_json(&dir.join(LEDGER))?,
+        json!({"unknown":true})
+    );
+    Ok(())
+}
+
+fn voice_scope(scope: &Value) -> io::Result<Value> {
+    let mut live = scope.clone();
+    live["binding"] = json!({"session":"ep/manager","session_instance":"first","provider":"codex",
+        "conversation_id":scope["launch"]["manager"]["conversation_id"],"native_session_id":"fixture-thread",
+        "native_generation":"native","observation_generation":"observation","login_epoch":"account"});
+    live["voice_arm"] = json!({"id":runtime::random_id()?,"endpoint":"ep",
+        "registration":scope["control_generation"],"room_id":"55","guild_id":"44"});
+    Ok(live)
+}
+
+#[test]
+fn renewal_preserves_the_exact_launch_and_late_receipt_but_never_rearms() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let old = f.shared()?;
+    let cfg = select(&f.cfg, "codex")?;
+    let dir = directory(&f.root, "codex")?;
+    let mut d = Discussion::open(&old, &cfg, &dir, true)?;
+    let prior = open_scope(&cfg, &dir)?.unwrap();
+    let live = voice_scope(&prior)?;
+    let mut state = f.state(&prior);
+    let origin = crate::discord::call_origin::origin(&live, &"1".repeat(32), 1, 1, "question")?;
+    let source = field(&origin, "request_id");
+    d.inbox.admit_voice(&live, origin.clone(), "question")?;
+    state["session"] = live["binding"]["session"].clone();
+    state["binding"] = live["binding"].clone();
+    state["input"] = json!({"source_id":source,"composer":{"manager_admission":{
+        "binding":live["binding"],"nonce":"a".repeat(64)},"origin":origin}});
+    d.inbox
+        .cutover(source, field(&origin, "revision"), state.clone())?;
+    state["input"]["turn_id"] = json!("fixture-turn");
+    d.inbox.settled_input(source, state.clone())?;
+    let (_, mut proof) = receipt::fixture_publication("Finished.");
+    proof["source_id"] = json!(source);
+    proof["binding"] = live["binding"].clone();
+    let nonce = receipt::publication_nonce(&proof)?;
+    state["input"]["final_nonce"] = json!(nonce);
+    d.inbox.prepare_publication(&nonce, proof, state.clone())?;
+    d.inbox.publication_state(&nonce, "sending", None)?;
+    d.inbox.publication_state(&nonce, "uncertain", None)?;
+    let pending = d.inbox.late_data().clone();
+    drop(d);
+
+    let record = f.root.join("rust-controls-v1.json");
+    let mut revoked = runtime::read_json(&record)?;
+    revoked["phase"] = json!("revoked");
+    runtime::write_json(&record, &revoked)?;
+    assert!(open_scope(&cfg, &dir).is_err());
+    assert!(crate::discord::verify_manager_vm_scope(&prior, Some(&f.root)).is_err());
+    registration::fixture_control_grant(&f.root, "test")?;
+    assert!(old.verify().is_err());
+    let renewed = f.shared()?;
+    let scope = open_scope(&cfg, &dir)?.unwrap();
+    assert_ne!(prior["control_generation"], scope["control_generation"]);
+    assert!(pinned(&scope, &state));
+    assert!(same_enrollment(&scope, &prior));
+    assert!(crate::discord::verify_manager_vm_scope(&prior, Some(&f.root)).is_ok());
+    assert!(crate::discord::call_origin::validate(&scope, &origin, "question").is_err());
+    let resumed = Discussion::open(&renewed, &cfg, &dir, false)?;
+    assert!(resumed.target.is_none() && resumed.dispatcher.is_none());
+    assert_eq!(resumed.inbox.late_data(), &pending);
+    assert_eq!(crate::discord::connector_intent(&scope)?, pending);
+    assert!(resumed.inbox.accepted_voice(source, &origin));
+    assert_eq!(
+        resumed.inbox.turn_publications(&state)?,
+        std::slice::from_ref(&nonce)
+    );
+    drop(resumed);
+    let receipt = json!({"type":0,"id":"123","channel_id":"33","author":{"id":"11","bot":true},
+        "content":pending["outbox"][&nonce]["body"],"nonce":nonce,"attachments":[]});
+    let workers = Workers::start(
+        &f.root,
+        &f.cfg,
+        &renewed.api,
+        renewed.voice,
+        renewed.snapshot,
+    )?;
+    let writer = workers.retained("codex")?.unwrap();
+    writer.observe(receipt.clone(), Observation::History)?;
+    writer.observe(receipt, Observation::Gateway)?;
+    let saved = writer.repair(|_, inbox, _, _| Ok(inbox.late_data().clone()))?;
+    assert_eq!(saved["manager"], state);
+    assert_eq!(saved["outbox"][&nonce]["message_id"], "123");
+    assert_eq!(saved["outbox"][&nonce]["history_seen"], true);
+    let mut foreign = scope.clone();
+    foreign["slot_authority"] = json!("f".repeat(64));
+    assert!(!pinned(&foreign, &state));
+    assert!(!same_enrollment(&foreign, &prior));
+    Ok(())
+}
+
+#[test]
+fn renewal_can_reconcile_but_cannot_submit_a_pending_guard() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let cfg = select(&f.cfg, "codex")?;
+    let dir = directory(&f.root, "codex")?;
+    let mut d = Discussion::open(&f.shared()?, &cfg, &dir, true)?;
+    let original = f.state(&open_scope(&cfg, &dir)?.unwrap());
+    d.inbox.set_manager(original.clone())?;
+    drop(d);
+    registration::fixture_control_grant(&f.root, "test")?;
+    let mut d = Discussion::open(&f.shared()?, &cfg, &dir, false)?;
+    let live = open_scope(&cfg, &dir)?.unwrap();
+    let guard: Guard = serde_json::from_value(original["voice_launch"].clone())?;
+    assert!(pinned(&live, d.inbox.manager()));
+    assert!(validate(&guard, &live, &live["control_generation"]).is_err());
+    assert!(outcome(&mut d.inbox, original.clone(), Outcome::Unknown, true).is_err());
+    assert_eq!(d.inbox.manager(), &original);
+    let mut swapped = original.clone();
+    swapped["control_generation"] = live["control_generation"].clone();
+    assert!(!pinned(&live, &swapped));
+    Ok(())
+}
+
+#[test]
+fn followups_queue_behind_the_active_native_turn_in_capture_order() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let cfg = select(&f.cfg, "codex")?;
+    let dir = directory(&f.root, "codex")?;
+    let mut inbox = f.create("codex")?;
+    let scope = voice_scope(&open_scope(&cfg, &dir)?.unwrap())?;
+    let binding = &scope["binding"];
+    let admission = json!({"binding":binding,"nonce":"previous","expected_external_input":0});
+    let manager = json!({"binding":binding,"input":{"turn_id":"running","composer":{"manager_admission":admission}}});
+    let status = json!({"binding":binding,"native_cli":true,"turn":{"external_input":0,
+        "state":"running","native_input_id":"previous","native_turn_id":"running"}});
+    assert!(!idle(&status, &manager, &json!({}))?);
+    inbox.set_manager(manager.clone())?;
+    let call = "f".repeat(32);
+    let mut order = Vec::new();
+    let (sender, rx) = mpsc::sync_channel(2);
+    let history = Arc::new(History::new());
+    history.verified.store(1, Ordering::Release);
+    let writer = Writer { sender, history };
+    for (turn, text) in [(2, "first follow-up"), (3, "second follow-up")] {
+        let origin = crate::discord::call_origin::origin(&scope, &call, 1, turn, text)?;
+        order.push(field(&origin, "request_id").to_owned());
+        writer.transcript(origin, text.into())?;
+    }
+    assert_eq!(
+        writer
+            .transcript(Value::Null, "full".into())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    for job in rx.try_iter() {
+        let Job::Transcript(1, origin, text) = job else {
+            panic!("unrelated action")
+        };
+        inbox.admit_voice(&scope, origin.clone(), &text)?;
+        inbox.admit_voice(&scope, origin, &text)?;
+    }
+    drop(inbox);
+    let mut inbox = Inbox::open(&dir, &cfg)?;
+    assert_eq!(inbox.manager(), &manager);
+    for id in order {
+        assert_eq!(inbox.prepared_voice().unwrap()["operation_id"], id);
+        inbox.withdraw(&id)?;
+    }
+    assert!(inbox.prepared_voice().is_none());
+    Ok(())
+}
+
+#[test]
+fn invalidation_closes_effects_immediately_and_forgets_old_tickets() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let cfg = select(&f.cfg, "codex")?;
+    let dir = directory(&f.root, "codex")?;
+    let shared = f.shared()?;
+    let mut d = Discussion::open(&shared, &cfg, &dir, true)?;
+    let (sender, _rx) = mpsc::sync_channel(1);
+    let history = Arc::new(History::new());
+    let writer = Writer {
+        sender,
+        history: history.clone(),
+    };
+    d.repair(&shared, &cfg, &dir, &history)?;
+    let epoch = history.current()?;
+    let source = json!({"id":"101","type":0,"channel_id":"33","author":{"id":"22"},"content":"owner","attachments":[]});
+    d.inbox.admit(&source)?.unwrap();
+    let code = |d: &mut Discussion| -> io::Result<String> {
+        Ok(d.tickets
+            .snapshot(&d.inbox, &cfg, "codex", &f.generation)?
+            .items[0]
+            .code
+            .clone()
+            .unwrap())
+    };
+    let old = code(&mut d)?;
+    writer.request_repair()?;
+    assert!(writer.apply(|_, _, _, _| unreachable!()).is_err());
+    assert!(writer.transcript(Value::Null, String::new()).is_err());
+    shared.ready.store(false, Ordering::Release);
+    assert!(d.repair(&shared, &cfg, &dir, &history).is_err());
+    assert_ne!(d.ticket_epoch, epoch);
+    assert_ne!(old, code(&mut d)?);
     Ok(())
 }

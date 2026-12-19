@@ -157,8 +157,8 @@ fn epoch_and_both_unsigned_watermarks_fence_callback_and_manager_races() {
             .confirmed(&first, guard(&fixture, &first), START)
             .is_err()
     );
-    assert!(voice.hangup(1, n + 4, 12));
-    assert!(voice.hangup(1, n + 2, 14));
+    assert!(!voice.hangup(1, n + 4, 12));
+    assert!(!voice.hangup(1, n + 2, 14));
     assert!(voice.reserve(1, n + 3, 15, "codex").is_err());
     assert!(voice.reserve(1, n + 5, 14, "codex").is_err());
     let latest = voice.reserve(1, n + 5, 15, "codex").unwrap();
@@ -169,7 +169,14 @@ fn epoch_and_both_unsigned_watermarks_fence_callback_and_manager_races() {
     let fresh = voice.reserve(2, n + 6, 2, "claude").unwrap();
     assert!(!voice.hangup(1, n + 7, 16));
     assert!(!voice.current(&latest));
+    assert!(voice.superseded(&latest));
     assert!(voice.current(&fresh));
+    voice.release(&fresh);
+    assert!(!voice.superseded(&fresh));
+    let following = voice.reserve(2, n + 7, 3, "codex").unwrap();
+    assert!(voice.superseded(&fresh));
+    assert!(voice.hangup(2, n + 8, 4));
+    assert!(voice.superseded(&following));
 }
 
 #[test]
@@ -286,17 +293,31 @@ fn command_permissions_require_the_enrolled_ordinary_room_owner_and_bot() {
 }
 
 use super::super::{
-    Backends, Driver, FRAME, FRAME_BYTES, Ingress, Readout, STANDARD, call_origin,
+    Backends, Callbacks, Driver, FRAME, FRAME_BYTES, Ingress, Readout, STANDARD, call_origin,
     tests::{fixture_gateway, recv, send, voice},
     verify_live,
 };
 use base64::Engine;
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::Ordering;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::thread;
 use tungstenite::{WebSocket, accept};
 
+static MEDIA_TEST: Mutex<()> = Mutex::new(());
+static RENDERING: AtomicBool = AtomicBool::new(false);
+
 fn gateway(f: &Fixture, rekey: bool) -> (Driver, WebSocket<TcpStream>) {
+    gateway_with(f, rekey, None)
+}
+
+fn gateway_with(
+    f: &Fixture,
+    rekey: bool,
+    callbacks: Option<Arc<Callbacks>>,
+) -> (Driver, WebSocket<TcpStream>) {
     let frame = json!({"type":"audio","userId":"4",
         "pcm":STANDARD.encode(1500_i16.to_le_bytes().repeat(FRAME_BYTES/2))});
     let shell = format!(
@@ -357,8 +378,14 @@ done
             assert_eq!(pcm.len(), FRAME_BYTES * 5);
             Ok("synthetic turn".into())
         },
-        render: |_, _, text| {
-            assert_eq!(text, "Verified.");
+        render: |cancel, _, text| {
+            if text == "Pending." {
+                RENDERING.store(true, Ordering::Release);
+                wait(|| cancel.canceled());
+                RENDERING.store(false, Ordering::Release);
+            } else {
+                assert_eq!(text, "Verified.");
+            }
             Ok(vec![127; FRAME_BYTES])
         },
     };
@@ -371,7 +398,7 @@ done
         backends,
         &f.continuity,
         Some(f.voice.clone()),
-        None,
+        callbacks,
     );
     let peer = peer.join().unwrap();
     wait(|| driver.status() == "waiting");
@@ -412,9 +439,16 @@ fn joined(peer: &mut WebSocket<TcpStream>, seq: u64) {
 
 #[test]
 fn one_reader_switches_after_quiescence_and_rejects_old_live_and_playback_coordinates() {
+    let _media = MEDIA_TEST.lock().unwrap();
     let fixture = Fixture::open();
     let f = &fixture;
     let (driver, mut peer) = gateway(f, false);
+    let (tx, admitted) = std::sync::mpsc::sync_channel(1);
+    f.voice
+        .set_transcript_handler(Arc::new(move |agent, origin, text| {
+            tx.try_send((agent.to_owned(), origin, text))
+                .map_err(|_| io::ErrorKind::WouldBlock.into())
+        }));
     assert!(Endpoint::attach(&f.cfg, &f.dir, &f.continuity, Some(f.voice.clone())).is_err());
     let trace = f.dir.join("helper.trace");
     driver.discussion_ready.store(true, Ordering::Release);
@@ -432,14 +466,9 @@ fn one_reader_switches_after_quiescence_and_rejects_old_live_and_playback_coordi
     send(&mut peer, voice(6, "4", Value::Null));
     send(&mut peer, voice(7, "4", json!("2")));
     joined(&mut peer, 8);
-    let Ingress::Transcript(origin, text) = driver
-        .inbound
-        .recv_timeout(Duration::from_secs(3))
-        .unwrap()
-        .unwrap()
-    else {
-        panic!("wrong ingress")
-    };
+    let (agent, origin, text) = admitted.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(agent, "codex");
+    assert!(driver.inbound.try_recv().is_err());
     assert_eq!(text, "synthetic turn");
     assert_eq!(driver.status(), "encrypted ready");
     let codex = scope("codex");
@@ -520,14 +549,9 @@ fn one_reader_switches_after_quiescence_and_rejects_old_live_and_playback_coordi
             .try_send(Readout::Acknowledge(origin))
             .is_err()
     );
-    let Ingress::Transcript(next, _) = driver
-        .inbound
-        .recv_timeout(Duration::from_secs(3))
-        .unwrap()
-        .unwrap()
-    else {
-        panic!("wrong ingress")
-    };
+    let (agent, next, _) = admitted.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(agent, "claude");
+    assert!(driver.inbound.try_recv().is_err());
     assert_eq!(next["voice"]["target"]["slot"], "claude");
     verify_live(&f.dir, &next).unwrap();
     let mut changed = scope("claude");
@@ -541,6 +565,7 @@ fn one_reader_switches_after_quiescence_and_rejects_old_live_and_playback_coordi
 
 #[test]
 fn command_rekey_waits_for_departure_once_and_retains_the_selected_manager() {
+    let _media = MEDIA_TEST.lock().unwrap();
     let fixture = Fixture::open();
     let f = &fixture;
     let (driver, mut peer) = gateway(f, true);
@@ -595,7 +620,6 @@ fn replaced_listener_and_failed_codec_block_startup_without_unlinking_the_replac
 
 #[test]
 fn hangup_during_permission_probe_revokes_before_the_callback_worker_can_continue() {
-    use std::sync::atomic::AtomicBool;
     static STARTED: AtomicBool = AtomicBool::new(false);
     static RELEASE: AtomicBool = AtomicBool::new(false);
     let fixture = Fixture::open();
@@ -623,4 +647,169 @@ fn hangup_during_permission_probe_revokes_before_the_callback_worker_can_continu
     RELEASE.store(true, Ordering::Release);
     assert!(worker.join().unwrap().is_err());
     assert!(voice.quiescent());
+}
+
+#[test]
+fn command_transcript_bypasses_a_full_primary_and_failed_slot_handoff_ends_media() {
+    let _media = MEDIA_TEST.lock().unwrap();
+    let f = Fixture::open();
+    let (driver, mut peer) = gateway(&f, false);
+    let (sent, observed) = mpsc::sync_channel(1);
+    f.voice
+        .set_transcript_handler(Arc::new(move |agent, origin, _| {
+            sent.try_send((agent.to_owned(), origin)).unwrap();
+            Err(io::ErrorKind::WouldBlock.into())
+        }));
+    let start = arm(&f, "codex", 100, 2, true);
+    for seq in 3..131 {
+        send(
+            &mut peer,
+            json!({"op":0,"s":seq,"t":"MESSAGE_CREATE","d":{"id":seq.to_string()}}),
+        );
+    }
+    send(&mut peer, voice(131, "4", Value::Null));
+    send(&mut peer, voice(132, "4", json!("2")));
+    joined(&mut peer, 133);
+    let (agent, origin) = observed.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(agent, "codex");
+    assert!(recv(&mut peer)["d"]["channel_id"].is_null());
+    assert!(!f.voice.current(&start));
+    assert!(verify_live(&f.dir, &origin).is_err());
+    assert!(!driver.disconnected());
+    for _ in 0..128 {
+        assert!(matches!(
+            driver.inbound.try_recv(),
+            Ok(Ok(Ingress::Discord(_)))
+        ));
+    }
+    assert!(driver.inbound.try_recv().is_err());
+}
+
+#[test]
+fn gateway_hangup_fences_automatic_media_before_callback_and_requires_another_entry() {
+    use crate::discord::controls::{
+        callbacks::{Handler, Reservation},
+        schema::Event,
+    };
+    let _media = MEDIA_TEST.lock().unwrap();
+    struct Probe(VoiceControl, mpsc::SyncSender<(bool, bool)>);
+    impl Handler for Probe {
+        fn current(&self, epoch: u64, generation: &str) -> bool {
+            epoch == self.0.epoch() && generation == "registered"
+        }
+        fn hangup(&self, event: &Event) -> bool {
+            let matched = self.0.hangup(event.epoch, event.id, event.sequence);
+            let fenced = self.0.readout().0.lock().unwrap().active.is_none();
+            self.1.try_send((matched, fenced)).unwrap();
+            matched
+        }
+        fn read(&self, _: &Event) -> String {
+            unreachable!()
+        }
+        fn reserve(&self, _: &Event) -> Result<Reservation, &'static str> {
+            unreachable!()
+        }
+    }
+    let mut f = Fixture::open();
+    let token = f.dir.join("fixture-token");
+    fs::write(&token, "offline").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    f.cfg.0["calls"]["mode"] = json!("personal");
+    f.cfg.0["enabled"] = json!(true);
+    f.cfg.0["token_file"] = json!(token);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = Discord::loopback_fixture(&f.cfg, listener.local_addr().unwrap().port()).unwrap();
+    let (tx, results) = mpsc::sync_channel(1);
+    let callbacks = Arc::new(
+        Callbacks::start(
+            &f.cfg,
+            api,
+            "500",
+            "registered",
+            2,
+            Arc::new(Probe(f.voice.clone(), tx)),
+        )
+        .unwrap(),
+    );
+    let (driver, mut peer) = gateway_with(&f, false, Some(callbacks.clone()));
+    let stale_id = (crate::ipc::spawn::now_ms() - 1_420_070_400_000 - 10_000) << 22;
+    send(&mut peer, voice(3, "4", Value::Null));
+    send(&mut peer, voice(4, "4", json!("2")));
+    driver.discussion_ready.store(true, Ordering::Release);
+    wait(|| driver.sequence.load(Ordering::Acquire) == 4);
+    let mut primary = scope("codex");
+    assert!(driver.adopt_personal_scope(primary.clone()).is_err());
+    primary["discussion_slot"] = Value::Null;
+    assert!(driver.adopt_personal_scope(primary.clone()).is_err());
+    primary["launch"]["manager"]["conversation_id"] = json!(format!(
+        "discord-teammate-{}",
+        crate::discord::controls::slots::discussion(&f.cfg).unwrap()
+    ));
+    assert!(!f.dir.join("helper.trace").exists());
+    driver.adopt_personal_scope(primary.clone()).unwrap();
+    assert!(driver.adopt_personal_scope(primary).is_err());
+    joined(&mut peer, 5);
+    let Ingress::Transcript(origin, _) = driver
+        .inbound
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("automatic transcript did not use primary")
+    };
+    verify_live(&f.dir, &origin).unwrap();
+    assert_eq!(f.voice.status(), "active");
+    // A missing token makes HTTP acknowledgement impossible, but never delays the stop.
+    let hangup = |peer: &mut WebSocket<TcpStream>, seq: u64, id: u64| {
+        send(
+            peer,
+            json!({"op":0,"s":seq,"t":"INTERACTION_CREATE","d":{
+                "id":id.to_string(),"application_id":"3","type":2,"context":1,
+                "channel_id":"6","channel":{"id":"6","type":1},"user":{"id":"4"},
+                "authorizing_integration_owners":{"0":"0"},
+                "data":{"type":1,"id":"500","name":"swarm","options":[{"type":1,"name":"hangup","options":[]}]}
+            }}),
+        );
+        results.recv_timeout(Duration::from_secs(2)).unwrap()
+    };
+    let now = || (crate::ipc::spawn::now_ms() - 1_420_070_400_000) << 22;
+    assert!(!f.voice.hangup(1, now(), 7));
+    assert!(!f.voice.hangup(2, now(), 4));
+    assert_eq!(hangup(&mut peer, 7, stale_id), (false, false));
+    driver
+        .readout
+        .try_send(Readout::Publication(
+            "pending".into(),
+            origin.clone(),
+            "Pending.".into(),
+        ))
+        .unwrap();
+    wait(|| RENDERING.load(Ordering::Acquire));
+    let first = now();
+    assert_eq!(hangup(&mut peer, 8, first), (true, true));
+    assert!(recv(&mut peer)["d"]["channel_id"].is_null());
+    wait(|| !RENDERING.load(Ordering::Acquire));
+    assert!(!f.dir.join("helper.rendered").exists());
+    assert!(verify_live(&f.dir, &origin).is_err());
+    send(&mut peer, voice(9, "3", Value::Null));
+    wait(|| f.voice.quiescent());
+    assert_eq!(hangup(&mut peer, 10, now() + 1), (false, true));
+    send(&mut peer, voice(11, "4", json!("2")));
+    wait(|| driver.sequence.load(Ordering::Acquire) == 11);
+    assert_eq!(
+        fs::read_to_string(f.dir.join("helper.trace"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    send(&mut peer, voice(12, "4", Value::Null));
+    send(&mut peer, voice(13, "4", json!("2")));
+    joined(&mut peer, 14);
+    wait(|| f.voice.status() == "active");
+    assert_eq!(hangup(&mut peer, 16, first + 2), (false, false));
+    assert_eq!(hangup(&mut peer, 17, now() + 3), (true, true));
+    assert!(recv(&mut peer)["d"]["channel_id"].is_null());
+    assert_eq!(callbacks.missed(), 5);
+    assert!(!driver.disconnected());
 }

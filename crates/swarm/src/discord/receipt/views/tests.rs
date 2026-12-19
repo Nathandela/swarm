@@ -273,6 +273,7 @@ fn stale_preflight_stop_revocation_and_failed_commit_never_post() {
     f.dm();
     f.poll(false).unwrap();
     f.no_http();
+    f.now += 60_001;
     f.tick();
     f.dm();
     f.stop();
@@ -679,4 +680,79 @@ fn a_throttled_revision_cannot_override_a_concurrent_stop_or_changed_slot() {
     f.no_http();
     assert_eq!(f.inbox.data["views"][KEY]["stopped"], true);
     assert!(retire(&mut f.inbox.data, KEY));
+}
+
+#[test]
+fn an_invalid_due_watch_cannot_starve_a_second_view() {
+    let mut f = Fixture::new();
+    f.watch("Invalid");
+    f.save(|data| stage(data, CARD, GENERATION, None, &payload("Second"), 0));
+    f.tick();
+    f.dm();
+    f.poll(false).unwrap();
+    f.tick();
+    f.dm();
+    f.tick();
+    let disk = runtime::read_json(&f.inbox.file).unwrap();
+    assert_eq!(
+        disk["views"][CARD]["sending"]["payload"]["content"],
+        "Second"
+    );
+    let mut receipt = message("502", &payload("Second"));
+    receipt["nonce"] = disk["views"][CARD]["sending"]["nonce"].clone();
+    let body = f.reply("POST /api/v10/channels/400/messages", 200, &receipt);
+    assert_eq!(body["content"], "Second");
+    f.tick();
+    assert_eq!(confirmed(&f.inbox.data, CARD).unwrap()["message_id"], "502");
+    assert!(f.inbox.data["views"][KEY]["retry_at"].as_u64().unwrap() > f.now);
+}
+
+pub(in crate::discord::receipt) fn deleted_source(inbox: &mut Inbox, cfg: &Config, owner: &str) {
+    let peer = Fixture::new();
+    let mut cfg = cfg.clone();
+    cfg.0["token_file"] = peer.cfg.0["token_file"].clone();
+    let key = inbox.data["watches"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let generation = field(&inbox.data["watches"][&key], "generation").to_owned();
+    let due = inbox.data["views"][&key]["desired"]["due_ms"]
+        .as_u64()
+        .unwrap();
+    let tick = |inbox: &mut Inbox| {
+        inbox.view_worker.wait();
+        inbox
+            .advance_views(
+                &cfg,
+                &peer.api,
+                Some(&generation),
+                due,
+                |data, key, row, rev| {
+                    presentation::valid_view(
+                        data,
+                        key,
+                        &generation,
+                        &rev.payload,
+                        row.card.as_deref(),
+                    )
+                    .then_some(())
+                },
+            )
+            .unwrap();
+    };
+    tick(inbox);
+    peer.dm();
+    peer.reply(
+        &format!("GET /api/v10/channels/400/messages/{owner}"),
+        404,
+        &json!({"code":10008}),
+    );
+    tick(inbox);
+    assert!(inbox.data["views"][&key]["sending"].is_null());
+    assert!(inbox.data["views"][&key]["retry_at"].as_u64().unwrap() > due);
+    tick(inbox);
+    peer.no_http();
 }

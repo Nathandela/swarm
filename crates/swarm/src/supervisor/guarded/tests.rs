@@ -153,7 +153,15 @@ fn marker(root: &Path) -> PathBuf {
 }
 
 fn prepared(root: &Path, previous: Option<Value>, phase: u8) -> Reservation {
-    let guard = Guard::fixture("codex", Some(voice()));
+    prepared_for(
+        root,
+        previous,
+        phase,
+        Guard::fixture("codex", Some(voice())),
+    )
+}
+
+fn prepared_for(root: &Path, previous: Option<Value>, phase: u8, guard: Guard) -> Reservation {
     let hash = guard.fingerprint("", "").unwrap();
     let mut attempt = Reservation::new(root, guard, hash).unwrap();
     if let Some(prior) = &previous {
@@ -445,6 +453,52 @@ fn executable(path: &Path, script: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+fn launch_with_permit(
+    daemon: &Daemon,
+    client: &mut Client,
+    listener: &UnixListener,
+    guard: &Guard,
+    prompt: &str,
+    allow: bool,
+) -> Outcome {
+    assert_eq!(guard.connector_pid, std::process::id());
+    assert_eq!(
+        guard.connector_birth,
+        runtime::birth(guard.connector_pid).unwrap()
+    );
+    let packet = if guard.voice.is_some() {
+        json!({"voice_launch":guard})
+    } else {
+        json!({"launch":guard,"hash":guard.fingerprint(prompt,"").unwrap()})
+    };
+    thread::scope(|scope| {
+        let challenge = scope.spawn(|| {
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                if let Ok((stream, _)) = listener.accept() {
+                    break stream;
+                }
+                assert!(Instant::now() < end, "missing final launch challenge");
+                thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(late_mail_peer::peer(&stream).unwrap(), daemon.0.id());
+            stream
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            (&mut stream).take(2049).read_to_end(&mut bytes).unwrap();
+            assert!(bytes.len() <= 2048);
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), packet);
+            if allow {
+                stream.write_all(b"y").unwrap();
+            }
+        });
+        let result = guard.launch(client, prompt, "").unwrap();
+        challenge.join().unwrap();
+        result
+    })
+}
+
 #[test]
 #[ignore = "set SWARM_TEST_BIN to the candidate Rust swarm executable; uses only temporary fake providers"]
 fn installed_guarded_owner_launch_is_literal_pinned_and_exact_across_restart() {
@@ -469,6 +523,8 @@ sleep 1
 "#,
     );
     let (_lease, _listener, generation) = install(root);
+    let control = runtime::bind(&root.join("control.sock")).unwrap();
+    control.set_nonblocking(true).unwrap();
     let daemon = Daemon::start(root);
     let mut client = Daemon::dial(root).unwrap();
     let prompt = "two words; $(touch attacked)\n\t東京";
@@ -507,10 +563,23 @@ sleep 1
     fs::remove_dir(&original).unwrap();
     fs::rename(&saved, &original).unwrap();
     assert!(client.sessions().unwrap().is_empty());
+    let revoked = actual_guard(root, &generation, 4, None);
+    journal(root, &revoked, prompt);
+    let denied = launch_with_permit(&daemon, &mut client, &control, &revoked, prompt, false);
+    assert_eq!(denied, Outcome::Refused("authority".into()));
+    assert_eq!(revoked.launch(&mut client, prompt, "").unwrap(), denied);
+    assert_eq!(
+        revoked
+            .status(&mut client, &revoked.fingerprint(prompt, "").unwrap())
+            .unwrap(),
+        denied
+    );
+    assert!(client.sessions().unwrap().is_empty());
+    assert!(!root.join("effects").exists());
     let guard = actual_guard(root, &generation, 3, None);
     let hash = guard.fingerprint(prompt, "").unwrap();
     journal(root, &guard, prompt);
-    let applied = guard.launch(&mut client, prompt, "").unwrap();
+    let applied = launch_with_permit(&daemon, &mut client, &control, &guard, prompt, true);
     let Outcome::Applied(id) = &applied else {
         panic!("unexpected receipt {applied:?}")
     };
@@ -613,34 +682,7 @@ exit 1
         let launch = voice_intent(root, &guard);
         let legacy = json!({"op":"owner_launch","operation_id":guard.operation,"launch":launch});
         assert!(client.request_body(legacy, "launch").is_err());
-        let result = thread::scope(|scope| {
-            let listener = &listener;
-            let challenge = scope.spawn(|| {
-                let end = Instant::now() + Duration::from_secs(5);
-                let mut stream = loop {
-                    if let Ok((stream, _)) = listener.accept() {
-                        break stream;
-                    }
-                    assert!(Instant::now() < end, "missing final voice challenge");
-                    thread::sleep(Duration::from_millis(2));
-                };
-                stream
-                    .set_read_timeout(Some(Duration::from_millis(300)))
-                    .unwrap();
-                let mut bytes = Vec::new();
-                stream.read_to_end(&mut bytes).unwrap();
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&bytes).unwrap(),
-                    json!({"voice_launch":guard})
-                );
-                if allow {
-                    stream.write_all(b"y").unwrap();
-                }
-            });
-            let result = guard.launch(&mut client, "", "").unwrap();
-            challenge.join().unwrap();
-            result
-        });
+        let result = launch_with_permit(&daemon, &mut client, &listener, &guard, "", allow);
         assert_eq!(result, guard.status(&mut client, &hash).unwrap());
         assert_eq!(result, guard.launch(&mut client, "", "").unwrap());
         if allow {
@@ -764,17 +806,8 @@ fn a_launch_gate_wait_cannot_extend_or_restore_either_grant() {
             let root = &temp.0;
             let (_lease, _listener, generation) = install(root);
             let _call = runtime::bind(&root.join("call-auth.sock")).unwrap();
-            let lock = runtime::lock(&root.join("daemon.lock")).unwrap();
-            let daemon = runtime::bind(&root.join("d")).unwrap();
-            let path = root.join("rust-v1");
-            runtime::private_dir(&path.join("operations")).unwrap();
-            let mut state =
-                super::super::manager_reservation_tests::fixture(&path, Default::default());
-            state.endpoint = super::super::endpoint(root);
-            state.socket = root.join("d");
-            state.socket_identity = late_mail_peer::socket_identity(&state.socket).unwrap();
-            let identity = lock.metadata().unwrap();
-            state.lock_identity = [identity.dev(), identity.ino()];
+            let (state, _lock, _daemon) = owner(root);
+            let path = &state.root;
             let mut guard = actual_guard(root, &generation, 1, is_voice.then(voice));
             executable(
                 &root.join(&guard.agent),
@@ -798,7 +831,7 @@ fn a_launch_gate_wait_cannot_extend_or_restore_either_grant() {
                 journal(root, &guard, prompt);
             }
             let attempt =
-                Reservation::new(&path, guard.clone(), guard.fingerprint(prompt, "").unwrap())
+                Reservation::new(path, guard.clone(), guard.fingerprint(prompt, "").unwrap())
                     .unwrap();
             let id = attempt.record.session_id.clone();
             drop(attempt.record.authorize(&state).unwrap());
@@ -830,7 +863,173 @@ fn a_launch_gate_wait_cannot_extend_or_restore_either_grant() {
             assert!(state.sessions.read().unwrap().is_empty());
             assert!(!path.join(&id).exists());
             assert!(!path.join(format!(".preparing-{id}")).exists());
-            drop(daemon);
         }
     }
+}
+
+thread_local! {
+    static AFTER_SYNC: std::cell::RefCell<Option<std::sync::mpsc::SyncSender<()>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn after_sync(root: &Path, record: &Record) {
+    if let Some(barrier) = AFTER_SYNC.take() {
+        assert!(record.state == Phase::OutcomeUnknown);
+        record.require_current(root).unwrap();
+        barrier.send(()).unwrap();
+    }
+}
+
+fn owner(root: &Path) -> (State, File, UnixListener) {
+    let lock = runtime::lock(&root.join("daemon.lock")).unwrap();
+    let daemon = runtime::bind(&root.join("d")).unwrap();
+    let path = root.join("rust-v1");
+    runtime::private_dir(&path.join("operations")).unwrap();
+    let mut state = super::super::manager_reservation_tests::fixture(&path, Default::default());
+    state.endpoint = super::super::endpoint(root);
+    state.socket = root.join("d");
+    state.socket_identity = late_mail_peer::socket_identity(&state.socket).unwrap();
+    let identity = lock.metadata().unwrap();
+    state.lock_identity = [identity.dev(), identity.ino()];
+    (state, lock, daemon)
+}
+
+#[test]
+fn expiry_after_durable_unknown_before_spawn_restores_the_marker_and_releases_the_slot() {
+    let root = Root::new();
+    let state = &root.state();
+    let prior = predecessor();
+    let mut guard = Guard::fixture("codex", Some(voice()));
+    guard.deadline = Deadline::at(Instant::now() - Duration::from_secs(8)).unwrap();
+    let first = prepared_for(&root.0, Some(prior.clone()), 3, guard.clone());
+    let id = first.record.session_id.clone();
+    let effect = &root.0.join("child-started");
+    let outcome = thread::scope(|scope| {
+        let (blocked, release) = std::sync::mpsc::sync_channel(0);
+        let worker = scope.spawn(move || {
+            let mut gate = state.claim_launch().unwrap();
+            *gate = Some(first);
+            let mut shim = Command::new("/usr/bin/touch");
+            shim.arg(effect);
+            AFTER_SYNC.replace(Some(blocked));
+            let result =
+                spawn_guarded(&state.root, &mut gate.as_mut().unwrap().record, &mut shim).unwrap();
+            assert!(matches!(result, SpawnAttempt::Expired));
+            assert!(gate.as_ref().unwrap().record.state == Phase::Prepared);
+            refuse(state, &mut gate, "expired").unwrap()
+        });
+        wait_for(|| {
+            Record::read(state, &guard.operation)
+                .unwrap()
+                .unwrap()
+                .state
+                == Phase::OutcomeUnknown
+        });
+        assert!(state.launch_gate.try_lock().is_err());
+        assert_eq!(
+            runtime::read_json(&marker(&root.0)).unwrap()["session_id"],
+            id
+        );
+        thread::sleep(guard.deadline.remaining().unwrap_or_default() + Duration::from_millis(3));
+        release.recv_timeout(Duration::from_secs(3)).unwrap();
+        worker.join().unwrap()
+    });
+    assert_eq!(outcome, Outcome::Refused("expired".into()));
+    assert!(!effect.exists());
+    assert!(!root.0.join(id).exists());
+    assert!(state.sessions.read().unwrap().is_empty());
+    assert_eq!(runtime::read_json(&marker(&root.0)).unwrap(), prior);
+    replay(state, &guard, "", outcome);
+    recover(&root.0, "fixture").unwrap();
+    replay(
+        &root.state(),
+        &guard,
+        "",
+        Outcome::Refused("expired".into()),
+    );
+    let mut gate = state.claim_launch().unwrap();
+    *gate = Some(prepared(&root.0, Some(prior), 3));
+    let mut shim = Command::new("/usr/bin/touch");
+    shim.arg(effect);
+    let SpawnAttempt::Attempted(child) =
+        spawn_guarded(&state.root, &mut gate.as_mut().unwrap().record, &mut shim).unwrap()
+    else {
+        panic!("fresh launch unexpectedly expired");
+    };
+    assert!(child.unwrap().wait().unwrap().success());
+    assert!(effect.exists());
+}
+
+#[test]
+fn unusable_log_refuses_before_consuming_approval_or_publishing_the_session() {
+    let temp = Root::new();
+    let root = &temp.0;
+    let (_lease, _listener, generation) = install(root);
+    let (state, _lock, _daemon) = owner(root);
+    let guard = actual_guard(root, &generation, 1, None);
+    let prompt = "literal";
+    journal(root, &guard, prompt);
+    executable(&root.join("agy"), "#!/bin/sh\necho 1.1.0\n");
+    let plan = Session::prepare(
+        &json!({"launch":{"agent":"agy","cwd":root.join("project"),"initial_prompt":prompt,
+        "env":[format!("PATH={}",root.display()),format!("HOME={}",root.display())]}}),
+    )
+    .unwrap();
+    let request = Reservation::new(
+        &state.root,
+        guard.clone(),
+        guard.fingerprint(prompt, "").unwrap(),
+    )
+    .unwrap();
+    let id = request.record.session_id.clone();
+    assert_eq!(
+        crate::clean::DiagnosticLog::path(root),
+        root.join("daemon.log")
+    );
+    runtime::private_dir(&root.join("daemon.log")).unwrap();
+    let result = reserve_and_start(&state, request, Ok((plan, None))).unwrap();
+    assert_eq!(result, Outcome::Refused("unavailable".into()));
+    assert!(state.sessions.read().unwrap().is_empty());
+    assert!(!state.root.join(id).exists());
+    replay(&state, &guard, prompt, result);
+}
+
+#[test]
+fn stopped_go_neither_negotiates_nor_accepts_guarded_launches() {
+    let root = Root::new();
+    let mut state = root.state();
+    state.stopped_go = Some(super::super::stopped_go::Store::open_cutover(&root.0).unwrap());
+    let state = Arc::new(state);
+    let socket = runtime::bind(&state.socket).unwrap();
+    let server = {
+        let state = state.clone();
+        thread::spawn(move || {
+            let stream = socket.accept().unwrap().0;
+            let _ = super::super::connection(stream, &state);
+        })
+    };
+    let mut client = Client::dial(&state.socket, CAPS).unwrap();
+    assert!(!client.supports(CAP));
+    let (_local, stream) = peer(&root.0);
+    for (guard, prompt) in [
+        (Guard::fixture("agy", None), "literal"),
+        (Guard::fixture("codex", Some(voice())), ""),
+    ] {
+        for status in [false, true] {
+            let body = request(&guard, status, prompt);
+            assert!(handle(&state, &stream, &body, CAPS).is_err());
+            assert!(
+                client
+                    .request_body(body, if status { STATUS } else { LAUNCH })
+                    .is_err()
+            );
+        }
+        assert!(Record::read(&state, &guard.operation).unwrap().is_none());
+    }
+    drop(client);
+    server.join().unwrap();
+    assert!(state.sessions.read().unwrap().is_empty());
+    assert_eq!(
+        fs::read_dir(state.root.join("operations")).unwrap().count(),
+        0
+    );
 }

@@ -69,6 +69,7 @@ pub(super) struct Room {
     bot: String,
     anchor: bool,
     sequence: u64,
+    pub(super) owner_entry: u64,
     generation: u64,
     occupants: BTreeMap<String, Presence>,
     bot_room: Option<String>,
@@ -125,6 +126,7 @@ impl Room {
             bot: bot.into(),
             anchor: false,
             sequence: 0,
+            owner_entry: 0,
             generation: 0,
             occupants: BTreeMap::new(),
             bot_room: None,
@@ -519,6 +521,7 @@ impl Room {
                 }
                 // After reconnect, a present owner is not a fresh entry, even with a new session.
                 if self.anchor {
+                    self.owner_entry = sequence;
                     self.attempted = !self.admission.initial_snapshot
                         && self.occupants.contains_key(&self.owner);
                     self.admission.initial_snapshot = false;
@@ -674,6 +677,9 @@ impl Room {
         self.roster_version += 1;
         if let Some((_, consent)) = &mut self.team {
             consent.remove(user, crate::ipc::spawn::now_ms());
+        }
+        if user == self.owner && !self.owner_present() {
+            self.owner_entry = self.sequence;
         }
         // Unmuting or changing session in place is not a fresh entry.
         if self.command && user == self.owner && (!next.allowed || self.owner_present()) {

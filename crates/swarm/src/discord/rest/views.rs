@@ -193,9 +193,8 @@ impl Discord {
         {
             return Post::Unconfirmed;
         }
-        let outcome = post_outcome(response);
+        let outcome = self.post_outcome(response);
         match &outcome {
-            Post::RateLimited(ms) => self.throttle_messages(*ms),
             Post::Acknowledged(message)
                 if !from_bot(message, cfg.text("application_id"), channel)
                     || !snowflake(field(message, "id"))

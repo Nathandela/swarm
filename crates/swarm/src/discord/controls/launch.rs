@@ -270,25 +270,33 @@ impl Journal {
 
     pub(super) fn submit(
         &mut self,
-        place: &Place,
-        cfg: &Config,
+        s: &super::State,
         event: &super::schema::Event,
     ) -> io::Result<String> {
         let super::schema::Command::Spawn { cli, prompt, name } = &event.command else {
             return Err(damaged());
         };
-        let mut client = connect(place, cfg, false)?;
-        let guard = authorize(place, cfg, event, cli, client.endpoint(), None)?;
+        s.check_command(event)?;
+        let mut client = connect(&s.place, &s.cfg, false)?;
+        let guard = authorize(&s.place, &s.cfg, event, cli, client.endpoint(), None)?;
         let name = name.as_deref().unwrap_or_default();
         let hash = guard.fingerprint(prompt, name)?;
         if !self.admit(&guard, &hash, spawn::now_ms())? {
             return Ok(self.summary());
         }
         let i = self.ledger.records.len() - 1;
-        // The supervisor independently verifies this exact persisted intent before spawn.
+        // The launch gate must still see this live connection after any supervisor queue.
+        if s.check(event)
+            .and_then(|_| s.permit.issue(event.epoch, &guard, &hash, client.stream()))
+            .is_err()
+        {
+            self.finish(i, Outcome::Refused("authority".into()))?;
+            return Ok(self.summary());
+        }
         let outcome = guard
             .launch(&mut client, prompt, name)
             .unwrap_or(Outcome::Unknown);
+        s.permit.clear();
         self.finish(i, outcome)?;
         Ok(self.summary())
     }
@@ -302,7 +310,9 @@ pub(super) fn short_id(id: &str) -> &str {
 pub(super) fn connect(place: &Place, cfg: &Config, voice: bool) -> io::Result<ipc::Client> {
     let mut caps = vec![late_mail_peer::CAP, "owner-launch", guarded::CAP];
     if voice {
-        caps.extend(["manager-launch", crate::supervisor::manager::NATIVE_CLI_CAP]);
+        // This peer supplies only the guarded endpoint. The selected dispatcher negotiates
+        // manager capabilities after the provider and its new slot have been verified.
+        caps.push(crate::discord::INBOX_V4);
     }
     let route = late_mail_peer::route(
         place.supervisor_root(),

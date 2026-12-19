@@ -10,7 +10,10 @@ use crate::ipc::{field, spawn};
 use crate::supervisor::runtime;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 const FRESH: Duration = Duration::from_secs(5);
@@ -28,6 +31,7 @@ struct Roster {
 }
 
 pub(super) struct Cache {
+    pub(super) update_required: AtomicBool,
     label: String,
     channel: String,
     generation: String,
@@ -66,6 +70,16 @@ fn safe_name<'a>(name: &'a str, fallback: &'a str) -> &'a str {
         fallback
     } else {
         name
+    }
+}
+
+fn safe_heading(question: &str) -> String {
+    let question = question.trim();
+    let heading = safe_name(question.trim_end_matches('?').trim(), "Review choice");
+    if heading != "Review choice" && question.ends_with('?') {
+        format!("{heading}?")
+    } else {
+        heading.to_owned()
     }
 }
 
@@ -135,6 +149,7 @@ fn agent_rows(endpoint: &str, sessions: &[Value]) -> Roster {
 impl Cache {
     pub(super) fn new(cfg: &Config, generation: String) -> Self {
         Self {
+            update_required: Default::default(),
             label: safe_name(cfg.text("name"), "Swarm").into(),
             channel: cfg.text("dm_channel_id").into(),
             generation,
@@ -155,8 +170,12 @@ impl Cache {
         held: bool,
     ) {
         let slot = slots::slot(cfg);
-        let route = service::routes::entry(cfg, inbox, agent.is_some(), agent, history, held);
-        let Ok(queue) = tickets.snapshot(inbox, cfg, slot, &self.generation) else {
+        let mut route = service::routes::entry(cfg, inbox, agent.is_some(), agent, history, held);
+        if slot == "primary" && agent.is_none() && self.update_required.load(Ordering::Acquire) {
+            service::routes::supervisor_update(&mut route);
+        }
+        let generation = if history { &self.generation } else { "" };
+        let Ok(queue) = tickets.snapshot(inbox, cfg, slot, generation) else {
             if let Ok(mut map) = self.discussions.lock() {
                 map.remove(slot);
             }
@@ -166,7 +185,7 @@ impl Cache {
             at: Instant::now(),
             route,
             queue,
-            cards: inbox.presentation_snapshot(&self.generation, spawn::now_ms()),
+            cards: inbox.presentation_snapshot(generation, spawn::now_ms()),
         };
         if let Ok(mut map) = self.discussions.lock() {
             map.insert(slot.into(), Arc::new(observation));
@@ -220,7 +239,7 @@ impl Cache {
     pub(super) fn resolve(&self, command: &Command) -> Option<Target> {
         let mut matched = None;
         for (slot, view) in self.scopes() {
-            if view.at.elapsed() > FRESH {
+            if view.at.elapsed() > FRESH || view.route["history_ready"] == false {
                 continue;
             }
             let mut source = None;
@@ -333,12 +352,21 @@ impl Cache {
                 let mut lines = Vec::new();
                 for (slot, d) in &scopes {
                     for c in values(&d.cards["decisions"]) {
-                        let id = field(c, "message_id");
+                        let confirmed = field(c, "message_id");
+                        let id = if snowflake(confirmed) {
+                            confirmed
+                        } else {
+                            field(c, "source_id")
+                        };
                         if !snowflake(id) {
                             continue;
                         }
-                        let state = safe_name(field(c, "state"), "open");
-                        let heading = safe_name(field(c, "headline"), "Review choice");
+                        let state = if snowflake(confirmed) {
+                            safe_name(field(c, "state"), "open")
+                        } else {
+                            "delivery unconfirmed"
+                        };
+                        let heading = safe_heading(field(c, "headline"));
                         lines.push(format!("[{heading}](https://discord.com/channels/@me/{}/{id}) · {slot} · {state}",self.channel));
                     }
                 }
@@ -369,8 +397,14 @@ impl Cache {
                         })
                         .sum();
                     out.push_str(&format!("\n{waiting} waiting · {uncertain} unconfirmed"));
-                    if let Some(oldest) =
-                        scopes.values().filter_map(|d| d.queue.oldest_age_ms).max()
+                    if let Some(oldest) = scopes
+                        .values()
+                        .filter_map(|d| {
+                            d.queue
+                                .oldest_age_ms
+                                .map(|ms| ms.saturating_add(d.at.elapsed().as_millis() as u64))
+                        })
+                        .max()
                     {
                         out.push_str(&format!(" · oldest {}", age(oldest)));
                     }
@@ -415,4 +449,35 @@ impl Cache {
 
 fn values(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pending_links_a_missing_card_to_its_source_and_hides_unsafe_headings() {
+        let cfg = Config(json!({"name":"Private","dm_channel_id":"500"}));
+        let cache = Cache::new(&cfg, "grant".into());
+        let row = Discussion {
+            at: Instant::now(),
+            route: Value::Null,
+            queue: queue::View::default(),
+            cards: json!({"decisions":[
+                {"headline":"Continue now?","source_id":"101","state":"open"},
+                {"headline":"@everyone [go](http://x)","message_id":"202","source_id":"102","state":"open"}
+            ]}),
+        };
+        cache
+            .discussions
+            .lock()
+            .unwrap()
+            .insert("primary".into(), Arc::new(row));
+        let text = cache.read(&Command::Pending { page: 1 }, "off", true, false);
+        assert!(text.contains("[Continue now?](https://discord.com/channels/@me/500/101)"));
+        assert!(text.contains("delivery unconfirmed"));
+        assert!(text.contains("[Review choice](https://discord.com/channels/@me/500/202)"));
+        assert!(!text.contains("everyone") && !text.contains("http://"));
+    }
 }

@@ -233,6 +233,53 @@ pub(in crate::discord) fn verified(
     Ok(Some(remote))
 }
 
+pub(super) fn verify_command(
+    place: &Place,
+    cfg: &Config,
+    api: &Discord,
+    registration: &Registration,
+) -> io::Result<()> {
+    let record = Record::read(place, cfg)?
+        .filter(|r| r.phase == Phase::Active && r.registration == *registration)
+        .ok_or_else(|| invalid(CHANGED))?;
+    record.matches(place, cfg)?;
+    api.verify_credential(cfg)?;
+    let path = format!(
+        "/applications/{}/commands/{}",
+        cfg.text("application_id"),
+        registration.command_id
+    );
+    exact(&api.request(&path, None)?, &record)?;
+    Ok(())
+}
+
+pub(super) fn service_lease(dir: &Path, pid: u32) -> io::Result<()> {
+    let path = dir.join("bridge.lock");
+    let lease = open_owner_file(&path)?;
+    let pinned = lease.metadata()?;
+    // On Darwin a concurrent fork may briefly share the descriptor until exec.
+    // Retry the full owner test, never accept an ambiguous lock.
+    let retries: &[u64] = if cfg!(target_os = "macos") {
+        &[0, 2, 5, 10, 20, 40]
+    } else {
+        &[0]
+    };
+    for &delay in retries {
+        if delay != 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        if migrate_supervisor::peer_holds_lock(pid, &path, &lease)? {
+            if identity(&path)? == [pinned.dev(), pinned.ino()] {
+                return Ok(());
+            }
+            break;
+        }
+    }
+    Err(invalid(
+        "personal connector changed or lost its service lease",
+    ))
+}
+
 fn connector_identity(place: &Place) -> io::Result<(u32, u64)> {
     let path = place.dir.join("bridge.sock");
     let socket = fs::symlink_metadata(&path)?;
@@ -246,12 +293,8 @@ fn connector_identity(place: &Place) -> io::Result<(u32, u64)> {
     let peer = crate::discord::connect_available(&path)?;
     let pid = runtime::peer_pid(&peer)?;
     let birth = runtime::birth(pid)?;
-    let lease_path = place.dir.join("bridge.lock");
-    let lease = open_owner_file(&lease_path)?;
-    let pinned = lease.metadata()?;
+    service_lease(&place.dir, pid)?;
     if runtime::peer_uid(&peer)? != runtime::uid()
-        || !migrate_supervisor::peer_holds_lock(pid, &lease_path, &lease)?
-        || identity(&lease_path)? != [pinned.dev(), pinned.ino()]
         || identity(&path)? != [socket.dev(), socket.ino()]
         || runtime::birth(pid)? != birth
     {
@@ -350,7 +393,16 @@ pub(in crate::discord) fn presentation_generation(
     cfg: &Config,
 ) -> io::Result<Option<String>> {
     let (place, parent) = presentation(dir, cfg)?;
-    Ok(current(&place, &parent)?.map(|record| record.generation))
+    let Some(record) = current(&place, &parent)? else {
+        return Ok(None);
+    };
+    super::authority::live(&place.dir, &record.generation).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "waiting for active personal controls",
+        )
+    })?;
+    Ok(Some(record.generation))
 }
 
 pub(in crate::discord) fn lock_presentation(
@@ -360,7 +412,9 @@ pub(in crate::discord) fn lock_presentation(
 ) -> io::Result<PlaceLock> {
     let (place, parent) = presentation(dir, cfg)?;
     let guard = place.lock()?;
-    if current(&place, &parent)?.is_none_or(|record| record.generation != generation) {
+    if current(&place, &parent)?.is_none_or(|record| record.generation != generation)
+        || super::authority::live(&place.dir, generation).is_err()
+    {
         return Err(invalid(CHANGED));
     }
     Ok(guard)
@@ -766,7 +820,14 @@ fn describe(record: Option<&Record>, service: Option<&Value>, voice: bool) -> Va
         {
             "restart_required"
         }
-        Some(status) if active.is_some() && status["connected"] == true => "ready",
+        Some(status)
+            if active.is_some()
+                && status["connected"] == true
+                && status["controls"]["active"] == true =>
+        {
+            "ready"
+        }
+        Some(_) if active.is_some() => "unverified",
         Some(_) => "supported",
     };
     let mut controls = service

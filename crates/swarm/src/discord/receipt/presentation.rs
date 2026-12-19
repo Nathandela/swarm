@@ -11,7 +11,7 @@ mod tests;
 pub(super) mod watches;
 
 pub(super) use choices::confirm_answer;
-pub(in crate::discord) use choices::{Answer, answer_id, verify_answer_input};
+pub(in crate::discord) use choices::{Answer, answer_id, recorded_reply, verify_answer_input};
 pub(crate) use schema::schema as tool_schema;
 pub(super) use schema::valid;
 
@@ -258,7 +258,7 @@ pub(super) fn observed(next: &mut Value, nonce: &str, id: &str) -> io::Result<()
         next["decisions"][nonce]["message_id"] = json!(id);
         if matches!(
             field(&next["decisions"][nonce], "state"),
-            "superseded" | "expired"
+            "superseded" | "expired" | "invalidated"
         ) {
             choices::disable(next, nonce, now_ms())?;
         }
@@ -281,6 +281,47 @@ impl Inbox {
         }
         json!({"decisions":choices::snapshot(&self.data,generation,now),
             "watches":watches::snapshot(&self.data,generation,now)})
+    }
+
+    pub(in crate::discord) fn recheck_publication_worker(
+        &self,
+        manager: &crate::discord::manager::Manager,
+        input: &Value,
+        publication: &Value,
+    ) -> io::Result<()> {
+        let decision = &input["composer"]["origin"]["decision"];
+        let proof = if decision.is_object() {
+            &self.data["outbox"][field(decision, "nonce")]["proof"]
+        } else {
+            publication
+        };
+        let worker = &proof["control"]["worker"];
+        if worker.is_null() {
+            return Ok(());
+        }
+        if event(proof)["kind"] == "decision" {
+            manager.verify_choice_worker(worker)?;
+        }
+        let note = mail_store::lookup(
+            &manager.mailbox_root()?,
+            &worker["binding"],
+            field(worker, "id"),
+        )?;
+        let expected = decision["option"]
+            .as_u64()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| event(proof)["choices"].get(n as usize));
+        if worker["digest"] != mail_wake::note_digest(&note)?
+            || worker["key"] != mail_wake::key(&note)?
+            || worker["sequence"] != note["Sequence"]
+            || worker["binding"] != mail_wake::identity(&note)
+            || !(matches!(field(&note, "State"), "queued" | "ingested")
+                || note["State"] == "answered"
+                    && expected.is_some_and(|v| v.is_string() && note["Answer"] == *v))
+        {
+            return Err(bad());
+        }
+        Ok(())
     }
 
     pub(in crate::discord) fn verify_control_claim(

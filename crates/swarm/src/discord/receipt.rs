@@ -800,7 +800,11 @@ impl Inbox {
         {
             return Err(invalid("dispatcher retry is no longer prepared"));
         }
-        let _writer = self.lock_writer()?;
+        let _writer = if presentation::answer_id(field(input, "source_id")) {
+            self.late_writer()?
+        } else {
+            self.lock_writer()?
+        };
         if runtime::read_json(&self.file)? != self.data {
             return Err(invalid("dispatcher retry changed before commit"));
         }
@@ -2206,7 +2210,7 @@ impl Inbox {
                 && args["presentation"]["kind"] == "decision"
                 && matches!(
                     field(&self.data["decisions"][nonce], "state"),
-                    "superseded" | "expired"
+                    "superseded" | "expired" | "invalidated"
                 );
             let unsent = local || stale || state == "prepared" || retired && state == "withdrawn";
             if !exact(proof)
@@ -2302,7 +2306,8 @@ impl Inbox {
             if !proof["control"].is_null() {
                 let mut candidate = next.clone();
                 if presentation::stage(&mut candidate, nonce).is_ok()
-                    && serde_json::to_vec(&candidate)?.len() < MAX_STORE_BYTES
+                    && serde_json::to_vec(&candidate)?.len() + views::reserve(&candidate["views"])
+                        < MAX_STORE_BYTES
                 {
                     next = candidate;
                 } else {
@@ -2314,14 +2319,22 @@ impl Inbox {
                         .shift_remove("control");
                     entry["proof"]["watch_fallback"] = json!(true);
                     entry["proof_digest"] = json!(hash(&entry["proof"])?);
-                    entry["body"] = proof["body"].clone();
+                    entry["body"] = json!(labeled(
+                        &entry["proof"]["discussion_slot"],
+                        presentation::body(&entry["proof"])
+                    )?);
                     verify_publication(nonce, entry)?;
                 }
             }
         } else {
             presentation::stage(&mut next, nonce)?;
         }
-        self.save(next)
+        if proof["control"].is_object() {
+            let _writer = self.late_writer()?;
+            self.write_locked(next)
+        } else {
+            self.save(next)
+        }
     }
 
     fn check_source_without_writing(
@@ -2501,7 +2514,12 @@ impl Inbox {
             manager["input"]["composer"]["manager_admission"]["nonce"].clone();
         next["messages"][source_id]["native_binding"] = manager["binding"].clone();
         next["manager"] = manager;
-        self.save(next)
+        if presentation::answer_id(source_id) {
+            let _writer = self.late_writer()?;
+            self.write_locked(next)
+        } else {
+            self.save(next)
+        }
     }
 
     fn fresh_admission(&self, manager: &Value) -> io::Result<()> {

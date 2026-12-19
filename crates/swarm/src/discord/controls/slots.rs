@@ -5,7 +5,7 @@ use crate::discord::{
     call_runtime::{self, VoiceControl, VoiceStart},
     config::{invalid, snowflake},
     dispatcher::Dispatcher,
-    receipt::{Inbox, queue::Tickets},
+    receipt::{Inbox, Observation, hash, queue::Tickets},
     rest::Discord,
     team_thread,
 };
@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -49,12 +49,16 @@ fn label(agent: &str) -> io::Result<&'static str> {
     }
 }
 
-pub(in crate::discord) fn directory(parent: &Path, agent: &str) -> io::Result<PathBuf> {
-    let dir = parent.join(match agent {
+fn storage(parent: &Path, agent: &str) -> io::Result<PathBuf> {
+    Ok(parent.join(match agent {
         "codex" => "v-c",
         "claude" => "v-a",
         _ => return Err(invalid("unknown personal discussion")),
-    });
+    }))
+}
+
+pub(in crate::discord) fn directory(parent: &Path, agent: &str) -> io::Result<PathBuf> {
+    let dir = storage(parent, agent)?;
     SocketAddr::from_pathname(dir.join("manager-v1/bridge.sock"))
         .map_err(|_| invalid("personal discussion socket path is too long"))?;
     Ok(dir)
@@ -169,10 +173,8 @@ fn check_marker(dir: &Path, identity: &Value) -> io::Result<()> {
 }
 
 pub(in crate::discord) fn retained(parent: &Path, agent: &str) -> io::Result<Option<PathBuf>> {
-    let dir = directory(parent, agent)?;
-    if matches!(fs::symlink_metadata(&dir), Err(e) if e.kind()==io::ErrorKind::NotFound)
-        && matches!(fs::symlink_metadata(dir.with_extension("id")), Err(e) if e.kind()==io::ErrorKind::NotFound)
-    {
+    let dir = storage(parent, agent)?;
+    if absent(&dir)? && absent(&dir.with_extension("id"))? && absent(&dir.with_extension("seed"))? {
         return Ok(None);
     }
     private(&dir)?;
@@ -187,6 +189,88 @@ pub(in crate::discord) fn retained(parent: &Path, agent: &str) -> io::Result<Opt
     }
     check_marker(&dir, identity)?;
     Ok(Some(dir))
+}
+
+fn authority(place: &Place, cfg: &Config) -> io::Result<String> {
+    hash(&json!([
+        identity(cfg),
+        place.vm_grant(cfg)?,
+        private(&place.dir)?,
+        private(place.supervisor_root())?,
+        cfg.0["projects"]
+    ]))
+}
+
+fn absent(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+fn initial(identity: &Value, floor: &str) -> Value {
+    json!({"version":4,"identity":identity,"messages":{},"outbox":{},
+        "history_cursor":floor,"consent_floor":floor,"replies_enabled_after_message_id":floor})
+}
+
+// All transitions run under the parent grant lock. Only a creating marker can authorize
+// a missing directory or ledger; an established marker is never a creation request.
+fn initialize(dir: &Path, mut intent: Value, create: bool) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    let path = dir.with_extension("id");
+    let seed = dir.with_extension("seed");
+    let hold = || invalid("personal discussion creation cannot be verified");
+    let mut saved = if absent(&path)? {
+        if !create || !absent(dir)? || !absent(&seed)? {
+            return Err(hold());
+        }
+        runtime::write_json(&path, &intent)?;
+        intent.clone()
+    } else {
+        runtime::read_json(&path)?
+    };
+    let ledger = dir.join(LEDGER);
+    if saved == intent {
+        if absent(dir)? {
+            fs::DirBuilder::new().mode(0o700).create(dir)?;
+        }
+        saved["directory"] = json!(private(dir)?);
+        if fs::read_dir(dir)?.next().is_some() {
+            return Err(hold());
+        }
+        runtime::write_json(&path, &saved)?;
+    }
+    intent["directory"] = json!(private(dir)?);
+    if saved != intent {
+        return Err(hold());
+    }
+    for entry in fs::read_dir(dir)? {
+        if entry?.path() != ledger {
+            return Err(hold());
+        }
+    }
+    let expected = initial(&intent["identity"], field(&intent, "creating"));
+    if absent(&ledger)? {
+        // Keep partial atomic-write scratch outside the new directory. Publish only
+        // an exact initial inbox and never overwrite an entry placed there meanwhile.
+        if absent(&seed)? {
+            runtime::write_json(&seed, &expected)?;
+        }
+        if runtime::read_json(&seed)? != expected {
+            return Err(hold());
+        }
+        renameat_with(CWD, &seed, CWD, &ledger, RenameFlags::NOREPLACE)?;
+    }
+    if !absent(&seed)?
+        || runtime::read_json(&ledger)? != expected
+        || intent["directory"] != json!(private(dir)?)
+        || runtime::read_json(&path)? != intent
+    {
+        return Err(hold());
+    }
+    fs::File::open(dir)?.sync_all()?;
+    runtime::write_json(&path, &marker(dir, &intent["identity"])?)
 }
 
 fn enrolled(parent: &Path, cfg: &Config) -> io::Result<(Place, String)> {
@@ -217,6 +301,7 @@ pub(in crate::discord) fn scope(place: &Place, cfg: &Config, agent: &str) -> io:
     scope["call_place"] = json!(root);
     scope["discussion_slot"] = json!(agent);
     scope["control_generation"] = json!(generation);
+    scope["slot_authority"] = json!(authority(&registered, &selected)?);
     Ok(scope)
 }
 
@@ -276,6 +361,20 @@ pub(in crate::discord) fn open_scope(cfg: &Config, dir: &Path) -> io::Result<Opt
     scope(&place, &parent, agent).map(Some)
 }
 
+// Rotation revokes media and action grants. The physical project and permanent
+// discussion may still service work admitted under their original launch receipt.
+pub(crate) fn same_enrollment(current: &Value, saved: &Value) -> bool {
+    if current["discussion_slot"].is_null() || saved["slot_authority"].is_null() {
+        return current["control_generation"] == saved["control_generation"];
+    }
+    current["slot_authority"] == saved["slot_authority"]
+        && current["slot_authority"]
+            .as_str()
+            .is_some_and(crate::ipc::guarded::valid_hash)
+        && runtime::valid_id(field(saved, "control_generation"))
+        && runtime::valid_id(field(current, "control_generation"))
+}
+
 pub(in crate::discord) fn pinned(scope: &Value, state: &Value) -> bool {
     let agent = &scope["discussion_slot"];
     let conversation = &scope["launch"]["manager"]["conversation_id"];
@@ -288,10 +387,11 @@ pub(in crate::discord) fn pinned(scope: &Value, state: &Value) -> bool {
     state["launch"] == scope["launch"]
         && state["manager_cli"] == *agent
         && state["handoff"].is_null()
-        && state["control_generation"] == scope["control_generation"]
+        && same_enrollment(scope, state)
         && (state["voice_launch"].is_null()
             || serde_json::from_value::<Guard>(state["voice_launch"].clone()).is_ok_and(|guard| {
-                validate(&guard, scope).is_ok() && state["launch_operation"] == guard.operation
+                validate(&guard, scope, &state["control_generation"]).is_ok()
+                    && state["launch_operation"] == guard.operation
             }))
         && (state["binding"].is_null()
             || state["binding"]["provider"] == *agent
@@ -313,7 +413,7 @@ pub(in crate::discord) fn pinned(scope: &Value, state: &Value) -> bool {
         }
 }
 
-fn validate(guard: &Guard, scope: &Value) -> io::Result<()> {
+fn validate(guard: &Guard, scope: &Value, generation: &Value) -> io::Result<()> {
     guard.validate()?;
     if guard
         .voice
@@ -321,7 +421,7 @@ fn validate(guard: &Guard, scope: &Value) -> io::Result<()> {
         .is_none_or(|voice| voice.slot != guard.agent)
         || scope["discussion_slot"] != guard.agent
         || scope["installation_id"] != guard.installation_id
-        || scope["control_generation"] != guard.generation
+        || *generation != guard.generation
         || guard.operation.is_empty()
     {
         return Err(invalid("voice launch is outside this discussion"));
@@ -349,14 +449,16 @@ pub(in crate::discord) fn recover(
     mut state: Value,
 ) -> io::Result<()> {
     let guard: Guard = serde_json::from_value(state["voice_launch"].clone())?;
-    validate(&guard, &dispatcher.scope(cfg))?;
-    if state["launch_operation"] != guard.operation {
+    let scope = dispatcher.scope(cfg);
+    if !pinned(&scope, &state) {
         return Err(invalid("voice launch operation changed"));
     }
     if state["voice_refused"] == true {
         let binding = &state["resume_request"]["binding"];
         if binding.is_object() && dispatcher.pending_work(cfg, inbox, binding)? {
             state["launch_operation"] = json!(crate::discord::dispatcher::operation("launch")?);
+            state["control_generation"] = scope["control_generation"].clone();
+            state["slot_authority"] = scope["slot_authority"].clone();
             let fields = state.as_object_mut().unwrap();
             fields.shift_remove("voice_launch");
             fields.shift_remove("voice_refused");
@@ -383,7 +485,7 @@ fn begin(
     guard: &Guard,
 ) -> io::Result<()> {
     let scope = dispatcher.scope(cfg);
-    validate(guard, &scope)?;
+    validate(guard, &scope, &scope["control_generation"])?;
     let mut state = inbox.manager().clone();
     if !state.is_null() && !dispatcher.adopt(&state) {
         return Err(invalid("voice manager custody changed"));
@@ -396,14 +498,15 @@ fn begin(
         }
     } else if state.is_null() || state["voice_refused"] == true {
         if state.is_null() {
-            state = json!({"generation":1, "launch":dispatcher.launch(),
-                "manager_cli":slot(cfg),"control_generation":guard.generation});
+            state = json!({"generation":1, "launch":dispatcher.launch(),"manager_cli":slot(cfg)});
         }
         if state["launch_operation"] == guard.operation {
             return Err(invalid("voice launch was already refused"));
         }
         state.as_object_mut().unwrap().shift_remove("voice_refused");
         state["launch_operation"] = json!(guard.operation);
+        state["control_generation"] = json!(guard.generation);
+        state["slot_authority"] = scope["slot_authority"].clone();
         state["voice_launch"] = json!(guard);
         inbox.set_manager(state.clone())?;
     } else if state["session"].is_null() {
@@ -424,23 +527,52 @@ fn begin(
     outcome(inbox, state, result, false)
 }
 
-type Snapshot = Arc<dyn Fn(&Config, &Inbox, Option<&Dispatcher>, &mut Tickets) + Send + Sync>;
+type Snapshot = Arc<dyn Fn(&Config, &Inbox, Option<&Dispatcher>, &mut Tickets, bool) + Send + Sync>;
 type Apply =
     Box<dyn FnOnce(&Config, &mut Inbox, &Discord, &mut Tickets) -> io::Result<Value> + Send>;
 type Reply = mpsc::SyncSender<io::Result<Value>>;
 
 enum Job {
-    Apply(Instant, Apply, Reply),
+    Apply(Option<u64>, Instant, Apply, Reply),
     Start(Box<Guard>, VoiceStart, Reply),
-    Transcript(Value, String),
+    Transcript(u64, Value, String),
+    Observe(Value, Observation),
+    Recheck,
+}
+
+struct History {
+    requested: AtomicU64,
+    verified: AtomicU64,
+}
+
+impl History {
+    fn new() -> Self {
+        Self {
+            requested: AtomicU64::new(1),
+            verified: AtomicU64::new(0),
+        }
+    }
+    fn invalidate(&self) {
+        self.requested.fetch_add(1, Ordering::AcqRel);
+    }
+    fn current(&self) -> io::Result<u64> {
+        let verified = self.verified.load(Ordering::Acquire);
+        if verified != self.requested.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(verified)
+    }
 }
 
 #[derive(Clone)]
-pub(in crate::discord) struct Writer(mpsc::SyncSender<Job>);
+pub(in crate::discord) struct Writer {
+    sender: mpsc::SyncSender<Job>,
+    history: Arc<History>,
+}
 
 impl Writer {
     fn submit(&self, job: Job) -> io::Result<()> {
-        self.0
+        self.sender
             .try_send(job)
             .map_err(|_| io::ErrorKind::WouldBlock.into())
     }
@@ -451,10 +583,37 @@ impl Writer {
         + Send
         + 'static,
     ) -> io::Result<Value> {
+        self.with_inbox(Some(self.history.current()?), Box::new(work))
+    }
+
+    /// Only for replay of primary-pinned intake, including edits and deletions.
+    pub(in crate::discord) fn repair(
+        &self,
+        work: impl FnOnce(&Config, &mut Inbox, &Discord, &mut Tickets) -> io::Result<Value>
+        + Send
+        + 'static,
+    ) -> io::Result<Value> {
+        self.with_inbox(None, Box::new(work))
+    }
+
+    fn with_inbox(&self, epoch: Option<u64>, work: Apply) -> io::Result<Value> {
         let (tx, rx) = mpsc::sync_channel(1);
         let wait = Duration::from_secs(3);
-        self.submit(Job::Apply(Instant::now() + wait, Box::new(work), tx))?;
+        self.submit(Job::Apply(epoch, Instant::now() + wait, work, tx))?;
         rx.recv_timeout(wait).map_err(|_| io::ErrorKind::TimedOut)?
+    }
+
+    pub(in crate::discord) fn observe(&self, message: Value, via: Observation) -> io::Result<()> {
+        self.submit(Job::Observe(message, via))
+            .inspect_err(|_| self.history.invalidate())
+    }
+
+    pub(in crate::discord) fn request_repair(&self) -> io::Result<()> {
+        self.history.invalidate();
+        match self.sender.try_send(Job::Recheck) {
+            Ok(()) | Err(mpsc::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(io::ErrorKind::BrokenPipe.into()),
+        }
     }
 
     pub(in crate::discord) fn start(&self, guard: &Guard, start: &VoiceStart) -> io::Result<Value> {
@@ -465,7 +624,7 @@ impl Writer {
     }
 
     pub(in crate::discord) fn transcript(&self, origin: Value, text: String) -> io::Result<()> {
-        self.submit(Job::Transcript(origin, text))
+        self.submit(Job::Transcript(self.history.current()?, origin, text))
     }
 }
 
@@ -530,16 +689,26 @@ impl Workers {
             let dir = directory(&workers.shared.root, agent)?;
             let shared = workers.shared.clone();
             let (tx, rx) = mpsc::sync_channel(8);
+            let history = Arc::new(History::new());
+            let writer = Writer {
+                sender: tx,
+                history: history.clone(),
+            };
             let handle = thread::Builder::new()
                 .name(format!("discord-{agent}"))
-                .spawn(move || run(shared, cfg, dir, rx))?;
-            workers.threads.push((Writer(tx), handle));
+                .spawn(move || run(shared, cfg, dir, rx, history))?;
+            workers.threads.push((writer, handle));
         }
         Ok(workers)
     }
 
     pub(in crate::discord) fn set_ready(&self, ready: bool) {
         self.shared.ready.store(ready, Ordering::Release);
+        if !ready {
+            for (writer, _) in &self.threads {
+                writer.history.invalidate();
+            }
+        }
     }
 
     pub(in crate::discord) fn writer(&self, agent: &str) -> io::Result<Writer> {
@@ -580,6 +749,8 @@ struct Discussion {
     dispatcher: Option<Dispatcher>,
     target: Option<Target>,
     next_probe: Instant,
+    next_repair: Instant,
+    ticket_epoch: u64,
 }
 
 impl Discussion {
@@ -593,21 +764,28 @@ impl Discussion {
         {
             return Err(invalid("primary reply history is not ready"));
         }
-        if retained(&shared.root, slot(cfg))?.is_none() {
-            if !create {
-                return Err(invalid("missing personal discussion"));
-            }
+        let pin = authority(&place, cfg)?;
+        let marker_path = dir.with_extension("id");
+        if absent(&marker_path)? || !runtime::read_json(&marker_path)?["creating"].is_null() {
             let _grant = place.lock()?;
             shared.verify()?;
-            fs::DirBuilder::new().mode(0o700).create(dir)?;
-            runtime::write_json(&dir.with_extension("id"), &marker(dir, &identity(cfg))?)?;
+            let intent = json!({"version":1,"creating":floor,"identity":identity(cfg),
+                "parent":private(&shared.root)?,"authority":pin});
+            initialize(dir, intent, create)?;
         }
         let directory_id = private(dir)?;
         check_marker(dir, &identity(cfg))?;
-        let mut inbox = Inbox::open(dir, cfg)?;
-        inbox.enable_replies(floor)?;
+        crate::discord::config::open_owner_file(&dir.join(LEDGER))?;
+        let inbox = Inbox::open(dir, cfg)?;
+        let manager = inbox.manager();
         if inbox.late_data()["replies_enabled_after_message_id"] != floor
             || inbox.late_data()["identity"] != identity(cfg)
+            || !manager.is_null()
+                && !same_enrollment(
+                    &json!({"discussion_slot":slot(cfg),
+                "control_generation":shared.generation,"slot_authority":pin}),
+                    manager,
+                )
         {
             return Err(invalid(
                 "personal discussion has a different reply boundary",
@@ -620,6 +798,8 @@ impl Discussion {
             dispatcher: None,
             target: None,
             next_probe: Instant::now(),
+            next_repair: Instant::now(),
+            ticket_epoch: 0,
         })
     }
 
@@ -630,6 +810,50 @@ impl Discussion {
             return Err(invalid("personal discussion directory changed"));
         }
         shared.verify()
+    }
+
+    fn repair(
+        &mut self,
+        shared: &Shared,
+        cfg: &Config,
+        dir: &Path,
+        history: &History,
+    ) -> io::Result<()> {
+        let epoch = history.requested.load(Ordering::Acquire);
+        if self.ticket_epoch != epoch {
+            self.tickets = Tickets::default();
+            self.ticket_epoch = epoch;
+            self.release(shared);
+            self.next_repair = Instant::now();
+        }
+        let authorized = || {
+            shared.ready.load(Ordering::Acquire)
+                && !shared.stop.load(Ordering::Acquire)
+                && history.requested.load(Ordering::Acquire) == epoch
+        };
+        if !authorized() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if history.current().is_ok() {
+            return Ok(());
+        }
+        if Instant::now() < self.next_repair {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.next_repair = Instant::now() + Duration::from_secs(5);
+        self.inbox.repair_selected(|id| {
+            if !authorized() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            shared.api.owner_message(cfg, id)
+        })?;
+        self.verify(shared, dir)?;
+        if !authorized() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.tickets = Tickets::default();
+        history.verified.store(epoch, Ordering::Release);
+        history.current().map(drop)
     }
 
     fn connect(&mut self, cfg: &Config, dir: &Path) -> io::Result<&Dispatcher> {
@@ -767,20 +991,20 @@ impl Discussion {
         if target.pending.is_some() || !shared.active(&target.start) {
             return Ok(());
         }
-        let Some(scope) = self.fresh(cfg, true)? else {
-            return Ok(());
-        };
+        // Arming needs an idle manager. Follow-ups may queue behind its own verified turn.
+        let scope = self
+            .fresh(cfg, false)?
+            .ok_or_else(|| invalid("missing voice manager binding"))?;
         self.verify(shared, dir)?;
-        if shared.active(&target.start)
-            && shared.voice.refresh(&target.start, &scope)
-            && call_runtime::verify_live(&shared.root, &origin).is_ok()
-        {
-            self.inbox.admit_voice(&scope, origin, &text)?;
+        if !shared.active(&target.start) || !shared.voice.refresh(&target.start, &scope) {
+            return Err(invalid("voice target is no longer active"));
         }
+        call_runtime::verify_live(&shared.root, &origin)?;
+        self.inbox.admit_voice(&scope, origin, &text)?;
         Ok(())
     }
 
-    fn tick(&mut self, shared: &Shared, cfg: &Config, dir: &Path, place: &Place) -> io::Result<()> {
+    fn tick(&mut self, shared: &Shared, cfg: &Config, dir: &Path) -> io::Result<()> {
         if !shared.ready.load(Ordering::Acquire) {
             self.release(shared);
             return Ok(());
@@ -830,7 +1054,7 @@ impl Discussion {
                 self.release(shared);
             }
         }
-        result.and(self.inbox.tick_views(place, cfg, &shared.api))
+        result.and(self.inbox.tick_views(cfg, &shared.api))
     }
 }
 
@@ -839,8 +1063,8 @@ fn start(
     cfg: &Config,
     dir: &Path,
     discussion: &mut Option<Discussion>,
-    guard: &Guard,
-    start: &VoiceStart,
+    history: &History,
+    (guard, start): (&Guard, &VoiceStart),
     reply: Reply,
 ) -> io::Result<()> {
     let place = shared.verify()?;
@@ -872,8 +1096,10 @@ fn start(
         *discussion = Some(Discussion::open(shared, cfg, dir, true)?);
     }
     let d = discussion.as_mut().unwrap();
+    d.repair(shared, cfg, dir, history)?;
     d.connect(cfg, dir)?;
     d.verify(shared, dir)?;
+    history.current()?;
     current()?;
     begin(d.dispatcher.as_ref().unwrap(), cfg, &mut d.inbox, guard)?;
     d.target = Some(Target {
@@ -883,7 +1109,13 @@ fn start(
     Ok(())
 }
 
-fn run(shared: Arc<Shared>, cfg: Config, dir: PathBuf, rx: mpsc::Receiver<Job>) {
+fn run(
+    shared: Arc<Shared>,
+    cfg: Config,
+    dir: PathBuf,
+    rx: mpsc::Receiver<Job>,
+    history: Arc<History>,
+) {
     let mut discussion = None;
     let mut next = Instant::now();
     while !shared.stop.load(Ordering::Acquire) {
@@ -895,7 +1127,7 @@ fn run(shared: Arc<Shared>, cfg: Config, dir: PathBuf, rx: mpsc::Receiver<Job>) 
         if shared.stop.load(Ordering::Acquire) {
             break;
         }
-        if discussion.is_none() && fs::symlink_metadata(&dir).is_ok() {
+        if discussion.is_none() && fs::symlink_metadata(dir.with_extension("id")).is_ok() {
             discussion = Discussion::open(&shared, &cfg, &dir, false).ok();
         }
         match job {
@@ -905,8 +1137,8 @@ fn run(shared: Arc<Shared>, cfg: Config, dir: PathBuf, rx: mpsc::Receiver<Job>) 
                     &cfg,
                     &dir,
                     &mut discussion,
-                    &guard,
-                    &request,
+                    &history,
+                    (&guard, &request),
                     tx.clone(),
                 )
                 .is_err()
@@ -916,12 +1148,18 @@ fn run(shared: Arc<Shared>, cfg: Config, dir: PathBuf, rx: mpsc::Receiver<Job>) 
                 }
                 next = Instant::now();
             }
-            Some(Job::Apply(until, work, tx)) => {
+            Some(Job::Apply(epoch, until, work, tx)) => {
                 let result = discussion
                     .as_mut()
                     .ok_or_else(|| invalid("personal discussion unavailable"))
                     .and_then(|d| {
                         d.verify(&shared, &dir)?;
+                        if epoch.is_some_and(|e| {
+                            !shared.ready.load(Ordering::Acquire)
+                                || history.current().ok() != Some(e)
+                        }) {
+                            return Err(io::ErrorKind::WouldBlock.into());
+                        }
                         if Instant::now() >= until {
                             return Err(io::ErrorKind::TimedOut.into());
                         }
@@ -931,28 +1169,48 @@ fn run(shared: Arc<Shared>, cfg: Config, dir: PathBuf, rx: mpsc::Receiver<Job>) 
                     });
                 let _ = tx.try_send(result);
             }
-            Some(Job::Transcript(origin, text)) => {
+            Some(Job::Transcript(epoch, origin, text)) => {
                 if let Some(d) = &mut discussion
-                    && d.transcript(&shared, &cfg, &dir, origin, text).is_err()
+                    && (history.current().ok() != Some(epoch)
+                        || d.transcript(&shared, &cfg, &dir, origin, text).is_err())
                 {
                     d.release(&shared);
                 }
                 next = Instant::now();
             }
+            Some(Job::Observe(message, via)) => {
+                if discussion.as_mut().is_none_or(|d| {
+                    d.verify(&shared, &dir)
+                        .and_then(|_| d.inbox.observe(&message, via))
+                        .is_err()
+                }) {
+                    history.invalidate();
+                }
+                next = Instant::now();
+            }
+            Some(Job::Recheck) => next = Instant::now(),
             None => {}
         }
         if Instant::now() >= next {
             if let Some(d) = &mut discussion {
                 match d.verify(&shared, &dir) {
-                    Ok(place) => {
-                        let healthy = d.tick(&shared, &cfg, &dir, &place).is_ok();
+                    Ok(_) => {
+                        let healthy = d
+                            .repair(&shared, &cfg, &dir, &history)
+                            .and_then(|_| d.tick(&shared, &cfg, &dir))
+                            .is_ok();
                         if !healthy {
                             d.release(&shared);
                         }
                         let dispatcher = d.dispatcher.as_ref().filter(|_| healthy);
-                        (shared.snapshot)(&cfg, &d.inbox, dispatcher, &mut d.tickets);
+                        let ready =
+                            shared.ready.load(Ordering::Acquire) && history.current().is_ok();
+                        (shared.snapshot)(&cfg, &d.inbox, dispatcher, &mut d.tickets, ready);
                     }
-                    Err(_) => d.release(&shared),
+                    Err(_) => {
+                        history.invalidate();
+                        d.release(&shared);
+                    }
                 }
             }
             next = Instant::now() + Duration::from_millis(250);

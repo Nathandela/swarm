@@ -18,7 +18,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     mpsc,
 };
@@ -176,6 +176,7 @@ pub(super) struct Driver {
     stop: Arc<AtomicBool>,
     status: Arc<AtomicU8>,
     command: Option<VoiceControl>,
+    adoption: Option<(Config, Arc<OnceLock<Value>>)>,
     pub(super) discussion_ready: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
 }
@@ -213,6 +214,33 @@ impl Driver {
             .as_ref()
             .is_none_or(std::thread::JoinHandle::is_finished)
     }
+    pub(super) fn adopt_personal_scope(&self, scope: Value) -> io::Result<()> {
+        let (cfg, pending) = self
+            .adoption
+            .as_ref()
+            .ok_or_else(|| invalid("no automatic discussion awaiting adoption"))?;
+        if scope["installation_id"] != cfg.text("installation_id")
+            || scope["application_id"] != cfg.text("application_id")
+            || scope["owner_id"] != cfg.text("owner_id")
+            || scope["channel_id"] != cfg.text("dm_channel_id")
+            || scope["supervisor_socket"] != cfg.text("daemon_socket")
+            || !scope["guild_id"].is_null()
+            || !scope["discussion_slot"].is_null()
+            || scope["launch"]["manager"]["conversation_id"]
+                != format!(
+                    "discord-teammate-{}",
+                    super::controls::slots::discussion(cfg)?
+                )
+        {
+            return Err(invalid(
+                "automatic discussion is outside the enrolled owner DM",
+            ));
+        }
+        pending
+            .set(scope)
+            .map_err(|_| invalid("automatic discussion was already bound"))
+    }
+
     pub(super) fn start(
         socket: gateway::Connection,
         cursor: gateway::Cursor,
@@ -288,7 +316,9 @@ impl Driver {
         let command = voice
             .clone()
             .filter(|_| cfg.0["calls"]["mode"] == "personal-command");
-        let readout = command
+        let adoption = (voice.is_some() && scope.is_none() && cfg.0["calls"]["mode"] == "personal")
+            .then(|| Arc::new(OnceLock::<Value>::new()));
+        let readout = voice
             .as_ref()
             .map(VoiceControl::readout)
             .unwrap_or_default();
@@ -303,7 +333,7 @@ impl Driver {
                 if cfg.0["calls"]["mode"] == "team" && !cursor.team_membership_events {
                     return Err(invalid("Discord denied team membership events"));
                 }
-                let scope = if command.is_some() {
+                let scope = if command.is_some() || adoption.is_some() {
                     Value::Null
                 } else {
                     scope.ok_or_else(|| invalid("calls require the qualified native discussion"))?
@@ -315,7 +345,7 @@ impl Driver {
                     status.clone(),
                     backends,
                     admission,
-                    command.clone(),
+                    voice.clone(),
                 )
             })
             .and_then(|result| match result {
@@ -333,6 +363,7 @@ impl Driver {
             let stop = stop.clone();
             let sequence = sequence.clone();
             let discussion_ready = discussion_ready.clone();
+            let adoption = adoption.clone();
             Some(thread::spawn(move || {
                 let mut socket = socket;
                 let mut cursor = cursor;
@@ -384,6 +415,11 @@ impl Driver {
                             }
                         }
                         if let Some(calls) = &mut calls {
+                            if calls.scope.is_null()
+                                && let Some(scope) = adoption.as_deref().and_then(OnceLock::get)
+                            {
+                                calls.scope = scope.clone();
+                            }
                             calls.tick(&mut socket, &events, &publications, &discussion_ready)?;
                         }
                     }
@@ -412,6 +448,7 @@ impl Driver {
             stop,
             status,
             command,
+            adoption: adoption.map(|pending| (cfg.clone(), pending)),
             discussion_ready,
             join,
         }
@@ -618,6 +655,7 @@ struct Calls {
     current: Option<Call>,
     auth: authority::Endpoint,
     command: Option<VoiceControl>,
+    automatic: Option<(VoiceControl, u64)>,
     target: Option<VoiceStart>,
     tx: mpsc::Sender<Speech>,
     rx: mpsc::Receiver<Speech>,
@@ -638,9 +676,12 @@ impl Calls {
         status: Arc<AtomicU8>,
         backends: Backends,
         admission: Admission,
-        command: Option<VoiceControl>,
+        voice: Option<VoiceControl>,
     ) -> io::Result<Self> {
         let cfg_call = &cfg.0["calls"];
+        let command = voice
+            .clone()
+            .filter(|_| cfg_call["mode"] == "personal-command");
         let team = super::call_team::Scope::from_config(cfg)?;
         if let Some(team) = &team {
             if scope["channel_id"] != team.thread || scope["guild_id"] != team.guild {
@@ -689,7 +730,13 @@ impl Calls {
             return Err(invalid("speech credential is invalid"));
         }
         let helper = Arc::new(helper);
-        let auth = authority::Endpoint::attach(cfg, dir, room.continuity(), command.clone())?;
+        let auth = authority::Endpoint::attach(cfg, dir, room.continuity(), voice.clone())?;
+        let automatic = voice
+            .filter(|_| cfg_call["mode"] == "personal")
+            .map(|control| {
+                let epoch = control.automatic_driver(status.clone());
+                (control, epoch)
+            });
         if let Some(command) = &command {
             command.setup(command::Setup {
                 cfg: cfg.clone(),
@@ -723,6 +770,7 @@ impl Calls {
             current: None,
             auth,
             command,
+            automatic,
             target: None,
             tx,
             rx,
@@ -733,6 +781,9 @@ impl Calls {
 
     fn end(&mut self, socket: &mut gateway::Connection) -> io::Result<()> {
         self.room.cancel_retry();
+        if let Some((control, epoch)) = &self.automatic {
+            control.end_automatic(*epoch);
+        }
         if let (Some(command), Some(start)) = (&self.command, self.target.take()) {
             command.release(&start);
             self.scope = Value::Null;
@@ -790,6 +841,12 @@ impl Calls {
     }
 
     fn sync_target(&mut self, socket: &mut gateway::Connection) -> io::Result<()> {
+        if let Some((control, epoch)) = &self.automatic
+            && !control.automatic_current(*epoch, &self.room)
+            && (self.current.is_some() || self.room.retrying())
+        {
+            return self.end(socket);
+        }
         let Some(command) = &self.command else {
             return Ok(());
         };
@@ -811,7 +868,7 @@ impl Calls {
                 .as_ref()
                 .is_some_and(|start| command.current(start))
         } else {
-            ready.load(Ordering::Acquire)
+            !self.scope.is_null() && ready.load(Ordering::Acquire)
         }
     }
 
@@ -888,6 +945,11 @@ impl Calls {
                 self.approved.map(|(version, _)| version),
             )
         {
+            if let Some((control, epoch)) = &self.automatic
+                && !control.open_automatic(*epoch, self.room.owner_entry)
+            {
+                return self.end(socket);
+            }
             if let (Some(command), Some(start)) = (&self.command, &self.target)
                 && !command.phase(start, Phase::Joining)
             {
@@ -985,7 +1047,7 @@ impl Calls {
                     eprintln!("discord: encrypted voice media ready");
                     call.output.play = Some((cue(), 0, now));
                     call.output.started = Some(now);
-                    if self.backends.live {
+                    if self.backends.live && self.command.is_none() {
                         call.live = Some(super::call_live::Live::start(
                             self.key.clone(),
                             call.transcriber.renderer(),
@@ -1119,7 +1181,16 @@ impl Calls {
                         text,
                     )?;
                     publications.register(&origin);
-                    send_ingress(ingress, Ingress::Transcript(origin, text.into()))?;
+                    if let Some(command) = &self.command {
+                        if !self.target.as_ref().is_some_and(|start| {
+                            command.transcript(start, origin, text.to_owned()).is_ok()
+                        }) {
+                            eprintln!("discord: voice transcript handoff unavailable, ending call");
+                            return self.end(socket);
+                        }
+                    } else {
+                        send_ingress(ingress, Ingress::Transcript(origin, text.into()))?;
+                    }
                 }
                 Speech::Render(generation, epoch, audio) => {
                     if let Some(call) = self

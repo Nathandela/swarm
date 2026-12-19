@@ -115,6 +115,61 @@ pub(crate) fn bind_intent(
     bind_operation(root, operation, target, incarnation, intent, None)
 }
 
+#[derive(Debug)]
+pub(crate) struct StaleChoice;
+impl std::fmt::Display for StaleChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the original worker question is no longer current")
+    }
+}
+impl std::error::Error for StaleChoice {}
+
+const STALE_CHOICE: &str = "unadmitted_choice_v1";
+
+pub(crate) fn reject_choice(
+    root: &Path,
+    dir: &Path,
+    operation: &str,
+    session: &str,
+    instance: &str,
+    composer: &Value,
+) -> io::Result<Value> {
+    if composer["session_instance"] != instance
+        || composer["session"] != session
+        || !composer["origin"]["decision"].is_object()
+        || !composer["manager_admission"]["nonce"].is_string()
+        || path(dir, operation)?.try_exists()?
+        || manager_dispatch_path(dir, operation)?.try_exists()?
+    {
+        return Err(io::Error::other(
+            "choice may already have reached its provider",
+        ));
+    }
+    bind_operation(
+        root,
+        operation,
+        session,
+        instance,
+        &hash(&serde_json::to_string(composer)?),
+        Some((instance, true)),
+    )?;
+    unadmitted_rejection(root, operation, session)?
+        .ok_or_else(|| io::Error::other("missing choice refusal"))
+}
+
+pub(crate) fn exact_choice_rejection(
+    operation: &str,
+    composer: &Value,
+    receipt: &Value,
+) -> io::Result<bool> {
+    Ok(issued(operation).is_some()
+        && composer["origin"]["decision"].is_object()
+        && receipt
+            == &json!({"operation_id":operation,"session":composer["session"],
+            "session_instance":composer["session_instance"],"state":"rejected","rejection_code":STALE_CHOICE,
+            "composer_hash":hash(&serde_json::to_string(composer)?)}))
+}
+
 pub(crate) fn reject_unadmitted(
     root: &Path,
     operation: &str,
@@ -129,7 +184,7 @@ pub(crate) fn reject_unadmitted(
         session,
         instance,
         &hash(&serde_json::to_string(body)?),
-        Some(current_instance),
+        Some((current_instance, false)),
     )
 }
 
@@ -148,8 +203,13 @@ pub(crate) fn unadmitted_rejection(
                     "semantic operation does not belong to this session",
                 ));
             }
-            Ok(Some(json!({"operation_id":operation,"session":session,
-                "session_instance":binding["instance"],"state":"rejected"})))
+            let mut result = json!({"operation_id":operation,"session":session,
+                "session_instance":binding["instance"],"state":"rejected"});
+            if binding["choice_refusal"] == true {
+                result["rejection_code"] = json!(STALE_CHOICE);
+                result["composer_hash"] = binding["intent"].clone();
+            }
+            Ok(Some(result))
         }
         Ok(_) => Ok(None),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -168,7 +228,7 @@ fn bind_operation(
     target: &str,
     incarnation: &str,
     intent: &str,
-    current_dispatcher_instance: Option<&str>,
+    unadmitted: Option<(&str, bool)>,
 ) -> io::Result<()> {
     if !timely(operation) {
         return Err(io::Error::other("invalid semantic operation ID"));
@@ -179,8 +239,11 @@ fn bind_operation(
     let path = operation_path(root, operation);
     let mut binding =
         json!({"operation":operation,"session":target,"instance":incarnation,"intent":intent});
-    if current_dispatcher_instance.is_some() {
+    if let Some((_, choice)) = unadmitted {
         binding["unadmitted_dispatcher"] = json!(true);
+        if choice {
+            binding["choice_refusal"] = json!(true);
+        }
     }
     match runtime::read_json(&path) {
         Ok(saved) if saved == binding => Ok(()),
@@ -188,7 +251,7 @@ fn bind_operation(
             "semantic operation is already bound to another request",
         )),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if current_dispatcher_instance.is_some_and(|current| current != incarnation) {
+            if unadmitted.is_some_and(|(current, _)| current != incarnation) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "dispatcher session incarnation changed; refresh before sending",

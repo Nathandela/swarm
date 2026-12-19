@@ -92,7 +92,10 @@ pub(super) fn valid_successor(state: &Value, binding: &Value) -> bool {
 
 impl Dispatcher {
     pub(in crate::discord) fn launch_hold(&self) -> Option<(&'static str, Option<u64>)> {
-        self.launch_hold.get()
+        self.protocol_hold
+            .get()
+            .map(|code| (code, None))
+            .or_else(|| self.launch_hold.get())
     }
 
     pub(super) fn hold_launch(&self, code: &'static str, after: Option<u64>) -> io::Result<()> {

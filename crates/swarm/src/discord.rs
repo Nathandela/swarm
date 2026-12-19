@@ -19,7 +19,7 @@ mod call_room;
 
 mod config;
 pub(crate) mod controls;
-pub(crate) use controls::verify_control_intent;
+pub(crate) use controls::{authorize_control_start, verify_control_intent};
 mod dispatcher;
 pub(crate) use dispatcher::recovery::resume_source;
 mod doctor;
@@ -56,17 +56,22 @@ use config::{Config, Place, invalid};
 use controls::registration;
 use controls::slots;
 pub(crate) use local::connect_available;
+pub(crate) use manager::live_choice_worker;
 pub(crate) use receipt::presentation::tool_schema as presentation_schema;
 pub(crate) use receipt::reply_worker_anchor;
 #[cfg(test)]
 pub(crate) use registration::fixture_control_grant;
 pub(crate) use registration::lock_control_grant;
 use serde_json::{Value, json};
+pub(crate) use slots::same_enrollment as same_manager_enrollment;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
 
 pub(crate) const MEDIA_PROTOCOL: u64 = 1;
+pub(crate) const INBOX_V4: &str = "discord-inbox-v4";
+pub(crate) const SHIM_UPGRADE: &str =
+    "refresh the bound session to support personal Discord inbox v4";
 
 pub(crate) fn check_packaged_media() -> u8 {
     match call_helper::Helper::bundled().and_then(|helper| helper.check()) {
@@ -354,9 +359,12 @@ pub(crate) fn lock_manager_mail_effect(scope: &Value) -> io::Result<std::fs::Fil
 pub(crate) fn lock_resume_ledger(root: &Path, scope: &Value) -> io::Result<std::fs::File> {
     let live = native_manager_enrollment_at(root, &scope["launch"])?;
     let auth = Path::new(ipc::field(&scope["launch"]["manager"], "auth_file"));
-    if live
-        .as_object()
-        .is_none_or(|fields| fields.iter().any(|(key, value)| scope[key] != *value))
+    if !slots::same_enrollment(&live, scope)
+        || live.as_object().is_none_or(|fields| {
+            fields
+                .iter()
+                .any(|(key, value)| key != "control_generation" && scope[key] != *value)
+        })
         || ["projects", "late_mail", "guild_id", "call_place"]
             .iter()
             .any(|key| scope[*key] != live[*key])
@@ -373,12 +381,17 @@ pub(crate) fn lock_resume_ledger(root: &Path, scope: &Value) -> io::Result<std::
 }
 
 pub(crate) fn verify_manager_vm_scope(scope: &Value, supervisor: Option<&Path>) -> io::Result<()> {
+    current_manager_scope(scope, supervisor).map(drop)
+}
+
+fn current_manager_scope(scope: &Value, supervisor: Option<&Path>) -> io::Result<Option<Value>> {
     if scope["launch"]["manager"]["native_cli"] != true {
-        return Ok(());
+        return Ok(None);
     }
     let root = supervisor.ok_or_else(|| invalid("missing VM supervisor custody root"))?;
     let current = native_manager_enrollment_at(root, &scope["launch"])?;
     if current["launch"] != scope["launch"]
+        || !slots::same_enrollment(&current, scope)
         || [
             "installation_id",
             "owner_id",
@@ -387,14 +400,14 @@ pub(crate) fn verify_manager_vm_scope(scope: &Value, supervisor: Option<&Path>) 
             "guild_id",
             "supervisor_socket",
             "discussion_slot",
-            "control_generation",
+            "call_place",
         ]
         .iter()
         .any(|coordinate| current[*coordinate] != scope[*coordinate])
     {
         return Err(invalid("VM manager enrollment authority changed"));
     }
-    Ok(())
+    Ok(Some(current))
 }
 
 pub(crate) fn verify_connector_input(
@@ -403,7 +416,7 @@ pub(crate) fn verify_connector_input(
     composer: &Value,
     supervisor_root: Option<&Path>,
 ) -> io::Result<()> {
-    verify_manager_vm_scope(scope, supervisor_root)?;
+    let live = current_manager_scope(scope, supervisor_root)?;
     let data = connector_intent(scope)?;
     let manager = &data["manager"];
     let input = &manager["input"];
@@ -439,18 +452,15 @@ pub(crate) fn verify_connector_input(
         ));
     }
     let decision = receipt::presentation::answer_id(id);
-    if decision {
-        receipt::presentation::verify_answer_input(
-            &data,
-            scope,
-            supervisor_root.ok_or_else(|| invalid("missing decision supervisor custody"))?,
-            composer,
-        )?;
-    } else if !origin["decision"].is_null() {
+    if !decision && !origin["decision"].is_null() {
         return Err(invalid("decision origin requires an exact scoped answer"));
     }
     if voice {
-        call_origin::validate(scope, origin, ipc::field(source, "text"))?;
+        call_origin::validate(
+            live.as_ref().unwrap_or(scope),
+            origin,
+            ipc::field(source, "text"),
+        )?;
         if source["voice_origin"] != *origin
             || origin["request_id"] != id
             || scope["discussion_slot"].is_string()
@@ -463,6 +473,7 @@ pub(crate) fn verify_connector_input(
         || input["composer"] != *composer
         || manager["session"] != composer["session"]
         || source["state"] != "sending"
+        || source["revision"].is_string() && data["late_invalidations"][id] == source["revision"]
         || !ipc::field(scope, "guild_id").is_empty()
             && (source["route"]["guild_id"] != scope["guild_id"]
                 || source["route"]["channel_id"] != scope["channel_id"]
@@ -487,6 +498,14 @@ pub(crate) fn verify_connector_input(
         return Err(invalid(
             "semantic request does not match the exact connector cutover",
         ));
+    }
+    if decision {
+        receipt::presentation::verify_answer_input(
+            &data,
+            scope,
+            supervisor_root.ok_or_else(|| invalid("missing decision supervisor custody"))?,
+            composer,
+        )?;
     }
     if !source["received_files"].is_null() {
         let place = Path::new(ipc::field(&scope["launch"]["manager"], "auth_file"))

@@ -1,10 +1,11 @@
 //! The connector is the only writer. A worker performs at most one read or claimed write at a time.
 use super::*;
+use crate::discord::receipt::presentation::watches::WatchSource;
 use crate::discord::{controls::registration, receipt::presentation};
 use crate::ipc::spawn::now_ms;
 
 enum Response {
-    Checked(io::Result<Option<Value>>),
+    Checked(io::Result<(Option<Value>, Option<WatchSource>)>),
     Sent(Post),
 }
 
@@ -154,12 +155,7 @@ impl Inbox {
         Ok(true)
     }
 
-    pub(in crate::discord) fn tick_views(
-        &mut self,
-        _place: &Place,
-        cfg: &Config,
-        api: &Discord,
-    ) -> io::Result<()> {
+    pub(in crate::discord) fn tick_views(&mut self, cfg: &Config, api: &Discord) -> io::Result<()> {
         let now = now_ms();
         if self.view_worker.running.is_none() && candidate(&self.data, None, now).is_none() {
             return Ok(());
@@ -255,20 +251,23 @@ impl Inbox {
                         _ => return Ok(()),
                     }
                 }
-                Response::Checked(Ok(Some(message)))
+                Response::Checked(Ok((Some(message), _)))
                     if flight.claimed && row.acknowledge(&self.data, &message) => {}
-                Response::Checked(Ok(message)) if !flight.claimed => {
+                Response::Checked(Ok((message, source))) if !flight.claimed => {
                     let revision = row.desired.as_ref().ok_or_else(malformed)?;
-                    if row.stopped
-                        || generation != Some(&row.generation)
-                        || flight.started.elapsed() > Duration::from_secs(5)
-                        || !api.message_ready()
-                        || api.verify_credential(cfg).is_err()
-                    {
-                        return Ok(());
-                    }
-                    let Some(_grant) = guard(&self.data, key, &row, revision) else {
-                        return Ok(());
+                    let current = !row.stopped
+                        && generation == Some(&row.generation)
+                        && flight.started.elapsed() <= Duration::from_secs(5)
+                        && api.message_ready()
+                        && api.verify_credential(cfg).is_ok()
+                        && source.is_none_or(|s| s.current(self, key));
+                    let Some(_grant) = current
+                        .then(|| guard(&self.data, key, &row, revision))
+                        .flatten()
+                    else {
+                        // A withdrawn source must not win selection on every tick.
+                        row.retry_at = now.saturating_add(60_000);
+                        return self.save_view(key, row);
                     };
                     let target = row.target().map(str::to_owned);
                     if let Some(message) = message {
@@ -322,6 +321,11 @@ impl Inbox {
             return Ok(());
         }
         let target = row.target().map(str::to_owned);
+        let watch = if !claimed && row.card.is_none() {
+            self.data["watches"].get(&key).cloned()
+        } else {
+            None
+        };
         let revision = if claimed { row.sending } else { row.desired }.ok_or_else(malformed)?;
         let (api, cfg, nonce) = (api.clone(), cfg.clone(), revision.nonce);
         self.view_worker.running = Some(Flight {
@@ -330,17 +334,24 @@ impl Inbox {
             claimed,
             started: Instant::now(),
             handle: std::thread::Builder::new().spawn(move || {
-                Response::Checked(api.verify_credential(&cfg).and_then(|()| match target {
-                    Some(id) => api.owner_message(&cfg, &id),
-                    None if claimed => {
-                        let history = api.owner_history(&cfg, "", 100)?;
-                        let mut matches = history
-                            .into_iter()
-                            .filter(|message| message["nonce"] == nonce);
-                        let first = matches.next();
-                        Ok(first.filter(|_| matches.next().is_none()))
-                    }
-                    None => api.verify_dm(&cfg, None).map(|_| None),
+                Response::Checked(api.verify_credential(&cfg).and_then(|()| {
+                    let message = match target {
+                        Some(id) => api.owner_message(&cfg, &id),
+                        None if claimed => {
+                            let history = api.owner_history(&cfg, "", 100)?;
+                            let mut matches = history
+                                .into_iter()
+                                .filter(|message| message["nonce"] == nonce);
+                            let first = matches.next();
+                            Ok(first.filter(|_| matches.next().is_none()))
+                        }
+                        None => api.verify_dm(&cfg, None).map(|_| None),
+                    }?;
+                    let source = watch
+                        .as_ref()
+                        .map(|w| WatchSource::read(&cfg, w, |id| api.late_owner_message(&cfg, id)))
+                        .transpose()?;
+                    Ok((message, source))
                 }))
             })?,
         });

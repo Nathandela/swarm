@@ -55,12 +55,14 @@ pub(super) fn payload(entry: &Value, disabled: bool) -> io::Result<Value> {
         for (i, choice) in p["choices"].as_array().ok_or_else(bad)?.iter().enumerate() {
             buttons.push(button(
                 key,
-                choice.as_str().ok_or_else(bad)?,
+                &format!("{} · {}", i + 1, choice.as_str().ok_or_else(bad)?),
                 &(i + 1).to_string(),
                 disabled,
             )?);
         }
-        buttons.push(button(key, "Decline", "decline", disabled)?);
+        let mut decline = button(key, "Decline", "decline", disabled)?;
+        decline["style"] = json!(4);
+        buttons.push(decline);
     }
     Ok(message(
         field(entry, "body"),
@@ -136,7 +138,11 @@ pub(super) fn stage(data: &mut Value, nonce: &str, key: &str) -> io::Result<()> 
 pub(super) fn validate(data: &Value) -> io::Result<()> {
     for (nonce, d) in rows(&data["decisions"]) {
         if d["state"] == "retired" {
-            if !snowflake(field(d, "message_id"))
+            let never_posted = d["never_posted"] == true
+                && d.get("message_id").is_none()
+                && runtime::valid_id(field(d, "generation"))
+                && data["outbox"][nonce].is_null();
+            if !(never_posted || snowflake(field(d, "message_id")) && d["never_posted"].is_null())
                 || !d["revision"].is_u64()
                 || field(d, "task").len() != 64
                 || field(d, "scope").len() != 64
@@ -199,6 +205,49 @@ fn verified_confirmation(data: &Value, nonce: &str, d: &Value) -> bool {
 }
 
 pub(super) fn compact(data: &mut Value, now: u64) {
+    // Never-sent cards need a revision fence but have no Discord message to reserve.
+    let withdrawn = rows(&data["decisions"])
+        .filter_map(|(nonce, d)| {
+            let entry = &data["outbox"][nonce];
+            let proof = &entry["proof"];
+            let pinned = [
+                &data["manager"]["input"],
+                &data["manager"]["retirement"]["exhausted_input"],
+            ]
+            .iter()
+            .any(|input| {
+                input["final_nonce"] == *nonce
+                    || input["publication_nonces"]
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|id| id == nonce))
+                    || input["turn_id"] == proof["turn_id"]
+                        && input["composer"]["manager_admission"]["nonce"]
+                            == proof["call_receipt"]["native_input_id"]
+            });
+            (!pinned
+                && matches!(field(d, "state"), "superseded" | "expired" | "invalidated")
+                && d["message_id"].is_null()
+                && d["answer"].is_null()
+                && entry["state"] == "withdrawn"
+                && entry["message_id"].is_null()
+                && entry["retry_at"].is_null()
+                && ["gateway_seen", "rest_acknowledged", "history_seen"]
+                    .iter()
+                    .all(|k| entry[*k].is_null())
+                && event(proof)["kind"] == "decision"
+                && verify_publication(nonce, entry).is_ok()
+                && task(proof).is_ok_and(|task| d["task"] == task)
+                && d["revision"] == event(proof)["revision"])
+                .then(|| nonce.clone())
+        })
+        .collect::<Vec<_>>();
+    for nonce in withdrawn {
+        let d = &data["decisions"][&nonce];
+        let retired = json!({"state":"retired","never_posted":true,"task":d["task"],
+            "scope":d["scope"],"revision":d["revision"],"generation":data["outbox"][&nonce]["proof"]["control"]["generation"]});
+        data["decisions"][&nonce] = retired;
+        data["outbox"].as_object_mut().unwrap().shift_remove(&nonce);
+    }
     let eligible = rows(&data["decisions"])
         .filter(|(nonce, d)| {
             let id = field(d, "answer_id");
@@ -390,10 +439,7 @@ impl Inbox {
         source: &Value,
         answer: Answer<'_>,
     ) -> io::Result<&'static str> {
-        let _writer = self.lock_writer()?;
-        if runtime::read_json(&self.file)? != self.data {
-            return Err(bad());
-        }
+        let _writer = self.late_writer()?;
         let mut matches =
             rows(&self.data["decisions"]).filter(|(_, d)| d["message_id"] == card["id"]);
         let (nonce, d) = matches.next().ok_or_else(bad)?;
@@ -456,6 +502,9 @@ impl Inbox {
                 return Err(bad());
             }
             decision["answer_id"] = json!(id);
+            if chosen["source"] == "reply" && self.data["identity"][6].is_null() {
+                decision["acknowledge"] = json!(true);
+            }
             let [_, _, owner, channel, supervisor] = self.identity();
             next["messages"][&id] = json!({"operation_id":id,"revision":revision,"decision_origin":chosen,
                 "text":answer_text(entry,&decision["answer"])?,"route":{"guild_id":"","channel_id":channel},
@@ -540,9 +589,20 @@ pub(in crate::discord) fn check_worker(root: &Path, worker: &Value) -> io::Resul
     if !worker.is_null() {
         let note = mail_store::lookup(root, &worker["binding"], field(worker, "id"))?;
         if note["Kind"] != "needs-input"
-            || !matches!(field(&note, "State"), "queued" | "ingested")
             || worker["digest"] != mail_wake::note_digest(&note)?
+            || worker["key"] != mail_wake::key(&note)?
+            || worker["sequence"] != note["Sequence"]
+            || worker["binding"] != mail_wake::identity(&note)
         {
+            return Err(bad());
+        }
+        if matches!(field(&note, "State"), "answered" | "superseded") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                crate::providers::codex_receipt::StaleChoice,
+            ));
+        }
+        if !matches!(field(&note, "State"), "queued" | "ingested") {
             return Err(bad());
         }
     }
@@ -550,6 +610,40 @@ pub(in crate::discord) fn check_worker(root: &Path, worker: &Value) -> io::Resul
 }
 
 impl Inbox {
+    pub(in crate::discord) fn consume_choice_refusal(
+        &mut self,
+        receipt: &Value,
+    ) -> io::Result<bool> {
+        let input = &self.manager()["input"];
+        let composer = &input["composer"];
+        let id = field(input, "source_id");
+        let row = self.message(id);
+        if !answer_id(id)
+            || !input["turn_id"].is_null()
+            || !input["worker_wake"].is_null()
+            || !valid_answer(&self.data, id)
+            || row["state"] != "sending"
+            || row["native_input_id"] != composer["manager_admission"]["nonce"]
+            || row["native_binding"] != composer["manager_admission"]["binding"]
+            || row["decision_origin"] != composer["origin"]["decision"]
+            || !crate::providers::codex_receipt::exact_choice_rejection(
+                field(input, "operation"),
+                composer,
+                receipt,
+            )?
+        {
+            return Ok(false);
+        }
+        let nonce = field(&row["decision_origin"], "nonce");
+        let mut next = self.data.clone();
+        next["decisions"][nonce]["state"] = json!("invalidated");
+        next["messages"][id]["state"] = json!("rejected");
+        next["messages"][id]["refusal"] = receipt.clone();
+        next["manager"]["input"] = Value::Null;
+        self.save(next)?;
+        Ok(true)
+    }
+
     pub(in crate::discord) fn answer_preflight(
         &self,
         cfg: &Config,
@@ -583,6 +677,7 @@ impl Inbox {
         {
             return Err(bad());
         }
+        manager.verify_choice_worker(&proof["control"]["worker"])?;
         check_worker(&manager.mailbox_root()?, &proof["control"]["worker"])?;
         Ok(field(proof, "source_id").to_owned())
     }
@@ -596,10 +691,13 @@ impl Inbox {
         if !snowflake(target) || !reserved(&self.data, target) || !snowflake(field(source, "id")) {
             return Ok(false);
         }
-        let Some(card) = current(target)? else {
+        let Some((nonce, _)) =
+            rows(&self.data["decisions"]).find(|(_, d)| d["message_id"] == target)
+        else {
             return Ok(false);
         };
-        if card["id"] != target || reply(&self.data, &card, source).is_err() {
+        let owner = field(&self.data["outbox"][nonce]["proof"], "source_id").to_owned();
+        if !snowflake(&owner) {
             return Ok(false);
         }
         let dir = self.place_dir();
@@ -615,13 +713,11 @@ impl Inbox {
         } else {
             cfg
         };
-        let Some(generation) = registration::presentation_generation(dir, &cfg)? else {
-            return Ok(false);
-        };
-        let owner = match self.answer_preflight(&cfg, &card) {
-            Ok(id) => id,
-            Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Ok(false),
-            Err(e) => return Err(e),
+        let generation = match registration::presentation_generation(dir, &cfg) {
+            Ok(Some(generation)) => generation,
+            Ok(None) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) => return Err(error),
         };
         let Some(fresh) = current(field(source, "id"))? else {
             return Ok(false);
@@ -631,9 +727,24 @@ impl Inbox {
         };
         if fresh["id"] != source["id"]
             || fresh["content"] != source["content"]
-            || !self.current_personal(self.message(&owner), &original, current)?
+            || !self.current_personal(self.message(&owner), &original, &mut *current)?
         {
             return Ok(false);
+        }
+        let Some(card) = current(target)? else {
+            return Ok(false);
+        };
+        if card["id"] != target
+            || reply(&self.data, &card, source).is_err()
+            || reply(&self.data, &card, &fresh).is_err()
+        {
+            return Ok(false);
+        }
+        match self.answer_preflight(&cfg, &card) {
+            Ok(id) if id == owner => {}
+            Ok(_) => return Ok(false),
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => return Ok(false),
+            Err(err) => return Err(err),
         }
         let _guard = registration::lock_presentation(dir, &cfg, &generation)?;
         match self.answer_card(&generation, &card, &original, Answer::Reply(&fresh)) {
@@ -653,7 +764,10 @@ impl Inbox {
         let entry = &self.data["outbox"][field(answer, "nonce")];
         let proof = &entry["proof"];
         let generation = field(&proof["control"], "generation");
-        if registration::presentation_generation(self.place_dir(), cfg)?.as_deref()
+        let mut read = |id: &str| read(id).map_err(io::Error::other);
+        if registration::presentation_generation(self.place_dir(), cfg)
+            .map_err(io::Error::other)?
+            .as_deref()
             != Some(generation)
         {
             return Err(bad());
@@ -669,7 +783,31 @@ impl Inbox {
         if !self.current_personal(self.message(field(proof, "source_id")), &source, read)? {
             return Err(bad());
         }
-        self.check_choice(row, generation, &card, &source)
+        self.check_choice(row, generation, &card, &source)?;
+        Ok(())
+    }
+
+    pub(in crate::discord) fn check_choice_cutover(
+        &self,
+        manager: &crate::discord::manager::Manager,
+        row: &Value,
+    ) -> io::Result<&str> {
+        let answer = &row["decision_origin"];
+        let nonce = field(answer, "nonce");
+        let proof = &self.data["outbox"][nonce]["proof"];
+        let worker = &proof["control"]["worker"];
+        let generation = field(&proof["control"], "generation");
+        if !valid_answer(&self.data, field(row, "operation_id"))
+            || self.data["decisions"][nonce]["state"] != "recorded"
+            || !current(&self.data, proof, generation)
+        {
+            return Err(bad());
+        }
+        if worker.is_object() {
+            manager.verify_choice_worker(worker)?;
+            check_worker(&manager.mailbox_root()?, worker)?;
+        }
+        Ok(generation)
     }
 
     pub(in crate::discord) fn choice_worker_reply(
@@ -699,33 +837,61 @@ impl Inbox {
             return Err(bad());
         }
         let generation = field(&proof["control"], "generation");
+        crate::discord::manager::Manager::new(cfg)?.verify_choice_worker(worker)?;
         let _guard = registration::lock_presentation(self.place_dir(), cfg, generation)?;
         relay(root, worker, chosen)
     }
 
+    pub(in crate::discord) fn expire_choices(&mut self, now: u64) -> io::Result<()> {
+        let mut update = None;
+        for (nonce, d) in rows(&self.data["decisions"]) {
+            if matches!(field(d, "state"), "open" | "manual")
+                && d["expires"].as_u64().is_some_and(|time| time <= now)
+            {
+                let next = update.get_or_insert_with(|| self.data.clone());
+                next["decisions"][nonce]["state"] = json!("expired");
+                disable(next, nonce, now)?;
+            }
+        }
+        if let Some(next) = update {
+            self.save(next)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::discord) fn invalidate_cards_for_source(
+        &mut self,
+        owner_id: &str,
+    ) -> io::Result<()> {
+        let mut update = None;
+        for (nonce, d) in rows(&self.data["decisions"]) {
+            if self.data["outbox"][nonce]["proof"]["source_id"] != owner_id
+                || d["confirmed"].is_object()
+                || !matches!(field(d, "state"), "open" | "manual" | "recorded")
+            {
+                continue;
+            }
+            let next = update.get_or_insert_with(|| self.data.clone());
+            next["decisions"][nonce]["state"] = json!("invalidated");
+            let answer = field(d, "answer_id");
+            if !answer.is_empty() && next["messages"][answer]["state"] == "prepared" {
+                next["messages"][answer]["state"] = json!("withdrawn");
+            }
+            disable(next, nonce, now_ms())?;
+        }
+        if let Some(next) = update {
+            self.save(next)?;
+        }
+        Ok(())
+    }
+
     pub(in crate::discord) fn maintain_choices(
         &mut self,
-        cfg: &Config,
+        _cfg: &Config,
         root: &Path,
         now: u64,
     ) -> io::Result<()> {
-        let candidate = rows(&self.data["decisions"]).find(|(_, d)| {
-            matches!(field(d, "state"), "open" | "manual")
-                && d["expires"].as_u64().is_some_and(|time| time <= now)
-        });
-        if let Some((nonce, _)) = candidate {
-            let mut next = self.data.clone();
-            next["decisions"][nonce]["state"] = json!("expired");
-            let generation =
-                field(&next["outbox"][nonce]["proof"]["control"], "generation").to_owned();
-            if next["outbox"][nonce]["state"] == "prepared"
-                || registration::presentation_generation(self.place_dir(), cfg)?.as_deref()
-                    == Some(&generation)
-            {
-                disable(&mut next, nonce, now)?;
-            }
-            self.save(next)?;
-        }
+        self.expire_choices(now)?;
         let mut update = None;
         for (nonce, d) in rows(&self.data["decisions"]) {
             if d["state"] != "recorded" || !d["confirmed"].is_null() {
@@ -887,4 +1053,42 @@ pub(super) fn relay(root: &Path, worker: &Value, chosen: &Value) -> io::Result<V
         return Err(bad());
     }
     Ok(json!({"state":"recorded","delivery":"awaiting worker receipt"}))
+}
+
+pub(in crate::discord) fn recorded_reply(
+    data: &Value,
+    source: &Value,
+) -> io::Result<Option<Value>> {
+    let Some(id) = super::super::replies::reply_reference(source) else {
+        return Ok(None);
+    };
+    let mut matches = rows(&data["decisions"]).filter(|(_, d)| d["message_id"] == id);
+    let Some((nonce, d)) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(bad());
+    }
+    if d["state"] != "recorded"
+        || d["answer"]["source"] != "reply"
+        || d["answer"]["id"] != source["id"]
+    {
+        return Ok(None);
+    }
+    let row = &data["messages"][field(d, "answer_id")];
+    let entry = &data["outbox"][nonce];
+    verify_publication(nonce, entry)?;
+    let card = json!({"id":id,"channel_id":data["identity"][3]});
+    if !valid_answer(data, field(d, "answer_id"))
+        || !matches!(field(row, "state"), "prepared" | "sending" | "accepted")
+        || selected(data, &card, entry, Answer::Reply(source))
+            .ok()
+            .as_ref()
+            != Some(&d["answer"])
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({"operation_id":row["operation_id"],"revision":row["revision"],"decision_origin":row["decision_origin"]}),
+    ))
 }

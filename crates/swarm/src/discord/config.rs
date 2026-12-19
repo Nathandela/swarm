@@ -8,6 +8,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
+pub(super) const INBOX_UPGRADE: &str =
+    "upgrade the supervisor to support personal Discord inbox v4";
+
 pub(super) fn invalid(detail: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, detail)
 }
@@ -968,6 +971,9 @@ impl Config {
 
     pub(super) fn manager_capabilities(&self) -> Vec<&'static str> {
         let mut caps = super::manager::CAPS.to_vec();
+        if self.text("mode") == "personal" {
+            caps.push(super::INBOX_V4);
+        }
         if self.text("project_access") == "vm" {
             caps.push(crate::supervisor::manager::NATIVE_CLI_CAP);
         }
@@ -1001,6 +1007,9 @@ impl Config {
         }
         for cap in caps {
             if !client.supports(cap) {
+                if *cap == super::INBOX_V4 {
+                    return Err(io::Error::other(INBOX_UPGRADE));
+                }
                 return Err(io::Error::other(format!(
                     "daemon lacks {cap}; upgrade the supervisor"
                 )));

@@ -287,6 +287,9 @@ fn private_command_crud_preview_and_read_only_startup() {
     let mut status =
         json!({"connected":true, "controls":{"supported":true,"generation":active.generation}});
     add_status(&bot.place, &cfg, &mut status);
+    assert_eq!(status["controls"]["service"], "unverified");
+    status["controls"]["active"] = true.into();
+    add_status(&bot.place, &cfg, &mut status);
     assert_eq!(status["controls"]["service"], "ready");
     assert_eq!(status["controls"]["registration"], "active");
     assert_eq!(
@@ -452,6 +455,25 @@ fn command_voice_requires_offline_consent_and_never_restores_autojoin() {
     symlink(&slot, &alias).unwrap();
     assert!(presentation_generation(&alias, &derived).is_err());
     assert_eq!(
+        presentation_generation(&slot, &derived).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(lock_presentation(&slot, &derived, &grant.generation).is_err());
+    let _lease = runtime::lock(&bot.place.dir.join("bridge.lock")).unwrap();
+    let api = Discord::connect(&cfg).unwrap();
+    let mut personal = crate::discord::controls::Personal::start(
+        &bot.place,
+        &cfg,
+        &api,
+        grant.clone(),
+        &Default::default(),
+        &_lease,
+    )
+    .unwrap();
+    let _session = personal.connect(true).unwrap();
+    assert_eq!(personal.status()["active"], true);
+    super::super::authority::live(&bot.place.dir, &grant.generation).unwrap();
+    assert_eq!(
         presentation_generation(&slot, &derived).unwrap(),
         Some(grant.generation.clone())
     );
@@ -459,6 +481,13 @@ fn command_voice_requires_offline_consent_and_never_restores_autojoin() {
     let guard = lock_presentation(&slot, &derived, &grant.generation).unwrap();
     assert!(bot.cmd("remove").is_err());
     drop(guard);
+    personal.disconnect();
+    assert_eq!(
+        presentation_generation(&slot, &derived).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(personal);
+    drop(_lease);
     assert_eq!(bot.cmd("remove").unwrap()["command_voice"], true);
     assert_eq!(presentation_generation(&slot, &derived).unwrap(), None);
     assert!(command_voice(&bot.place, &cfg).unwrap());
@@ -491,8 +520,8 @@ fn grant_requires_the_live_lease_and_same_private_files_at_launch() {
     fs::write(dir.join("token"), b"fixture-token").unwrap();
     let cfg = presentation_config(dir, dir, "install").unwrap();
     assert_eq!(
-        presentation_generation(dir, &cfg).unwrap(),
-        Some(registration.generation.clone())
+        presentation_generation(dir, &cfg).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
     );
     drop(lease);
     assert!(lock().is_err());

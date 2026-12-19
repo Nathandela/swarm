@@ -4,8 +4,13 @@ use crate::discord::{guild, rest::Discord};
 use serde_json::{Value, json};
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicU8, Ordering},
+};
 use std::time::{Duration, Instant};
+
+type TranscriptHandler = dyn Fn(&str, Value, String) -> io::Result<()> + Send + Sync;
 
 const START: Duration = Duration::from_secs(10);
 const READY: Duration = Duration::from_secs(60);
@@ -68,6 +73,9 @@ fn verify_room(
 struct State {
     continuity: Continuity,
     readout: Arc<Readouts>,
+    transcript: Option<Arc<TranscriptHandler>>,
+    automatic_status: Option<Arc<AtomicU8>>,
+    automatic: Option<(u64, u64)>,
     checking: bool,
     epoch: u64,
     setup: Option<Arc<Setup>>,
@@ -106,7 +114,8 @@ pub(super) enum Phase {
 
 impl State {
     fn end(&mut self) {
-        if self.session.take().is_some() {
+        let commanded = self.session.take().is_some();
+        if self.automatic.take().is_some() || commanded {
             self.continuity.revoke();
             self.readout.bind(None);
         }
@@ -150,6 +159,35 @@ impl VoiceControl {
         self.lock().readout.clone()
     }
 
+    pub(in crate::discord) fn set_transcript_handler(&self, handler: Arc<TranscriptHandler>) {
+        self.lock().transcript = Some(handler);
+    }
+
+    pub(super) fn transcript(
+        &self,
+        start: &VoiceStart,
+        origin: Value,
+        text: String,
+    ) -> io::Result<()> {
+        let handler = {
+            let mut state = self.lock();
+            if !state
+                .selected(start)
+                .is_some_and(|s| s.phase == Phase::Ready)
+                || origin["voice"]["target"]["slot"] != start.agent
+                || !state.readout.matches(&origin)
+            {
+                return Err(invalid("voice authority has expired"));
+            }
+            state
+                .transcript
+                .clone()
+                .ok_or_else(|| invalid("voice discussion is unavailable"))?
+        };
+        // Registration supplies the slot writer's bounded try_send. Never wait for the primary.
+        handler(&start.agent, origin, text)
+    }
+
     pub(in crate::discord) fn epoch(&self) -> u64 {
         self.lock().epoch
     }
@@ -161,6 +199,7 @@ impl VoiceControl {
         }
         state.end();
         state.setup = None;
+        state.automatic_status = None;
         state.room_ok = false;
         state.epoch = epoch;
         state.fence = (0, 0);
@@ -172,8 +211,56 @@ impl VoiceControl {
         if state.epoch == epoch {
             state.end();
             state.setup = None;
+            state.automatic_status = None;
             state.room_ok = false;
             state.epoch = 0;
+        }
+    }
+
+    pub(super) fn automatic_driver(&self, status: Arc<AtomicU8>) -> u64 {
+        let mut state = self.lock();
+        state.automatic_status = Some(status);
+        state.epoch
+    }
+
+    pub(super) fn open_automatic(&self, epoch: u64, entry: u64) -> bool {
+        let mut state = self.lock();
+        if epoch == 0
+            || state.epoch != epoch
+            || state.continuity.suspended()
+            || entry <= state.fence.1
+            || state.automatic_status.is_none()
+        {
+            return false;
+        }
+        // An automatic start has no interaction ID. Keep its creation millisecond
+        // and entry sequence through a rekey so a delayed stop cannot target re-entry.
+        const DISCORD_EPOCH: u64 = 1_420_070_400_000;
+        state.automatic.get_or_insert_with(|| {
+            (
+                crate::ipc::spawn::now_ms().saturating_sub(DISCORD_EPOCH),
+                entry,
+            )
+        });
+        state.draining = true;
+        true
+    }
+
+    pub(super) fn automatic_current(&self, epoch: u64, room: &Room) -> bool {
+        let mut state = self.lock();
+        if epoch != state.epoch {
+            return false;
+        }
+        if state.draining && room.quiescent() && quiescent() {
+            state.draining = false;
+        }
+        state.automatic.is_some()
+    }
+
+    pub(super) fn end_automatic(&self, epoch: u64) {
+        let mut state = self.lock();
+        if state.epoch == epoch && state.automatic.is_some() {
+            state.end();
         }
     }
 
@@ -414,6 +501,16 @@ impl VoiceControl {
         self.lock().selected(start).is_some()
     }
 
+    pub(in crate::discord) fn superseded(&self, start: &VoiceStart) -> bool {
+        let state = self.lock();
+        state.continuity.suspended()
+            || state.epoch != start.epoch
+            || state.previous != (start.interaction, start.sequence)
+            || state.fence.0 >= start.interaction
+            || state.fence.1 >= start.sequence
+    }
+
+    #[cfg(test)]
     pub(in crate::discord) fn scope(&self) -> Option<Value> {
         let state = self.lock();
         let session = state.session.as_ref()?;
@@ -442,6 +539,12 @@ impl VoiceControl {
             || sequence == 0
             || interaction == state.fence.0
             || sequence == state.fence.1
+            || state.automatic.is_some_and(|(since, entry)| {
+                (interaction >> 22) < since
+                    || sequence <= entry
+                    || interaction <= state.fence.0
+                    || sequence <= state.fence.1
+            })
             || state
                 .session
                 .as_ref()
@@ -451,8 +554,9 @@ impl VoiceControl {
         }
         state.fence.0 = state.fence.0.max(interaction);
         state.fence.1 = state.fence.1.max(sequence);
+        let stopped = state.session.is_some() || state.automatic.is_some();
         state.end();
-        true
+        stopped
     }
 
     pub(in crate::discord) fn quiescent(&self) -> bool {
@@ -464,6 +568,15 @@ impl VoiceControl {
         let state = self.lock();
         if state.continuity.suspended() {
             return "suspended";
+        }
+        if let Some(status) = &state.automatic_status {
+            return match status.load(Ordering::Acquire) {
+                _ if state.automatic.is_none() && state.draining => "ending",
+                super::ACTIVE if state.automatic.is_some() => "active",
+                super::WAITING if state.automatic.is_some() => "joining",
+                super::WAITING => "waiting",
+                _ => "unavailable",
+            };
         }
         match state.session.as_ref().map(|s| s.phase) {
             Some(Phase::Reserved) => "pending",

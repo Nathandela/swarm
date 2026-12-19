@@ -12,6 +12,7 @@ use std::os::unix::net::UnixListener;
 use tungstenite::WebSocket;
 
 const WAIT: Duration = Duration::from_secs(5);
+#[track_caller]
 fn eventually(mut condition: impl FnMut() -> bool) {
     let end = Instant::now() + WAIT;
     while !condition() {
@@ -43,7 +44,7 @@ impl Harness {
         let api = Discord::connect(&cfg)?;
         let grant = verified(&bot.place, &cfg, &api)?.unwrap();
         let continuity = Continuity::default();
-        let mut controls = Personal::start(&bot.place, &cfg, &api, grant, &continuity)?;
+        let mut controls = Personal::start(&bot.place, &cfg, &api, grant, &continuity, &leases.0)?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         let peer = thread::spawn(move || {
@@ -59,7 +60,7 @@ impl Harness {
         });
         let (socket, cursor) = call_runtime::tests::fixture_gateway(address, &cfg);
         let gateway = peer.join().unwrap();
-        let (voice, callbacks) = controls.connect()?;
+        let (voice, callbacks) = controls.connect(true)?;
         let driver = call_runtime::Driver::start_with_controls(
             socket,
             cursor,
@@ -250,5 +251,92 @@ sleep 1
     assert!(!fs::read_to_string(root.join("rust-control-launches-v1.json"))?.contains(prompt));
     drop(writer);
     eventually(|| root.join("rust-v1").join(local).join("exit.json").is_file());
+    Ok(())
+}
+
+#[test]
+fn permit_is_single_use_and_lost_on_disconnect() -> io::Result<()> {
+    use crate::{discord::authorize_control_start, ipc::guarded::Guard};
+    let mut h = Harness::new()?;
+    let dir = &h.bot.place.dir;
+    let mut guard = Guard::fixture("agy", None);
+    guard.generation = h.controls.endpoint.state.registration.generation.clone();
+    let hash = "a".repeat(64);
+    let authorize = |hash: &str| authorize_control_start(dir, &guard, hash);
+    let peer = crate::discord::connect_available(&dir.join("bridge.sock"))?;
+    let state = h.controls.endpoint.state.clone();
+    let issue = || state.permit.issue(1, &guard, &hash, &peer);
+    assert!(authorize(&hash).is_err());
+    issue()?;
+    assert!(authorize(&"b".repeat(64)).is_err());
+    authorize(&hash)?;
+    assert!(authorize(&hash).is_err());
+    issue()?;
+    h.controls.disconnect();
+    assert!(authorize(&hash).is_err());
+    let _new = h.controls.connect(true)?;
+    assert!(authorize(&hash).is_err());
+    state.permit.clear();
+    Ok(())
+}
+
+#[test]
+fn changed_remote_version_blocks_a_confirmed_action_and_revokes_presentation() -> io::Result<()> {
+    let mut h = Harness::new()?;
+    let mut inbox = Inbox::open(&h.bot.place.dir, &h.cfg)?;
+    inbox.enable_replies("100")?;
+    let source = json!({"id":"101","type":0,"author":{"id":"233"},"channel_id":"344","content":"private","attachments":[]});
+    h.bot.remote.lock().unwrap().source = source.clone();
+    inbox.admit(&source)?.unwrap();
+    h.controls.ready();
+    h.controls.tick(&mut inbox, None, false)?;
+    let code = h
+        .command("queue", json!([]))
+        .split('`')
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    h.bot.remote.lock().unwrap().command["version"] = json!("999");
+    assert!(
+        h.command("cancel", json!([{"type":3,"name":"code","value":code}]))
+            .starts_with("Received.")
+    );
+    eventually(|| {
+        h.controls.tick(&mut inbox, None, false).unwrap();
+        h.controls.status()["active"] == false
+    });
+    assert_eq!(inbox.pending_count(), 1);
+    assert_eq!(
+        presentation_generation(&h.bot.place.dir, &h.cfg)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(h.command("status", json!([])).contains("paused"));
+    h.heartbeat();
+    Ok(())
+}
+
+#[test]
+fn a_plain_dm_enrollment_sends_one_quiet_hint_on_an_unverifiable_reply() -> io::Result<()> {
+    let bot = Bot::new();
+    let cfg = bot.place.load()?;
+    let _leases = bot.place.claim(&cfg)?;
+    let api = Discord::connect(&cfg)?;
+    let mut inbox = Inbox::open(&bot.place.dir, &cfg)?;
+    inbox.enable_replies("100")?;
+    let source = json!({"type":19,"id":"105","channel_id":"344","author":{"id":"233"},
+        "message_reference":{"message_id":"101","channel_id":"344"},"content":"private fallback","attachments":[]});
+    for _ in 0..2 {
+        assert!(inbox.admit_personal(&source, |_| Ok(None))?.is_none());
+        crate::discord::service::text_reply_notice(&bot.place, &cfg, &api, &mut inbox)?;
+    }
+    let remote = bot.remote.lock().unwrap();
+    assert_eq!(remote.notices.len(), 1);
+    assert_eq!(
+        remote.notices[0]["content"],
+        crate::discord::controls::REPLY_GUIDANCE
+    );
+    assert_eq!(inbox.pending_count(), 0);
     Ok(())
 }

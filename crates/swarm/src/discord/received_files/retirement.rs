@@ -87,7 +87,8 @@ fn unreferenced(data: &Value, id: &str, key: &str, slots: &[(PathBuf, Value)]) -
                         .all(|(other, row)| other == id || !referenced(row))
                 }),
                 "manager" | "outbox" | "worker_inputs" | "worker_delivery" | "worker_excluded"
-                | "late_invalidations" | "late_operations" | "reply_routes" => !referenced(value),
+                | "late_invalidations" | "late_operations" | "reply_routes" | "decisions"
+                | "watches" | "incidents" | "views" => !referenced(value),
                 _ => false,
             })
         })
@@ -402,6 +403,46 @@ mod tests {
         assert!(!path.exists());
         assert!(inbox.admit(&source).unwrap().is_none());
         assert_eq!(inbox.message("11"), &terminal);
+        fs::remove_dir_all(place).unwrap();
+    }
+
+    #[test]
+    fn unrelated_retired_card_does_not_permanently_pin_a_cancelled_bundle() {
+        use crate::discord::receipt::queue::{Outcome, Tickets};
+        let (place, cfg, mut inbox, source, path) = fixture();
+        let mut tickets = Tickets::default();
+        let view = tickets.snapshot(&inbox, &cfg, "primary", "grant").unwrap();
+        let code = view.items[0].code.as_ref().unwrap();
+        assert_eq!(
+            tickets
+                .cancel(
+                    &mut inbox,
+                    &cfg,
+                    ("primary", "grant"),
+                    code,
+                    |_| Ok(Some(source.clone())),
+                    || Ok(())
+                )
+                .unwrap(),
+            Outcome::Cancelled
+        );
+        let at = inbox.message("11")["retired_attachments"]["at"]
+            .as_u64()
+            .unwrap();
+        let mut data = inbox.late_data().clone();
+        drop(inbox);
+        data["decisions"]["other"] = json!({"state":"retired","message_id":"19","revision":1,"task":"a".repeat(64),"scope":"b".repeat(64)});
+        data["incidents"] = json!({});
+        data["views"] = json!({});
+        data["watches"] = json!({});
+        runtime::write_json(&place.join("rust-text-v1.json"), &data).unwrap();
+        let mut inbox = Inbox::open(&place, &cfg).unwrap();
+        inbox.retention_lease = Some(runtime::lock(&place.join("bridge.lock")).unwrap());
+        collect(&inbox, &place, at + GRACE - 1).unwrap();
+        assert!(path.exists());
+        collect(&inbox, &place, at + GRACE).unwrap();
+        assert!(!path.exists());
+        assert_eq!(inbox.message("11")["state"], "cancelled");
         fs::remove_dir_all(place).unwrap();
     }
 

@@ -7,7 +7,7 @@ use super::{Session, State, late_mail_peer, manager, reliable, runtime, session}
 use crate::discord;
 use crate::ipc::{
     field,
-    guarded::{CAP, Deadline, Guard, LAUNCH, Outcome, STATUS, valid_hash},
+    guarded::{CAP, Guard, LAUNCH, Outcome, STATUS, valid_hash},
     spawn,
 };
 use crate::socket::{DeadlineReader, DeadlineWriter};
@@ -19,22 +19,17 @@ use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::{Child, Command};
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 fn invalid() -> io::Error {
     io::Error::other("unproved guarded launch custody")
-}
-
-pub(super) struct Permit<'a> {
-    _grant: discord::PlaceLock,
-    _gate: MutexGuard<'a, Option<Reservation>>,
-    pub directory: File,
-    pub deadline: Deadline,
-    pub session_hash: String,
 }
 
 impl State {
@@ -308,6 +303,12 @@ impl Record {
                 return Err(invalid());
             }
             authorize_voice(&self.guard, Path::new(field(&grant, "place")))?;
+        } else {
+            discord::authorize_control_start(
+                Path::new(field(&grant, "place")),
+                &self.guard,
+                &self.request_hash,
+            )?;
         }
         self.guard.deadline.remaining()?;
         Ok((lock, directory))
@@ -360,50 +361,41 @@ fn reserve_and_start(
         }
         Err(error) => return Err(error),
     };
-    let mut result = None;
-    let mut committed = None;
-    let started = state.start_checked(&session, || {
-        let mut sessions = state.sessions.write().unwrap();
-        if sessions.contains_key(&session.id) {
-            return Err(invalid());
-        }
-        let pending = gate.as_ref().unwrap();
-        let (grant, directory) =
-            match pending
-                .record
-                .cutover(state, &session, &pending.session_hash)
-            {
-                Ok(permit) => permit,
-                Err(_) => {
-                    result = Some(refuse(state, &mut gate, "authority")?);
-                    return Err(invalid());
-                }
-            };
-        let record = &mut gate.as_mut().unwrap().record;
-        record.require_current(&state.root)?;
-        if record.guard.deadline.remaining().is_err() {
-            drop(grant);
-            result = Some(refuse(state, &mut gate, "expired")?);
-            return Err(invalid());
-        }
-        record.state = Phase::OutcomeUnknown;
-        record.save(&state.root)?;
-        let deadline = record.guard.deadline.clone();
-        let reservation = gate.take().unwrap();
-        committed = Some(reservation.record);
-        sessions.insert(session.id.clone(), session.clone());
-        Ok(Some(Permit {
-            _grant: grant,
-            _gate: gate,
-            directory,
-            deadline,
-            session_hash: reservation.session_hash,
-        }))
-    });
-    if let Some(refusal) = result {
-        return Ok(refusal);
+    let pending = gate.as_ref().unwrap();
+    let (mut shim, bootstrap) = match state.prepare_shim(&session, Some(&pending.session_hash)) {
+        Ok(prepared) => prepared,
+        Err(_) => return refuse(state, &mut gate, "unavailable"),
+    };
+    let mut sessions = state.sessions.write().unwrap();
+    if sessions.contains_key(&session.id) {
+        return Err(invalid());
     }
-    let mut record = committed.ok_or_else(invalid)?;
+    let (grant, directory) = match pending
+        .record
+        .cutover(state, &session, &pending.session_hash)
+    {
+        Ok(permit) => permit,
+        Err(_) => return refuse(state, &mut gate, "authority"),
+    };
+    // SAFETY: the command owns the descriptor through fork. fchdir is async-signal-safe.
+    unsafe {
+        shim.pre_exec(move || {
+            if libc::fchdir(directory.as_raw_fd()) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let attempt = spawn_guarded(&state.root, &mut gate.as_mut().unwrap().record, &mut shim)?;
+    drop(grant);
+    let SpawnAttempt::Attempted(child) = attempt else {
+        return refuse(state, &mut gate, "expired");
+    };
+    let mut record = gate.take().unwrap().record;
+    sessions.insert(session.id.clone(), session.clone());
+    drop(sessions);
+    drop(gate);
+    let started = child.and_then(|child| state.finish_start(&session, child, &bootstrap));
     if started.is_ok() {
         record.require_current(&state.root)?;
         record.state = Phase::Applied;
@@ -412,12 +404,43 @@ fn reserve_and_start(
     record.outcome()
 }
 
+enum SpawnAttempt {
+    Expired,
+    Attempted(io::Result<Child>),
+}
+
+fn spawn_guarded(root: &Path, record: &mut Record, shim: &mut Command) -> io::Result<SpawnAttempt> {
+    if record.state != Phase::Prepared {
+        return Err(invalid());
+    }
+    record.require_current(root)?;
+    if record.guard.deadline.remaining().is_err() {
+        return Ok(SpawnAttempt::Expired);
+    }
+    record.state = Phase::OutcomeUnknown;
+    record.save(root)?;
+    #[cfg(test)]
+    tests::after_sync(root, record);
+    if record.guard.deadline.remaining().is_err() {
+        // Only this writer, still holding both gates before the first spawn call,
+        // can prove non-submission. Recovery never rolls back outcome_unknown.
+        record.verify_reserved(root)?;
+        record.state = Phase::Prepared;
+        record.save(root)?;
+        return Ok(SpawnAttempt::Expired);
+    }
+    Ok(SpawnAttempt::Attempted(shim.spawn()))
+}
+
 pub(super) fn handle(
     state: &State,
     stream: &UnixStream,
     request: &Value,
     caps: &[&str],
 ) -> io::Result<Value> {
+    if state.stopped_go.is_some() {
+        return Err(invalid());
+    }
     let op = field(request, "op");
     let guard: Guard = serde_json::from_value(request["guard"].clone())?;
     guard.validate()?;

@@ -18,6 +18,7 @@ pub(super) struct Media {
     pipe: UnixStream,
     buffered: Vec<u8>,
     buffered_at: Instant,
+    last_empty: Instant,
     guild: String,
     room: String,
     speakers: Vec<String>,
@@ -68,6 +69,7 @@ impl Media {
             pipe,
             buffered: Vec::new(),
             buffered_at: Instant::now(),
+            last_empty: Instant::now(),
             guild: guild.into(),
             room: room.into(),
             speakers,
@@ -109,6 +111,7 @@ impl Media {
     pub(super) fn can_authorize(&self) -> bool {
         self.ready
             && self.buffered.is_empty()
+            && self.last_empty.elapsed() <= MAX_FRAME_AGE
             && matches!(
                 crate::supervisor::runtime::child_exited(&self.child),
                 Ok(false)
@@ -209,6 +212,7 @@ impl Media {
                 return if exited {
                     Err(invalid("call helper exited"))
                 } else if err.kind() == io::ErrorKind::WouldBlock {
+                    self.last_empty = now;
                     Ok(None)
                 } else {
                     Err(invalid("call helper pipe read failed"))
@@ -221,8 +225,10 @@ impl Media {
                     "call helper pipe closed"
                 }));
             }
+            // A complete line may have waited in the kernel throughout a Gateway stall.
+            // Its earliest possible arrival is the last confirmed empty read.
             if previous == 0 {
-                self.buffered_at = now;
+                self.buffered_at = self.last_empty;
             }
             self.buffered.extend_from_slice(&chunk[..n as usize]);
         }
@@ -241,7 +247,7 @@ impl Media {
         self.buffered.drain(..=split);
         // A split line keeps its first byte's age. Its suffix belongs to the newer read.
         if split >= previous {
-            self.buffered_at = now;
+            self.buffered_at = self.last_empty;
         }
         Ok(Some(event))
     }
@@ -343,6 +349,48 @@ mod tests {
                 .unwrap();
         media.buffered.push(b'\n');
         media.buffered_at = Instant::now() - Duration::from_millis(140);
+        assert!(matches!(media.poll(), Err(e) if e.to_string() == "stale call helper audio"));
+        drop(media);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn complete_audio_waiting_in_the_kernel_is_not_retimestamped_on_poll() {
+        let root = crate::test_temp::root().join(crate::supervisor::runtime::random_id().unwrap());
+        crate::supervisor::runtime::private_dir(&root).unwrap();
+        let helper = root.join("helper");
+        let frame = json!({"type":"audio","userId":"4","pcm":"A".repeat(PCM_ENCODED)});
+        fs::write(
+            &helper,
+            format!(
+                r#"read -r start
+read -r trigger
+printf '%s\n' '{frame}'
+: > "$0.written"
+read -r stop
+"#
+            ),
+        )
+        .unwrap();
+        let mut media = Media::start(
+            &Helper::Fixture(helper.clone()),
+            "1",
+            "2",
+            "3",
+            vec!["4".into()],
+        )
+        .unwrap();
+        media.ready = true;
+        assert!(media.poll().unwrap().is_none());
+        media.silence().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !helper.with_extension("written").exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(media.buffered.is_empty());
+        std::thread::sleep(MAX_FRAME_AGE + Duration::from_millis(5));
+        assert!(!media.can_authorize());
         assert!(matches!(media.poll(), Err(e) if e.to_string() == "stale call helper audio"));
         drop(media);
         fs::remove_dir_all(root).unwrap();

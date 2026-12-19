@@ -24,7 +24,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1367,12 +1367,11 @@ impl Session {
         Ok(session)
     }
 
-    pub(super) fn start(
+    pub(super) fn prepare_shim(
         &self,
         log_path: &Path,
-        permit: Option<super::guarded::Permit<'_>>,
-    ) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
+        session_hash: Option<&str>,
+    ) -> io::Result<(Command, Value)> {
         let log = crate::clean::DiagnosticLog::open_owner(log_path)?;
         let (provider, scheduled) = self
             .launch_plan
@@ -1381,8 +1380,7 @@ impl Session {
             .take()
             .ok_or_else(|| io::Error::other("no unconsumed provider launch plan"))?;
         let meta = runtime::read_json(&self.dir.join("session.json"))?;
-        let session_hash = permit.as_ref().map(|permit| permit.session_hash.clone());
-        crate::ipc::guarded::verify_reservation(&meta, session_hash.as_deref())?;
+        crate::ipc::guarded::verify_reservation(&meta, session_hash)?;
         if !meta["checkout"].is_null() {
             crate::workspace::create(Path::new(&self.cwd), &self.id, &meta["checkout"])
                 .inspect_err(|e| {
@@ -1416,37 +1414,15 @@ impl Session {
             .stdin(Stdio::piped())
             .stdout(log.output()?)
             .stderr(log.output()?);
-        // The permit keeps the directory descriptor live through spawn. The
-        // child becomes session leader before exec, independent of the daemon.
-        let directory = permit.as_ref().map(|permit| permit.directory.as_raw_fd());
+        // The child becomes session leader before exec, independent of the daemon.
         unsafe {
-            shim.pre_exec(move || {
-                if let Some(directory) = directory
-                    && libc::fchdir(directory) == -1
-                {
-                    return Err(io::Error::last_os_error());
-                }
+            shim.pre_exec(|| {
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
             });
         }
-        if let Some(permit) = &permit {
-            permit.deadline.remaining()?;
-        }
-        let mut child = shim.spawn()?;
-        drop(permit);
-        let mut bootstrap = child.stdin.take().expect("piped shim input");
-        let resume = self.resume_waiter(child.id());
-        // Even a long-lived supervisor reaps its detached shims when they exit.
-        thread::spawn(move || {
-            if child.wait().is_ok_and(|status| status.code() == Some(1))
-                && let Some(resume) = resume
-            {
-                let _ = resume.record();
-            }
-        });
         let mut transient = json!({"argv":provider.argv,"schedule":scheduled,"native":provider.native,"hermes":provider.hermes});
         if let Some(hash) = session_hash {
             transient["guarded_reservation"] = json!(hash);
@@ -1477,7 +1453,21 @@ impl Session {
             );
             transient["owner_log"] = json!(log_path);
         }
-        runtime::write_control(&mut bootstrap, &transient)
+        Ok((shim, transient))
+    }
+
+    pub(super) fn bootstrap(&self, mut child: Child, transient: &Value) -> io::Result<()> {
+        let mut bootstrap = child.stdin.take().expect("piped shim input");
+        let resume = self.resume_waiter(child.id());
+        // Even a long-lived supervisor reaps its detached shims when they exit.
+        thread::spawn(move || {
+            if child.wait().is_ok_and(|status| status.code() == Some(1))
+                && let Some(resume) = resume
+            {
+                let _ = resume.record();
+            }
+        });
+        runtime::write_control(&mut bootstrap, transient)
     }
 
     fn exit(&self) -> io::Result<Value> {
@@ -1688,6 +1678,22 @@ impl Session {
             || self.hermes_native
     }
 
+    // A supervisor upgrade can leave an older shim reading the original v2/v3 ledger.
+    pub(super) fn require_discord_inbox(&self) -> io::Result<()> {
+        let (_, caps) = self.dial_capabilities(self.owner_identity()?)?;
+        if caps
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|cap| cap == crate::discord::INBOX_V4))
+        {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                crate::discord::SHIM_UPGRADE,
+            ))
+        }
+    }
+
     pub(super) fn semantic_target(&self) -> io::Result<String> {
         if self.is_discord_manager() {
             return Ok(codex_receipt::provider_instance(&self.agent, &self.token));
@@ -1896,7 +1902,54 @@ impl Session {
             ));
         }
         if self.agent == "codex" || self.agent == "claude" && !self.manager.is_null() {
-            self.check_manager_input(session, operation, body)?;
+            let checked = self.check_manager_input(session, operation, body);
+            if body["origin"]["decision"].is_object() && self.is_discord_manager() {
+                let stale = match checked {
+                    Err(err)
+                        if err
+                            .get_ref()
+                            .is_some_and(|e| e.is::<codex_receipt::StaleChoice>()) =>
+                    {
+                        true
+                    }
+                    Err(err) => return Err(err),
+                    Ok(()) => {
+                        let ledger = crate::discord::connector_intent(&self.manager)?;
+                        let key = field(&body["origin"]["decision"], "nonce");
+                        let worker = &ledger["outbox"][key]["proof"]["control"]["worker"];
+                        if ledger["manager"]["input"]["composer"] != *body
+                            || ledger["manager"]["input"]["operation"] != operation
+                        {
+                            return Err(io::Error::other("decision cutover changed"));
+                        }
+                        worker.is_object()
+                            && !crate::discord::live_choice_worker(
+                                &state.endpoint,
+                                &state.rows(),
+                                &worker["binding"],
+                            )
+                    }
+                };
+                if stale {
+                    // Bind a refusal only while the original operation is still provably unused.
+                    use sha2::{Digest, Sha256};
+                    let digest = Sha256::digest(operation);
+                    let _op = state.operation_locks
+                        [usize::from(digest[0]) % state.operation_locks.len()]
+                    .lock()
+                    .unwrap();
+                    return codex_receipt::reject_choice(
+                        &state.root,
+                        &self.dir,
+                        operation,
+                        session,
+                        instance,
+                        body,
+                    );
+                }
+            } else {
+                checked?;
+            }
         } else if !self.manager.is_null() || !body["manager_admission"].is_null() {
             return Err(io::Error::other(
                 "ordinary worker cannot receive manager authority",
@@ -3419,6 +3472,33 @@ mod writer_hold_tests {
         child.kill().unwrap();
         child.wait().unwrap();
         identity
+    }
+
+    #[test]
+    fn adopted_discord_shim_must_know_the_personal_ledger_before_input() -> io::Result<()> {
+        let (session, dir) = crashed(me(), me());
+        let listener = runtime::bind(&dir.join("p"))?;
+        let peer = thread::spawn(move || {
+            for current in [false, true] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut hello = runtime::read_control(&mut socket).unwrap();
+                hello["capabilities"] = json!([crate::supervisor::late_mail_peer::CAP]);
+                if current {
+                    hello["capabilities"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!(crate::discord::INBOX_V4));
+                }
+                runtime::write_control(&mut socket, &hello).unwrap();
+            }
+        });
+        assert_eq!(
+            session.require_discord_inbox().unwrap_err().to_string(),
+            crate::discord::SHIM_UPGRADE
+        );
+        session.require_discord_inbox()?;
+        peer.join().unwrap();
+        fs::remove_dir_all(dir)
     }
 
     #[test]
