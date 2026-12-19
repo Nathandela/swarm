@@ -12,6 +12,7 @@ const MAX_RECORDS: usize = 1024;
 pub(crate) struct Ledger {
     file: PathBuf,
     data: Value,
+    write_failed: bool,
 }
 
 impl Ledger {
@@ -41,7 +42,11 @@ impl Ledger {
                 "manager ledger has a different native custody binding",
             ));
         }
-        Ok(Self { file, data })
+        Ok(Self {
+            file,
+            data,
+            write_failed: false,
+        })
     }
 
     pub(crate) fn is_virgin(&self) -> bool {
@@ -127,7 +132,8 @@ impl Ledger {
         text: &str,
         external: u64,
     ) -> io::Result<bool> {
-        if self.data["blocked"] != false
+        if self.write_failed
+            || self.data["blocked"] != false
             || self.data["system_error"] == true
             || self.data["external_input"] != external
             || !is_hash(nonce)
@@ -151,7 +157,7 @@ impl Ledger {
         {
             return Err(refusal("manager operation already binds another nonce"));
         }
-        let mut next = self.data.clone();
+        let mut next = self.next_input()?;
         next["prepared"][nonce] = key;
         self.commit(next)?;
         Ok(true)
@@ -183,9 +189,26 @@ impl Ledger {
         {
             return Err(refusal("voice input may already have reached its provider"));
         }
-        let mut next = self.data.clone();
+        let mut next = self.next_input()?;
         next["prepared"][nonce] = withdrawal_marker(&self.data, operation, certificate)?;
+        next["voice_projection"] = certificate.clone();
         self.commit(next)
+    }
+
+    // Only the native writer can finish a lost receipt before moving the pending fence.
+    fn next_input(&self) -> io::Result<Value> {
+        let mut next = self.data.clone();
+        if let Some(certificate) = next
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("voice_projection")
+        {
+            if self.write_failed || read_evidence(&self.file)? != self.data {
+                return Err(refusal("voice receipt lost its native writer"));
+            }
+            codex_receipt::finish_voice(self.file.parent().unwrap(), &certificate)?;
+        }
+        Ok(next)
     }
 
     pub(super) fn voice_certificate(
@@ -198,7 +221,7 @@ impl Ledger {
         if marker["voice_withdrawn"] != true {
             return Ok(None);
         }
-        let certificate = &marker["certificate"];
+        let certificate = &data["voice_projection"];
         if !certificate.is_object()
             || !voice_unsubmitted(&data, operation, nonce)
             || *marker != withdrawal_marker(&data, operation, certificate)?
@@ -348,7 +371,12 @@ impl Ledger {
         if existing > MAX_RECORDS {
             return Err(refusal("manager evidence exceeds its capacity"));
         }
+        if self.write_failed {
+            return Err(refusal("native manager ledger needs to be reopened"));
+        }
+        self.write_failed = true;
         save_evidence(&self.file, &next)?;
+        self.write_failed = false;
         self.data = next;
         Ok(())
     }
@@ -356,7 +384,7 @@ impl Ledger {
 
 fn withdrawal_marker(data: &Value, operation: &str, certificate: &Value) -> io::Result<Value> {
     Ok(
-        json!({"operation_id":operation,"voice_withdrawn":true,"certificate":certificate,
+        json!({"operation_id":operation,"voice_withdrawn":true,"certificate_hash":canonical_hash(certificate)?,
         "binding_hash":canonical_hash(&data["binding"])?,"external_input":data["external_input"]}),
     )
 }
@@ -589,6 +617,44 @@ fn refusal(reason: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_certificate_survives_a_lost_native_write_acknowledgement() -> io::Result<()> {
+        let root = crate::test_temp::root().join(runtime::random_id()?);
+        let dir = root.join("session");
+        let (_, composer, operation) = codex_receipt::voice_fixture(&root, "codex")?;
+        let binding = &composer["manager_admission"]["binding"];
+        let mut proof = Ledger::open(&dir, binding)?;
+        runtime::FAIL_WRITE.with(|f| f.replace(Some((proof.file.clone(), true))));
+        let err = codex_receipt::reject_voice(
+            io::Error::other(codex_receipt::VoiceWithdrawn),
+            &dir,
+            &mut proof,
+            &operation,
+            &composer,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "injected durable write failure");
+        assert!(proof.observe_joined_idle().is_err());
+        let next = codex_receipt::operation()?;
+        let fresh = "d".repeat(64);
+        assert!(proof.prepare(&next, &fresh, "next", 0).is_err());
+        drop(proof);
+        let mut proof = Ledger::open(&dir, binding)?;
+        assert!(proof.prepare(&next, &fresh, "next", 0)?);
+        let saved = codex_receipt::load(
+            &dir,
+            &operation,
+            field(binding, "session"),
+            "fixture",
+            field(binding, "native_session_id"),
+        )?
+        .unwrap();
+        assert_eq!(saved["receipt"]["state"], "rejected");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn voice_certificate_requires_unchanged_custody_and_no_native_effect() -> io::Result<()> {

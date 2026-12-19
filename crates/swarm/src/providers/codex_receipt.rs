@@ -253,6 +253,25 @@ fn voice_fence(dir: &Path) -> io::Result<Value> {
     }
 }
 
+pub(super) fn finish_voice(dir: &Path, certificate: &Value) -> io::Result<()> {
+    let expected = &certificate["receipt"];
+    let operation = crate::ipc::field(expected, "operation_id");
+    let file = path(dir, operation)?;
+    let recovered = recover_voice(dir, operation, None)?
+        .filter(|record| record["receipt"] == *expected)
+        .ok_or_else(|| io::Error::other("missing native voice refusal"))?;
+    match runtime::read_json(&file) {
+        Ok(saved) if saved == recovered => {
+            // A prior rename may have succeeded without its directory sync.
+            return File::open(file.parent().unwrap())?.sync_all();
+        }
+        Ok(saved) if certificate["prior_hash"] == hash(&saved.to_string()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err(io::Error::other("conflicting voice receipt")),
+    }
+    runtime::write_json(&file, &recovered)
+}
+
 fn recover_voice(dir: &Path, operation: &str, saved: Option<Value>) -> io::Result<Option<Value>> {
     use crate::ipc::field;
     let dispatch = match runtime::read_json(&manager_dispatch_path(dir, operation)?) {
@@ -1004,12 +1023,28 @@ mod tests {
                 }
                 save(&dir, &op, &hash("hello"), &positive)?;
                 assert_eq!(read()?.unwrap()["receipt"], positive);
+                let next = operation()?;
+                let fresh = "d".repeat(64);
+                assert!(proof.prepare(&next, &fresh, "next", 0).is_err());
+                assert_eq!(runtime::read_json(&file)?["receipt"], positive);
                 std::fs::remove_file(&file)?;
                 assert_eq!(read()?.unwrap(), recovered);
                 assert!(proof.prepare(&op, nonce, "hello", 0).is_err());
-                let next = operation()?;
-                assert!(proof.prepare(&next, &"d".repeat(64), "next", 0)?);
+                if prepared {
+                    save(&dir, &op, &hash("hello"), &old)?;
+                }
+                runtime::FAIL_WRITE.with(|f| f.replace(Some((file.clone(), false))));
+                assert!(proof.prepare(&next, &fresh, "next", 0).is_err());
+                assert_eq!(read()?.unwrap(), recovered);
+                runtime::FAIL_WRITE.with(|f| f.replace(Some((file.clone(), true))));
+                assert!(proof.prepare(&next, &fresh, "next", 0).is_err());
+                assert_eq!(read()?.unwrap(), recovered);
+                assert!(proof.prepare(&next, &fresh, "next", 0)?);
                 fence_for(&dir, &next, session, "fixture", native, agent)?;
+                drop(proof);
+                Ledger::open(&dir, binding)?;
+                assert_eq!(read()?.unwrap(), recovered);
+                assert_eq!(runtime::read_json(&file)?, recovered);
                 std::fs::remove_dir_all(root)?;
             }
         }
