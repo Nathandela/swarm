@@ -941,8 +941,7 @@ impl Discussion {
         let checked = Instant::now();
         let dispatcher = self.dispatcher.as_ref().ok_or_else(unavailable)?;
         let state = self.inbox.manager();
-        if dispatcher.blocked()
-            || self.inbox.manager_exit_held()
+        if self.inbox.manager_exit_held()
             || !state["activation_hold"].is_null()
             || !state["retirement"].is_null()
             || state["voice_refused"] == true
@@ -952,6 +951,16 @@ impl Discussion {
                 .values()
                 .any(|row| matches!(field(row, "state"), "sending" | "uncertain"))
         {
+            return Err(unavailable());
+        }
+        // Claude can publish its binding before its input guard reports initial idle.
+        if require_idle
+            && dispatcher.claude_hold()
+                == Some(crate::providers::claude_input::ManagerHold::GuardLoading.as_str())
+        {
+            return Ok(None);
+        }
+        if dispatcher.blocked() {
             return Err(unavailable());
         }
         let binding = &state["binding"];

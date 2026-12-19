@@ -62,6 +62,9 @@ pub(super) fn route_help(state: &str, reason: &str) -> Option<&'static str> {
         "heartbeat_expired" | "broker_unavailable" => {
             "Claude is no longer reporting input readiness. Check the bound session locally."
         }
+        "outcome_pending" => {
+            "Waiting for Claude’s turn result. Check the original session before resending."
+        }
         "tool_closure_pending" => "Claude has an open tool call. Check its result before retrying.",
         "native_identity_mismatch" | "ledger_unverified" | "revoked" => {
             "Claude’s session could not be verified. Inspect its original binding locally."

@@ -469,6 +469,22 @@ pub(crate) fn steered_quiescent(evidence: &Value) -> bool {
         && closed("calls")
 }
 
+/// Closing the native turn, reporting failure and returning to idle are distinct events.
+/// A pending result can hold an unanswered input. It cannot authorize a replay.
+pub(crate) fn completion_pending(evidence: &Value) -> bool {
+    let turn = &evidence["turns"][field(evidence, "current")];
+    turn["closed"] == true
+        && match field(&evidence["binding"], "provider") {
+            "claude" => {
+                evidence["thread_state"] != "idle"
+                    || evidence["observed_failure"] == "rate_limit"
+                    || turn["reason"] == "error" && field(evidence, "observed_failure").is_empty()
+            }
+            "codex" => turn["provider_exhausted"] == true,
+            _ => false,
+        }
+}
+
 pub(crate) fn provider_exhausted(evidence: &Value) -> bool {
     let turn = &evidence["turns"][field(evidence, "current")];
     let settled = evidence["blocked"] == false
@@ -690,6 +706,37 @@ mod tests {
         }
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn an_error_close_cannot_outrun_the_failure_hook_or_idle_observation() {
+        let mut e = json!({"binding":{"provider":"claude"},"blocked":false,"thread_state":"active",
+            "current":"main","turns":{"main":{"closed":true,"reason":"error"}}});
+        for first in ["observed_failure", "thread_state"] {
+            let mut early = e.clone();
+            early[first] = if first == "thread_state" {
+                json!("idle")
+            } else {
+                json!("rate_limit")
+            };
+            assert!(completion_pending(&early));
+            assert!(!provider_exhausted(&early));
+        }
+        e["thread_state"] = json!("idle");
+        e["observed_failure"] = json!("rate_limit");
+        assert!(completion_pending(&e) && provider_exhausted(&e));
+        e["observed_failure"] = json!("overloaded");
+        assert!(!completion_pending(&e) && !provider_exhausted(&e));
+        e["observed_failure"] = Value::Null;
+        e["turns"]["main"]["reason"] = json!("answer");
+        assert!(!completion_pending(&e));
+
+        e["binding"]["provider"] = json!("codex");
+        e["turns"]["main"] = json!({"closed":true,"reason":"failed","provider_exhausted":true});
+        e["thread_state"] = json!("active");
+        assert!(completion_pending(&e) && !provider_exhausted(&e));
+        e["thread_state"] = json!("idle");
+        assert!(completion_pending(&e) && provider_exhausted(&e));
     }
 
     #[test]

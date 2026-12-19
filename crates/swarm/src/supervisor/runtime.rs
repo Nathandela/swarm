@@ -140,8 +140,15 @@ pub(crate) fn uid() -> u32 {
 }
 
 pub(super) fn validate_file(file: &File) -> io::Result<()> {
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != uid() || meta.nlink() != 1 {
+    validate_metadata(&file.metadata()?)
+}
+
+fn private_owner_file(meta: &fs::Metadata) -> bool {
+    meta.is_file() && meta.mode() & 0o077 == 0 && meta.uid() == uid()
+}
+
+fn validate_metadata(meta: &fs::Metadata) -> io::Result<()> {
+    if !private_owner_file(meta) || meta.nlink() != 1 {
         return Err(io::Error::other(
             "state file is not a private regular owner file",
         ));
@@ -149,8 +156,26 @@ pub(super) fn validate_file(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+const MAX_JSON_BYTES: usize = 1 << 20;
+
 pub(crate) fn read_json(path: &Path) -> io::Result<Value> {
-    decode_json(open_private(path)?)
+    read_json_with(|| open_private(path))
+}
+
+fn read_json_with(mut open: impl FnMut() -> io::Result<File>) -> io::Result<Value> {
+    let file = open()?;
+    let meta = file.metadata()?;
+    // An atomic replacement can unlink this descriptor between open and fstat.
+    // Reopen once. A vanished replacement is not evidence of an absent record.
+    if meta.nlink() == 0 && private_owner_file(&meta) && meta.len() <= MAX_JSON_BYTES as u64 {
+        let replacement = match open() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(io::Error::other(err)),
+            result => result?,
+        };
+        return decode_json(replacement);
+    }
+    validate_metadata(&meta)?;
+    decode_validated_json(file)
 }
 
 fn open_private(path: &Path) -> io::Result<File> {
@@ -165,11 +190,23 @@ pub(super) fn read_private(path: &Path, max: usize) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn decode_json(file: File) -> io::Result<Value> {
-    Ok(serde_json::from_slice(&read_private_file(file, 1 << 20)?)?)
+    validate_file(&file)?;
+    decode_validated_json(file)
+}
+
+fn decode_validated_json(file: File) -> io::Result<Value> {
+    Ok(serde_json::from_slice(&read_bounded(
+        file,
+        MAX_JSON_BYTES,
+    )?)?)
 }
 
 pub(super) fn read_private_file(file: File, max: usize) -> io::Result<Vec<u8>> {
     validate_file(&file)?;
+    read_bounded(file, max)
+}
+
+fn read_bounded(file: File, max: usize) -> io::Result<Vec<u8>> {
     let mut payload = Vec::new();
     file.take(max as u64 + 1).read_to_end(&mut payload)?;
     if payload.len() > max {
@@ -509,6 +546,70 @@ pub(crate) fn launch_env(supplied: &Value) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn json_reopens_only_a_privately_owned_unlinked_file_once() -> io::Result<()> {
+        let root = crate::test_temp::root().join(random_id()?);
+        private_dir(&root)?;
+        let path = root.join("state");
+        write_json(&path, &json!("old"))?;
+        let mut opens = 0;
+        let value = read_json_with(|| {
+            let file = open_private(&path)?;
+            opens += 1;
+            if opens == 1 {
+                write_json(&path, &json!("new"))?;
+                assert_eq!(file.metadata()?.nlink(), 0);
+                assert!(decode_json(file.try_clone()?).is_err());
+                assert!(validate_file(&file).is_err());
+            }
+            Ok(file)
+        })?;
+        assert_eq!((value, opens), (json!("new"), 2));
+
+        opens = 0;
+        assert!(
+            read_json_with(|| {
+                let file = open_private(&path)?;
+                opens += 1;
+                assert!(opens <= 2);
+                write_json(&path, &json!(opens))?;
+                Ok(file)
+            })
+            .is_err()
+        );
+        assert_eq!(opens, 2);
+
+        let vanished = read_json_with(|| {
+            let file = open_private(&path)?;
+            fs::remove_file(&path)?;
+            Ok(file)
+        })
+        .unwrap_err();
+        assert_ne!(vanished.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            read_json(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let reject_once = |file| {
+            let mut first = Some(file);
+            assert!(read_json_with(|| Ok(first.take().expect("unexpected reopen"))).is_err());
+        };
+        write_atomic(&path, |file| file.write_all(b"{"))?;
+        reject_once(open_private(&path)?);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let exposed = open_private(&path)?;
+        write_atomic(&path, |file| file.set_len(MAX_JSON_BYTES as u64 + 1))?;
+        reject_once(exposed);
+        reject_once(open_private(&path)?);
+        let oversized = open_private(&path)?;
+        write_json(&path, &json!(1))?;
+        reject_once(oversized);
+        fs::hard_link(&path, root.join("alias"))?;
+        reject_once(open_private(&path)?);
+        fs::remove_dir_all(root)
+    }
 
     #[test]
     fn paused_child_remains_owned_until_it_exits() {

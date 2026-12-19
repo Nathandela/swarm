@@ -14,6 +14,7 @@ pub(crate) enum ManagerHold {
     Revoked,
     DirectInput,
     ToolClosurePending,
+    OutcomePending,
     LedgerUnverified,
     ComposerBlocked,
 }
@@ -31,6 +32,7 @@ impl ManagerHold {
             Self::Revoked => "revoked",
             Self::DirectInput => "direct_input",
             Self::ToolClosurePending => "tool_closure_pending",
+            Self::OutcomePending => "outcome_pending",
             Self::LedgerUnverified => "ledger_unverified",
             Self::ComposerBlocked => "composer_blocked",
         }
@@ -52,6 +54,8 @@ impl ManagerHold {
             Some(Self::DirectInput)
         } else if codex_proof::claude::open_call(evidence) {
             Some(Self::ToolClosurePending)
+        } else if codex_proof::completion_pending(evidence) {
+            Some(Self::OutcomePending)
         } else if evidence["thread_state"] == "unknown" && evidence["observed_turn"] == false {
             Some(Self::GuardLoading)
         } else if evidence["thread_state"] == "idle" && evidence["owned_ingress_ready"] != true {
@@ -77,6 +81,7 @@ impl fmt::Display for ManagerHold {
             Self::ToolClosurePending => {
                 "Claude has an open tool call without its completion receipt"
             }
+            Self::OutcomePending => "Claude has not confirmed the outcome of its latest turn",
             Self::LedgerUnverified => "Claude manager evidence could not be verified",
             Self::ComposerBlocked => "Claude has an attached terminal, a draft or a native dialog",
         })
@@ -119,6 +124,7 @@ fn readiness_is_diagnostic_and_a_running_turn_alone_is_not_a_hold() {
         ManagerHold::Revoked,
         ManagerHold::DirectInput,
         ManagerHold::ToolClosurePending,
+        ManagerHold::OutcomePending,
         ManagerHold::LedgerUnverified,
         ManagerHold::ComposerBlocked,
     ] {

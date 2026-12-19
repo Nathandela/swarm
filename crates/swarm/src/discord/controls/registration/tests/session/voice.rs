@@ -42,6 +42,7 @@ impl Peer {
             let mut rows: Vec<Value> = Vec::new();
             let mut runtimes = std::collections::HashMap::new();
             let mut launched = Vec::new();
+            let mut startup = 0;
             while !done.load(Ordering::Acquire) {
                 let (mut peer, _) = match listener.accept() {
                     Ok(next) => next,
@@ -114,7 +115,27 @@ impl Peer {
                             request["manager_runtime_request"]["session_instance"],
                             status["binding"]["session_instance"]
                         );
-                        json!({"session_id":id,"manager_runtime":status})
+                        // Real Claude reports guard_loading both before and after binding.
+                        if status["binding"]["provider"] == "claude" && startup < 2 {
+                            use crate::providers::claude_input::ManagerHold;
+                            startup += 1;
+                            if startup == 1 {
+                                runtime::write_control(
+                                    &mut peer,
+                                    &json!({"op":"error",
+                                    "endpoint_id":endpoint, "session_id":id, "error_code":ManagerHold::CODE,
+                                    "claude_hold":ManagerHold::GuardLoading}),
+                                )?;
+                                continue;
+                            }
+                            let mut loading = status.clone();
+                            loading["claude_hold"] = json!(ManagerHold::GuardLoading);
+                            loading["ready_for_input"] = json!(false);
+                            loading["turn"]["state"] = json!("unknown");
+                            json!({"session_id":id,"manager_runtime":loading})
+                        } else {
+                            json!({"session_id":id,"manager_runtime":status})
+                        }
                     }
                     "list" => json!({"sessions":rows}),
                     _ => panic!("unexpected supervisor operation {op}"),

@@ -155,7 +155,9 @@ impl Session {
                 }
                 let exhausted = codex_proof::provider_exhausted(&evidence);
                 let steered = status["externally_steered"] == true;
+                let pending = codex_proof::completion_pending(&evidence);
                 let ready = !steered
+                    && !pending
                     && evidence["owned_ingress_ready"] == true
                     && evidence["system_error"] != true
                     && !exhausted
@@ -183,6 +185,10 @@ impl Session {
                     "bridge_socket":self.manager["launch"]["manager"]["bridge_socket"],
                     "auth_file":self.manager["launch"]["manager"]["auth_file"]
                 }});
+                if pending && !exhausted {
+                    view["manager_runtime"]["completion_pending"] = json!(true);
+                    view["manager_runtime"]["retirement_ready"] = json!(false);
+                }
                 if exhausted {
                     view["manager_runtime"]["provider_exhausted"] = json!(true);
                 } else if self.agent == "claude"
@@ -197,8 +203,13 @@ impl Session {
                 if input["binding"] != *binding {
                     return Err(refuse("stale native manager admission binding"));
                 }
-                json!({"op":"manager_input_status","session_id":session,
-                    "manager_input_status":codex_proof::input_status(&evidence,field(input,"nonce"))})
+                let mut status = codex_proof::input_status(&evidence, field(input, "nonce"));
+                if status["native_turn_id"] == evidence["current"]
+                    && codex_proof::completion_pending(&evidence)
+                {
+                    status["completion_pending"] = json!(true);
+                }
+                json!({"op":"manager_input_status","session_id":session,"manager_input_status":status})
             }
             "manager_resolve_call" => {
                 let call = &request["manager_call"];

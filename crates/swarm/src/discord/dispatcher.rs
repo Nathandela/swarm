@@ -307,6 +307,7 @@ impl Dispatcher {
         if matches!(
             why,
             crate::providers::claude_input::ManagerHold::ToolClosurePending
+                | crate::providers::claude_input::ManagerHold::OutcomePending
         ) && since.elapsed() < Duration::from_secs(60)
         {
             return None;
@@ -925,6 +926,14 @@ impl Dispatcher {
                         .send_on(&mut native, field(input, "operation"), &input["composer"]);
             }
             let publications = self.deliver(cfg, inbox, api, &state, observed_at)?;
+            // Runtime is read before input status. A newer close must not erase the
+            // only replayable input before the matching exhaustion checkpoint.
+            if phase == "completed"
+                && publications.is_empty()
+                && !confirmed_completion(&status, &observation)
+            {
+                return Ok(());
+            }
             if phase == "completed"
                 && publications.iter().all(|nonce| {
                     matches!(
@@ -3047,6 +3056,16 @@ fn sensitive_word(word: &str) -> bool {
         )
 }
 
+fn confirmed_completion(status: &Value, observation: &Value) -> bool {
+    let turn = &status["turn"];
+    turn["state"] == "completed"
+        && status["completion_pending"] != true
+        && observation["completion_pending"] != true
+        && turn["native_input_id"] == observation["native_input_id"]
+        && turn["native_turn_id"] == observation["native_turn_id"]
+        && turn["external_input"] == observation["external_input"]
+}
+
 fn quota_input_settled(state: &Value, turn: &Value) -> bool {
     let input = &state["input"];
     let admission = &input["composer"]["manager_admission"];
@@ -4641,14 +4660,16 @@ mod tests {
                         request["manager_runtime_request"]["session_instance"],
                         "incarnation"
                     );
-                    json!({"op":"manager_runtime", "session_id":self.row["id"],
-                        "manager_runtime":{
-                            "ready_for_input":true,"binding":binding,"native_cli":false,
-                            "bridge_socket":self.launch["manager"]["bridge_socket"],
-                            "auth_file":self.launch["manager"]["auth_file"],
-                            "turn":{"state":if self.composer.is_null() {"idle"} else {"running"},"external_input":0}
-                        }
-                    })
+                    let mut runtime = if self.row["fixture_runtime"].is_object() {
+                        self.row["fixture_runtime"].clone()
+                    } else {
+                        json!({"ready_for_input":true,"binding":binding,"turn":{
+                            "state":if self.composer.is_null() {"idle"} else {"running"},"external_input":0}})
+                    };
+                    runtime["native_cli"] = json!(false);
+                    runtime["bridge_socket"] = self.launch["manager"]["bridge_socket"].clone();
+                    runtime["auth_file"] = self.launch["manager"]["auth_file"].clone();
+                    json!({"op":"manager_runtime","session_id":self.row["id"],"manager_runtime":runtime})
                 }
                 "semantic_send" => {
                     self.sends += 1;
@@ -4746,6 +4767,11 @@ mod tests {
     #[test]
     fn owner_dm_runs_through_bound_manager_and_exact_reply_once() {
         owner_dm_after_draft(ReplyFixture::Final);
+    }
+
+    #[test]
+    fn a_turn_closing_between_observations_preserves_the_unanswered_quota_input() {
+        owner_dm_after_draft(ReplyFixture::QuotaRace);
     }
 
     #[test]
@@ -5754,6 +5780,7 @@ mod tests {
         ExitAfterLostAck,
         Directed,
         PrimaryRecovered,
+        QuotaRace,
         RetiredReplay,
     }
 
@@ -6716,6 +6743,13 @@ mod tests {
             cfg.0["team_discussion"] = json!({"guild_id":"2000","thread_id":"400"});
         }
         let mut caps = personal_caps();
+        if matches!(fixture, ReplyFixture::QuotaRace) {
+            caps.extend([
+                "manager-retire",
+                "manager-retire-resume-v1",
+                crate::supervisor::manager::QUOTA_RETIRE_CAP,
+            ]);
+        }
         if matches!(
             fixture,
             ReplyFixture::ExitAfterLostAck | ReplyFixture::ExitAfterThrottle
@@ -7279,6 +7313,47 @@ mod tests {
             ReplyFixture::Directed => directed_publication(&dispatcher, &cfg, inbox, &api, &dir),
             ReplyFixture::RetiredReplay => {
                 retired_turn_replay(&dispatcher, &cfg, inbox, &api, &state, &dir)
+            }
+            ReplyFixture::QuotaRace => {
+                let source = inbox.manager()["input"]["source_id"].clone();
+                let admission = inbox.manager()["input"]["composer"]["manager_admission"].clone();
+                // Runtime still sees a running turn, but the second RPC observes completion.
+                state.lock().unwrap().completed = true;
+                dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+                let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+                let id = source.as_str().unwrap();
+                assert!(inbox.message(id)["native_completion"].is_null());
+                assert_eq!(inbox.manager()["input"]["source_id"], source);
+                let turn = json!({"native_input_id":admission["nonce"],"native_turn_id":"authorized-turn",
+                    "state":"completed","external_input":0,"reason":"error"});
+                let mut status =
+                    json!({"binding":admission["binding"],"turn":turn,"retirement_ready":true});
+                // A closed error may be visible before the separate idle and failure events.
+                status["completion_pending"] = json!(true);
+                state.lock().unwrap().row["fixture_runtime"] = status.clone();
+                dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+                let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+                assert_eq!(inbox.manager()["input"]["source_id"], source);
+                status["completion_pending"] = json!(false);
+                status["provider_exhausted"] = json!(true);
+                state.lock().unwrap().row["fixture_runtime"] = status;
+                dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+                let inbox = Inbox::open(&dir, &cfg).unwrap();
+                let retirement = &inbox.manager()["retirement"];
+                assert_eq!(retirement["exhausted_input"]["source_id"], source);
+                assert_eq!(
+                    retirement["exhausted_input"]["composer"]["manager_admission"],
+                    admission
+                );
+                assert!(quota_replay(
+                    &retirement["request"],
+                    &retirement["exhausted_input"],
+                    inbox.message(id),
+                    "codex",
+                    "claude"
+                ));
+                assert_eq!(state.lock().unwrap().sends, 2);
+                assert!(api.posted.borrow().is_empty());
             }
             ReplyFixture::PrimaryRecovered => {
                 let mut manager = inbox.manager().clone();
