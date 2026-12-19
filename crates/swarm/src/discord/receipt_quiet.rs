@@ -25,6 +25,22 @@ impl Inbox {
         let origin = &input["composer"]["origin"];
         let id = field(input, "source_id");
         let mut next = self.data.clone();
+        if let Some(nonce) = input["aggregated_nonce"].as_str() {
+            let admission = &input["composer"]["manager_admission"];
+            if self.turn_publications(&manager)? != publications
+                || publications != [nonce]
+                || observation["state"] != "completed"
+                || observation["native_turn_id"] != input["turn_id"]
+                || observation["native_input_id"] != admission["nonce"]
+                || observation["external_input"] != admission["expected_external_input"]
+                || observation["externally_steered"] == true
+            {
+                return Err(invalid("unproven worker watch settlement"));
+            }
+        }
+        if presentation::answer_id(id) {
+            presentation::confirm_answer(&mut next, input, observation)?;
+        }
         if input["worker_wake"].is_null() && origin["voice"].is_null() && snowflake(id) {
             let admission = &input["composer"]["manager_admission"];
             let admitted_at = input["reply_admitted_at"]
@@ -60,6 +76,10 @@ impl Inbox {
             });
         }
         manager["input"] = Value::Null;
+        manager
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("resume_recovery");
         next["manager"] = manager;
         self.write_locked(next)
     }
@@ -141,11 +161,6 @@ impl Inbox {
         let id = id.to_owned();
         // A stale or unreadable source stays untouched and yields this probe to the next due row.
         *cursor = Some((due, order));
-        let _writer = match self.lock_writer() {
-            Ok(writer) => writer,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-            Err(error) => return Err(error),
-        };
         if runtime::read_json(&self.file)? != self.data {
             return Ok(false);
         }
@@ -197,6 +212,11 @@ impl Inbox {
         {
             return Ok(false);
         }
+        let _writer = match self.late_writer() {
+            Ok(writer) => writer,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) => return Err(error),
+        };
         let mut next = self.data.clone();
         let field = if progress.is_some() {
             "quiet_at"

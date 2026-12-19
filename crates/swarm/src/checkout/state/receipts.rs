@@ -332,7 +332,12 @@ pub(super) fn inspect(
                     continue;
                 }
                 let parsed = runtime::read_json(&entry.path()).and_then(|row| {
-                    if row["schema"] != 1
+                    if row["schema"] == 2 {
+                        crate::supervisor::validate_guarded_operation(
+                            &row, &path, &rust, endpoint,
+                        )?;
+                    } else if row["schema"] != 1
+                        || row.get("guard").is_some()
                         || field(&row, "operation_id").is_empty()
                         || field(&row, "state").is_empty()
                     {
@@ -342,15 +347,16 @@ pub(super) fn inspect(
                 });
                 match parsed {
                     Ok(row)
-                        if !matches!(
-                            field(&row, "state"),
-                            "applied"
-                                | "rejected"
-                                | "failed"
-                                | "completed"
-                                | "cancelled"
-                                | "declined"
-                        ) =>
+                        if !(row["schema"] == 2 && row["state"] == "refused")
+                            && !matches!(
+                                field(&row, "state"),
+                                "applied"
+                                    | "rejected"
+                                    | "failed"
+                                    | "completed"
+                                    | "cancelled"
+                                    | "declined"
+                            ) =>
                     {
                         let id = qualified(endpoint, field(&row, "session_id"));
                         let kind = row["action"].as_str().unwrap_or("owner_launch");

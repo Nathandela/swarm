@@ -1,24 +1,33 @@
 //! Durable connector inbox for one enrolled personal installation.
 use super::config::{Config, invalid, snowflake};
+use super::controls::slots::labeled;
 use crate::{ipc::field, supervisor::runtime};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+#[path = "receipt_queue.rs"]
+pub(in crate::discord) mod queue;
 #[path = "receipt_quiet.rs"]
 mod quiet_reply;
 pub(crate) use quiet_reply::reply_worker_anchor;
 #[path = "receipt_manager_notice.rs"]
 mod manager_notice;
+#[path = "receipt_replies.rs"]
+mod replies;
 #[path = "receipt_reply_notice.rs"]
 mod reply_notice;
 #[path = "receipt_retention.rs"]
 mod retention;
+pub(super) use replies::{PersonalTargets, reply_original, reply_reference, valid_reply_source};
+pub(super) mod presentation;
+pub(super) mod views;
 pub(super) use reply_notice::{UNVERIFIED_REPLY, valid_missing_worker};
 
 const VERSION: u64 = 2;
 const VOICE_VERSION: u64 = 3;
+const ROUTING_VERSION: u64 = 4;
 const ACTIVATION_HOLD_NOTICE: &str = "manager_activation_hold";
 const MAX_RECORDS: usize = 2048;
 const MAX_STORE_BYTES: usize = 1 << 20;
@@ -45,6 +54,7 @@ pub(super) struct PendingGapNotice {
     pub(super) parent: String,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Observation {
     Gateway,
     History,
@@ -53,6 +63,7 @@ pub(super) enum Observation {
 
 pub(super) struct Inbox {
     file: PathBuf,
+    view_worker: views::Worker,
     pub(super) retention_lease: Option<std::fs::File>,
     data: Value,
     commit_failed: bool,
@@ -97,9 +108,11 @@ pub(super) fn fixture_before_claim(probe: impl FnOnce() + 'static) {
     });
 }
 
-fn source_revision(fields: Value, webhook: &Value) -> io::Result<String> {
+fn source_revision(fields: Value, webhook: &Value, reply: &Value) -> io::Result<String> {
     let original = hash(&fields)?;
-    if webhook.is_null() {
+    if !reply.is_null() {
+        hash(&json!([original, "personal_reply", reply]))
+    } else if webhook.is_null() {
         Ok(original)
     } else {
         hash(&json!([original, "trusted_webhook", webhook]))
@@ -163,6 +176,7 @@ fn certify_attachment_source(cfg: &Config, saved: &Value, fresh: &Value) -> io::
                     files
                 ]),
                 &saved["webhook_id"],
+                &saved["reply_target"],
             )?
     {
         return Err(changed());
@@ -177,18 +191,35 @@ impl Inbox {
         let owner = cfg.text("owner_id");
         let app = cfg.text("application_id");
         let channel = cfg.text("dm_channel_id");
-        let identity = json!([installation, app, owner, channel, cfg.text("daemon_socket")]);
+        let mut identity = json!([installation, app, owner, channel, cfg.text("daemon_socket")]);
+        let version = match cfg.0.get("discussion_slot").and_then(Value::as_str) {
+            None if cfg.0.get("discussion_slot").is_none() => VERSION,
+            Some("primary") => VERSION,
+            Some(slot @ ("codex" | "claude"))
+                if cfg.text("mode") == "personal" && snowflake(channel) =>
+            {
+                identity
+                    .as_array_mut()
+                    .unwrap()
+                    .extend([json!("personal-command"), json!(slot)]);
+                ROUTING_VERSION
+            }
+            _ => return Err(invalid("invalid personal discussion slot")),
+        };
         let mut data = match runtime::read_json(&file) {
             Ok(data) => data,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let data =
-                    json!({"version": VERSION, "identity": identity, "messages": {}, "outbox": {}});
+                    json!({"version": version, "identity": identity, "messages": {}, "outbox": {}});
                 runtime::write_json(&file, &data)?;
                 data
             }
             Err(e) => return Err(e),
         };
-        if !matches!(data["version"].as_u64(), Some(VERSION | VOICE_VERSION))
+        if !matches!(
+            data["version"].as_u64(),
+            Some(VERSION | VOICE_VERSION | ROUTING_VERSION)
+        ) || data["version"].as_u64().unwrap() < version
             || data["identity"] != identity
             || !data["messages"].is_object()
             || !data["outbox"].is_object()
@@ -200,6 +231,7 @@ impl Inbox {
             || boundary(&data["team_consent_floor"]) > boundary(&data["team_history_cursor"])
             || data["consent_floor"].is_null() != data["history_cursor"].is_null()
             || boundary(&data["consent_floor"]) > boundary(&data["history_cursor"])
+            || !replies::valid_routing(&data)
         {
             return Err(invalid(
                 "Discord inbox cannot prove its schema, enrolled identity and original consent boundary",
@@ -209,12 +241,17 @@ impl Inbox {
             .as_object()
             .unwrap()
             .iter()
-            .any(|(nonce, entry)| verify_publication(nonce, entry).is_err())
+            .any(|(nonce, entry)| {
+                entry["proof"]["discussion_slot"] != data["identity"][6]
+                    || verify_publication(nonce, entry).is_err()
+            })
         {
             return Err(invalid(
                 "Discord outbox publication evidence failed integrity checks",
             ));
         }
+        views::validate(&data)?;
+        presentation::validate(&data)?;
         let team = super::team_thread::Route::configured(cfg)?.map(|route| route.identity());
         if let Some(team) = team {
             if data["team_discussion"].is_null() && data["manager"].is_null() {
@@ -229,6 +266,7 @@ impl Inbox {
         }
         let inbox = Self {
             file,
+            view_worker: views::Worker::default(),
             retention_lease: None,
             data,
             commit_failed: false,
@@ -242,7 +280,10 @@ impl Inbox {
             exited_manager_startup: None,
         };
         inbox.verify_team_gap_notices()?;
-        if inbox.manager()["input"].get("publication_nonces").is_some() {
+        queue::verify_cancellations(&inbox)?;
+        if inbox.manager()["input"].get("publication_nonces").is_some()
+            || inbox.manager()["input"]["aggregated_nonce"].is_string()
+        {
             inbox.turn_publications(inbox.manager())?;
         }
         Ok(inbox)
@@ -278,18 +319,26 @@ impl Inbox {
 
     fn write_locked(&mut self, mut next: Value) -> io::Result<()> {
         self.ensure_healthy()?;
+        if next["version"].as_u64() < self.data["version"].as_u64() {
+            return Err(invalid("cannot downgrade a Discord inbox"));
+        }
         let mut bytes = serde_json::to_vec(&next)?;
         if bytes.len() >= RETAIN_ABOVE_BYTES {
-            retention::retire_settled_publications(&mut next, crate::ipc::spawn::now_ms());
+            let now = crate::ipc::spawn::now_ms();
+            presentation::compact(&mut next, now);
+            retention::retire_settled_publications(&mut next, now);
             bytes = serde_json::to_vec(&next)?;
         }
-        if bytes.len() >= MAX_STORE_BYTES {
+        if bytes.len() + views::reserve(&next["views"]) >= MAX_STORE_BYTES {
             let bytes = |key: &str| serde_json::to_vec(&next[key]).map_or(0, |raw| raw.len());
             return Err(io::Error::other(format!(
-                "Discord inbox reached its storage limit (messages {} B, outbox {} B, manager {} B)",
+                "Discord inbox reached its storage limit (messages {} B, outbox {} B, manager {} B, decisions {} B, watches {} B, views {} B)",
                 bytes("messages"),
                 bytes("outbox"),
-                bytes("manager")
+                bytes("manager"),
+                bytes("decisions"),
+                bytes("watches"),
+                bytes("views")
             )));
         }
         bytes.push(b'\n');
@@ -325,7 +374,7 @@ impl Inbox {
             super::late_mail::proposal::approve(self, source, &owner, &channel)?;
             return Ok(None);
         }
-        self.admit_scoped(source, "", &channel, "", None, None)
+        self.admit_scoped(source, ("", &channel, ""), None, None, &Value::Null)
     }
 
     pub(super) fn admit_guild(
@@ -349,7 +398,13 @@ impl Inbox {
         let Some(address) = super::guild::address(cfg, source) else {
             return Ok(None);
         };
-        self.admit_scoped(source, guild, channel, parent, Some(&address), None)
+        self.admit_scoped(
+            source,
+            (guild, channel, parent),
+            Some(&address),
+            None,
+            &Value::Null,
+        )
     }
 
     pub(super) fn admit_team(
@@ -377,7 +432,13 @@ impl Inbox {
         {
             return Ok(None);
         }
-        self.admit_scoped(source, &route.guild, &route.thread, "", None, Some(cfg))
+        self.admit_scoped(
+            source,
+            (&route.guild, &route.thread, ""),
+            None,
+            Some(cfg),
+            &Value::Null,
+        )
     }
 
     pub(super) fn has_team_source(&self, id: &str) -> bool {
@@ -392,14 +453,13 @@ impl Inbox {
     fn admit_scoped(
         &mut self,
         source: &Value,
-        guild: &str,
-        channel: &str,
-        parent: &str,
+        (guild, channel, parent): (&str, &str, &str),
         address: Option<&str>,
         team: Option<&Config>,
+        reply: &Value,
     ) -> io::Result<Option<Value>> {
         self.ensure_healthy()?;
-        let [installation, application, owner, _, supervisor] = self.identity();
+        let [_, application, owner, _, supervisor] = self.identity();
         let Some(id) = source["id"].as_str().filter(|id| snowflake(id)) else {
             return Ok(None);
         };
@@ -440,7 +500,8 @@ impl Inbox {
                     || source["author"]
                         .get("system")
                         .is_some_and(|value| value != false)
-                    || (source["type"] != 0 && !(team && source["type"] == 19)))
+                    || (source["type"] != 0
+                        && !((team || reply.is_object()) && source["type"] == 19)))
             || !source["attachments"].is_array()
         {
             return Ok(None);
@@ -449,10 +510,15 @@ impl Inbox {
         if !edited.is_null() && !edited.as_str().is_some_and(|stamp| stamp.len() <= 64) {
             return Ok(None);
         }
-        if self.data["messages"][id]["state"] == "withdrawn"
+        let prior = &self.data["messages"][id];
+        if !prior.is_null() && prior["reply_target"] != *reply
+            || prior["state"] == "withdrawn"
             || (self.data["messages"][id]["state"] == "rejected"
                 && self.data["messages"][id]["edited_at"] == *edited)
         {
+            return Ok(None);
+        }
+        if queue::cancelled_revision(&self.data["messages"][id], edited)? {
             return Ok(None);
         }
         let visible = match super::received_files::visible(source) {
@@ -481,7 +547,7 @@ impl Inbox {
             (body.to_owned(), Value::Null)
         } else {
             if address.is_some()
-                || super::worker::target_text(&body).is_some()
+                || reply.is_null() && super::worker::target_text(&body).is_some()
                 || !guild.is_empty() && !team
             {
                 return Ok(None);
@@ -550,8 +616,9 @@ impl Inbox {
         let revision = source_revision(
             json!([actor, body, channel, guild, id, edited, forwarding, files]),
             &source["webhook_id"],
+            reply,
         )?;
-        let operation = format!("da_{}", &hash(&json!([installation, id]))?[..32]);
+        let operation = self.admission_operation(id)?;
         let mut receipt = json!({
             "operation_id": operation, "revision": revision, "text": body,
             "route": {"guild_id": guild, "channel_id": channel, "message_id": id},
@@ -560,6 +627,9 @@ impl Inbox {
         });
         if webhook {
             receipt["webhook_id"] = source["webhook_id"].clone();
+        }
+        if !reply.is_null() {
+            receipt["reply_target"] = reply.clone();
         }
         if !files.is_null() {
             receipt["received_files"] = files;
@@ -582,6 +652,12 @@ impl Inbox {
                 json!(super::guild::audience_digest(application, &receipt)?);
         }
         let old = &self.data["messages"][id];
+        if old["state"] == "cancelled" {
+            receipt["last_cancelled"] =
+                json!({"revision":old["revision"],"edited_at":old["edited_at"]});
+        } else if !old["last_cancelled"].is_null() {
+            receipt["last_cancelled"] = old["last_cancelled"].clone();
+        }
         if old["state"] == "withdrawn" || old == &receipt {
             return Ok((old == &receipt).then(|| old.clone()));
         }
@@ -617,7 +693,10 @@ impl Inbox {
         if !old.is_null()
             && (old["edited_at"] == *edited
                 || edited.is_null()
-                || !matches!(old["state"].as_str(), Some("prepared" | "rejected")))
+                || !matches!(
+                    old["state"].as_str(),
+                    Some("prepared" | "rejected" | "cancelled")
+                ))
         {
             return Err(invalid(
                 "Discord admission conflicts with the persisted source",
@@ -629,6 +708,12 @@ impl Inbox {
             ));
         }
         let mut next = self.data.clone();
+        if next["reply_routes"][id]["state"] == "locating" {
+            next["reply_routes"]
+                .as_object_mut()
+                .unwrap()
+                .shift_remove(id);
+        }
         next["messages"][id] = receipt.clone();
         self.save(next)?;
         Ok(Some(receipt))
@@ -678,7 +763,9 @@ impl Inbox {
             "state":"prepared", "voice_origin":origin,
         });
         let mut next = self.data.clone();
-        next["version"] = json!(VOICE_VERSION);
+        if next["version"] == VERSION {
+            next["version"] = json!(VOICE_VERSION);
+        }
         next["messages"][id] = receipt.clone();
         self.save(next)?;
         Ok(receipt)
@@ -754,7 +841,7 @@ impl Inbox {
         id: &str,
         digest: &str,
         offset: u64,
-        current: impl FnOnce(&str) -> io::Result<Option<Value>>,
+        mut current: impl FnMut(&str) -> io::Result<Option<Value>>,
     ) -> io::Result<Value> {
         self.ensure_healthy()?;
         let source_id = input["source_id"]
@@ -778,7 +865,13 @@ impl Inbox {
         let fresh = current(source_id)
             .map_err(|_| invalid("Discord attachment source could not be verified"))?
             .ok_or_else(|| invalid("Discord attachment source is no longer visible"))?;
-        certify_attachment_source(cfg, source, &fresh)?;
+        if source["reply_target"].is_object() {
+            if !self.current_personal(source, &fresh, current)? {
+                return Err(invalid("Discord reply attachment source changed"));
+            }
+        } else {
+            certify_attachment_source(cfg, source, &fresh)?;
+        }
         let place = self
             .file
             .parent()
@@ -818,7 +911,11 @@ impl Inbox {
     }
 
     pub(super) fn withdraw(&mut self, id: &str) -> io::Result<()> {
-        if !self.data["messages"][id].is_null() && self.data["messages"][id]["state"] != "withdrawn"
+        if !self.data["messages"][id].is_null()
+            && !matches!(
+                self.data["messages"][id]["state"].as_str(),
+                Some("withdrawn" | "cancelled")
+            )
         {
             let mut next = self.data.clone();
             let record = &mut next["messages"][id];
@@ -832,24 +929,32 @@ impl Inbox {
             }
             record["state"] = json!("withdrawn");
             self.save(next)?;
-            // Withdrawal must survive a full ledger or an unverifiable file inventory.
-            if let Some(old) = candidate
-                && let Ok(_writer) = self.late_writer()
-                && let Some(place) = self.file.parent()
-                && let Ok(terminal) =
-                    super::received_files::retirement::certify(place, self, id, &old)
-            {
-                let mut next = self.data.clone();
-                next["messages"][id] = terminal;
-                if serde_json::to_vec(&next)?.len() < MAX_STORE_BYTES {
-                    self.write_locked(next)?;
-                }
+            if let Some(old) = candidate {
+                self.retire_attachments(id, &old)?;
+            }
+        }
+        Ok(())
+    }
+
+    // The terminal receipt must survive a full ledger or an unverifiable file inventory.
+    fn retire_attachments(&mut self, id: &str, old: &Value) -> io::Result<()> {
+        if let Ok(_writer) = self.late_writer()
+            && let Some(place) = self.file.parent()
+            && let Ok(terminal) = super::received_files::retirement::certify(place, self, id, old)
+        {
+            let mut next = self.data.clone();
+            next["messages"][id] = terminal;
+            if serde_json::to_vec(&next)?.len() < MAX_STORE_BYTES {
+                self.write_locked(next)?;
             }
         }
         Ok(())
     }
 
     pub(super) fn observe(&mut self, message: &Value, via: Observation) -> io::Result<bool> {
+        if self.observe_view(message)? {
+            return Ok(true);
+        }
         if message["nonce"].is_string() && self.late_operations().is_object() {
             let [_, app, _, dm, _] = self.identity();
             let (app, dm) = (app.to_owned(), dm.to_owned());
@@ -888,6 +993,9 @@ impl Inbox {
             }
             || !message["webhook_id"].is_null()
             || message["content"] != entry["body"]
+            || proof["control"].is_object()
+                && (!views::matches(message, &presentation::payload(entry)?)
+                    || message.get("application_id").is_some_and(|id| id != app))
             || !matches_attachments(&entry["proof"]["file_source"], &message["attachments"])
         {
             return Ok(false);
@@ -901,6 +1009,8 @@ impl Inbox {
             Observation::Rest => "rest_acknowledged",
         };
         next["outbox"][nonce][evidence] = json!(true);
+        replies::record_delivery(&mut next, nonce, message)?;
+        presentation::observed(&mut next, nonce, id)?;
         self.save(next)?;
         Ok(true)
     }
@@ -1395,6 +1505,7 @@ pub(super) fn publication_args(args: &Value) -> bool {
                     | "file_ids"
                     | "recipient_id"
                     | "recipient_message_id"
+                    | "presentation"
             )
         })
     }) && args["output_id"]
@@ -1402,6 +1513,12 @@ pub(super) fn publication_args(args: &Value) -> bool {
         .is_some_and(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control))
         && args["sequence"].as_u64().is_some_and(|n| n > 0)
         && args["final"].is_boolean()
+        && args.get("presentation").is_none_or(|p| {
+            presentation::valid(p)
+                && args.get("recipient_id").is_none()
+                && args.get("file_ids").is_none()
+                && (p["kind"] != "watch" || args["final"] == true)
+        })
         && args["text"].as_str().is_some_and(|body| {
             (!body.trim().is_empty() || args.get("file_ids").is_some())
                 && publication_body(args).encode_utf16().count() <= 1900
@@ -1459,7 +1576,11 @@ pub(super) fn verify_publication(nonce: &str, entry: &Value) -> io::Result<()> {
     };
     if entry["proof_digest"] != hash(proof)?
         || publication_nonce(proof)? != nonce
-        || entry["body"] != publication_body(args)
+        || entry["body"] != labeled(&proof["discussion_slot"], presentation::body(proof))?
+        || !proof["discussion_slot"].is_null()
+            && (proof["binding"]["provider"] != proof["discussion_slot"]
+                || !proof["audience"].is_null())
+        || !presentation::verify_entry(entry)
         || !valid_files
         || !publication_args(args)
         || (!args["recipient_id"].is_null()
@@ -1469,9 +1590,9 @@ pub(super) fn verify_publication(nonce: &str, entry: &Value) -> io::Result<()> {
         || args["output_id"] != proof["output_id"]
         || args["text"] != proof["body"]
         || proof["arguments_hash"] != hash(&canonical)?
-        || !proof["source_id"]
-            .as_str()
-            .is_some_and(|id| snowflake(id) || super::call_origin::key(id))
+        || !proof["source_id"].as_str().is_some_and(|id| {
+            snowflake(id) || super::call_origin::key(id) || presentation::answer_id(id)
+        })
         || native["main"] != true
         || native["native_turn_id"] != proof["turn_id"]
         || native["native_call_id"] != proof["native_call_id"]
@@ -1528,7 +1649,9 @@ fn verify_activation_hold_notice(nonce: &str, entry: &Value) -> io::Result<()> {
     let authority = field(proof, "authority");
     let effect_uncertain = proof["effect_uncertain"].as_bool().unwrap_or(false);
     let guild = proof["guild"].as_bool().unwrap_or(false);
-    if proof.as_object().is_none_or(|fields| fields.len() != 15)
+    if proof
+        .as_object()
+        .is_none_or(|fields| fields.len() != 15 + usize::from(proof["discussion_slot"].is_string()))
         || proof["kind"] != ACTIVATION_HOLD_NOTICE
         || !valid_state
         || proof["installation_id"].as_str().is_none_or(str::is_empty)
@@ -1548,7 +1671,7 @@ fn verify_activation_hold_notice(nonce: &str, entry: &Value) -> io::Result<()> {
         || proof["guild"].as_bool().is_none()
         || proof["body"]
             != activation_hold_notice_body(guild, effect_uncertain, field(proof, "conversation_id"))
-        || entry["body"] != proof["body"]
+        || entry["body"] != labeled(&proof["discussion_slot"], field(proof, "body").to_owned())?
         || entry["proof_digest"] != hash(proof)?
         || activation_hold_notice_nonce(proof)? != nonce
     {
@@ -1606,15 +1729,23 @@ impl Inbox {
             .as_object_mut()
             .ok_or_else(|| invalid("damaged late operations"))?;
         let now = crate::ipc::spawn::now_ms();
+        let mut retired = Vec::new();
         rows.retain(|_, row| {
-            row["terminal_at"].as_u64().is_none_or(|at| {
+            let keep = row["terminal_at"].as_u64().is_none_or(|at| {
                 now.saturating_sub(at) < crate::supervisor::mail_store::late::RETENTION
-            })
+            });
+            if !keep && let Some(id) = row["card"].as_str() {
+                retired.push(id.to_owned());
+            }
+            keep
         });
         if rows.len() >= max {
             return Err(invalid("late mailbox operation capacity reached"));
         }
         rows.insert(field(row, "id").to_owned(), row.clone());
+        for id in retired {
+            replies::remember(&mut next, &id, json!("reserved"));
+        }
         self.write_locked(next)
     }
 
@@ -1807,11 +1938,25 @@ impl Inbox {
     }
 
     fn next_source(&self, worker: bool) -> Option<Value> {
-        self.pending_ids()
-            .into_iter()
-            .map(|id| (id, &self.data["messages"][id.to_string()]))
+        self.data["messages"]
+            .as_object()?
+            .iter()
+            .filter(|(_, row)| row["state"] == "prepared")
+            .filter_map(|(id, row)| {
+                if presentation::answer_id(id) && !worker {
+                    field(&row["decision_origin"], "id")
+                        .parse::<u64>()
+                        .ok()
+                        .map(|n| (n, row))
+                } else {
+                    id.parse::<u64>().ok().map(|n| (n, row))
+                }
+            })
             .filter(|(_, row)| {
-                if row["authority"] == "team_participant" {
+                if row["authority"] == "team_participant"
+                    || row["reply_target"].is_object()
+                    || self.data["identity"][6].is_string()
+                {
                     return !worker;
                 }
                 super::worker::target_text(super::worker::source_text(row)).is_some() == worker
@@ -1981,7 +2126,7 @@ impl Inbox {
         let mut next = None;
         for nonce in &order {
             match field(&self.data["outbox"][nonce], "state") {
-                "sent" | "withdrawn" => {}
+                "sent" | "withdrawn" | "aggregated" => {}
                 "prepared" => {
                     let entry = &mut next.get_or_insert_with(|| self.data.clone())["outbox"][nonce];
                     entry["state"] = json!("withdrawn");
@@ -2004,7 +2149,13 @@ impl Inbox {
     ) -> io::Result<Vec<String>> {
         self.ensure_healthy()?;
         let invalid_order = || invalid("Discord publication order does not match its bound turn");
-        let final_nonce = match input.get("final_nonce") {
+        let aggregate = input.get("aggregated_nonce");
+        if aggregate.is_some()
+            && (input.get("final_nonce").is_some() || input.get("publication_nonces").is_some())
+        {
+            return Err(invalid_order());
+        }
+        let final_nonce = match input.get("final_nonce").or(aggregate) {
             Some(Value::String(nonce)) => Some(nonce.as_str()),
             Some(_) => return Err(invalid_order()),
             None => None,
@@ -2039,7 +2190,25 @@ impl Inbox {
             let observed = ["gateway_seen", "history_seen", "rest_acknowledged"]
                 .iter()
                 .any(|kind| entry[*kind] == true);
-            let unsent = state == "prepared" || retired && state == "withdrawn";
+            let local = state == "aggregated";
+            if local != aggregate.is_some()
+                || local
+                    && (!presentation::watches::settled_locally(&self.data, entry)
+                        || entry["settlement"]["wake_key"] != input["worker_wake"]["key"]
+                        || entry["settlement"]["note_digest"]
+                            != input["worker_wake"]["note_digest"]
+                        || proof["control"]["worker"]["binding"] != input["worker_wake"]["binding"]
+                        || verify_publication(nonce, entry).is_err())
+            {
+                return Err(invalid_order());
+            }
+            let stale = state == "withdrawn"
+                && args["presentation"]["kind"] == "decision"
+                && matches!(
+                    field(&self.data["decisions"][nonce], "state"),
+                    "superseded" | "expired"
+                );
+            let unsent = local || stale || state == "prepared" || retired && state == "withdrawn";
             if !exact(proof)
                 || proof["voice_worker"] != worker
                 || proof["audience"] != self.data["team_discussion"]
@@ -2054,7 +2223,7 @@ impl Inbox {
                 return Err(invalid_order());
             }
             prior_sequence = sequence;
-            awaiting |= state != "sent";
+            awaiting |= state != "sent" && !stale;
             if args["final"] == true {
                 seen_final = Some(nonce.as_str());
             }
@@ -2074,13 +2243,14 @@ impl Inbox {
     pub(super) fn prepare_publication(
         &mut self,
         nonce: &str,
-        proof: Value,
+        mut proof: Value,
         manager: Value,
     ) -> io::Result<()> {
         self.ensure_healthy()?;
+        self.bind_slot(&mut proof);
         let entry_new = json!({
             "proof":proof, "proof_digest":hash(&proof)?,
-            "body":publication_body(&proof["arguments"]), "state":"prepared"
+            "body":labeled(&proof["discussion_slot"], presentation::body(&proof))?, "state":"prepared"
         });
         verify_publication(nonce, &entry_new)?;
         if self.data["outbox"]
@@ -2127,6 +2297,30 @@ impl Inbox {
         let mut next = self.data.clone();
         next["outbox"][nonce] = entry_new;
         next["manager"] = manager;
+        if proof["arguments"]["presentation"]["kind"] == "watch" {
+            next["version"] = json!(ROUTING_VERSION);
+            if !proof["control"].is_null() {
+                let mut candidate = next.clone();
+                if presentation::stage(&mut candidate, nonce).is_ok()
+                    && serde_json::to_vec(&candidate)?.len() < MAX_STORE_BYTES
+                {
+                    next = candidate;
+                } else {
+                    // The local plan never committed. Preserve the authenticated ordinary delivery gate.
+                    let entry = &mut next["outbox"][nonce];
+                    entry["proof"]
+                        .as_object_mut()
+                        .unwrap()
+                        .shift_remove("control");
+                    entry["proof"]["watch_fallback"] = json!(true);
+                    entry["proof_digest"] = json!(hash(&entry["proof"])?);
+                    entry["body"] = proof["body"].clone();
+                    verify_publication(nonce, entry)?;
+                }
+            }
+        } else {
+            presentation::stage(&mut next, nonce)?;
+        }
         self.save(next)
     }
 
@@ -2138,6 +2332,12 @@ impl Inbox {
         let result = check(self);
         self.checking_publication = false;
         result
+    }
+
+    fn bind_slot(&self, proof: &mut Value) {
+        if let Some(agent) = self.data["identity"][6].as_str() {
+            proof["discussion_slot"] = json!(agent);
+        }
     }
 
     pub(super) fn stage_activation_notice(
@@ -2182,13 +2382,15 @@ impl Inbox {
         }
         let body = activation_hold_notice_body(guild, effect_uncertain, conversation);
         let channel_id = field(&source["route"], "channel_id");
-        let proof = json!({
+        let mut proof = json!({
             "kind":ACTIVATION_HOLD_NOTICE,"installation_id":installation,
             "conversation_id":conversation,"source_id":source_id,"revision":source["revision"],
             "activation_id":activation_id,"generation":generation,
             "session":session,"session_instance":instance,"authority":authority,"channel_id":channel_id,
             "audience":self.data["team_discussion"],"guild":guild,"effect_uncertain":effect_uncertain,"body":body,
         });
+        self.bind_slot(&mut proof);
+        let body = labeled(&proof["discussion_slot"], body)?;
         let nonce = activation_hold_notice_nonce(&proof)?;
         let entry =
             json!({"proof":proof,"proof_digest":hash(&proof)?,"state":"prepared","body":body});
@@ -2230,7 +2432,7 @@ impl Inbox {
                 probe();
             }
         });
-        let _writer = self.lock_writer().map_err(BeforeWrite)?;
+        let writer = self.lock_writer().map_err(BeforeWrite)?;
         let disk = runtime::read_json(&self.file).map_err(BeforeWrite)?;
         let entry = &disk["outbox"][nonce];
         // The lock can be held by another effect. Refuse a stale selected turn or outbox snapshot.
@@ -2244,9 +2446,12 @@ impl Inbox {
             )));
         }
         verify_publication(nonce, entry).map_err(BeforeWrite)?;
+        drop(writer);
         self.check_source_without_writing(check_source)
             .map_err(BeforeWrite)?;
 
+        // A competing writer makes the live checks stale. Retry them without waiting here.
+        let _writer = self.late_writer().map_err(BeforeWrite)?;
         let mut next = disk;
         next["outbox"][nonce]["state"] = json!("sending");
         next["outbox"][nonce]["retry_at"] = Value::Null;

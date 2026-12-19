@@ -9,6 +9,7 @@ mod supervision;
 mod terminal_reply;
 
 use crate::ipc::{field, wire};
+use crate::providers::claude_input::ManagerHold;
 use crate::providers::{
     self, agy, agy_input, codex_receipt,
     hermes::{native, transfer},
@@ -203,6 +204,7 @@ fn serve(dir: &Path) -> io::Result<()> {
         return Err(io::Error::other("incompatible session reservation"));
     }
     let bootstrap = runtime::read_control(&mut io::stdin().lock())?;
+    crate::ipc::guarded::verify_reservation(&config, bootstrap["guarded_reservation"].as_str())?;
     let schedule = worker::read_binding(&config)?;
     let rollback = config["go_rollback"]["schema"] == 1;
     #[cfg(target_os = "linux")]
@@ -270,6 +272,18 @@ fn serve(dir: &Path) -> io::Result<()> {
             &config["checkout"],
         )?;
         path
+    };
+    // Guarded shims inherit the verified directory by handle. Never resolve it
+    // through the mutable enrolled pathname again in a provider child.
+    let exec_dir = if config["guarded_launch"].is_object() {
+        let cwd = fs::metadata(".")?;
+        if config["cwd_identity"] != json!([cwd.dev(), cwd.ino()]) || !config["checkout"].is_null()
+        {
+            return Err(io::Error::other("guarded launch directory changed"));
+        }
+        Path::new(".")
+    } else {
+        Path::new(working_dir)
     };
     let agy_acp = provider["name"] == "agy" && provider["mode"] == "acp" && schedule.is_some();
     let mut command = if agy_acp {
@@ -503,7 +517,7 @@ fn serve(dir: &Path) -> io::Result<()> {
                 "provider executable identity changed before exec",
             ));
         }
-        command.current_dir(working_dir);
+        command.current_dir(exec_dir);
         if scope["launch"]["manager"]["native_cli"] == true {
             crate::discord::verify_manager_vm_scope(scope,dir.parent().and_then(Path::parent))?;
         }
@@ -603,7 +617,7 @@ fn serve(dir: &Path) -> io::Result<()> {
             }
             let (owner, mut connection) = codex_backend::start(
                 executable,
-                Path::new(working_dir),
+                exec_dir,
                 dir,
                 &environment,
                 &app_args,
@@ -701,6 +715,7 @@ fn serve(dir: &Path) -> io::Result<()> {
             let binding = native::prepare(
                 executable,
                 &cwd,
+                exec_dir,
                 field(&config, "id"),
                 &plan["options"],
                 &environment,
@@ -745,10 +760,22 @@ fn serve(dir: &Path) -> io::Result<()> {
                 .as_mut()
                 .is_some_and(|owned| owned.shutdown().is_err());
         if !lingering {
-            let _ = runtime::write_json(
-                &dir.join("exit.json"),
-                &json!({"error": err.to_string(), "token": token}),
-            );
+            let mut report = json!({"error": err.to_string(), "token": token});
+            // Only the owned thread/resume RPC can yield this error, before pty::start.
+            if let Some(refusal) = err.get_ref().and_then(|e| e.downcast_ref::<codex_backend::MissingRollout>())
+                && let Some(resume) = crate::supervisor::manager::native_resume(scope)
+                && let Ok(birth) = runtime::birth(pid)
+            {
+                report["resume_refusal"] = json!({
+                    "kind":"missing_rollout_before_pty_v1", "pid":pid, "birth":birth,
+                    "app_server_pid":refusal.pid,"app_server_birth":refusal.birth,
+                    "thread":resume["binding"]["native_session_id"],
+                    "reservation_hash":codex_receipt::hash(&config.to_string())
+                });
+                let _ = persist_terminal_report(dir, &session_dir, "exit.json", &report);
+            } else {
+                let _ = runtime::write_json(&dir.join("exit.json"), &report);
+            }
         }
         let _ = fs::remove_file(&socket);
     })?;
@@ -1416,12 +1443,13 @@ fn claude_manager_evidence(state: &State) -> io::Result<Value> {
     let broker = state
         .claude_broker
         .as_ref()
-        .ok_or_else(|| io::Error::other("Claude manager broker is unavailable"))?;
+        .ok_or_else(|| io::Error::other(ManagerHold::BrokerUnavailable))?;
     let mut evidence = broker.manager_snapshot()?;
     let observed = state.observations.lock().unwrap();
-    if observed.conversation.is_some()
-        && observed.conversation.as_deref() == evidence["binding"]["native_session_id"].as_str()
-    {
+    if let Some(conversation) = observed.conversation.as_deref() {
+        if evidence["binding"]["native_session_id"] != conversation {
+            return Err(io::Error::other(ManagerHold::NativeIdentityMismatch));
+        }
         evidence["observed_failure"] = observed.state.status()["Failure"].clone();
     }
     Ok(evidence)
@@ -1703,7 +1731,11 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
         "claude_manager_proof" if state.manager && state.provider == "claude" => {
             let result = claude_manager_evidence(state);
             let reply = result.map_or_else(
-                |error| json!({"type":"error","error":error.to_string()}),
+                |error| {
+                    let hold =
+                        ManagerHold::from_error(&error).unwrap_or(ManagerHold::LedgerUnverified);
+                    json!({"type":"error","claude_hold":hold,"error":hold.to_string()})
+                },
                 |mut evidence| {
                     evidence["owned_ingress_ready"] =
                         json!(claude_manager_has_empty_composer(state));

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const BRIDGE_RESPONSE_LIMIT: usize = 16_384;
 
-const TURN_GUIDANCE: &str = "A progress reply does not finish the current turn. After a direct reply or a handoff to a linked worker, finish the turn so later Discord messages can be delivered. When work is delegated, let worker mailbox notes wake you instead of repeatedly polling for them. For a voice request, start the final reply with one short, self-contained plain sentence on its own line, including any essential qualification. Keep code, links and logs in later lines. Never include credentials or private identifiers in speech.";
+const TURN_GUIDANCE: &str = "Lead with the result or hold. For personal controls use presentation v1 for explicit worker watches and one decision per action. Keep paid work, deletion and tool permissions manual. A progress reply does not finish the current turn. After a direct reply or a handoff to a linked worker, finish the turn so later Discord messages can be delivered. When work is delegated, let worker mailbox notes wake you instead of repeatedly polling for them. For a voice request, start the final reply with one short, self-contained plain sentence on its own line, including any essential qualification. Keep code, links and logs in later lines. Never include credentials or private identifiers in speech.";
 
 pub(crate) fn run(args: &[String]) -> u8 {
     match args {
@@ -73,6 +73,7 @@ fn serve(socket: &Path, auth: &Path, conversation: &str, session: &str) -> io::R
                 "inputSchema":{"type":"object","additionalProperties":false,
                     "properties":{"output_id":{"type":"string"},"sequence":{"type":"integer","minimum":1},
                         "text":{"type":"string"},"final":{"type":"boolean"},
+                        "presentation":crate::discord::presentation_schema(),
                         "file_ids":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"string"}},
                         "recipient_id":{"type":"string"},"recipient_message_id":{"type":"string"}},
                     "required":["output_id","sequence","text","final"]}

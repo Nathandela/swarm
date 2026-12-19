@@ -123,6 +123,21 @@ fn with_files<'tx>(tx: &impl TxApi<'tx>, key: &[u8], mut note: Value) -> io::Res
     Ok(note)
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_submit(
+    root: &Path,
+    binding: &Value,
+    id: &str,
+    kind: &str,
+) -> io::Result<Value> {
+    submit(root, binding, id, kind, "private worker note", true, &[])
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_receive(root: &Path, binding: &Value, id: &str) -> io::Result<Value> {
+    settle(root, binding, id, None, true)
+}
+
 pub(super) fn submit(
     root: &Path,
     binding: &Value,
@@ -807,6 +822,7 @@ pub(crate) fn manager_note(
             && [
                 ("session", "Session"),
                 ("session_instance", "Instance"),
+                ("attempt", "Attempt"),
                 ("id", "ID"),
             ]
             .into_iter()

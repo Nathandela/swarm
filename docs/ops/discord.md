@@ -1,5 +1,7 @@
 # Connect a local Swarm to Discord
 
+See [personal Discord controls](personal-discord.md) for the 1.1.0 candidate's owner commands, structured choices, worker summaries, private voice discussions and upgrade boundary.
+
 ## Enroll a personal dispatcher
 
 Select a private place directory, a workspace, the owner's Discord user ID and an owner-readable bot token file. The account running the connector must own the file. Run these commands with the same per-user supervisor and state directory.

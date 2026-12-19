@@ -16,7 +16,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tungstenite::http::Uri;
@@ -130,7 +130,7 @@ pub(super) fn visible(source: &Value) -> io::Result<Visible<'_>> {
     let mut assets = files.iter().map(|file| (file, false)).collect::<Vec<_>>();
     let mut quotes = Vec::new();
     let snapshots = &source["message_snapshots"];
-    if source["message_reference"].is_null() {
+    if source["message_reference"].is_null() || super::receipt::reply_reference(source).is_some() {
         if !snapshots.is_null() && !snapshots.as_array().is_some_and(Vec::is_empty) {
             return Err(invalid("forwarded snapshot has no visible outer source"));
         }
@@ -348,7 +348,8 @@ fn capture_with(
             })
             .collect::<Vec<_>>()
     ]))?;
-    let root = fs::canonicalize(place)?.join("received-files-v1");
+    let place = fs::canonicalize(place)?;
+    let root = place.join("received-files-v1");
     let target = root.join(&source_key);
     let preview = attachments
         .iter()
@@ -357,9 +358,12 @@ fn capture_with(
     if serde_json::to_vec(&prompt_files(&json!(preview)))?.len() > manifest_budget {
         return Err(invalid("received attachments cannot fit the native prompt"));
     }
-    runtime::private_dir(&root)?;
-    let store = File::from(rustix::fs::open(&root, DIRECTORY, Mode::empty())?);
-    flock(&store, FlockOperation::NonBlockingLockExclusive)?;
+    let primary = primary_directory(&place)?;
+    // The primary store is the per-installation collection and capacity lock.
+    let shared = (primary != place)
+        .then(|| lock_store(&primary.join("received-files-v1")))
+        .transpose()?;
+    let store = lock_store(&root)?;
     let held = store.metadata()?;
     let check_store = || -> io::Result<()> {
         let entry = fs::symlink_metadata(&root)?;
@@ -388,7 +392,24 @@ fn capture_with(
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    let (count, used) = scan_store(&store)?;
+    let (mut count, mut used) = scan_store(&store)?;
+    if let Some(shared) = &shared {
+        let (other, bytes) = scan_store(shared)?;
+        count += other;
+        used += bytes;
+    }
+    for (dir, _) in slot_snapshots(primary)? {
+        let path = dir.join("received-files-v1");
+        if dir == place || !path.try_exists()? {
+            continue;
+        }
+        existing_private(&path)?;
+        let sibling = File::from(rustix::fs::open(path, DIRECTORY, Mode::empty())?);
+        flock(&sibling, FlockOperation::NonBlockingLockExclusive)?;
+        let (other, bytes) = scan_store(&sibling)?;
+        count += other;
+        used += bytes;
+    }
     let required = total + serde_json::to_vec(&preview)?.len() as u64 + 1;
     if count >= MAX_BUNDLES || used.saturating_add(required) > MAX_STORE {
         // InvalidInput means an unsupported source that the connector can skip.
@@ -445,6 +466,57 @@ fn capture_with(
         let _ = account_or_reclaim(&store, &staging, &stage);
     }
     result
+}
+
+fn lock_store(root: &Path) -> io::Result<File> {
+    runtime::private_dir(root)?;
+    let store = File::from(rustix::fs::open(root, DIRECTORY, Mode::empty())?);
+    flock(&store, FlockOperation::NonBlockingLockExclusive)?;
+    Ok(store)
+}
+
+const SLOTS: [(&str, &str); 2] = [("v-c", "codex"), ("v-a", "claude")];
+
+fn primary_directory(place: &Path) -> io::Result<&Path> {
+    let Some((_, slot)) = SLOTS.into_iter().find(|(name, _)| place.ends_with(name)) else {
+        return Ok(place);
+    };
+    let identity = &runtime::read_json(&place.join("rust-text-v1.json"))?["identity"];
+    if identity[6].is_null() {
+        return Ok(place);
+    }
+    if identity[5] != "personal-command" || identity[6] != slot {
+        return Err(io::Error::other("attachment discussion identity changed"));
+    }
+    let primary = place
+        .parent()
+        .ok_or_else(|| invalid("missing personal attachment root"))?;
+    if retained(primary, slot)?.as_deref() != Some(place) {
+        return Err(io::Error::other("unverified personal attachment directory"));
+    }
+    Ok(primary)
+}
+
+use super::controls::slots::retained;
+
+fn slot_snapshots(primary: &Path) -> io::Result<Vec<(PathBuf, Value)>> {
+    let mut slots = Vec::new();
+    for (_, slot) in SLOTS {
+        let Some(dir) = retained(primary, slot)? else {
+            continue;
+        };
+        let child = runtime::read_json(&dir.join("rust-text-v1.json"))?;
+        if !child["messages"].is_object()
+            || !child["outbox"].is_object()
+            || !child["replies_enabled_after_message_id"]
+                .as_str()
+                .is_some_and(snowflake)
+        {
+            return Err(io::Error::other("personal attachment evidence changed"));
+        }
+        slots.push((dir, child));
+    }
+    Ok(slots)
 }
 
 fn entry(file: &Attachment, bundle: &Path, digest: &str) -> Value {
@@ -903,6 +975,65 @@ mod tests {
     }
 
     #[test]
+    fn personal_slots_share_the_primary_store_lock_and_capacity() {
+        use crate::discord::{config::Config, receipt::Inbox};
+        let root =
+            crate::test_temp::root().join(format!("family-{}", runtime::random_id().unwrap()));
+        runtime::private_dir(&root).unwrap();
+        let place = root.canonicalize().unwrap();
+        let mut cfg = Config(
+            json!({"mode":"personal","installation_id":"fixture","application_id":"44",
+            "owner_id":"15","dm_channel_id":"33","daemon_socket":"/tmp/native-attach"}),
+        );
+        let mut primary = Inbox::open(&place, &cfg).unwrap();
+        primary.enable_replies("10").unwrap();
+        let child = place.join("v-c");
+        runtime::private_dir(&child).unwrap();
+        cfg.0["discussion_slot"] = json!("codex");
+        let mut slot = Inbox::open(&child, &cfg).unwrap();
+        slot.enable_replies("10").unwrap();
+        let p = fs::symlink_metadata(&place).unwrap();
+        let d = fs::symlink_metadata(&child).unwrap();
+        let marker = json!({"version":1,"identity":slot.late_data()["identity"],"parent":[p.dev(),p.ino()],"directory":[d.dev(),d.ino()]});
+        let source = json!({"id":"11","author":{"id":"15"},"attachments":[{"id":"22",
+            "filename":"a.csv","size":4,"url":"https://cdn.discordapp.com/attachments/33/22/a.csv"}]});
+        assert!(fixture_capture_bytes(&child, &source, "33", b"a,b\n").is_err());
+        runtime::write_json(&place.join("v-c.id"), &marker).unwrap();
+        let guard = lock_store(&place.join("received-files-v1")).unwrap();
+        assert!(fixture_capture_bytes(&child, &source, "33", b"a,b\n").is_err());
+        drop(guard);
+        let replay = fixture_capture_bytes(&child, &source, "33", b"a,b\n").unwrap();
+        assert!(Path::new(replay[0]["path"].as_str().unwrap()).starts_with(&child));
+        for i in 0..MAX_STORE / MAX_MESSAGE {
+            let dir = child.join("received-files-v1").join(format!("{i:064x}"));
+            runtime::private_dir(&dir).unwrap();
+            for label in ["1.bin", "2.bin", "manifest.json"] {
+                let file = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(dir.join(label))
+                    .unwrap();
+                if label.ends_with(".bin") {
+                    file.set_len(MAX_FILE).unwrap();
+                }
+            }
+        }
+        let err = capture_with(&place, &source, "33", usize::MAX, |_| {
+            panic!("over-budget download")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("retention limit"));
+        assert_eq!(
+            fixture_capture_bytes(&child, &source, "33", b"a,b\n").unwrap(),
+            replay
+        );
+        fs::rename(&child, place.join("displaced")).unwrap();
+        assert!(slot_snapshots(&place).is_err());
+        fs::remove_dir_all(place).unwrap();
+    }
+
+    #[test]
     fn displaced_store_cannot_publish_a_capture_into_the_previous_directory() {
         let place = crate::test_temp::root()
             .join(format!("swarm-replaced-{}", runtime::random_id().unwrap()));
@@ -1017,7 +1148,7 @@ mod tests {
             assert!(
                 inbox
                     .read_active_attachment(&cfg, &accepted["input"], "22", digest, 0, |_| Ok(
-                        replay
+                        replay.clone()
                     ))
                     .is_err()
             );
@@ -1099,10 +1230,11 @@ mod tests {
             inbox.mark_team_gap().unwrap();
 
             let digest = receipt["received_files"][0]["sha256"].as_str().unwrap();
-            let read = |fresh| {
+            let read = |fresh: io::Result<Option<Value>>| {
+                let mut fresh = Some(fresh);
                 inbox.read_active_attachment(&cfg, &state["input"], "22", digest, 0, |id| {
                     assert_eq!(id, "11");
-                    fresh
+                    fresh.take().unwrap()
                 })
             };
             assert_eq!(read(Ok(Some(source.clone()))).unwrap()["data"], "YSxiCg==");

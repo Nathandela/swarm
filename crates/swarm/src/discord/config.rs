@@ -91,11 +91,11 @@ pub(super) struct Place {
     explicit: bool,
 }
 
-const CONFIG: &str = "config.json";
+pub(super) const CONFIG: &str = "config.json";
 pub(super) const SELECTION: &str = "discord-active.json";
-const OWNER: &str = ".rust-offline-owner.json";
+pub(super) const OWNER: &str = ".rust-offline-owner.json";
 const ENROLLMENTS: &str = "discord-enrollments-v1.json";
-const VM_GRANT: &str = ".rust-vm-manager-grant-v1.json";
+pub(super) const VM_GRANT: &str = ".rust-vm-manager-grant-v1.json";
 
 #[derive(Debug)]
 pub(super) struct LockDescription(pub(super) File);
@@ -247,6 +247,15 @@ impl Place {
         Ok((selected, cfg))
     }
 
+    /// Command slots require an explicit registry row, including on older installations.
+    pub(super) fn registered(supervisor: &Path, installation: &str) -> io::Result<(Self, Config)> {
+        Self::registered_entry(
+            supervisor,
+            installation,
+            &Self::registry(supervisor)?[installation],
+        )
+    }
+
     pub(super) fn enrolled(supervisor: &Path) -> io::Result<Vec<(Self, Config)>> {
         let registry = Self::registry(supervisor)?;
         let mut places = registry
@@ -311,7 +320,7 @@ impl Place {
         })
     }
 
-    fn vm_grant(&self, cfg: &Config) -> io::Result<Value> {
+    pub(super) fn vm_grant(&self, cfg: &Config) -> io::Result<Value> {
         use std::os::unix::fs::MetadataExt;
         let cwd = Path::new(cfg.text("work_dir"));
         let identity = cwd.metadata()?;
@@ -961,6 +970,10 @@ impl Config {
         let mut caps = super::manager::CAPS.to_vec();
         if self.text("project_access") == "vm" {
             caps.push(crate::supervisor::manager::NATIVE_CLI_CAP);
+        }
+        if self.0["discussion_slot"].is_string() {
+            caps.push(ipc::guarded::CAP);
+            caps.push(crate::supervisor::late_mail_peer::CAP);
         }
         caps
     }

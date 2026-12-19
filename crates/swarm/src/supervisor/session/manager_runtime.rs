@@ -1,5 +1,8 @@
 use super::{Session, codex_receipt, field, runtime};
-use crate::{providers::codex_proof, supervisor::manager};
+use crate::{
+    providers::{claude_input::ManagerHold, codex_proof},
+    supervisor::manager,
+};
 use serde_json::{Value, json};
 use std::io;
 use std::path::Path;
@@ -13,6 +16,9 @@ impl Session {
         for key in [
             "launch",
             "installation_id",
+            "application_id",
+            "discussion_slot",
+            "control_generation",
             "owner_id",
             "channel_id",
             "guild_id",
@@ -37,19 +43,25 @@ impl Session {
                 &self.manager,
                 self.verify_effective()?,
             )?;
-            let reply = self.status_exchange(&json!({"type":"claude_manager_proof"}))?;
+            let reply = self
+                .status_exchange(&json!({"type":"claude_manager_proof"}))
+                .map_err(|_| io::Error::other(ManagerHold::BrokerUnavailable))?;
+            if reply["type"] != "ok" {
+                return Err(io::Error::other(ManagerHold::decode(&reply)));
+            }
             let evidence = &reply["evidence"];
             let binding = &evidence["binding"];
-            if reply["type"] != "ok"
-                || evidence["blocked"] != false
-                || binding["session"] != session
+            if evidence["blocked"] != false {
+                return Err(io::Error::other(ManagerHold::LedgerUnverified));
+            }
+            if binding["session"] != session
                 || binding["provider"] != "claude"
                 || binding["session_instance"]
                     != codex_receipt::provider_instance("claude", &self.token)
                 || binding["conversation_id"] != bridge["conversation_id"]
                 || binding["login_epoch"] != self.manager["account"]
             {
-                return Err(refuse("Claude manager native custody changed"));
+                return Err(io::Error::other(ManagerHold::NativeIdentityMismatch));
             }
             return Ok(evidence.clone());
         }
@@ -104,7 +116,23 @@ impl Session {
         }
         let session = field(request, "session_id");
         let op = field(request, "op");
-        let evidence = self.native_manager_proof(session, op == "manager_runtime")?;
+        let evidence = match self.native_manager_proof(session, op == "manager_runtime") {
+            Err(error)
+                if op == "manager_runtime"
+                    && self.agent == "claude"
+                    && request["manager_runtime_request"]["session_instance"]
+                        == codex_receipt::provider_instance("claude", &self.token) =>
+            {
+                let Some(hold) = ManagerHold::from_error(&error) else {
+                    return Err(error);
+                };
+                return Ok(
+                    json!({"op":"error","error_code":ManagerHold::CODE,"session_id":session,
+                    "claude_hold":hold.as_str(),"error":hold.to_string()}),
+                );
+            }
+            other => other?,
+        };
         let binding = &evidence["binding"];
         let data = match op {
             "manager_runtime" => {
@@ -155,6 +183,10 @@ impl Session {
                 }});
                 if exhausted {
                     view["manager_runtime"]["provider_exhausted"] = json!(true);
+                } else if self.agent == "claude"
+                    && let Some(hold) = ManagerHold::observed(&evidence)
+                {
+                    view["manager_runtime"]["claude_hold"] = json!(hold);
                 }
                 view
             }
@@ -644,6 +676,7 @@ impl Session {
             || field(origin, "message_id").is_empty()
                 && origin["voice"].is_null()
                 && origin["worker_wake"].is_null()
+                && origin["decision"].is_null()
             || field(origin, "revision").is_empty()
             || field(origin, "request_id").is_empty()
         {

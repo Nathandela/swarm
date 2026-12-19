@@ -3,6 +3,7 @@ mod handoff;
 mod hermes;
 pub(super) use hermes::unknown_native_status as hermes_viewer_unavailable_status;
 pub(super) mod maintenance;
+pub(super) mod manager_recovery;
 mod manager_retire;
 pub(super) use manager_retire::retire_deleted;
 mod manager_runtime;
@@ -147,6 +148,16 @@ impl Prepared {
             super::manager::account(&home)?
         });
         let resume = super::manager::native_resume(&scope).cloned();
+        if scope["discussion_slot"].is_string()
+            && !scope["resume_request"].is_null()
+            && (scope["resume_request"]["replacement"] == super::manager::QUOTA_REPLACEMENT
+                || scope["resume_request"]["binding"]["login_epoch"] != scope["account"]
+                || scope["resume_request"]["binding"]["provider"] != self.provider.agent)
+        {
+            return Err(io::Error::other(
+                "voice discussion cannot switch native accounts or providers",
+            ));
+        }
         if !claude
             && resume
                 .as_ref()
@@ -1176,7 +1187,11 @@ impl Session {
         }
     }
 
-    pub(super) fn reserve(root: &Path, prepared: Prepared) -> io::Result<Self> {
+    pub(super) fn reserve(
+        root: &Path,
+        prepared: Prepared,
+        mut guarded: Option<&mut super::guarded::Reservation>,
+    ) -> io::Result<Self> {
         let Prepared {
             lineage,
             isolated,
@@ -1198,7 +1213,6 @@ impl Session {
             codex_options,
             codex_resume,
         } = prepared;
-        let id = runtime::random_id()?;
         use std::os::unix::fs::MetadataExt;
         let physical = cwd.metadata()?;
         let workspace_label = &label;
@@ -1259,9 +1273,14 @@ impl Session {
         } else {
             Value::Null
         };
-        let token = runtime::random_id()?;
+        let (id, token, proof) = match guarded.as_ref() {
+            Some(reservation) => reservation.coordinates(),
+            None => (runtime::random_id()?, runtime::random_id()?, Value::Null),
+        };
         let dir = root.join(&id);
-        DirBuilder::new().mode(0o700).create(&dir)?;
+        if guarded.is_none() {
+            DirBuilder::new().mode(0o700).create(&dir)?;
+        }
         let checkout = if isolated {
             match crate::workspace::claim(&cwd, &id, workspace_label, |candidate| {
                 if durable_checkout {
@@ -1301,37 +1320,39 @@ impl Session {
         // A crash before session.json leaves only an empty occupied name. A
         // later reservation uses its unique fallback. Startup cannot prove
         // ownership of an unpublished directory, so it leaves the entry intact.
-        if let Err(error) = runtime::write_json(
-            &dir.join("session.json"),
-            &json!({
-                "schema": if provider.hermes.is_null() { 1 } else { 2 }, "go_rollback":go_rollback, "id": id, "token": token, "cwd": cwd,"cwd_identity":[physical.dev(),physical.ino()], "cwd_volume":crate::workspace::volume(&cwd,&physical), "name": label, "checkout":checkout,"manager":manager,"mailbox":mailbox,"lineage":lineage,
-                "maintenance_env":maintenance_env,"auth_stamp":auth_stamp,
-                "created_at": now(), "cols": cols, "rows": rows, "tag":tag, "agy_launch":agy_launch,"agy_source_home":agy_source_home,
-                "schedule":scheduled.as_ref().map(|(binding,_)| binding),
-                "schedule_claude_conversation":claude_conversation,
-                "provider": {"name": provider.agent, "version":provider.version, "agy_status_line":provider.agy_status_line,
-                    "agy_native_installation":(provider.agent == "agy").then_some(worker_native_installation.as_deref()).flatten(),
-                    "claude_native_installation":(provider.agent == "claude").then_some(worker_native_installation.as_deref()).flatten(),
-                    "mode": if !provider.hermes.is_null() {
-                        "shared-native"
-                    } else if provider.agent == "opencode" || provider.agent == "codex" && providers::codex::managed(&provider.version) {
-                        "managed"
-                    } else if provider.agent == "agy" && scheduled.is_some() {
-                        "acp"
-                    } else { "classic" },
-                    "executable": provider.executable, "identity": provider.identity, "stable_release":provider.stable_release, "hermes_profile":provider.hermes_profile,"hermes_installation":hermes_installation},
-                "opencode_profile": (provider.agent == "opencode").then(|| opencode::profile(&provider.env)),
-                "opencode_resume": resume,
-                "claude_profile": claude_profile,
-                "claude_resume": claude_resume,
-                "codex_resume":codex_resume,
-                "codex_options":codex_options,
-                "codex_home":codex_home,
-                "opencode_initial": initial,
+        let mut data = json!({
+            "schema": if provider.hermes.is_null() { 1 } else { 2 }, "go_rollback":go_rollback, "id": id, "token": token, "cwd": cwd,"cwd_identity":[physical.dev(),physical.ino()], "cwd_volume":crate::workspace::volume(&cwd,&physical), "name": label, "checkout":checkout,"manager":manager,"mailbox":mailbox,"lineage":lineage,
+            "maintenance_env":maintenance_env,"auth_stamp":auth_stamp,
+            "created_at": now(), "cols": cols, "rows": rows, "tag":tag, "agy_launch":agy_launch,"agy_source_home":agy_source_home,
+            "schedule":scheduled.as_ref().map(|(binding,_)| binding),
+            "schedule_claude_conversation":claude_conversation,
+            "provider": {"name": provider.agent, "version":provider.version, "agy_status_line":provider.agy_status_line,
+                "agy_native_installation":(provider.agent == "agy").then_some(worker_native_installation.as_deref()).flatten(),
+                "claude_native_installation":(provider.agent == "claude").then_some(worker_native_installation.as_deref()).flatten(),
+                "mode": if !provider.hermes.is_null() {
+                    "shared-native"
+                } else if provider.agent == "opencode" || provider.agent == "codex" && providers::codex::managed(&provider.version) {
+                    "managed"
+                } else if provider.agent == "agy" && scheduled.is_some() {
+                    "acp"
+                } else { "classic" },
+                "executable": provider.executable, "identity": provider.identity, "stable_release":provider.stable_release, "hermes_profile":provider.hermes_profile,"hermes_installation":hermes_installation},
+            "opencode_profile": (provider.agent == "opencode").then(|| opencode::profile(&provider.env)),
+            "opencode_resume": resume,
+            "claude_profile": claude_profile,
+            "claude_resume": claude_resume,
+            "codex_resume":codex_resume,
+            "codex_options":codex_options,
+            "codex_home":codex_home,
+            "opencode_initial": initial,
 
-            }),
-        ) {
-            if !dir.join("session.json").try_exists().unwrap_or(true) {
+        });
+        if let Some(reservation) = guarded.as_mut() {
+            data["guarded_launch"] = proof;
+            reservation.session_hash = codex_receipt::hash(&data.to_string());
+        }
+        if let Err(error) = runtime::write_json(&dir.join("session.json"), &data) {
+            if guarded.is_none() && !dir.join("session.json").try_exists().unwrap_or(true) {
                 if let Some(checkout) = &checkout {
                     crate::workspace::release_claim(checkout);
                 }
@@ -1346,7 +1367,12 @@ impl Session {
         Ok(session)
     }
 
-    pub(super) fn start(&self, log_path: &Path) -> io::Result<()> {
+    pub(super) fn start(
+        &self,
+        log_path: &Path,
+        permit: Option<super::guarded::Permit<'_>>,
+    ) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
         let log = crate::clean::DiagnosticLog::open_owner(log_path)?;
         let (provider, scheduled) = self
             .launch_plan
@@ -1355,6 +1381,8 @@ impl Session {
             .take()
             .ok_or_else(|| io::Error::other("no unconsumed provider launch plan"))?;
         let meta = runtime::read_json(&self.dir.join("session.json"))?;
+        let session_hash = permit.as_ref().map(|permit| permit.session_hash.clone());
+        crate::ipc::guarded::verify_reservation(&meta, session_hash.as_deref())?;
         if !meta["checkout"].is_null() {
             crate::workspace::create(Path::new(&self.cwd), &self.id, &meta["checkout"])
                 .inspect_err(|e| {
@@ -1388,23 +1416,41 @@ impl Session {
             .stdin(Stdio::piped())
             .stdout(log.output()?)
             .stderr(log.output()?);
-        // The child becomes session leader before exec; daemon/terminal teardown
-        // has no controlling-terminal or process-group authority over it.
+        // The permit keeps the directory descriptor live through spawn. The
+        // child becomes session leader before exec, independent of the daemon.
+        let directory = permit.as_ref().map(|permit| permit.directory.as_raw_fd());
         unsafe {
-            shim.pre_exec(|| {
+            shim.pre_exec(move || {
+                if let Some(directory) = directory
+                    && libc::fchdir(directory) == -1
+                {
+                    return Err(io::Error::last_os_error());
+                }
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
             });
         }
+        if let Some(permit) = &permit {
+            permit.deadline.remaining()?;
+        }
         let mut child = shim.spawn()?;
+        drop(permit);
         let mut bootstrap = child.stdin.take().expect("piped shim input");
+        let resume = self.resume_waiter(child.id());
         // Even a long-lived supervisor reaps its detached shims when they exit.
         thread::spawn(move || {
-            let _ = child.wait();
+            if child.wait().is_ok_and(|status| status.code() == Some(1))
+                && let Some(resume) = resume
+            {
+                let _ = resume.record();
+            }
         });
         let mut transient = json!({"argv":provider.argv,"schedule":scheduled,"native":provider.native,"hermes":provider.hermes});
+        if let Some(hash) = session_hash {
+            transient["guarded_reservation"] = json!(hash);
+        }
         if self.owner_interactive || !self.manager.is_null() || !self.mailbox.is_null() {
             transient["owner_socket"] = json!(crate::ipc::socket_path()?);
         }

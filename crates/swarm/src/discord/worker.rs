@@ -335,6 +335,9 @@ fn dispatch(
         return inbox.withdraw(source_id);
     }
     let seen = if cfg.text("mode") == "personal" {
+        if source["type"] != 0 {
+            return inbox.withdraw(source_id);
+        }
         inbox.admit(&source)?
     } else {
         inbox.admit_guild(cfg, &source)?

@@ -203,7 +203,8 @@ fn verify(
         config.text("dm_channel_id"),
         socket
     ]);
-    if ledger["version"] != 2
+    if !matches!(ledger["version"].as_u64(), Some(2..=4))
+        || !source["reply_target"].is_null()
         || ledger["identity"] != expected
         || message <= floor
         || cursor < floor

@@ -1,10 +1,13 @@
 //! One owner-personal discussion on the native supervisor's exact manager binding.
+pub(crate) mod recovery;
 use super::config::{Config, invalid};
+use super::controls::slots;
 use super::receipt::{
     Inbox, Observation, PublicationClaimError, UNVERIFIED_REPLY, hash, publication_args,
     publication_nonce, verify_publication,
 };
 use super::rest::{Discord, Post};
+use super::{controls::registration, receipt::presentation};
 use super::{
     mail_wake,
     manager::{Manager, ManagerSession},
@@ -24,6 +27,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 pub(super) trait Audience {
+    fn post_quiet(&self, cfg: &Config, nonce: &str, body: &str, files: &[Captured]) -> Post {
+        self.post(cfg, nonce, body, None, files)
+    }
+    fn post_view(&self, _cfg: &Config, _nonce: &str, _payload: &Value) -> Post {
+        Post::Unconfirmed
+    }
     fn late_read(
         &self,
         _cfg: &Config,
@@ -47,8 +56,17 @@ pub(super) trait Audience {
     }
     fn current(&self, cfg: &Config, id: &str) -> io::Result<Option<Value>>;
     fn verify(&self, cfg: &Config) -> io::Result<()>;
-    fn admit(&self, _: &Config, inbox: &mut Inbox, source: &Value) -> io::Result<Option<Value>> {
-        inbox.admit(source)
+    fn admit(&self, cfg: &Config, inbox: &mut Inbox, source: &Value) -> io::Result<Option<Value>> {
+        let saved = inbox.message(field(source, "id"));
+        if saved["reply_target"].is_object() {
+            return Ok(inbox
+                .current_personal(saved, source, |id| self.current(cfg, id))?
+                .then(|| saved.clone()));
+        }
+        if source["type"] == 19 {
+            return Ok(None);
+        }
+        inbox.admit_personal(source, |id| self.current(cfg, id))
     }
     fn post(
         &self,
@@ -61,6 +79,12 @@ pub(super) trait Audience {
 }
 
 impl Audience for Discord {
+    fn post_quiet(&self, cfg: &Config, nonce: &str, body: &str, files: &[Captured]) -> Post {
+        Discord::post_quiet(self, cfg, nonce, body, files)
+    }
+    fn post_view(&self, cfg: &Config, nonce: &str, payload: &Value) -> Post {
+        Discord::post_view(self, cfg, nonce, payload)
+    }
     fn late_read(
         &self,
         cfg: &Config,
@@ -156,6 +180,7 @@ pub(super) fn enrolled_source(
 
 pub(super) struct Dispatcher {
     pub(super) owner: Manager,
+    slot_scope: Option<Value>,
     late: std::cell::RefCell<super::late_mail::Maintenance>,
     listener: UnixListener,
     /// The launch this place's configuration derives; only its provider may differ in custody.
@@ -176,11 +201,16 @@ pub(super) struct Dispatcher {
     pub(super) invalidate_late_before_effect: std::cell::Cell<bool>,
     idle_since: std::cell::Cell<Option<Instant>>,
     held_reason: std::cell::RefCell<String>,
+    launch_hold: std::cell::Cell<Option<(&'static str, Option<u64>)>>,
     blocked_since: std::cell::Cell<Option<Instant>>,
+    claude_hold: std::cell::Cell<Option<(crate::providers::claude_input::ManagerHold, Instant)>>,
+    parked: std::cell::Cell<bool>,
+    native_verified_at: std::cell::Cell<Option<u64>>,
     /// The message waiting on a dispatcher or permission, and since when.
     stalled: std::cell::RefCell<Option<(String, Instant)>>,
     released_pins: std::cell::RefCell<std::collections::HashSet<String>>,
     next_quiet_probe: std::cell::Cell<Option<Instant>>,
+    next_choice_probe: std::cell::Cell<Option<Instant>>,
     quiet_cursor: std::cell::Cell<Option<(u64, u64)>>,
     reply_notice_cursor: std::cell::Cell<Option<(u64, u128)>>,
 }
@@ -188,6 +218,7 @@ pub(super) struct Dispatcher {
 impl Dispatcher {
     /// The dispatcher, or the logged reason it is disabled.
     pub(super) fn open(cfg: &Config, place: &Path) -> io::Result<Result<Self, String>> {
+        let slot_scope = slots::open_scope(cfg, place)?;
         let owner = Manager::new(cfg)?;
         if let Err(error) = owner.verify_supervisor() {
             return Ok(Err(format!("native dispatcher disabled: {error}")));
@@ -213,6 +244,7 @@ impl Dispatcher {
         let template = owner.launch_request(&socket, &auth, agent);
         let this = Self {
             owner,
+            slot_scope,
             late: Default::default(),
             listener,
             launch: std::cell::RefCell::new(template.clone()),
@@ -231,10 +263,15 @@ impl Dispatcher {
             invalidate_late_before_effect: std::cell::Cell::new(false),
             idle_since: std::cell::Cell::new(None),
             held_reason: Default::default(),
+            launch_hold: Default::default(),
             blocked_since: Default::default(),
+            claude_hold: Default::default(),
+            native_verified_at: Default::default(),
+            parked: Default::default(),
             stalled: Default::default(),
             released_pins: Default::default(),
             next_quiet_probe: std::cell::Cell::new(None),
+            next_choice_probe: Default::default(),
             quiet_cursor: Default::default(),
             reply_notice_cursor: Default::default(),
             socket_identity: (meta.dev(), meta.ino()),
@@ -256,13 +293,36 @@ impl Dispatcher {
         self.launch.borrow().clone()
     }
 
+    pub(super) fn parked(&self) -> bool {
+        self.parked.get()
+    }
+    pub(super) fn verified_at(&self) -> Option<u64> {
+        self.native_verified_at.get()
+    }
+    pub(super) fn claude_hold(&self) -> Option<&'static str> {
+        let (why, since) = self.claude_hold.get()?;
+        // A newly opened tool call is ordinary work, including during first registration.
+        if matches!(
+            why,
+            crate::providers::claude_input::ManagerHold::ToolClosurePending
+        ) && since.elapsed() < Duration::from_secs(60)
+        {
+            return None;
+        }
+        Some(why.as_str())
+    }
     pub(super) fn held(&self) -> bool {
-        !self.held_reason.borrow().is_empty()
+        self.launch_hold().is_some()
+            || self.claude_hold().is_some()
+            || !self.held_reason.borrow().is_empty()
     }
 
-    /// Adopt a persisted dispatcher launch that differs from this place only by provider.
+    /// Only a primary or team dispatcher can adopt a different provider.
     pub(super) fn adopt(&self, persisted: &Value) -> bool {
-        let adopted = adoptable(&self.template, &persisted["launch"]);
+        let adopted = match &self.slot_scope {
+            Some(scope) => slots::pinned(scope, persisted),
+            None => adoptable(&self.template, &persisted["launch"]),
+        };
         if adopted {
             self.launch.replace(persisted["launch"].clone());
         }
@@ -270,6 +330,9 @@ impl Dispatcher {
     }
 
     pub(super) fn scope(&self, cfg: &Config) -> Value {
+        if let Some(scope) = &self.slot_scope {
+            return scope.clone();
+        }
         let launch = self.launch();
         let agent = field(&launch, "agent").to_owned();
         let mut scope = json!({"launch":launch,"installation_id":cfg.text("installation_id"),
@@ -312,8 +375,24 @@ impl Dispatcher {
         api: &impl Audience,
         calls: Option<(&Path, &super::call_runtime::Driver)>,
     ) -> io::Result<()> {
+        self.tick_readouts(
+            cfg,
+            inbox,
+            api,
+            calls.map(|(place, driver)| (place, driver.readout.as_ref())),
+        )
+    }
+
+    pub(super) fn tick_readouts(
+        &self,
+        cfg: &Config,
+        inbox: &mut Inbox,
+        api: &impl Audience,
+        calls: Option<(&Path, &super::call_runtime::Readouts)>,
+    ) -> io::Result<()> {
         inbox.ensure_healthy()?;
         let mut permission = false;
+        self.parked.set(false);
         let result = self.advance(cfg, inbox, api, calls, &mut permission);
         inbox.ensure_healthy()?;
         let permission = permission && result.is_ok();
@@ -347,10 +426,20 @@ impl Dispatcher {
         cfg: &Config,
         inbox: &mut Inbox,
         api: &impl Audience,
-        calls: Option<(&Path, &super::call_runtime::Driver)>,
+        calls: Option<(&Path, &super::call_runtime::Readouts)>,
         permission: &mut bool,
     ) -> io::Result<()> {
         self.serve_tool(cfg, inbox, api)?;
+        if inbox.has_decisions()
+            && self
+                .next_choice_probe
+                .get()
+                .is_none_or(|due| Instant::now() >= due)
+        {
+            self.next_choice_probe
+                .set(Some(Instant::now() + Duration::from_secs(5)));
+            inbox.maintain_choices(cfg, &self.owner.mailbox_root()?, millis()?)?;
+        }
         inbox.ensure_healthy()?;
         if let Err(error) = self.late.borrow_mut().tick(cfg, inbox, api, self)
             && !matches!(
@@ -396,7 +485,7 @@ impl Dispatcher {
         }
         let mut state = inbox.manager().clone();
         if state.is_null() {
-            if inbox.next_prepared().is_none() {
+            if self.slot_scope.is_some() || inbox.next_prepared().is_none() {
                 return Ok(());
             }
             state = json!({"generation":1, "launch_operation":operation("launch")?,
@@ -409,14 +498,25 @@ impl Dispatcher {
             ));
         }
         if !state["retirement"].is_null() {
-            return self.resume_parked(cfg, inbox, state, calls.is_some());
+            return self.resume_parked(cfg, inbox, state, calls.is_some(), None);
         }
         if state["session"].is_null() {
+            if self.slot_scope.is_some() && !state["voice_launch"].is_null() {
+                return slots::recover(self, cfg, inbox, state);
+            }
             let mut op = field(&state, "launch_operation").to_owned();
-            let status = self.owner.launch_status(&op)?;
+            let resume = (state["launch"]["agent"] == "codex"
+                && state["resume_request"].is_object())
+            .then_some(&state["launch"]);
+            let status = self.owner.launch_status_for(&op, resume)?;
             let session = match field(&status, "state") {
                 "applied" => status["session_id"].clone(),
                 "unknown_operation" => {
+                    if !state["resume_recovery"].is_null()
+                        && !self.recheck_recovery(cfg, inbox, api, &state["resume_recovery"])?
+                    {
+                        return Ok(());
+                    }
                     if let Some(after) = state["launch_after"].as_u64() {
                         if millis()? < after {
                             self.report_hold(&format!(
@@ -432,28 +532,39 @@ impl Dispatcher {
                         }
                         inbox.set_manager(state.clone())?;
                     }
-                    match self.owner.launch(&op, &self.launch()) {
+                    match self
+                        .owner
+                        .launch(&op, &self.launch(), &state["resume_recovery"])
+                    {
                         Ok(session) => session["id"].clone(),
+                        Err(_) if !state["resume_recovery"].is_null() => {
+                            return self.hold_launch("launch_unconfirmed", None);
+                        }
                         Err(err)
                             if crate::ipc::launch_refused(&err)
                                 && !state["resume_request"].is_null() =>
                         {
+                            if state["launch"]["agent"] == "codex"
+                                && crate::supervisor::manager::native_resume(&state).is_some()
+                            {
+                                return self.hold_launch("resume_unverified", None);
+                            }
                             return self.refused_successor(cfg, inbox, state, err);
                         }
                         Err(err) => return Err(err),
                     }
                 }
-                _ => {
-                    return Err(io::Error::other(
-                        "earlier manager launch remains unconfirmed",
-                    ));
+                "outcome_unknown" if resume.is_some() => {
+                    return self.recover_resume(cfg, inbox, api, state, &status["manager_resume"]);
                 }
+                _ => return self.hold_launch("launch_unconfirmed", None),
             };
             if session.as_str().is_none_or(str::is_empty) {
                 return Err(invalid("native manager launch lacks a scoped session"));
             }
             state["session"] = session;
             inbox.set_manager(state.clone())?;
+            self.launch_hold.set(None);
         }
         let session = field(&state, "session").to_owned();
         let agent = field(&state["launch"], "agent");
@@ -461,6 +572,11 @@ impl Dispatcher {
             Ok(ManagerSession::Running(row)) => {
                 inbox.recheck_exited_manager_startup(None);
                 row
+            }
+            Ok(ManagerSession::BoundExited | ManagerSession::StartupExited(_))
+                if !state["resume_recovery"].is_null() =>
+            {
+                return self.hold_launch("recovery_exhausted", None);
             }
             Ok(ManagerSession::BoundExited) => return self.replace_exited(inbox, state),
             Ok(ManagerSession::StartupExited(instance)) => {
@@ -506,7 +622,24 @@ impl Dispatcher {
                 inbox.set_manager(state.clone())?;
             }
         }
-        let status = match self.owner.runtime(&session, &instance, &self.launch()) {
+        use crate::providers::claude_input::ManagerHold;
+        let observation = self.owner.runtime(&session, &instance, &self.launch());
+        let reason = if field(&state["launch"], "agent") == "claude" {
+            match &observation {
+                Ok(snapshot) if !snapshot["claude_hold"].is_null() => {
+                    Some(ManagerHold::decode(snapshot))
+                }
+                Ok(_) => None,
+                Err(err) => ManagerHold::from_error(err),
+            }
+        } else {
+            None
+        };
+        if self.claude_hold.get().map(|(hold, _)| hold) != reason {
+            self.claude_hold
+                .set(reason.map(|hold| (hold, Instant::now())));
+        }
+        let status = match observation {
             Ok(status) => status,
             Err(error)
                 if state["binding"].is_null()
@@ -536,6 +669,11 @@ impl Dispatcher {
             }
             Err(err) => return Err(err),
         };
+        if !state["resume_recovery"].is_null()
+            && !recovery::valid_successor(&state, &status["binding"])
+        {
+            return self.hold_launch("resume_unverified", None);
+        }
         if state["binding"].is_null() {
             match activation_direct_input(&state, &status) {
                 Some(true) => {
@@ -556,9 +694,17 @@ impl Dispatcher {
         if state["binding"] != status["binding"] {
             return Err(invalid("native manager requires owner reconciliation"));
         }
+        if !state["resume_recovery"].is_null()
+            && (status["turn"]["externally_steered"] == true
+                || status["provider_exhausted"] == true)
+        {
+            return self.hold_launch("recovery_exhausted", None);
+        }
         if status["turn"]["externally_steered"] == true {
             return self.replace_steered(inbox, state, &status);
         }
+        self.native_verified_at
+            .set(Some(crate::ipc::spawn::now_ms()));
         self.held_reason.borrow_mut().clear();
         let blocked = status["ready_for_input"] != true
             && matches!(field(&status["turn"], "state"), "idle" | "completed")
@@ -603,6 +749,7 @@ impl Dispatcher {
                 && row["status"]["Interaction"] == "permission"
                 && input["worker_wake"].is_null()
                 && input["composer"]["origin"]["voice"].is_null()
+                && input["composer"]["origin"]["decision"].is_null()
                 && input["final_nonce"].is_null();
             let observed_at = millis()?;
             if let Some((place, driver)) = calls
@@ -613,9 +760,7 @@ impl Dispatcher {
                     .is_ok()
             {
                 let origin = state["input"]["composer"]["origin"].clone();
-                let _ = driver
-                    .readout
-                    .try_send(super::call_runtime::Readout::Acknowledge(origin));
+                let _ = driver.try_send(super::call_runtime::Readout::Acknowledge(origin));
             }
             if !late_wake
                 && phase == "unknown"
@@ -669,7 +814,14 @@ impl Dispatcher {
                 let id = field(input, "source_id");
                 let origin = &input["composer"]["origin"];
                 if input["worker_wake"].is_null() {
-                    if origin["voice"].is_object() {
+                    if origin["decision"].is_object() {
+                        if inbox
+                            .choice_current(cfg, inbox.message(id), |key| api.current(cfg, key))
+                            .is_err()
+                        {
+                            return inbox.withdraw_draft_retry(id);
+                        }
+                    } else if origin["voice"].is_object() {
                         let Some((place, _)) = calls else {
                             return Ok(());
                         };
@@ -706,7 +858,7 @@ impl Dispatcher {
                 && publications.iter().all(|nonce| {
                     matches!(
                         field(&inbox.publication(nonce), "state"),
-                        "sent" | "withdrawn"
+                        "sent" | "withdrawn" | "aggregated"
                     )
                 })
             {
@@ -740,11 +892,9 @@ impl Dispatcher {
                 if let Some((place, driver, nonce, origin, sentence)) = readout
                     && super::call_runtime::verify_live(place, &origin).is_ok()
                 {
-                    let _ = driver
-                        .readout
-                        .try_send(super::call_runtime::Readout::Publication(
-                            nonce, origin, sentence,
-                        ));
+                    let _ = driver.try_send(super::call_runtime::Readout::Publication(
+                        nonce, origin, sentence,
+                    ));
                 }
                 self.released_pins.borrow_mut().clear();
                 let mut manager = inbox.manager().clone();
@@ -757,6 +907,18 @@ impl Dispatcher {
             }
             return Ok(());
         }
+        if !state["resume_recovery"].is_null() {
+            if status["ready_for_input"] != true {
+                return Ok(());
+            }
+            if !self.recheck_recovery(cfg, inbox, api, &state["resume_recovery"])? {
+                return Ok(());
+            }
+            let id = field(&state["resume_recovery"]["source"], "id").to_owned();
+            let current = inbox.message(&id).clone();
+            self.launch_hold.set(None);
+            return self.dispatch(cfg, inbox, state, &status, &id, &current);
+        }
         if state["handoff"].is_object() {
             return self.replay(cfg, inbox, api, state, &status);
         }
@@ -765,7 +927,9 @@ impl Dispatcher {
             .or_else(|| calls.and_then(|_| inbox.prepared_voice()))
         else {
             self.wake_from_mail(cfg, inbox, api, state, &status)?;
-            if inbox.manager()["input"].is_null() {
+            if self.slot_scope.is_some() && calls.is_some() {
+                self.idle_since.set(None);
+            } else if inbox.manager()["input"].is_null() {
                 self.park_if_idle(cfg, inbox, &status)?;
             }
             return Ok(());
@@ -777,7 +941,17 @@ impl Dispatcher {
         }
         self.idle_since.set(None);
         let voice = input["voice_origin"].is_object();
-        let (id, current) = if voice {
+        let (id, current) = if input["decision_origin"].is_object() {
+            let id = field(&input, "operation_id").to_owned();
+            if let Err(err) = inbox.choice_current(cfg, &input, |key| api.current(cfg, key)) {
+                return if err.kind() == io::ErrorKind::InvalidInput {
+                    inbox.withdraw(&id)
+                } else {
+                    Err(err)
+                };
+            }
+            (id, input)
+        } else if voice {
             let id = field(&input, "operation_id").to_owned();
             let Some((place, _)) = calls else {
                 return Ok(());
@@ -789,7 +963,7 @@ impl Dispatcher {
             (id, input)
         } else {
             let id = field(&input["route"], "message_id").to_owned();
-            let Some(source) = api.current(cfg, &id)? else {
+            let Some(source) = api.current(cfg, &id)?.filter(|source| source["id"] == id) else {
                 return inbox.withdraw(&id);
             };
             let Some(current) = api.admit(cfg, inbox, &source)? else {
@@ -883,6 +1057,9 @@ impl Dispatcher {
         } else {
             String::new()
         };
+        if state["resume_recovery"]["attempt"] == 2 && note.is_empty() {
+            return self.hold_launch("resume_unverified", None);
+        }
         let composer = self
             .owner
             .composer_noted(current, status, &starting_prompt, &note)?;
@@ -1047,7 +1224,8 @@ impl Dispatcher {
     }
 
     fn park_if_idle(&self, cfg: &Config, inbox: &mut Inbox, status: &Value) -> io::Result<()> {
-        if cfg.0["calls"].is_object()
+        if cfg.0["calls"].is_object() && self.slot_scope.is_none()
+            || inbox.keeps_manager_for_controls(millis()?)
             || status["ready_for_input"] != true
             || status["turn"]["state"] != "completed"
             || inbox.manager()["worker_actions"]
@@ -1113,6 +1291,9 @@ impl Dispatcher {
         state: &Value,
         refused: bool,
     ) -> io::Result<Option<&'a str>> {
+        if self.slot_scope.is_some() {
+            return Ok(None);
+        }
         let root = self.owner.mailbox_root()?;
         let healthy = |agent: &str| {
             crate::providers::saved_manager_health(agent, &root).is_ok_and(|(_, login)| login)
@@ -1224,7 +1405,7 @@ impl Dispatcher {
             &json!({"turn":{"state":"unknown"}}),
             Some(crate::supervisor::manager::EXITED_REPLACEMENT),
         )?;
-        if interrupted.is_empty() {
+        if interrupted.is_empty() || presentation::answer_id(&interrupted) {
             return Ok(());
         }
         inbox.stage_manager_notice(&interrupted, "interrupted")
@@ -1244,6 +1425,10 @@ impl Dispatcher {
         mut state: Value,
         status: &Value,
     ) -> io::Result<()> {
+        if self.slot_scope.is_some() {
+            self.report_hold("discord: the discussion's selected provider is exhausted");
+            return Ok(());
+        }
         let turn = &status["turn"];
         let input = &state["input"];
         if !quota_input_settled(&state, turn) || !inbox.pending_publications().is_empty() {
@@ -1317,12 +1502,35 @@ impl Dispatcher {
         inbox.set_manager(state)
     }
 
-    fn resume_parked(
+    pub(super) fn pending_work(
+        &self,
+        cfg: &Config,
+        inbox: &Inbox,
+        binding: &Value,
+    ) -> io::Result<bool> {
+        let root = self.owner.supervisor_root()?;
+        Ok(inbox.next_prepared().is_some()
+            || !mail_store::pending(&root, field(binding, "conversation_id"), 0, |note| {
+                inbox.worker_mail_anchor(binding, note).is_some()
+                    && mail_wake::key(note)
+                        .is_ok_and(|key| inbox.manager()["worker_wakes"][key].is_null())
+            })?
+            .is_empty()
+            || self
+                .late
+                .borrow()
+                .pending(cfg, &self.scope(cfg), inbox, &root, binding)?
+                .next()
+                .is_some())
+    }
+
+    pub(super) fn resume_parked(
         &self,
         cfg: &Config,
         inbox: &mut Inbox,
         mut state: Value,
         voice: bool,
+        start: Option<&crate::ipc::guarded::Guard>,
     ) -> io::Result<()> {
         let checkpoint = &state["retirement"];
         let request = &checkpoint["request"];
@@ -1359,26 +1567,10 @@ impl Dispatcher {
             let _ = self.owner.retirement(checkpoint, false);
             return Ok(());
         }
-        let queued = if replacement {
-            true
-        } else {
-            let binding = &state["binding"];
-            let root = self.owner.supervisor_root()?;
-            inbox.next_prepared().is_some()
-                || voice && inbox.prepared_voice().is_some()
-                || !mail_store::pending(&root, field(binding, "conversation_id"), 0, |note| {
-                    inbox.worker_mail_anchor(binding, note).is_some()
-                        && mail_wake::key(note)
-                            .is_ok_and(|key| state["worker_wakes"][key].is_null())
-                })?
-                .is_empty()
-                || self
-                    .late
-                    .borrow()
-                    .pending(cfg, &self.scope(cfg), inbox, &root, binding)?
-                    .next()
-                    .is_some()
-        };
+        let queued = start.is_some()
+            || self.slot_scope.is_none()
+                && (replacement || voice && inbox.prepared_voice().is_some())
+            || self.pending_work(cfg, inbox, &state["binding"])?;
         if phase == "unknown" {
             if queued {
                 let _effect = match super::lock_manager_mail_effect(&self.scope(cfg)) {
@@ -1397,8 +1589,18 @@ impl Dispatcher {
             return Ok(());
         }
         if !queued {
+            if phase == "retired" {
+                self.parked.set(true);
+                self.claude_hold.set(None);
+                self.blocked_since.set(None);
+                self.held_reason.borrow_mut().clear();
+                self.native_verified_at
+                    .set(Some(crate::ipc::spawn::now_ms()));
+            }
             return Ok(());
         }
+        self.claude_hold.set(None);
+        self.blocked_since.set(None);
         let generation = state["generation"]
             .as_u64()
             .and_then(|n| n.checked_add(1))
@@ -1426,8 +1628,13 @@ impl Dispatcher {
         state["retirement"] = Value::Null;
         state["launch_operation"] = json!(operation("launch")?);
         if let Some(fields) = state.as_object_mut() {
+            fields.shift_remove("voice_launch");
             fields.shift_remove("reconstruct");
             fields.shift_remove("launch_after");
+        }
+        if let Some(guard) = start {
+            state["voice_launch"] = json!(guard);
+            state["launch_operation"] = json!(guard.operation);
         }
         let active = field(&state["launch"], "agent").to_owned();
         if let Some(agent) = self.failover(cfg, &state, false)? {
@@ -1572,16 +1779,14 @@ impl Dispatcher {
             )?);
             let mut composer = self.owner.composer(&wake_input, status, &starting_prompt)?;
             let semantic = operation("semantic")?;
-            let mut wake = json!({"key":key,"binding":mail_wake::identity(&note),"id":note["ID"],"owner_revision":accepted_revision});
+            let mut wake = json!({"key":key,"binding":mail_wake::identity(&note),"id":note["ID"],"owner_revision":accepted_revision,
+                "note_digest":mail_wake::note_digest(&note)?});
             if voice.is_object() {
                 composer["origin"]["worker_wake"] = json!({"source_id":id,"key":key});
                 wake["voice_origin"] = voice;
-                wake["note_digest"] = json!(mail_wake::note_digest(&note)?);
             }
             state["input"] = json!({"operation":semantic,"composer":composer,"source_id":id,"worker_wake":wake,"starting_prompt":starting_prompt,"rendering_version":rendering_version});
             if late {
-                state["input"]["worker_wake"]["note_digest"] =
-                    json!(mail_wake::note_digest(&note)?);
                 let scope = self.scope(cfg);
                 let _effect = match super::lock_manager_mail_effect(&scope) {
                     Ok(lock) => lock,
@@ -1699,7 +1904,13 @@ impl Dispatcher {
         api.verify(cfg)?;
         let source_id = field(input, "source_id");
         let origin = &input["composer"]["origin"];
-        if super::call_origin::key(source_id) {
+        if presentation::answer_id(source_id) {
+            let row = inbox.message(source_id);
+            if row["state"] != "accepted" || row["decision_origin"] != origin["decision"] {
+                return Err(invalid("unconfirmed decision admission"));
+            }
+            inbox.choice_current(cfg, row, |key| api.current(cfg, key))?;
+        } else if super::call_origin::key(source_id) {
             if !inbox.accepted_voice(source_id, publication_origin(input)) {
                 return Err(invalid(
                     "publication requires the original accepted voice admission",
@@ -1806,7 +2017,22 @@ impl Dispatcher {
         recipient: Option<&str>,
         files: &[Captured],
     ) -> io::Result<()> {
-        match api.post(cfg, nonce, body, recipient, files) {
+        let entry = inbox.publication(nonce);
+        let proof = &entry["proof"];
+        let outcome = if proof["control"].is_object() {
+            api.post_view(cfg, nonce, &presentation::payload(&entry)?)
+        } else if cfg.text("mode") == "personal"
+            && recipient.is_none()
+            && (proof["arguments"]["final"] == false
+                || proof["kind"] == "manager_notice" && proof["cause"] != "permission"
+                || proof["kind"] == "manager_activation_hold"
+                || proof["kind"] == "unverified_reply")
+        {
+            api.post_quiet(cfg, nonce, body, files)
+        } else {
+            api.post(cfg, nonce, body, recipient, files)
+        };
+        match outcome {
             Post::Acknowledged(receipt)
                 if receipt["nonce"] == nonce && inbox.observe(&receipt, Observation::Rest)? =>
             {
@@ -1840,6 +2066,9 @@ impl Dispatcher {
         let mut sent = Vec::new();
         for nonce in &order {
             let entry = inbox.publication(nonce);
+            if matches!(field(&entry, "state"), "aggregated" | "withdrawn") {
+                continue;
+            }
             if entry["state"] == "sent" {
                 if !entry["proof"]["file_source"].is_null() {
                     sent.push((nonce.as_str(), entry));
@@ -1889,10 +2118,26 @@ impl Dispatcher {
                 mail_store::pin_publication(&self.owner.supervisor_root()?, file_source, nonce)?
             };
             // Recheck after the supervisor, the mailbox, and the receipt writer have all returned.
-            match inbox.claim_publication(nonce, state, &entry, |inbox| {
-                Self::publication_recipient(cfg, api, input, publication)?;
-                Self::publication_source(cfg, inbox, api, input)
-            }) {
+            let claim = if publication["control"].is_object()
+                || input["composer"]["origin"]["decision"].is_object()
+            {
+                let generation = if publication["control"].is_object() {
+                    field(&publication["control"], "generation").to_owned()
+                } else {
+                    let nonce = field(&input["composer"]["origin"]["decision"], "nonce");
+                    field(&inbox.publication(nonce)["proof"]["control"], "generation").to_owned()
+                };
+                let _guard = registration::lock_presentation(inbox.place_dir(), cfg, &generation)?;
+                inbox.claim_publication(nonce, state, &entry, |inbox| {
+                    inbox.verify_control_claim(nonce, &entry, &generation)
+                })
+            } else {
+                inbox.claim_publication(nonce, state, &entry, |inbox| {
+                    Self::publication_recipient(cfg, api, input, publication)?;
+                    Self::publication_source(cfg, inbox, api, input)
+                })
+            };
+            match claim {
                 Ok(()) => {}
                 Err(PublicationClaimError::Commit(error)) => return Err(error),
                 Err(PublicationClaimError::BeforeWrite(error)) => {
@@ -2264,6 +2509,13 @@ impl Dispatcher {
         {
             return Err(invalid("unbound manager publication"));
         }
+        if state["input"]["composer"]["origin"]["decision"].is_object()
+            && !matches!(field(&request["call"], "name"), "publish" | "swarm_reply")
+        {
+            return Err(invalid(
+                "an informational choice cannot authorize another manager tool",
+            ));
+        }
         if request["call"]["name"] == "swarm_mailbox" {
             return self.mailbox_tool(cfg, inbox, &request["call"]);
         }
@@ -2351,6 +2603,10 @@ impl Dispatcher {
                 return Err(invalid("native mailbox tool belongs to another turn"));
             }
             let scope = self.owner.supervisor_root()?;
+            if input["composer"]["origin"]["decision"].is_object() {
+                Self::publication_source(cfg, inbox, api, input)?;
+                return inbox.choice_worker_reply(cfg, &scope, input, &args);
+            }
             let wake = &input["worker_wake"];
             if super::late_mail::late_note(wake) {
                 let binding = &wake["binding"];
@@ -2427,6 +2683,7 @@ impl Dispatcher {
                         .iter()
                         .any(|nonce| !inbox.publication(nonce)["proof"]["file_source"].is_null())
                     || !state["input"]["final_nonce"].is_null()
+                    || !state["input"]["aggregated_nonce"].is_null()
                 {
                     return Err(invalid(
                         "cannot change the worker note after a file or final publication",
@@ -2497,9 +2754,40 @@ impl Dispatcher {
                 json!({"id":selected_note["id"],"binding":selected_note["binding"],"files":picked});
         }
         let nonce = publication_nonce(&publication)?;
+        let mut grant = None;
+        if args.get("presentation").is_some() {
+            if !self.owner.guild().is_empty()
+                || cfg.text("mode") != "personal"
+                || !input["composer"]["origin"]["voice"].is_null()
+                || !input["composer"]["origin"]["decision"].is_null()
+            {
+                return Err(invalid(
+                    "only ordinary personal controls may request a presentation",
+                ));
+            }
+            let generation = registration::presentation_generation(inbox.place_dir(), cfg)?
+                .ok_or_else(|| invalid("personal controls are unavailable"))?;
+            Self::publication_source(cfg, inbox, api, input)?;
+            let root = self.owner.supervisor_root()?;
+            match inbox.prepare_presentation(&mut publication, input, &generation, &root, millis()?)
+            {
+                Ok(true) => {
+                    return Ok(
+                        json!({"output_id":output,"state":"unchanged","delivery":"no new message"}),
+                    );
+                }
+                Ok(false) => grant = Some(generation),
+                Err(_) if args["presentation"]["kind"] == "watch" => {
+                    publication.as_object_mut().unwrap().shift_remove("control");
+                    publication["watch_fallback"] = json!(true);
+                }
+                Err(err) => return Err(err),
+            }
+        }
         let mut order = inbox.turn_publications(&state)?;
         if !order.contains(&nonce) {
             if !input["final_nonce"].is_null()
+                || !input["aggregated_nonce"].is_null()
                 || order.last().is_some_and(|prior| {
                     let prior = inbox.publication(prior);
                     args["sequence"].as_u64() <= prior["proof"]["arguments"]["sequence"].as_u64()
@@ -2521,6 +2809,10 @@ impl Dispatcher {
                 state["input"]["final_nonce"] = json!(nonce);
             }
         }
+        let _guard = grant
+            .as_deref()
+            .map(|generation| registration::lock_presentation(inbox.place_dir(), cfg, generation))
+            .transpose()?;
         inbox.prepare_publication(&nonce, publication, state)?;
         Ok(json!({"output_id":output,"state":inbox.publication(&nonce)["state"]}))
     }
@@ -2820,6 +3112,7 @@ pub(super) fn notice_stall(
     } else {
         held.then(|| inbox.next_prepared())
             .flatten()
+            .filter(|row| row["decision_origin"].is_null())
             .map(|row| field(&row["route"], "message_id").to_owned())
     };
     match (&waiting, stalled.as_ref()) {
@@ -3000,6 +3293,7 @@ fn quota_replay(request: &Value, exhausted: &Value, row: &Value, from: &str, to:
         && from != to
         && exhausted["worker_wake"].is_null()
         && exhausted["composer"]["origin"]["voice"].is_null()
+        && exhausted["composer"]["origin"]["decision"].is_null()
         && row["state"] == "accepted"
         && row["native_input_id"] == exhausted["composer"]["manager_admission"]["nonce"]
         && row["replayed_from"].is_null()
@@ -3028,7 +3322,7 @@ fn activation_direct_input(manager: &Value, runtime: &Value) -> Option<bool> {
 }
 
 /// The quiet period before replacing a dispatcher that stopped soon after its own replacement.
-const REPLACEMENT_BACKOFF_MS: u64 = 5 * 60_000;
+use crate::supervisor::manager::REPLACEMENT_BACKOFF_MS;
 
 /// How long a hold lasts before Discord hears why.
 pub(super) const STALL_NOTICE_AFTER: Duration = Duration::from_secs(120);
@@ -3046,7 +3340,7 @@ fn millis() -> io::Result<u64> {
         .map_err(io::Error::other)
 }
 
-fn operation(kind: &str) -> io::Result<String> {
+pub(super) fn operation(kind: &str) -> io::Result<String> {
     Ok(format!("{kind}:{}:{}", millis()?, random_hex::<16>()?))
 }
 
@@ -4362,6 +4656,132 @@ mod tests {
         server.join().unwrap();
         drop(dispatcher);
         drop(inbox);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resume_recovery_preserves_the_dm_and_budget_across_restart() {
+        let dir =
+            crate::test_temp::root().join(format!("rc-{}", &runtime::random_id().unwrap()[..8]));
+        runtime::private_dir(&dir).unwrap();
+        let socket = dir.join("daemon.sock");
+        let cfg = Config(
+            json!({"version":1,"enabled":true,"name":"fixture","mode":"personal",
+            "installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400",
+            "daemon_socket":socket,"work_dir":dir,"manager_cli":"codex","supervisor":{"state_dir":dir}}),
+        );
+        let (done, launches, server) = refusing_supervisor(&dir, &socket);
+        let dispatcher = Dispatcher::open(&cfg, &dir).unwrap().unwrap();
+        let launch = dispatcher.launch();
+        let previous = json!({"generation":1,"binding":{"provider":"codex","session":"ep/previous",
+            "login_epoch":"account","session_instance":"parent",
+            "conversation_id":launch["manager"]["conversation_id"],"native_session_id":"019dc0a0-6bd5-71e1-9bd7-629de956bfe4"},
+            "expected_turn":{"state":"idle","external_input":0}});
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("99").unwrap();
+        inbox
+            .set_manager(json!({"generation":2,"launch_operation":"launch:1:fixture",
+            "launch":launch,"resume_request":previous}))
+            .unwrap();
+        inbox.admit(&source(&cfg, "101")).unwrap();
+        let api = MockDiscord {
+            source: std::cell::Cell::new(LiveSource::Exact).into(),
+            outcome: RefCell::new(Post::Unconfirmed),
+            posted: RefCell::new(Vec::new()),
+        };
+        let original = inbox.message("101").clone();
+        let mut status = json!({"proof":{"attempt":1, "operation_id":"launch:1:fixture",
+            "retirement":crate::supervisor::manager::retirement_id(&previous).unwrap(),
+            "session_id":"1".repeat(24),"session_instance":"a".repeat(64),"request_hash":"b".repeat(64),
+            "source":recovery::resume_source(inbox.late_data()).unwrap(),"retry_after":500_000}});
+        for key in [
+            "worker_operation",
+            "voice_origin",
+            "native_input_id",
+            "native_completion",
+            "replayed_from",
+        ] {
+            let mut data = inbox.late_data().clone();
+            data["messages"]["101"][key] = json!("ineligible");
+            assert!(recovery::resume_source(&data).is_none(), "{key}");
+        }
+        for key in ["voice_launch", "activation_hold", "handoff", "input"] {
+            let mut data = inbox.late_data().clone();
+            data["manager"][key] = json!({});
+            assert!(recovery::resume_source(&data).is_none(), "{key}");
+        }
+        let mut unresolved = inbox.late_data().clone();
+        unresolved["outbox"]["old"] = json!({"state":"uncertain"});
+        assert!(recovery::resume_source(&unresolved).is_none());
+        let step = |inbox: &mut Inbox, status: &Value| {
+            dispatcher
+                .recover_resume(&cfg, inbox, &api, inbox.manager().clone(), status)
+                .unwrap();
+        };
+        dispatcher.fixture_reply_clock(Some(499_999));
+        step(&mut inbox, &Value::Null);
+        assert_eq!(dispatcher.launch_hold(), Some(("launch_unconfirmed", None)));
+        step(&mut inbox, &json!({"hold":"idle_resume_unproven"}));
+        assert_eq!(
+            dispatcher.launch_hold(),
+            Some(("idle_resume_unproven", None))
+        );
+        step(&mut inbox, &status);
+        assert_eq!(
+            dispatcher.launch_hold(),
+            Some(("recovery_backoff", Some(500_000)))
+        );
+        dispatcher.fixture_reply_clock(Some(500_000));
+        api.source.set(LiveSource::Deleted);
+        step(&mut inbox, &status);
+        assert_eq!(
+            dispatcher.launch_hold(),
+            Some(("recovery_source_changed", None))
+        );
+        assert_eq!(inbox.manager()["launch_operation"], "launch:1:fixture");
+        api.source.set(LiveSource::Exact);
+        step(&mut inbox, &status);
+        inbox = Inbox::open(&dir, &cfg).unwrap();
+        let retry = inbox.manager().clone();
+        assert_eq!(retry["resume_recovery"], status["proof"]);
+        assert!(retry["reconstruct"].is_null());
+        step(&mut inbox, &status);
+        assert_eq!(inbox.manager(), &retry);
+        status["proof"]["attempt"] = json!(2);
+        status["proof"]["operation_id"] = retry["launch_operation"].clone();
+        status["proof"]["session_id"] = json!("2".repeat(24));
+        status["proof"]["session_instance"] = json!("c".repeat(64));
+        step(&mut inbox, &status);
+        inbox = Inbox::open(&dir, &cfg).unwrap();
+        let fresh = inbox.manager().clone();
+        assert_ne!(fresh["launch_operation"], retry["launch_operation"]);
+        assert_eq!(fresh["reconstruct"], true);
+        let mut binding = previous["binding"].clone();
+        binding["session_instance"] = json!("new");
+        assert!(recovery::valid_successor(&retry, &binding));
+        assert!(!recovery::valid_successor(&fresh, &binding));
+        binding["native_session_id"] = json!("019dc0a0-6bd5-71e1-9bd7-629de956bfe5");
+        assert!(!recovery::valid_successor(&retry, &binding));
+        assert!(recovery::valid_successor(&fresh, &binding));
+        binding["login_epoch"] = json!("changed");
+        assert!(!recovery::valid_successor(&fresh, &binding));
+        assert_eq!(
+            fresh["successor_note"],
+            predecessor_note(&previous, "codex").unwrap()
+        );
+        step(&mut inbox, &status);
+        assert_eq!(dispatcher.launch_hold(), Some(("recovery_exhausted", None)));
+        assert_eq!(inbox.manager(), &fresh);
+        // An older supervisor cannot consume the new marker.
+        dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+        assert!(launches.lock().unwrap().is_empty());
+        assert_eq!(inbox.message("101"), &original);
+        assert!(api.posted.borrow().is_empty());
+        dispatcher.fixture_reply_clock(None);
+        done.store(true, Ordering::Relaxed);
+        let _ = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        server.join().unwrap();
+        drop(dispatcher);
         fs::remove_dir_all(dir).unwrap();
     }
 

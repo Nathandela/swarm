@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU8, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -15,7 +15,11 @@ const MAX_CALL: Duration = Duration::from_secs(30 * 60);
 
 // The connector outlives individual Gateway readers and their call sockets.
 #[derive(Clone, Default)]
-pub(super) struct Continuity(Arc<AtomicU8>);
+pub(super) struct Continuity {
+    flags: Arc<AtomicU8>,
+    grant: Arc<Mutex<Option<super::call_speech::Transcriber>>>,
+    pub(super) authority: Arc<super::call_runtime::Link>,
+}
 
 const CONNECTED: u8 = 1;
 const SUSPENDED: u8 = 2;
@@ -29,16 +33,32 @@ impl Continuity {
     pub(super) fn connect(&self) -> Admission {
         Admission {
             continuity: self.clone(),
-            initial_snapshot: self.0.fetch_or(CONNECTED, Ordering::AcqRel) == 0,
+            initial_snapshot: self.flags.fetch_or(CONNECTED, Ordering::AcqRel) == 0,
         }
     }
 
     pub(super) fn suspended(&self) -> bool {
-        self.0.load(Ordering::Acquire) & SUSPENDED != 0
+        self.flags.load(Ordering::Acquire) & SUSPENDED != 0
     }
 
-    fn suspend(&self) {
-        self.0.fetch_or(SUSPENDED, Ordering::Release);
+    pub(super) fn suspend(&self) {
+        self.flags.fetch_or(SUSPENDED, Ordering::Release);
+        self.revoke();
+    }
+
+    pub(super) fn grant(&self, grant: &super::call_speech::Transcriber) -> bool {
+        let mut current = self.grant.lock().unwrap();
+        if self.suspended() || current.is_some() {
+            return false;
+        }
+        *current = Some(grant.clone());
+        true
+    }
+
+    pub(super) fn revoke(&self) {
+        if let Some(grant) = self.grant.lock().unwrap().take() {
+            grant.revoke();
+        }
     }
 }
 
@@ -55,6 +75,8 @@ pub(super) struct Room {
     bot_session: Option<String>,
     active: Option<Epoch>,
     attempted: bool,
+    command: bool,
+    armed: bool,
     awaiting_leave: bool,
     leave_sent: bool,
     admission: Admission,
@@ -109,6 +131,8 @@ impl Room {
             bot_session: None,
             active: None,
             attempted: false,
+            command: false,
+            armed: false,
             awaiting_leave: false,
             leave_sent: false,
             admission,
@@ -116,6 +140,48 @@ impl Room {
             roster_version: 0,
             retry: None,
         })
+    }
+
+    pub(super) fn command(&mut self) {
+        self.command = true;
+    }
+
+    pub(super) fn arm(&mut self) {
+        self.armed = true;
+        self.attempted = self.occupants.contains_key(&self.owner);
+    }
+
+    pub(super) fn owner_present(&self) -> bool {
+        self.occupants.contains_key(&self.owner)
+    }
+
+    pub(super) fn command_room(&self) -> bool {
+        self.anchor
+            && self.occupants.keys().all(|user| *user == self.owner)
+            && (self.bot_room.is_none() || self.active.is_some() || self.awaiting_leave)
+    }
+
+    pub(super) fn quiescent(&self) -> bool {
+        self.active.is_none()
+            && self.retry.is_none()
+            && !self.awaiting_leave
+            && self.bot_room.is_none()
+    }
+
+    pub(super) fn retrying(&self) -> bool {
+        self.retry.is_some()
+    }
+
+    pub(super) fn departed(&self) -> bool {
+        !self.awaiting_leave && self.bot_room.is_none()
+    }
+
+    pub(super) fn session(&self, speaker: &str) -> Option<&str> {
+        self.occupants.get(speaker).map(|p| p.session.as_str())
+    }
+
+    pub(super) fn continuity(&self) -> &Continuity {
+        &self.admission.continuity
     }
 
     pub(super) fn team(mut self, scope: Scope) -> Self {
@@ -209,6 +275,7 @@ impl Room {
         if !self.anchor
             || self.admission.continuity.suspended()
             || self.awaiting_leave
+            || self.command && !self.armed && self.retry.is_none()
             || self.active.is_some()
             || self.bot_room.is_some()
         {
@@ -245,6 +312,7 @@ impl Room {
             }
             None => (deadline, now, false),
         };
+        self.armed = false;
         self.generation = self.generation.checked_add(1)?;
         self.active = Some(Epoch {
             generation: self.generation,
@@ -316,6 +384,7 @@ impl Room {
             .is_some_and(|(deadline, last)| now >= deadline || now >= last + IDLE)
         {
             self.invalidate_retry();
+            return true;
         }
         if self.active.is_some() && self.current(self.generation, now).is_none() {
             self.end();
@@ -372,6 +441,11 @@ impl Room {
         self.admission.continuity.suspend();
         self.invalidate_retry();
         self.end();
+    }
+
+    pub(super) fn cancel_retry(&mut self) {
+        self.armed = false;
+        self.invalidate_retry();
     }
 
     pub(super) fn event(&mut self, event: &Value) -> Change {
@@ -431,7 +505,12 @@ impl Room {
                 if let Some((_, consent)) = &mut self.team {
                     consent.close(crate::ipc::spawn::now_ms());
                 }
-                let ended = self.end();
+                let ended = if self.armed {
+                    self.armed = false;
+                    Change::End
+                } else {
+                    self.end()
+                };
                 self.anchor = self.snapshot(data);
                 // Only a confirmed empty bot state clears a pending leave.
                 if self.anchor && self.bot_room.is_none() {
@@ -596,6 +675,10 @@ impl Room {
         if let Some((_, consent)) = &mut self.team {
             consent.remove(user, crate::ipc::spawn::now_ms());
         }
+        // Unmuting or changing session in place is not a fresh entry.
+        if self.command && user == self.owner && (!next.allowed || self.owner_present()) {
+            self.attempted = true;
+        }
         self.occupants.insert(user.into(), next);
         self.end()
     }
@@ -620,7 +703,9 @@ fn presence(data: &Value, fallback: Option<&Value>) -> Option<Presence> {
                 .into_iter()
                 .all(|field| member["user"].get(field).is_none_or(|value| value == false))
     });
-    let session = data["session_id"].as_str().filter(|id| !id.is_empty())?;
+    let session = data["session_id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 256)?;
     Some(Presence {
         allowed: human && unmuted(data),
         session: session.into(),

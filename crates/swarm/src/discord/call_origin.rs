@@ -29,6 +29,7 @@ pub(super) fn origin(
         generation,
         turn,
         scope["owner_id"].as_str().unwrap_or_default(),
+        "fixture-voice-session",
         text,
     )
 }
@@ -39,16 +40,32 @@ pub(super) fn speaker_origin(
     generation: u64,
     turn: u64,
     speaker: &str,
+    session: &str,
     text: &str,
 ) -> io::Result<Value> {
     let team = scope["guild_id"]
         .as_str()
         .is_some_and(super::config::snowflake);
     let body_hash = hash(&json!(text))?;
-    let voice = json!({
+    let mut voice = json!({
         "call_id":call, "generation":generation, "turn_id":turn, "body_hash":body_hash,
         "speaker_id":speaker, "supervisor_socket":scope["supervisor_socket"],
     });
+    if matches!(scope["discussion_slot"].as_str(), Some("codex" | "claude")) {
+        let binding = &scope["binding"];
+        let arm = &scope["voice_arm"];
+        if session.is_empty() {
+            return Err(invalid("voice session is missing"));
+        }
+        // Bind the live Discord session without persisting the raw session ID.
+        voice["target"] = json!({
+            "slot":scope["discussion_slot"], "endpoint":arm["endpoint"],
+            "arm_id":arm["id"], "registration":arm["registration"],
+            "guild_id":arm["guild_id"], "room_id":arm["room_id"],
+            "manager":binding["session"], "instance":binding["session_instance"],
+            "binding":hash(binding)?, "voice_session":hash(&json!(session))?,
+        });
+    }
     let id = operation(&scope["installation_id"], &voice)?;
     let conversation = scope["launch"]["manager"]["conversation_id"]
         .as_str()
@@ -69,10 +86,53 @@ pub(super) fn speaker_origin(
 }
 
 fn operation(installation: &Value, voice: &Value) -> io::Result<String> {
-    Ok(format!(
-        "dv_{}",
-        &hash(&json!([installation, voice["call_id"], voice["turn_id"]]))?[..32]
-    ))
+    let mut identity = json!([installation, voice["call_id"], voice["turn_id"]]);
+    if let Some(target) = voice.get("target") {
+        identity.as_array_mut().unwrap().push(target.clone());
+    }
+    Ok(format!("dv_{}", &hash(&identity)?[..32]))
+}
+
+pub(super) fn matches_binding(origin: &Value, binding: &Value) -> bool {
+    let target = &origin["voice"]["target"];
+    target["manager"] == binding["session"]
+        && target["instance"] == binding["session_instance"]
+        && target["slot"] == binding["provider"]
+        && hash(binding).is_ok_and(|digest| target["binding"] == digest)
+}
+
+fn exact_target(scope: &Value, origin: &Value) -> bool {
+    let voice = &origin["voice"];
+    let slot = &scope["discussion_slot"];
+    if slot.is_null() || slot == "primary" {
+        return voice.as_object().is_some_and(|v| v.len() == 6);
+    }
+    let target = &voice["target"];
+    voice.as_object().is_some_and(|v| v.len() == 7)
+        && target.as_object().is_some_and(|t| t.len() == 10)
+        && ["room_id", "guild_id"].iter().all(|field| {
+            target[*field]
+                .as_str()
+                .is_some_and(super::config::snowflake)
+        })
+        && matches!(slot.as_str(), Some("codex" | "claude"))
+        && target["registration"] == scope["control_generation"]
+        && target["slot"] == *slot
+        && scope["launch"]["agent"] == *slot
+        && target["arm_id"]
+            .as_str()
+            .is_some_and(crate::supervisor::runtime::valid_id)
+        && ["voice_session", "binding"]
+            .iter()
+            .all(|field| target[*field].as_str().is_some_and(|v| hex(v, 64)))
+        && ["instance", "registration", "endpoint"]
+            .iter()
+            .all(|field| target[*field].as_str().is_some_and(|v| !v.is_empty()))
+        && target["manager"]
+            .as_str()
+            .and_then(|id| id.split_once('/'))
+            .is_some_and(|(endpoint, local)| !local.is_empty() && target["endpoint"] == endpoint)
+        && (scope["binding"].is_null() || matches_binding(origin, &scope["binding"]))
 }
 
 pub(super) fn validate(scope: &Value, origin: &Value, text: &str) -> io::Result<()> {
@@ -80,7 +140,7 @@ pub(super) fn validate(scope: &Value, origin: &Value, text: &str) -> io::Result<
     let conversation = scope["launch"]["manager"]["conversation_id"]
         .as_str()
         .unwrap_or_default();
-    if !voice.as_object().is_some_and(|fields| fields.len() == 6)
+    if !exact_target(scope, origin)
         || !voice["call_id"].as_str().is_some_and(|id| hex(id, 32))
         || !voice["generation"]
             .as_u64()

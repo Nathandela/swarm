@@ -133,7 +133,7 @@ pub(super) fn unconfirmed(inbox: &Inbox) -> usize {
         .count()
 }
 
-fn entry(
+pub(in crate::discord) fn entry(
     cfg: &Config,
     inbox: &Inbox,
     native: bool,
@@ -152,8 +152,16 @@ fn entry(
         ("history_incomplete", Some("history_unverified"))
     } else if inbox.ensure_healthy().is_err() {
         ("reconciling", Some("receipt_commit"))
+    } else if let Some((code, _)) = selected.and_then(Dispatcher::launch_hold) {
+        ("reconciling", Some(code))
     } else if inbox.manager_exit_held() {
         ("reconciling", Some("manager_exit"))
+    } else if selected.is_some_and(Dispatcher::parked)
+        && held == 0
+        && !unhealthy
+        && prepared + sending == 0
+    {
+        ("parked", None)
     } else if !manager["retirement"].is_null() {
         ("reconciling", Some("retirement_pending"))
     } else if !manager["binding"].is_null()
@@ -166,16 +174,21 @@ fn entry(
         ("publication_unconfirmed", Some("send_unconfirmed"))
     } else if manager["activation_hold"]["cause"] == "direct_input" {
         ("intervention", Some("direct_input"))
+    } else if let Some(reason) = selected.and_then(Dispatcher::claude_hold) {
+        (
+            if matches!(reason, "direct_input" | "composer_blocked") {
+                "intervention"
+            } else {
+                "reconciling"
+            },
+            Some(reason),
+        )
     } else if unhealthy || selected.is_some_and(Dispatcher::blocked) {
         ("reconciling", Some("native_hold"))
     } else if manager.is_null() {
         ("ready", None)
     } else if manager["binding"].is_null() {
-        if manager["session"].is_null() && manager["resume_request"].is_object() {
-            ("parked", None)
-        } else {
-            ("starting", None)
-        }
+        ("starting", None)
     } else if !manager["input"].is_null() {
         ("waiting_for_turn", None)
     } else {
@@ -193,7 +206,10 @@ fn entry(
         "channel_id":channel,"guild_id":thread["guild_id"],"provider":provider,
         "state":state,"history_ready":history_ready,
         "prepared_admissions":prepared,"sending_admissions":sending,
-        "held_publications":held,"last_failure":failure,"next_action":doctor::route_action(state)
+        "held_publications":held,"last_failure":failure,
+        "next_action":doctor::route_help(state,failure.unwrap_or_default()),
+        "last_verified_at":selected.and_then(Dispatcher::verified_at),
+        "retry_at":selected.and_then(Dispatcher::launch_hold).and_then(|(_,at)|at)
     })
 }
 

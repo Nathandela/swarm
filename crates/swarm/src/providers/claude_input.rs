@@ -1,6 +1,8 @@
 //! Private bridge for Claude's prompt queue and its independent lifecycle guard.
+mod hold;
 use super::{agy_input, claude, codex_proof, codex_receipt as receipt};
 use crate::{ipc::field, supervisor::runtime};
+pub(crate) use hold::ManagerHold;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -65,27 +67,20 @@ impl Joined {
     }
 
     fn ready(&self) -> io::Result<&str> {
-        let error = |message| Err(io::Error::other(message));
         if self.revoked {
-            return error("Claude native input is retired; explicitly refresh this session");
+            return Err(io::Error::other(ManagerHold::Revoked));
         }
         if self.guard_recovering {
-            return error("Claude native input is waiting for fresh sender and guard proof; retry");
+            return Err(io::Error::other(ManagerHold::GuardRecovering));
         }
         let (Some(sender), Some((guard, guard_heard))) = (&self.sender, &self.guard) else {
-            return error(
-                "Claude native input is waiting for sender and guard registration; retry after the mods load",
-            );
+            return Err(io::Error::other(ManagerHold::GuardLoading));
         };
         if !self.sender_matches_guard(guard) {
-            return error(
-                "Claude native input identity could not be verified; explicitly refresh this session",
-            );
+            return Err(io::Error::other(ManagerHold::NativeIdentityMismatch));
         }
         if !self.sender_is_fresh() || guard_heard.elapsed() >= HEARTBEAT {
-            return error(
-                "Claude native input heartbeat expired; retry when the sender and guard are responsive",
-            );
+            return Err(io::Error::other(ManagerHold::HeartbeatExpired));
         }
         Ok(&sender.native_session_id)
     }
@@ -253,11 +248,22 @@ impl Broker {
     }
 
     pub(crate) fn manager_snapshot(&self) -> io::Result<Value> {
-        self.verify_manager_origin()?;
+        self.verify_manager_origin()
+            .map_err(|_| io::Error::other(ManagerHold::NativeIdentityMismatch))?;
         let joined = self.joined.lock().unwrap();
-        joined.ready()?;
-        let proof = joined.proof.as_ref().ok_or_else(refused)?;
-        codex_proof::Ledger::snapshot(&self.dir, proof.binding())
+        let session = joined.ready()?;
+        let proof = joined
+            .proof
+            .as_ref()
+            .ok_or_else(|| io::Error::other(ManagerHold::LedgerUnverified))?;
+        if proof.binding()["native_session_id"] != session
+            || proof.binding()["native_generation"] != self.generation
+        {
+            return Err(io::Error::other(ManagerHold::NativeIdentityMismatch));
+        }
+        proof
+            .claude_snapshot()
+            .map_err(|_| io::Error::other(ManagerHold::LedgerUnverified))
     }
 
     pub(crate) fn submit(&self, request: &Value) -> io::Result<Value> {
@@ -325,7 +331,7 @@ impl Broker {
             let _effect = crate::discord::lock_manager_mail_effect(&self.manager)?;
             let admission = &composer["manager_admission"];
             let proof = joined.proof.as_mut().ok_or_else(refused)?;
-            let evidence = codex_proof::Ledger::snapshot(&self.dir, proof.binding())?;
+            let evidence = proof.claude_snapshot()?;
             if admission["binding"] != *proof.binding()
                 || evidence["thread_state"] != "idle"
                 || evidence["externally_steered"] == true
@@ -414,6 +420,12 @@ impl Broker {
         let (path, request) = read_request(&mut reader, &self.auth)?;
         let (status, body) = match self.exchange(&path, &request) {
             Ok(data) => ("200 OK", serde_json::to_vec(&data)?),
+            Err(error)
+                if path == "/manager-tool-complete"
+                    && ManagerHold::from_error(&error) == Some(ManagerHold::HeartbeatExpired) =>
+            {
+                ("503 Service Unavailable", b"null".to_vec())
+            }
             Err(_) => ("409 Conflict", b"null".to_vec()),
         };
         write!(
@@ -439,15 +451,16 @@ impl Broker {
             None => 0,
         };
         if !matches!(path, "/guard" | "/exchange" | "/revoke") {
+            let (guard, heard) = joined.guard.as_ref().ok_or_else(refused)?;
             if joined.revoked
                 || joined.guard_recovering
                 || observation != joined.guard_observation
-                || joined
-                    .guard
-                    .as_ref()
-                    .is_none_or(|(guard, heard)| guard != &worker || heard.elapsed() >= HEARTBEAT)
+                || guard != &worker
             {
                 return Err(refused());
+            }
+            if heard.elapsed() >= HEARTBEAT {
+                return Err(io::Error::other(ManagerHold::HeartbeatExpired));
             }
             if self.manager.is_null() {
                 match path {
@@ -491,9 +504,7 @@ impl Broker {
                 joined.manager_initial_idle = true;
                 return Ok(Value::Null);
             }
-            if joined.ready().is_err() {
-                return Err(refused());
-            }
+            joined.ready()?;
             if path == "/manager-tool" {
                 self.verify_manager_origin()?;
             }
@@ -817,16 +828,28 @@ mod tests {
             sender_seen: Some(Instant::now()),
             ..Joined::default()
         };
-        assert!(state.ready().is_err());
+        assert_eq!(
+            ManagerHold::from_error(&state.ready().unwrap_err()),
+            Some(ManagerHold::GuardLoading)
+        );
         state.guard = Some((sender.clone(), Instant::now()));
-        assert!(state.ready().is_err());
+        assert_eq!(
+            ManagerHold::from_error(&state.ready().unwrap_err()),
+            Some(ManagerHold::NativeIdentityMismatch)
+        );
         sender.generation = "e39c2a76-8551-4ef2-9da3-be5ee2db0dba".into();
         state.guard = Some((sender.clone(), Instant::now() - HEARTBEAT));
-        assert!(state.ready().is_err());
+        assert_eq!(
+            ManagerHold::from_error(&state.ready().unwrap_err()),
+            Some(ManagerHold::HeartbeatExpired)
+        );
         state.guard = Some((sender.clone(), Instant::now()));
         assert_eq!(state.ready().unwrap(), sender.native_session_id);
         state.revoked = true;
-        assert!(state.ready().is_err());
+        assert_eq!(
+            ManagerHold::from_error(&state.ready().unwrap_err()),
+            Some(ManagerHold::Revoked)
+        );
     }
 
     #[test]

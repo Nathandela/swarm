@@ -276,7 +276,7 @@ fn rust_discussion(path: &Path, cfg: &Value) -> io::Result<Option<Value>> {
         cfg["dm_channel_id"],
         cfg["daemon_socket"]
     ]);
-    if !matches!(data["version"].as_u64(), Some(2 | 3))
+    if !matches!(data["version"].as_u64(), Some(2..=4))
         || data["identity"] != identity
         || !data["messages"].is_object()
         || !data["outbox"].is_object()

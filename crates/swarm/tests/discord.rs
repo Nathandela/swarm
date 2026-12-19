@@ -82,6 +82,48 @@ fn json_output(output: Output) -> Value {
 }
 
 #[test]
+fn personal_controls_help_and_invalid_arguments_do_not_contact_discord() {
+    let place = Place::new("controls-cli");
+    for arguments in [
+        &["--help"][..],
+        &["controls", "--help"],
+        &["controls", "install", "-h"],
+    ] {
+        let output = place.run(arguments);
+        assert!(output.status.success());
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains("controls show|install|remove"));
+        for flag in ["--state-dir", "--dry-run", "--voice-command"] {
+            assert!(help.contains(flag));
+        }
+    }
+    for arguments in [
+        &["controls"][..],
+        &["controls", "update"],
+        &["controls", "show", "--voice-command"],
+        &["controls", "remove", "--voice-command"],
+        &["controls", "install", "--dry-run", "--dry-run=false"],
+        &["controls", "install", "--state-dir", "--dry-run"],
+        &["controls", "install", "--unknown"],
+    ] {
+        assert_eq!(place.run(arguments).status.code(), Some(2));
+    }
+    let connector = place.installed();
+    let config = fs::read(connector.join("config.json")).unwrap();
+    let output = place.run(&[
+        "controls",
+        "install",
+        "--state-dir",
+        connector.to_str().unwrap(),
+        "--dry-run",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("custody"));
+    assert_eq!(fs::read(connector.join("config.json")).unwrap(), config);
+    assert!(!connector.join("rust-controls-v1.json").exists());
+}
+
+#[test]
 fn isolated_legacy_enrollment_replays_and_disconnects() {
     let place = Place::new("config");
     let token = place.private("token", "  token fixture  \n");

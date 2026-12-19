@@ -8,7 +8,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const ENTRY: &str = "swarm-discord-voice";
 const SOURCE: &str = include_str!("../../../../services/discord-voice/swarm-discord-voice");
@@ -132,16 +133,30 @@ impl Helper {
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
-        let status = self
+        let mut child = self
             .command()?
             .env_clear()
             .args(["--", ENTRY, "--check"])
-            .status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(invalid("codec, cipher or DAVE self-check failed"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
         }
+        Err(invalid("codec, cipher or DAVE self-check failed"))
     }
 
     pub(super) fn pinned(path: &Path, node: PathBuf) -> io::Result<Self> {
@@ -339,7 +354,8 @@ mod tests {
         drop(child.stdin.take());
         assert!(child.wait()?.success());
         assert!(held);
-        drop(runtime::lock(&path)?);
+        // A concurrent fork can retain the descriptor until its own exec.
+        drop(runtime::lock_for(&path, std::time::Duration::from_secs(2))?);
         fs::remove_dir_all(root)
     }
 

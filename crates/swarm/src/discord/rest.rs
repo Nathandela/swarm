@@ -1,6 +1,7 @@
 //! Discord v10 enrollment and read-side verification. Credentials stay in-process.
 #[cfg(test)]
 mod live_transport;
+pub(super) mod views;
 
 use super::config::{Config, invalid, load_token, snowflake};
 use crate::supervisor::mail_files::{self, Captured};
@@ -20,6 +21,7 @@ thread_local! {
 #[derive(Clone)]
 pub(super) struct Discord {
     agent: ureq::Agent,
+    message_pause: std::sync::Arc<std::sync::Mutex<Option<(Instant, Duration)>>>,
     authorization: String,
     #[cfg(test)]
     fixture_origin: Option<String>,
@@ -58,6 +60,7 @@ impl Discord {
             .timeout_global(Some(Duration::from_secs(8)))
             .build();
         Ok(Self {
+            message_pause: Default::default(),
             agent: config.into(),
             authorization,
             #[cfg(test)]
@@ -75,6 +78,7 @@ impl Discord {
             .build()
             .new_agent();
         Ok(Self {
+            message_pause: Default::default(),
             agent,
             authorization: format!("Bot {token}"),
             fixture_origin: Some(format!("http://127.0.0.1:{port}/api/v10")),
@@ -89,38 +93,150 @@ impl Discord {
         format!("{API}{path}")
     }
 
+    fn message_delay(&self) -> u64 {
+        let Ok(pause) = self.message_pause.lock() else {
+            return 60_000;
+        };
+        pause.map_or(0, |(at, wait)| {
+            let left = wait.saturating_sub(at.elapsed());
+            if left.is_zero() {
+                0
+            } else {
+                (left.as_millis() as u64).max(1)
+            }
+        })
+    }
+
+    pub(super) fn message_ready(&self) -> bool {
+        self.message_delay() == 0
+    }
+
+    pub(super) fn throttle_messages(&self, ms: u64) {
+        let delay = Duration::from_millis(ms);
+        if let Ok(mut pause) = self.message_pause.lock()
+            && pause.is_none_or(|(at, wait)| wait.saturating_sub(at.elapsed()) < delay)
+        {
+            *pause = Some((Instant::now(), delay));
+        }
+    }
+
     pub(super) fn request(&self, path: &str, body: Option<&Value>) -> io::Result<Value> {
+        if !self.message_ready() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Discord API rate limited the request",
+            ));
+        }
         let endpoint = self.endpoint(path);
         let response = match body {
             Some(body) => self
                 .agent
                 .post(&endpoint)
+                .config()
+                .http_status_as_error(false)
+                .build()
                 .header("Authorization", &self.authorization)
                 .send_json(body),
             None => self
                 .agent
                 .get(&endpoint)
+                .config()
+                .http_status_as_error(false)
+                .build()
                 .header("Authorization", &self.authorization)
                 .call(),
         };
-        let mut response = response.map_err(|err| match err {
-            ureq::Error::StatusCode(429) => {
-                io::Error::other("Discord API rate limited the request, try again later")
-            }
-            ureq::Error::StatusCode(404) => io::ErrorKind::NotFound.into(),
-            ureq::Error::StatusCode(401 | 403) => io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Discord API rejected the bot credential or permissions",
+        self.response(response, None)
+    }
+
+    pub(super) fn change_command(
+        &self,
+        application: &str,
+        id: Option<&str>,
+        body: Option<&Value>,
+    ) -> io::Result<Value> {
+        if !snowflake(application) || id.is_some_and(|id| !snowflake(id)) {
+            return Err(invalid("invalid Discord application command identity"));
+        }
+        let base = self.endpoint(&format!("/applications/{application}/commands"));
+        let (response, status) = match (id, body) {
+            (None, Some(data)) => (
+                self.agent
+                    .post(base)
+                    .config()
+                    .http_status_as_error(false)
+                    .build()
+                    .header("Authorization", &self.authorization)
+                    .send_json(data),
+                201,
             ),
-            ureq::Error::StatusCode(status) => {
-                io::Error::other(format!("Discord API returned HTTP {status}"))
+            (Some(id), Some(data)) => (
+                self.agent
+                    .patch(format!("{base}/{id}"))
+                    .config()
+                    .http_status_as_error(false)
+                    .build()
+                    .header("Authorization", &self.authorization)
+                    .send_json(data),
+                200,
+            ),
+            (Some(id), None) => (
+                self.agent
+                    .delete(format!("{base}/{id}"))
+                    .config()
+                    .http_status_as_error(false)
+                    .build()
+                    .header("Authorization", &self.authorization)
+                    .call(),
+                204,
+            ),
+            (None, None) => return Err(invalid("missing command ID")),
+        };
+        match response {
+            Ok(response) if status == 201 && response.status().as_u16() == 200 => {
+                Err(io::ErrorKind::AlreadyExists.into())
             }
-            _ => io::Error::other("Discord API transport failed"),
-        })?;
-        if !response.status().is_success() {
-            return Err(io::Error::other(
-                "Discord API returned an unexpected status",
-            ));
+            Ok(response) if status == 200 && matches!(response.status().as_u16(), 400 | 409) => {
+                Err(invalid(
+                    "Discord refused the rename. Check the application's commands for a /swarm conflict",
+                ))
+            }
+            response => self.response(response, Some(status)),
+        }
+    }
+
+    fn response(
+        &self,
+        response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+        expected_status: Option<u16>,
+    ) -> io::Result<Value> {
+        let mut response =
+            response.map_err(|_| io::Error::other("Discord API transport failed"))?;
+        match response.status().as_u16() {
+            200..=299
+                if expected_status.is_none_or(|status| status == response.status().as_u16()) => {}
+            429 => {
+                self.throttle_messages(retry_after_ms(&mut response).unwrap_or(60_000));
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Discord API rate limited the request",
+                ));
+            }
+            404 => return Err(io::ErrorKind::NotFound.into()),
+            401 | 403 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Discord API rejected the bot credential or permissions",
+                ));
+            }
+            status => {
+                return Err(io::Error::other(format!(
+                    "Discord API returned HTTP {status}"
+                )));
+            }
+        }
+        if expected_status == Some(204) {
+            return Ok(Value::Null);
         }
         response
             .body_mut()
@@ -128,6 +244,41 @@ impl Discord {
             .limit(MAX_RESPONSE)
             .read_json()
             .map_err(|_| invalid("invalid Discord API response"))
+    }
+
+    /// This endpoint uses only the one-shot interaction token. Never retry or log its URL.
+    pub(super) fn interaction_callback(
+        &self,
+        id: u64,
+        token: String,
+        text: &str,
+        deadline: Instant,
+    ) -> bool {
+        if id == 0
+            || !(1..=512).contains(&token.len())
+            || matches!(token.as_str(), "." | "..")
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            || text.trim().is_empty()
+            || text.encode_utf16().count() > 1900
+        {
+            return false;
+        }
+        let url = self.endpoint(&format!("/interactions/{id}/{token}/callback"));
+        let body = json!({"type":4,"data":{"content":text,"flags":64,
+            "allowed_mentions":{"parse":[],"replied_user":false}}});
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        self.agent
+            .post(url)
+            .config()
+            .timeout_global(Some(remaining))
+            .build()
+            .send_json(&body)
+            .is_ok_and(|response| response.status() == 204 && Instant::now() < deadline)
     }
 
     pub(super) fn notice_request(
@@ -373,6 +524,96 @@ impl Discord {
         if !snowflake(channel) || recipient.is_some_and(|id| !snowflake(id)) {
             return Post::Unconfirmed;
         }
+        let mut payload = json!({"content":body,"nonce":nonce,"enforce_nonce":true,"allowed_mentions":{"parse":[]}});
+        if let Some(id) = recipient {
+            payload["allowed_mentions"]["users"] = json!([id]);
+        }
+        self.send_message(channel, nonce, payload, files)
+    }
+
+    pub(super) fn post_quiet(
+        &self,
+        cfg: &Config,
+        nonce: &str,
+        text: &str,
+        files: &[Captured],
+    ) -> Post {
+        let id = cfg.text("dm_channel_id");
+        if cfg.text("mode") != "personal" || !snowflake(id) {
+            return Post::Unconfirmed;
+        }
+        self.send_message(
+            id,
+            nonce,
+            json!({"content":text,"nonce":nonce,"enforce_nonce":true,"flags":4096,
+            "allowed_mentions":{"parse":[],"replied_user":false}}),
+            files,
+        )
+    }
+
+    pub(super) fn quiet_receipt(&self, cfg: &Config, nonce: &str, text: &str) -> Post {
+        let channel = cfg.text("dm_channel_id");
+        if cfg.text("mode") != "personal"
+            || !snowflake(channel)
+            || text.is_empty()
+            || text.encode_utf16().count() > 1900
+            || nonce.len() > 25
+            || nonce.is_empty()
+        {
+            return Post::Unconfirmed;
+        }
+        let payload = json!({"content":text,"nonce":nonce,"enforce_nonce":true,"flags":4096,
+            "allowed_mentions":{"parse":[],"replied_user":false}});
+        match self.send_message(channel, nonce, payload, &[]) {
+            Post::Acknowledged(row)
+                if row["channel_id"] != channel
+                    || row["author"]["id"] != cfg.text("application_id")
+                    || row["author"]["bot"] != true
+                    || !row["webhook_id"].is_null()
+                    || row["nonce"] != nonce
+                    || row["content"] != text
+                    || !snowflake(crate::ipc::field(&row, "id"))
+                    || row["flags"].as_u64().unwrap_or(0) & 4096 == 0 =>
+            {
+                Post::Unconfirmed
+            }
+            result => result,
+        }
+    }
+
+    /// A reaction is a best-effort saved indicator. It never owns a request.
+    pub(super) fn saved_reaction(&self, cfg: &Config, id: &str) {
+        let channel = cfg.text("dm_channel_id");
+        if cfg.text("mode") != "personal"
+            || !self.message_ready()
+            || !snowflake(channel)
+            || !snowflake(id)
+        {
+            return;
+        }
+        let url = self.endpoint(&format!(
+            "/channels/{channel}/messages/{id}/reactions/%F0%9F%93%A5/@me"
+        ));
+        if let Ok(mut response) = self
+            .agent
+            .put(url)
+            .config()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .header("Authorization", &self.authorization)
+            .send_empty()
+            && response.status().as_u16() == 429
+        {
+            self.throttle_messages(retry_after_ms(&mut response).unwrap_or(60_000));
+        }
+    }
+
+    fn send_message(&self, channel: &str, nonce: &str, payload: Value, files: &[Captured]) -> Post {
+        let delay = self.message_delay();
+        if delay > 0 {
+            return Post::RateLimited(delay);
+        }
         let url = self.endpoint(&format!("/channels/{channel}/messages"));
         let request = self
             .agent
@@ -381,10 +622,6 @@ impl Discord {
             .http_status_as_error(false)
             .build()
             .header("Authorization", &self.authorization);
-        let mut payload = json!({"content":body,"nonce":nonce,"enforce_nonce":true,"allowed_mentions":{"parse":[]}});
-        if let Some(id) = recipient {
-            payload["allowed_mentions"]["users"] = json!([id]);
-        }
         let response = if files.is_empty() {
             request.send_json(payload)
         } else {
@@ -398,7 +635,11 @@ impl Discord {
                 )
                 .send(data.as_slice())
         };
-        post_outcome(response)
+        let outcome = post_outcome(response);
+        if let Post::RateLimited(ms) = outcome {
+            self.throttle_messages(ms);
+        }
+        outcome
     }
 
     pub(super) fn verify_dm(
@@ -546,10 +787,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_control_receipts_never_mention_and_share_one_retry_window() -> io::Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let cfg = Config(json!({"mode":"personal","dm_channel_id":"400","application_id":"3"}));
+        let api = Discord {
+            message_pause: Default::default(),
+            authorization: "Bot fixture".into(),
+            fixture_origin: Some(format!("http://{}", listener.local_addr()?)),
+            agent: ureq::Agent::config_builder()
+                .proxy(None)
+                .timeout_global(Some(Duration::from_secs(2)))
+                .build()
+                .new_agent(),
+        };
+        let other = api.clone();
+        let server = std::thread::spawn(move || -> io::Result<()> {
+            for i in 0..3 {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut reader = BufReader::new(&mut stream);
+                let mut first = String::new();
+                reader.read_line(&mut first)?;
+                let mut size = 0;
+                for line in reader.by_ref().lines() {
+                    let line = line?;
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = n.trim().parse().unwrap();
+                    }
+                }
+                if i == 2 {
+                    assert_eq!(
+                        first.trim_end(),
+                        "PUT /channels/400/messages/401/reactions/%F0%9F%93%A5/@me HTTP/1.1"
+                    );
+                    write!(
+                        stream,
+                        "HTTP/1.1 429 Throttled\r\nRetry-After: 30\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    )?;
+                    break;
+                }
+                assert_eq!(first.trim_end(), "POST /channels/400/messages HTTP/1.1");
+                let body: Value = serde_json::from_reader(reader.take(size))?;
+                assert_eq!(
+                    body,
+                    json!({"content":"@everyone","nonce":"abc","enforce_nonce":true,
+                    "flags":4096,"allowed_mentions":{"parse":[],"replied_user":false}})
+                );
+                let response = json!({"content":"@everyone","id":"402","nonce":"abc","flags":4096,
+                    "author":{"id":"3","bot":true},"channel_id":if i==0 {"400"} else {"500"}})
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                )?;
+            }
+            listener.set_nonblocking(true)?;
+            assert!(listener.accept().is_err());
+            Ok(())
+        });
+        assert!(matches!(
+            api.quiet_receipt(&cfg, "abc", "@everyone"),
+            Post::Acknowledged(_)
+        ));
+        assert!(matches!(
+            api.quiet_receipt(&cfg, "abc", "@everyone"),
+            Post::Unconfirmed
+        ));
+        api.saved_reaction(&cfg, "401");
+        assert!(!other.message_ready());
+        other.throttle_messages(1);
+        assert!(
+            matches!(other.post_publication(&cfg,"retry","body",&[]),Post::RateLimited(ms) if ms>20_000)
+        );
+        server.join().unwrap()
+    }
+
+    #[test]
     fn scheduled_notice_observes_the_longer_retry_header() {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let api = Discord {
+            message_pause: Default::default(),
             authorization: "Bot fixture".into(),
             fixture_origin: Some(format!("http://{}", listener.local_addr().unwrap())),
             agent: ureq::Agent::config_builder()
@@ -619,6 +942,7 @@ mod tests {
                 .unwrap();
         });
         let api = Discord {
+            message_pause: Default::default(),
             authorization: "Bot fixture".into(),
             fixture_origin: Some(origin),
             agent: ureq::Agent::config_builder()
@@ -709,6 +1033,7 @@ server.listen(0,'127.0.0.1',()=>console.log(server.address().port));"#;
         let roots = RootCerts::new_with_certs(&[Certificate::from_pem(&certificate).unwrap()]);
         let tls = TlsConfig::builder().root_certs(roots).build();
         let api = Discord {
+            message_pause: Default::default(),
             authorization: "Bot fixture".into(),
             fixture_origin: None,
             agent: ureq::Agent::config_builder()

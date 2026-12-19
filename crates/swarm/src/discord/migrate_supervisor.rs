@@ -59,7 +59,7 @@ fn peer_executable(pid: u32) -> io::Result<PathBuf> {
     ))
 }
 #[cfg(target_os = "linux")]
-fn peer_holds_lock(pid: u32, _: &Path, lock: &fs::File) -> io::Result<bool> {
+pub(super) fn peer_holds_lock(pid: u32, _: &Path, lock: &fs::File) -> io::Result<bool> {
     let expected = lock.metadata()?;
     let proc = PathBuf::from(format!("/proc/{pid}"));
     for entry in fs::read_dir(proc.join("fdinfo"))?.take(4096) {
@@ -100,7 +100,7 @@ fn peer_holds_lock(pid: u32, _: &Path, lock: &fs::File) -> io::Result<bool> {
 }
 
 #[cfg(target_os = "macos")]
-fn peer_holds_lock(pid: u32, path: &Path, lock: &fs::File) -> io::Result<bool> {
+pub(super) fn peer_holds_lock(pid: u32, path: &Path, lock: &fs::File) -> io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
     unsafe extern "C" {
         fn proc_listpidspath(

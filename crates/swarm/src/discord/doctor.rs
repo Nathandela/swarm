@@ -26,6 +26,43 @@ pub(super) fn route_action(state: &str) -> Option<&'static str> {
     })
 }
 
+pub(super) fn route_help(state: &str, reason: &str) -> Option<&'static str> {
+    if !matches!(state, "reconciling" | "intervention") {
+        return route_action(state);
+    }
+    Some(match reason {
+        "idle_resume_unproven" => {
+            "Codex could not verify the idle thread. Inspect the original session before retrying."
+        }
+        "resume_unverified" | "launch_unconfirmed" => {
+            "Launch unconfirmed. Check the original session on the board before sending the task again."
+        }
+        "recovery_backoff" => "Codex stopped before input. A checked retry is pending.",
+        "recovery_exhausted" => {
+            "Automatic recovery stopped. Inspect the last Codex launch on the board."
+        }
+        "recovery_source_changed" => {
+            "The original message changed. Check /swarm queue before continuing."
+        }
+        "guard_loading" => "Claude is loading its tools. Waiting for the input guard.",
+        "guard_recovering" => "Checking Claude’s input connection. Keep the session open.",
+        "heartbeat_expired" | "broker_unavailable" => {
+            "Claude is no longer reporting input readiness. Check the bound session locally."
+        }
+        "tool_closure_pending" => "Claude has an open tool call. Check its result before retrying.",
+        "native_identity_mismatch" | "ledger_unverified" | "revoked" => {
+            "Claude’s session could not be verified. Inspect its original binding locally."
+        }
+        "composer_blocked" => {
+            "Check the Claude terminal for a draft, permission request or dialog."
+        }
+        "receipt_commit" => {
+            "Storage confirmation failed. Check disk space and reconcile local receipts."
+        }
+        _ => return route_action(state),
+    })
+}
+
 pub(super) fn route_findings(status: &Value, selected: Option<&str>) -> Vec<Value> {
     status["connector"]["routes"]
         .as_array()
@@ -38,7 +75,7 @@ pub(super) fn route_findings(status: &Value, selected: Option<&str>) -> Vec<Valu
                 return None;
             }
             let state = row["state"].as_str()?;
-            let action = route_action(state)?;
+            let action = route_help(state, row["last_failure"].as_str().unwrap_or_default())?;
             Some(
                 json!({"check":format!("discussion {channel}"), "status":"warn",
                 "detail":state,"fix":action}),

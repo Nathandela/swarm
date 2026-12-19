@@ -14,9 +14,21 @@ pub(super) fn retire_settled_publications(next: &mut Value, now: u64) {
             })
             .map(|entry| entry["proof"]["source_id"].clone())
             .collect();
-        rows.retain(|nonce, entry| !settled(next, nonce, entry, now, &unsent_notices));
+        rows.retain(|nonce, entry| {
+            !settled(next, nonce, entry, now, &unsent_notices)
+                || !replies::remember_publication(next, nonce, entry)
+        });
     }
     next["outbox"] = outbox;
+}
+
+pub(super) fn confirmed(entry: &Value) -> bool {
+    entry["state"] == "sent"
+        && snowflake(field(entry, "message_id"))
+        && entry["retry_at"].is_null()
+        && ["gateway_seen", "history_seen", "rest_acknowledged"]
+            .iter()
+            .any(|kind| entry[*kind] == true)
 }
 
 fn settled(data: &Value, nonce: &str, entry: &Value, now: u64, unsent_notices: &[Value]) -> bool {
@@ -41,6 +53,12 @@ fn settled(data: &Value, nonce: &str, entry: &Value, now: u64, unsent_notices: &
     let quiet_watch = source["state"] == "accepted"
         && !completion["proof"]["quiet"].is_null()
         && (completion["quiet_at"].is_null() || unsent_notices.contains(&proof["source_id"]));
+    if entry["state"] == "aggregated" {
+        return !pinned
+            && verify_publication(nonce, entry).is_ok()
+            && presentation::watches::settled_locally(data, entry)
+            && presentation::watches::releasable(data, entry);
+    }
     let expired = match field(proof, "kind") {
         // An ordinary publication carries no kind.
         "" => proof["kind"].is_null(),
@@ -56,18 +74,14 @@ fn settled(data: &Value, nonce: &str, entry: &Value, now: u64, unsent_notices: &
         // A kind this build does not know may have readers it cannot see.
         _ => false,
     };
-    entry["state"] == "sent"
-        && snowflake(field(entry, "message_id"))
-        && entry["retry_at"].is_null()
-        && ["gateway_seen", "history_seen", "rest_acknowledged"]
-            .iter()
-            .any(|kind| entry[*kind] == true)
+    confirmed(entry)
         && verify_publication(nonce, entry).is_ok()
         && !pinned
+        && !presentation::pinned(data, nonce)
         && manager["activation_hold"]["notice_nonce"] != nonce
         && matches!(
             source["state"].as_str(),
-            Some("accepted" | "withdrawn" | "rejected")
+            Some("accepted" | "withdrawn" | "rejected" | "cancelled")
         )
         && !quiet_watch
         && expired

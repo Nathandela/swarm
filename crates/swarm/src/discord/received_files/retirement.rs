@@ -1,4 +1,4 @@
-//! Only a newly withdrawn, never dispatched personal DM can surrender its bundle.
+//! Only a newly withdrawn or cancelled, never dispatched personal DM can surrender its bundle.
 use super::*;
 use crate::discord::{config::Config, receipt::Inbox, schedule_notice};
 use std::collections::BTreeMap;
@@ -58,7 +58,7 @@ fn open_store(place: &Path, inbox: &Inbox) -> io::Result<File> {
     Ok(store)
 }
 
-fn unreferenced(data: &Value, id: &str, key: &str) -> bool {
+fn unreferenced(data: &Value, id: &str, key: &str, slots: &[(PathBuf, Value)]) -> bool {
     let source = &data["messages"][id];
     let referenced = |v: &Value| {
         let bytes = v.to_string();
@@ -71,19 +71,26 @@ fn unreferenced(data: &Value, id: &str, key: &str) -> bool {
             .iter()
             .any(|token| token.is_empty() || bytes.contains(&format!(r#""{token}""#)))
     };
-    data.as_object().is_some_and(|rows| {
-        rows.iter().all(|(field, value)| match field.as_str() {
-            "version" | "identity" | "history_cursor" | "consent_floor" => true,
-            "messages" => value.as_object().is_some_and(|messages| {
-                messages
-                    .iter()
-                    .all(|(other, row)| other == id || !referenced(row))
-            }),
-            "manager" | "outbox" | "worker_inputs" | "worker_delivery" | "worker_excluded"
-            | "late_invalidations" | "late_operations" => !referenced(value),
-            _ => false,
+    !slots.iter().any(|(_, snapshot)| referenced(snapshot))
+        && data.as_object().is_some_and(|rows| {
+            rows.iter().all(|(field, value)| match field.as_str() {
+                "version"
+                | "identity"
+                | "history_cursor"
+                | "consent_floor"
+                | "replies_enabled_after_message_id"
+                | "reply_deliveries"
+                | "reply_guidance" => true,
+                "messages" => value.as_object().is_some_and(|messages| {
+                    messages
+                        .iter()
+                        .all(|(other, row)| other == id || !referenced(row))
+                }),
+                "manager" | "outbox" | "worker_inputs" | "worker_delivery" | "worker_excluded"
+                | "late_invalidations" | "late_operations" | "reply_routes" => !referenced(value),
+                _ => false,
+            })
         })
-    })
 }
 
 fn inventory(dir: &File) -> io::Result<Inventory> {
@@ -132,7 +139,7 @@ fn identity(dir: &File) -> io::Result<Value> {
     Ok(json!([m.dev(), m.ino()]))
 }
 
-// Caller has durably withdrawn the source and locked and reread that exact inbox.
+// Caller has durably terminated the source and locked and reread that exact inbox.
 pub(in crate::discord) fn certify(
     place: &Path,
     inbox: &Inbox,
@@ -152,12 +159,13 @@ pub(in crate::discord) fn certify(
     let operation = format!("da_{}", &hash(&json!([identity_fields[0], id]))?[..32]);
     if !snowflake(id)
         || old["state"] != "prepared"
+        || !matches!(row["state"].as_str(), Some("withdrawn" | "cancelled"))
         || !text.ends_with(&format!("{PROMPT_HEADER}{}", prompt_files(files)))
         || row
             != &json!({"operation_id":operation, "revision":revision,
             "route":{"guild_id":"","channel_id":channel,"message_id":id},
             "author":{"id":author},"authority":"owner_direct","supervisor_socket":identity_fields[4],
-            "state":"withdrawn","edited_at":null,"received_files":files})
+            "state":row["state"],"edited_at":null,"received_files":files})
     {
         return Err(hold());
     }
@@ -182,7 +190,7 @@ pub(in crate::discord) fn certify(
     let dir = File::from(openat(&store, &key, DIRECTORY, Mode::empty())?);
     check_stage(&store, &key, &dir)?;
     let members = inventory(&dir)?;
-    if !unreferenced(data, id, &key)
+    if !unreferenced(data, id, &key, &slot_snapshots(&place)?)
         || members.len() != assets.len() + 1
         || runtime::read_json(&path.join("manifest.json"))? != *files
     {
@@ -217,7 +225,7 @@ pub(in crate::discord) fn collect(inbox: &Inbox, place: &Path, now: u64) -> io::
         .ok_or_else(hold)?
         .iter()
         .filter(|(_, row)| {
-            row["state"] == "withdrawn"
+            matches!(row["state"].as_str(), Some("withdrawn" | "cancelled"))
                 && row["retired_attachments"]["at"]
                     .as_u64()
                     .is_some_and(|at| at > 0 && now.saturating_sub(at) >= GRACE)
@@ -228,6 +236,7 @@ pub(in crate::discord) fn collect(inbox: &Inbox, place: &Path, now: u64) -> io::
     }
     let _writer = inbox.late_writer()?;
     let store = open_store(place, inbox)?;
+    let slots = slot_snapshots(&place.canonicalize()?)?;
     for (id, row) in due {
         let proof = &row["retired_attachments"];
         let key = proof["key"].as_str().ok_or_else(hold)?;
@@ -254,7 +263,7 @@ pub(in crate::discord) fn collect(inbox: &Inbox, place: &Path, now: u64) -> io::
             .ok_or_else(hold)?;
         if seal != hash(&json!([data["identity"], id, terminal]))?
             || proof["store"] != identity(&store)?
-            || !unreferenced(data, id, key)
+            || !unreferenced(data, id, key, &slots)
         {
             continue;
         }
@@ -351,6 +360,48 @@ mod tests {
         collect(&inbox, &place, at + GRACE + 1).unwrap();
         assert!(inbox.admit(&source).unwrap().is_none());
         assert_eq!(inbox.late_source("11"), &terminal);
+        fs::remove_dir_all(place).unwrap();
+    }
+
+    #[test]
+    fn cancelled_dm_pins_attachments_through_grace_and_live_references() {
+        use crate::discord::receipt::queue::{Outcome, Tickets};
+
+        let (place, cfg, mut inbox, source, path) = fixture();
+        let mut tickets = Tickets::default();
+        let view = tickets.snapshot(&inbox, &cfg, "primary", "grant").unwrap();
+        let code = view.items[0].code.as_ref().unwrap();
+        let outcome = tickets
+            .cancel(
+                &mut inbox,
+                &cfg,
+                ("primary", "grant"),
+                code,
+                |_| Ok(Some(source.clone())),
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(outcome, Outcome::Cancelled);
+        drop(inbox);
+        let mut inbox = Inbox::open(&place, &cfg).unwrap();
+        inbox.retention_lease = Some(runtime::lock(&place.join("bridge.lock")).unwrap());
+        let terminal = inbox.message("11").clone();
+        assert_eq!(terminal["state"], "cancelled");
+        let at = terminal["retired_attachments"]["at"].as_u64().unwrap();
+        collect(&inbox, &place, at + GRACE - 1).unwrap();
+        assert!(path.exists());
+        for key in ["decisions", "watches"] {
+            inbox
+                .set_manager(json!({(key):{"source_id":"11"}}))
+                .unwrap();
+            collect(&inbox, &place, at + GRACE).unwrap();
+            assert!(path.exists());
+        }
+        inbox.set_manager(Value::Null).unwrap();
+        collect(&inbox, &place, at + GRACE).unwrap();
+        assert!(!path.exists());
+        assert!(inbox.admit(&source).unwrap().is_none());
+        assert_eq!(inbox.message("11"), &terminal);
         fs::remove_dir_all(place).unwrap();
     }
 

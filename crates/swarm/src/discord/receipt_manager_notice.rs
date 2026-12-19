@@ -69,7 +69,9 @@ pub(super) fn verify(key: &str, entry: &Value) -> io::Result<()> {
         _ => false,
     };
     let unbound = proof["cause"] == "disabled";
-    if proof.as_object().is_none_or(|fields| fields.len() != 9)
+    if proof
+        .as_object()
+        .is_none_or(|fields| fields.len() != 9 + usize::from(proof["discussion_slot"].is_string()))
         || proof["kind"] != KIND
         || !valid_state
         || proof["installation_id"].as_str().is_none_or(str::is_empty)
@@ -83,7 +85,7 @@ pub(super) fn verify(key: &str, entry: &Value) -> io::Result<()> {
             .is_none_or(|n| n == 0 && !unbound)
         || !snowflake(field(proof, "channel_id"))
         || !known_body(field(proof, "cause"), field(proof, "body"))
-        || entry["body"] != proof["body"]
+        || entry["body"] != labeled(&proof["discussion_slot"], field(proof, "body").to_owned())?
         || entry["proof_digest"] != hash(proof)?
         || nonce(proof)? != key
     {
@@ -154,10 +156,12 @@ impl Inbox {
             return Ok(());
         }
         let manager = &self.data["manager"];
-        let proof = json!({"kind":KIND,"installation_id":self.identity()[0],
+        let mut proof = json!({"kind":KIND,"installation_id":self.identity()[0],
             "conversation_id":field(&manager["launch"]["manager"], "conversation_id"),"source_id":source_id,
             "revision":source["revision"],"cause":cause,"generation":manager["generation"].as_u64().unwrap_or(0),
             "channel_id":source["route"]["channel_id"],"body":body});
+        self.bind_slot(&mut proof);
+        let body = labeled(&proof["discussion_slot"], body.to_owned())?;
         let key = nonce(&proof)?;
         if !self.data["outbox"][&key].is_null() {
             return Ok(());

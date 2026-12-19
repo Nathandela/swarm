@@ -521,6 +521,7 @@ impl Binding {
 pub(crate) fn prepare(
     program: &Path,
     cwd: &Path,
+    exec_dir: &Path,
     worker: &str,
     options: &Value,
     env: &[(String, String)],
@@ -536,8 +537,14 @@ pub(crate) fn prepare(
     let mut args = super::prefix(options);
     args.extend(["gateway".into(), "ensure".into()]);
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let ensured =
-        super::super::command_output(program, cwd, env, &args, Duration::from_secs(60), 65536)?;
+    let ensured = super::super::command_output(
+        program,
+        exec_dir,
+        env,
+        &args,
+        Duration::from_secs(60),
+        65536,
+    )?;
     let ensured: Value = serde_json::from_str(&ensured)?;
     let endpoint = &ensured["endpoint"];
     let home = field(endpoint, "profile_id");

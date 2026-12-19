@@ -1,10 +1,11 @@
 //! Discord connector. Personal calls and guild worker admissions each own their Gateway event order.
 use super::config::{Config, Place, invalid, snowflake};
+use super::controls::{Personal, registration};
 use super::enrolled_worker::authority::Service as Authority;
 use super::{
     dispatcher::Dispatcher,
     gateway,
-    receipt::{Inbox, Observation},
+    receipt::{Inbox, Observation, PersonalTargets},
     rest::Discord,
 };
 use crate::socket::DeadlineReader;
@@ -18,7 +19,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-mod routes;
+pub(super) mod routes;
 
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
@@ -33,15 +34,53 @@ pub(super) fn run(place: &Place, cfg: &Config, unattended: bool) -> io::Result<(
     let mut bridge = Bridge::new(place.dir.join("bridge.sock"), listener)?;
     let lock = lease.metadata()?;
     bridge.lock_id = (lock.dev(), lock.ino());
-    if cfg.managed() {
-        super::unit::ensure_supervisor(cfg, unattended)?;
+    let _call_listener = super::call_runtime::listen(cfg, &place.dir, &bridge.calls)?;
+    let api = Discord::connect(cfg)?;
+    api.verify_app(cfg)?;
+    let mut initial = None;
+    if personal {
+        api.verify_dm(cfg, None)?;
+        match registration::verified(place, cfg, &api) {
+            Ok(Some(reg)) => {
+                let mut controls = Personal::start(place, cfg, &api, reg, &bridge.calls)?;
+                // The first connection can answer read commands during disk and supervisor recovery.
+                if !cfg.0["calls"].is_object() || controls.command_voice() {
+                    match gateway::open(cfg) {
+                        Ok((socket, cursor)) => {
+                            let (voice, callbacks) = controls.connect()?;
+                            initial = Some(super::call_runtime::Driver::start_with_controls(
+                                socket,
+                                cursor,
+                                cfg,
+                                &place.dir,
+                                None,
+                                &bridge.calls,
+                                voice,
+                                Some(callbacks),
+                            ));
+                        }
+                        Err(e) if budget_pause(&e).is_some() => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                bridge.controls = Some(controls);
+            }
+            Ok(None) => {}
+            Err(_) => eprintln!("discord: personal commands unverified, serving text only"),
+        }
+    }
+    if cfg.managed()
+        && let Err(err) = super::unit::ensure_supervisor(cfg, unattended)
+    {
+        if !personal {
+            return Err(err);
+        }
+        eprintln!("discord: supervisor unavailable, saving verified personal messages");
     }
     let mut inbox = Inbox::open(&place.dir, cfg)?;
     if personal {
         inbox.retention_lease = Some(lease.try_clone()?);
     }
-    let api = Discord::connect(cfg)?;
-    api.verify_app(cfg)?;
     if unattended
         && cfg.managed()
         && let Err(error) = super::linked_board::record(&place.dir)
@@ -49,7 +88,7 @@ pub(super) fn run(place: &Place, cfg: &Config, unattended: bool) -> io::Result<(
         eprintln!("discord: main board registration: {error}");
     }
     if personal {
-        run_personal(place, cfg, bridge, inbox, api)
+        run_personal(place, cfg, bridge, inbox, api, initial)
     } else {
         run_guild(place, cfg, bridge, inbox, api, VecDeque::new())
     }
@@ -61,15 +100,20 @@ fn run_personal(
     mut bridge: Bridge,
     mut inbox: Inbox,
     api: Discord,
+    mut initial: Option<super::call_runtime::Driver>,
 ) -> io::Result<()> {
-    api.verify_dm(cfg, None)?;
-    if inbox.cursor().is_none() {
+    if inbox.replies_floor().is_none() {
         let baseline = api.owner_history(cfg, "", 1)?;
         let baseline = baseline
             .first()
             .and_then(|message| message["id"].as_str())
             .unwrap_or("");
-        inbox.checkpoint(baseline)?;
+        inbox.enable_replies(baseline)?;
+    }
+    if let Some(controls) = &bridge.controls
+        && controls.open_slots().is_err()
+    {
+        eprintln!("discord: selected voice discussions unavailable, preserving primary text");
     }
     let (mut dispatcher, enrolled) = bridge
         .dispatcher(open_dispatcher(cfg, &inbox, &place.dir))
@@ -80,21 +124,53 @@ fn run_personal(
     let mut dispatch_wait = None;
     let mut worker_read_after = None;
     let mut worker_send = None;
+    let mut retry_route = None;
+    let mut next_repair = Instant::now();
     let mut reconnect = false;
     'gateway: loop {
-        let Some((driver, scope)) = personal_gateway(
-            place,
-            cfg,
-            &bridge,
-            &mut inbox,
-            &api,
-            dispatcher.as_ref(),
-            reconnect,
-        )?
-        else {
+        let connection = if let Some(driver) = initial.take() {
+            Some((driver, None))
+        } else {
+            personal_gateway(
+                place,
+                cfg,
+                &mut bridge,
+                &mut inbox,
+                dispatcher.as_ref(),
+                reconnect,
+            )?
+        };
+        let Some((driver, scope)) = connection else {
             return Ok(());
         };
         reconnect = true;
+        let mut backoff = Backoff::default();
+        while let Err(error) = repair(
+            &mut inbox,
+            |before| api.owner_history(cfg, before, 100),
+            |id| api.owner_message(cfg, id),
+            &bridge.controls,
+        ) {
+            inbox.ensure_healthy()?;
+            driver
+                .discussion_ready
+                .store(false, std::sync::atomic::Ordering::Release);
+            if let Some(controls) = &mut bridge.controls {
+                controls.refresh(&inbox, dispatcher.as_ref(), true);
+                if !controls.connected() {
+                    continue 'gateway;
+                }
+            }
+            if serve_for(&bridge, cfg, &mut inbox, backoff.after(&error))? {
+                return Ok(());
+            }
+            if driver.disconnected() {
+                continue 'gateway;
+            }
+        }
+        if let Some(controls) = &bridge.controls {
+            controls.ready();
+        }
         if dispatcher.is_none() {
             eprintln!(
                 "discord: personal Gateway connected. Verified requests are queued locally pending native dispatcher support."
@@ -102,6 +178,13 @@ fn run_personal(
         }
         let mut next = Instant::now();
         loop {
+            if let Some(controls) = &mut bridge.controls {
+                controls.tick(
+                    &mut inbox,
+                    dispatcher.as_ref(),
+                    held(&dispatch_wait, dispatcher.as_ref()),
+                )?;
+            }
             if bridge.serve(
                 cfg,
                 &mut inbox,
@@ -119,7 +202,7 @@ fn run_personal(
                 return Ok(());
             }
             if let Some(event) = pending_event.take() {
-                match ingest(cfg, &mut inbox, &event, |id| api.owner_message(cfg, id)) {
+                match ingest_personal(cfg, &mut inbox, &event, &api, &bridge.controls) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         pending_event = Some(event);
@@ -134,7 +217,7 @@ fn run_personal(
                 .min(Duration::from_millis(200));
             match driver.inbound.recv_timeout(wait) {
                 Ok(Ok(super::call_runtime::Ingress::Discord(event))) => {
-                    match ingest(cfg, &mut inbox, &event, |id| api.owner_message(cfg, id)) {
+                    match ingest_personal(cfg, &mut inbox, &event, &api, &bridge.controls) {
                         Ok(()) => {}
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             pending_event = Some(event)
@@ -145,6 +228,14 @@ fn run_personal(
                     continue;
                 }
                 Ok(Ok(super::call_runtime::Ingress::Transcript(origin, text))) => {
+                    if let Some(controls) = &bridge.controls
+                        && controls.command_voice()
+                    {
+                        if controls.transcript(origin, text).is_err() {
+                            controls.revoke_voice();
+                        }
+                        continue;
+                    }
                     if let Some(scope) = &scope
                         && ready(
                             &inbox,
@@ -164,6 +255,15 @@ fn run_personal(
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
             if Instant::now() >= next {
+                if Instant::now() >= next_repair {
+                    let _ = inbox.retry_personal(
+                        |id| api.owner_message(cfg, id),
+                        &bridge.controls,
+                        &mut retry_route,
+                    );
+                    inbox.ensure_healthy()?;
+                    next_repair = Instant::now() + Duration::from_secs(5);
+                }
                 super::worker::tick(
                     cfg,
                     &mut inbox,
@@ -194,7 +294,9 @@ fn run_personal(
                             );
                             _enrolled = authority;
                             dispatcher = Some(found);
-                            if cfg.0["calls"].is_object() {
+                            if cfg.0["calls"].is_object()
+                                && cfg.0["calls"]["mode"] != "personal-command"
+                            {
                                 // Calls start with the Gateway reader, so only a new one
                                 // takes them under the adopted dispatcher's scope.
                                 continue 'gateway;
@@ -214,28 +316,47 @@ fn run_personal(
                         Duration::from_secs(1)
                     };
             }
+            inbox.tick_views(place, cfg, &api)?;
         }
     }
 }
 
-/// Opens the personal Gateway, repairs the DMs it missed and starts its reader.
+fn ingest_personal(
+    cfg: &Config,
+    inbox: &mut Inbox,
+    event: &Value,
+    api: &Discord,
+    controls: &Option<Personal>,
+) -> io::Result<()> {
+    let id = crate::ipc::field(&event["d"], "id");
+    let new = event["t"] == "MESSAGE_CREATE"
+        && event["d"]["author"]["id"] == cfg.text("owner_id")
+        && event["d"]["channel_id"] == cfg.text("dm_channel_id")
+        && snowflake(id)
+        && inbox.message(id).is_null();
+    ingest_routed(cfg, inbox, event, |id| api.owner_message(cfg, id), controls)?;
+    if new
+        && let Some(controls) = controls
+        && inbox.message(id)["state"] == "prepared"
+    {
+        controls.saved(id);
+    }
+    Ok(())
+}
+
+/// Start the reader before waiting for channel history or a native manager.
 /// Calls run only under a dispatcher's scope. `None` means a stop arrived while waiting.
 fn personal_gateway(
     place: &Place,
     cfg: &Config,
-    bridge: &Bridge,
+    bridge: &mut Bridge,
     inbox: &mut Inbox,
-    api: &Discord,
     dispatcher: Option<&Dispatcher>,
     reconnect: bool,
 ) -> io::Result<Option<(super::call_runtime::Driver, Option<Value>)>> {
     let Some((socket, cursor)) = open_gateway(
         inbox,
-        |inbox| {
-            let connection = gateway::open(cfg)?;
-            repair(inbox, |before| api.owner_history(cfg, before, 100))?;
-            Ok(connection)
-        },
+        |_| gateway::open(cfg),
         |inbox, pause| serve_for(bridge, cfg, inbox, pause),
         reconnect,
     )?
@@ -248,14 +369,28 @@ fn personal_gateway(
         Ok(_) => dispatcher.map(|dispatcher| dispatcher.scope(cfg)),
         Err(_) => None,
     };
-    let driver = super::call_runtime::Driver::start(
-        socket,
-        cursor,
-        cfg,
-        &place.dir,
-        scope.clone(),
-        &bridge.calls,
-    );
+    let driver = if let Some(controls) = &mut bridge.controls {
+        let (voice, callbacks) = controls.connect()?;
+        super::call_runtime::Driver::start_with_controls(
+            socket,
+            cursor,
+            cfg,
+            &place.dir,
+            scope.clone(),
+            &bridge.calls,
+            voice,
+            Some(callbacks),
+        )
+    } else {
+        super::call_runtime::Driver::start(
+            socket,
+            cursor,
+            cfg,
+            &place.dir,
+            scope.clone(),
+            &bridge.calls,
+        )
+    };
     drop(call_start);
     Ok(Some((driver, scope)))
 }
@@ -1078,9 +1213,11 @@ fn checkpoint_linked(inbox: &mut Inbox, event: &Value) -> io::Result<()> {
     Ok(())
 }
 
-fn repair(
+pub(super) fn repair(
     inbox: &mut Inbox,
     mut page: impl FnMut(&str) -> io::Result<Vec<Value>>,
+    mut current: impl FnMut(&str) -> io::Result<Option<Value>>,
+    targets: &impl PersonalTargets,
 ) -> io::Result<()> {
     let cursor = inbox
         .cursor()
@@ -1088,7 +1225,6 @@ fn repair(
         .parse::<u64>()
         .unwrap_or_default();
     let pending: std::collections::BTreeSet<_> = inbox.pending_ids().into_iter().collect();
-    let lower = pending.first().copied().unwrap_or(cursor).min(cursor);
     let mut before = String::new();
     let mut snapshots = std::collections::BTreeMap::new();
     for _ in 0..4 {
@@ -1110,23 +1246,85 @@ fn repair(
                 ));
             }
         }
-        if rows.len() < 100 || lowest <= lower {
+        if rows.len() < 100 || lowest <= cursor {
             let newest = snapshots.last_key_value().map(|(id, _)| id.to_string());
-            for (&id, row) in &snapshots {
-                inbox.observe(row, Observation::History)?;
+            let cards: std::collections::BTreeSet<_> =
+                inbox.active_card_ids().into_iter().collect();
+            let mut reconcile: std::collections::BTreeSet<_> = snapshots.keys().copied().collect();
+            reconcile.extend(&pending);
+            reconcile.extend(inbox.history_references());
+            for id in &cards {
+                if !snowflake(id) {
+                    return Err(invalid("invalid personal decision reference"));
+                }
+                reconcile.insert(id.parse::<u64>().unwrap());
+            }
+            for id in reconcile {
                 let key = id.to_string();
+                // A very old pending message must not extend the contiguous history window.
+                let exact;
+                let row = if id < lowest && rows.len() == 100 {
+                    exact = current(&key)?;
+                    if exact.as_ref().is_some_and(|row| {
+                        row["id"] != key
+                            || row["channel_id"] != inbox.late_data()["identity"][3]
+                            || !row["guild_id"].is_null()
+                    }) {
+                        return Err(invalid(
+                            "personal history recheck returned a different source",
+                        ));
+                    }
+                    exact.as_ref()
+                } else {
+                    snapshots.get(&id)
+                };
+                if cards.contains(&key) {
+                    inbox.check_card_history(&key, row)?;
+                }
                 if inbox.late_source_known(&key) {
-                    if super::late_mail::proposal::source_changed(inbox, &key, row) {
+                    if row.is_none_or(|row| {
+                        super::late_mail::proposal::source_changed(inbox, &key, row)
+                    }) {
                         inbox.invalidate_late(&key)?;
                     }
                     continue;
                 }
-                if inbox.admit(row)?.is_none() && pending.contains(&id) {
-                    inbox.withdraw(&id.to_string())?;
+                if let Some(row) = row {
+                    if row["author"]["id"] == inbox.late_data()["identity"][1] {
+                        inbox.observe(row, Observation::History)?;
+                        targets.observe(row, Observation::History)?;
+                    }
+                    if inbox
+                        .route_personal(
+                            row,
+                            |requested| {
+                                if requested == key && id < lowest {
+                                    Ok(Some(row.clone()))
+                                } else {
+                                    current(requested)
+                                }
+                            },
+                            targets,
+                        )?
+                        .is_some()
+                    {
+                        continue;
+                    }
+                }
+                if pending.contains(&id) {
+                    inbox.withdraw(&key)?;
                 }
             }
-            for id in pending.iter().filter(|id| !snapshots.contains_key(id)) {
-                inbox.withdraw(&id.to_string())?;
+            let mut routed: std::collections::BTreeSet<_> =
+                inbox.pending_routes().into_iter().collect();
+            routed.extend(targets.pending()?);
+            for id in routed {
+                if !id
+                    .parse::<u64>()
+                    .is_ok_and(|id| snapshots.contains_key(&id))
+                {
+                    inbox.repair_personal(&id, &mut current, targets)?;
+                }
             }
             if let Some(newest) = newest {
                 inbox.checkpoint(&newest)?;
@@ -1141,11 +1339,22 @@ fn repair(
     ))
 }
 
+#[cfg(test)]
 pub(super) fn ingest(
     cfg: &Config,
     inbox: &mut Inbox,
     event: &Value,
-    current: impl FnOnce(&str) -> io::Result<Option<Value>>,
+    current: impl FnMut(&str) -> io::Result<Option<Value>>,
+) -> io::Result<()> {
+    ingest_routed(cfg, inbox, event, current, &())
+}
+
+pub(super) fn ingest_routed(
+    cfg: &Config,
+    inbox: &mut Inbox,
+    event: &Value,
+    mut current: impl FnMut(&str) -> io::Result<Option<Value>>,
+    targets: &impl PersonalTargets,
 ) -> io::Result<()> {
     let message = &event["d"];
     let channel = cfg.text("dm_channel_id");
@@ -1162,7 +1371,7 @@ pub(super) fn ingest(
                 if inbox.late_source_known(id) {
                     inbox.invalidate_late(id)?;
                 } else {
-                    inbox.withdraw(id)?;
+                    inbox.withdraw_personal(id, targets)?;
                 }
             }
         }
@@ -1177,17 +1386,7 @@ pub(super) fn ingest(
     match event["t"].as_str() {
         Some("MESSAGE_CREATE") if message["author"]["id"] == cfg.text("application_id") => {
             inbox.observe(message, Observation::Gateway)?;
-            inbox.checkpoint(id)?;
-        }
-        Some("MESSAGE_CREATE") if message["author"]["id"] == cfg.text("owner_id") => {
-            if let Some(source) = current(id)? {
-                if source["id"] != id {
-                    return Err(invalid(
-                        "Discord message recheck returned a different source ID",
-                    ));
-                }
-                inbox.admit(&source)?;
-            }
+            targets.observe(message, Observation::Gateway)?;
             inbox.checkpoint(id)?;
         }
         Some("MESSAGE_UPDATE") if inbox.late_source_known(id) => {
@@ -1195,22 +1394,39 @@ pub(super) fn ingest(
                 inbox.invalidate_late(id)?;
             }
         }
-        Some("MESSAGE_UPDATE") => {
+        Some("MESSAGE_CREATE" | "MESSAGE_UPDATE")
+            if event["t"] == "MESSAGE_UPDATE"
+                || message["author"]["id"] == cfg.text("owner_id") =>
+        {
             if let Some(source) = current(id)? {
                 if source["id"] != id {
                     return Err(invalid(
                         "Discord message recheck returned a different source ID",
                     ));
                 }
-                if inbox.admit(&source)?.is_none() {
+                let admitted = inbox.route_personal(
+                    &source,
+                    |requested| {
+                        if requested == id {
+                            Ok(Some(source.clone()))
+                        } else {
+                            current(requested)
+                        }
+                    },
+                    targets,
+                )?;
+                if admitted.is_none() && event["t"] == "MESSAGE_UPDATE" {
                     inbox.withdraw(id)?;
                 }
             } else {
-                inbox.withdraw(id)?;
+                inbox.withdraw_personal(id, targets)?;
+            }
+            if event["t"] == "MESSAGE_CREATE" {
+                inbox.checkpoint(id)?;
             }
         }
         Some("MESSAGE_DELETE") if inbox.late_source_known(id) => inbox.invalidate_late(id)?,
-        Some("MESSAGE_DELETE") => inbox.withdraw(id)?,
+        Some("MESSAGE_DELETE") => inbox.withdraw_personal(id, targets)?,
         _ => {}
     }
     Ok(())
@@ -1224,6 +1440,7 @@ struct Bridge {
     notices: Option<super::schedule_notice::Watch>,
     disabled_reason: String,
     calls: super::call_room::Continuity,
+    controls: Option<Personal>,
 }
 
 impl Bridge {
@@ -1237,6 +1454,7 @@ impl Bridge {
             notices: None,
             disabled_reason: String::new(),
             calls: Default::default(),
+            controls: None,
         };
         this.listener.set_nonblocking(true)?;
         Ok(this)
@@ -1408,6 +1626,15 @@ fn request<'a>(
                 status["calls"] = json!(calls);
             }
             routes.project(cfg, inbox, &mut status, sequence);
+            if cfg.text("mode") == "personal" {
+                status["controls"] =
+                    if let Some(controls) = bridge.and_then(|b| b.controls.as_ref()) {
+                        controls.project_routes(&mut status);
+                        controls.status()
+                    } else {
+                        json!({"supported":true,"active":false})
+                    };
+            }
             if let Some(bridge) = bridge.filter(|bridge| !bridge.disabled_reason.is_empty()) {
                 status["connector"]["disabled_reason"] = json!(bridge.disabled_reason);
             }
@@ -2281,7 +2508,12 @@ mod tests {
         .unwrap();
         let mut conflict = live.clone();
         conflict["content"] = json!("unverified rewrite");
-        assert!(ingest(&cfg, &mut inbox, &hint(&live), |_| Ok(Some(conflict))).is_err());
+        assert!(
+            ingest(&cfg, &mut inbox, &hint(&live), |_| Ok(Some(
+                conflict.clone()
+            )))
+            .is_err()
+        );
         let removed = owner_source("1004", "deleted while disconnected");
         ingest(&cfg, &mut inbox, &hint(&removed), |_| {
             Ok(Some(removed.clone()))
@@ -2313,14 +2545,19 @@ mod tests {
             runtime::read_json(&file).unwrap()["outbox"][&nonce]["state"],
             "sending"
         );
-        repair(&mut inbox, |_| {
-            Ok(vec![
-                confirmation.clone(),
-                edited.clone(),
-                gap.clone(),
-                old.clone(),
-            ])
-        })
+        repair(
+            &mut inbox,
+            |_| {
+                Ok(vec![
+                    confirmation.clone(),
+                    edited.clone(),
+                    gap.clone(),
+                    old.clone(),
+                ])
+            },
+            |_| panic!(),
+            &(),
+        )
         .unwrap();
         assert_eq!(inbox.cursor(), Some("1005"));
         assert_eq!(inbox.pending_count(), 2);
@@ -2370,22 +2607,27 @@ mod tests {
         let prior = fs::read(&file).unwrap();
         let mut reads = 0;
         assert!(
-            repair(&mut inbox, |before| {
-                let upper = 2500 - reads * 100;
-                assert_eq!(
-                    before,
-                    if reads == 0 {
-                        String::new()
-                    } else {
-                        (upper + 1).to_string()
-                    }
-                );
-                reads += 1;
-                Ok((upper - 99..=upper)
-                    .rev()
-                    .map(|n| owner_source(&n.to_string(), "verified"))
-                    .collect())
-            })
+            repair(
+                &mut inbox,
+                |before| {
+                    let upper = 2500 - reads * 100;
+                    assert_eq!(
+                        before,
+                        if reads == 0 {
+                            String::new()
+                        } else {
+                            (upper + 1).to_string()
+                        }
+                    );
+                    reads += 1;
+                    Ok((upper - 99..=upper)
+                        .rev()
+                        .map(|n| owner_source(&n.to_string(), "verified"))
+                        .collect())
+                },
+                |_| panic!(),
+                &()
+            )
             .is_err()
         );
         assert_eq!(reads, 4);

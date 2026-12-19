@@ -31,6 +31,7 @@ async function fixture(guard = false, manager = false) {
       return { ok: true, text: 'null' };
     } },
     prompt: { submit: ({ text }) => new Promise(resolve => nativeQueue.push({ text, resolve })) },
+    tool: { list: async () => ['publish', 'swarm_read_note'].map(name => ({name:'mcp__swarm_voice__'+name,mcp:true})) },
     turn: { abort: async ({turnId}) => { calls.push({path:'native-abort',body:{turnId}}); } },
   };
   const mod = await import('data:text/javascript;base64,' + Buffer.from(source + '\n//' + copies++).toString('base64'));
@@ -290,5 +291,112 @@ for (const fault of ['observation', 'canceled-prompt']) {
     assert.equal(await f.hooks.get('tool.call')(f.$,tool,f.next),tool,'closed local cache exhausted native call admission');
   }
   assert(!f.canceled(),'closed broker-owned negative guards retained local full call cache');
+}
+{
+  const f = await fixture(true, true);
+  const catalog = f.$.tool.list;
+  f.$.tool.list = async () => [];
+  await f.tick();
+  assert(!f.calls.some(c => c.path === '/manager-idle'));
+  f.$.tool.list = catalog;
+  await f.tick();
+  await f.tick();
+  assert.equal(f.calls.filter(c => c.path === '/manager-idle').length, 1);
+}
+async function workerWake() {
+  const f = await fixture(true, true);
+  const turn = { turnId: 'worker-wake', reason: 'answer' };
+  await f.hooks.get('turn.start')(f.$, turn, f.next);
+  const stream = async function* () {
+    yield { kind: 'tool', id: 'wake-call', name: 'mcp__swarm_voice__swarm_read' };
+  };
+  for await (const _ of f.hooks.get('turn.step')(f.$, turn, stream)) {}
+  const tool = { tool: 'mcp__swarm_voice__swarm_read', tool_use_id: 'wake-call', session: 'worker' };
+  const invoke = next => f.hooks.get('tool.call')(f.$, tool, next);
+  const complete = () => f.hooks.get('turn.complete')(f.$, turn, f.next);
+  const events = () => f.calls.filter(c => c.path === '/manager-tool-complete' ||
+    c.path === '/turn' && c.body.turn.state === 'completed' ||
+    c.path === '/manager-idle' && c.body.turn_id === turn.turnId);
+  return { ...f, invoke, complete, events };
+}
+{
+  const f = await workerWake();
+  let release, entered, effects = 0;
+  const started = new Promise(resolve => { entered = resolve; });
+  f.response('/manager-tool-complete', () => new Promise(resolve => { release = resolve; entered(); }));
+  const effect = async event => { effects++; return event; };
+  effect.signal = f.next.signal;
+  const running = f.invoke(effect);
+  await started;
+  assert((await f.invoke(effect)).deny, 'a concurrent callback invoked the same tool twice');
+  const end = f.complete();
+  const heartbeat = f.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.events().map(c => c.path), ['/manager-tool-complete']);
+  release({ok:true, text:'null'});
+  await Promise.all([running, end, heartbeat]);
+  assert.deepEqual(f.events().map(c => c.path), ['/manager-tool-complete', '/turn', '/manager-idle']);
+  assert.equal(effects, 1);
+}
+{
+  const f = await workerWake();
+  const failed = f.catches.get('tool.call');
+  const event = {tool:'mcp__swarm_voice__swarm_read'};
+  assert(failed(f.$, event, () => assert.fail('failed hook allowed an unproved tool')).deny);
+  const cached = () => 'prior result';
+  cached.called = true;
+  assert.equal(failed(f.$, event, cached), 'prior result');
+}
+for (const fault of ['lost response', 'heartbeat expired']) {
+  const f = await workerWake();
+  f.response('/manager-tool-complete', async () => {
+    if (fault === 'lost response') throw new Error('lost reply');
+    return {ok:false, status:503, text:'null'};
+  });
+  await f.invoke(f.next);
+  assert(!f.canceled());
+  assert((await f.invoke(f.next)).deny);
+  await f.complete();
+  assert(!f.events().some(c => c.path === '/turn'));
+  f.response('/manager-tool-complete', async () => ({ok:true, text:'null'}));
+  await f.tick();
+  const receipts = f.events().filter(c => c.path === '/manager-tool-complete');
+  assert(receipts.length >= 2);
+  assert(receipts.every(c => JSON.stringify(c.body) === JSON.stringify(receipts[0].body)));
+  assert.equal(f.calls.filter(c => c.path === '/manager-tool').length, 1);
+  assert.deepEqual(f.events().slice(-3).map(c => c.path), ['/manager-tool-complete', '/turn', '/manager-idle']);
+}
+{
+  const f = await workerWake();
+  let finish, entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  const effect = async event => {
+    event.session = 'mutated downstream';
+    entered();
+    await new Promise(resolve => { finish = resolve; });
+  };
+  effect.signal = f.next.signal;
+  const running = f.invoke(effect);
+  await started;
+  await f.complete();
+  await f.tick();
+  assert.deepEqual(f.events(), []);
+  finish();
+  await running;
+  assert.deepEqual(f.events().map(c => c.path), ['/manager-tool-complete', '/turn', '/manager-idle']);
+  assert.equal(f.events()[0].body.call.arguments.session, 'worker');
+}
+for (const fault of ['refused', 'retired']) {
+  const f = await workerWake();
+  f.response('/manager-tool-complete', async () => {
+    if (fault === 'retired') throw new Error('lost response');
+    return {ok:false, text:'null'};
+  });
+  await f.invoke(f.next);
+  if (fault === 'retired') f.setID('replaced');
+  await f.tick();
+  await f.complete();
+  assert(f.canceled());
+  assert.deepEqual(f.events().map(c => c.path), ['/manager-tool-complete']);
 }
 console.log('plugin lifecycle interleavings passed');

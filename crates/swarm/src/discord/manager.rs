@@ -2,7 +2,6 @@
 use super::config::{Config, invalid};
 use crate::ipc::{Client, field};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::io;
 use std::path::Path;
 
@@ -34,15 +33,7 @@ impl Manager {
         if cfg.text("mode") != "personal" && route.is_none() {
             return Err(invalid("manager binding requires a linked discussion"));
         }
-        let coordinate = serde_json::to_vec(&json!([
-            cfg.text("installation_id"),
-            route.as_ref().map_or("", |route| &route.guild),
-            route
-                .as_ref()
-                .map_or(cfg.text("dm_channel_id"), |route| &route.thread)
-        ]))?;
-        let digest = format!("{:x}", Sha256::digest(coordinate));
-        let discussion = format!("dt_{}", &digest[..32]);
+        let discussion = super::controls::slots::discussion(cfg)?;
         let conversation = format!("discord-teammate-{discussion}");
         let mut manager = Self {
             cfg: cfg.clone(),
@@ -93,9 +84,25 @@ impl Manager {
             .ok_or_else(|| invalid("late mailbox supervisor route is unproved"))
     }
 
-    fn dial(&self) -> io::Result<Client> {
-        let caps = self.cfg.manager_capabilities();
-        let client = Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)?;
+    pub(super) fn dial(&self) -> io::Result<Client> {
+        self.dial_with(self.cfg.manager_capabilities())
+    }
+
+    fn dial_with(&self, mut caps: Vec<&str>) -> io::Result<Client> {
+        let client = if self.cfg.0["discussion_slot"].is_string() {
+            for cap in self.cfg.manager_capabilities() {
+                if !caps.contains(&cap) {
+                    caps.push(cap);
+                }
+            }
+            crate::supervisor::late_mail_peer::connect_with(
+                self.late_route()?,
+                &caps,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+            )?
+        } else {
+            Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)?
+        };
         self.cfg.check_supervisor(&client, &caps)?;
         Ok(client)
     }
@@ -128,15 +135,38 @@ impl Manager {
         launch
     }
 
-    pub(super) fn launch(&self, operation: &str, launch: &Value) -> io::Result<Value> {
-        if launch["manager"]["conversation_id"] != self.conversation {
+    fn recovery_client(&self, required: bool) -> io::Result<Client> {
+        let mut caps = self.cfg.manager_capabilities();
+        caps.push(crate::supervisor::manager::RESUME_RECOVERY_CAP);
+        let client = Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)?;
+        if !required {
+            caps.pop();
+        }
+        self.cfg.check_supervisor(&client, &caps)?;
+        Ok(client)
+    }
+
+    pub(super) fn launch(
+        &self,
+        operation: &str,
+        launch: &Value,
+        recovery: &Value,
+    ) -> io::Result<Value> {
+        if launch["manager"]["conversation_id"] != self.conversation
+            || self.cfg.0["discussion_slot"].is_string()
+                && launch["agent"] != self.cfg.0["discussion_slot"]
+        {
             return Err(invalid("manager launch has a different discussion binding"));
         }
-        let mut client = self.dial()?;
+        let mut request = json!({"op":"owner_launch", "operation_id":operation, "launch":launch});
+        let mut client = if recovery.is_null() {
+            self.dial()?
+        } else {
+            request["manager_resume_recovery"] = recovery.clone();
+            self.recovery_client(true)?
+        };
         let reply = client.exchange(
-            json!({
-                "op":"owner_launch", "operation_id": operation, "launch": launch
-            }),
+            request,
             "launch",
             crate::ipc::launch_timeout(field(launch, "agent")),
         )?;
@@ -161,20 +191,17 @@ impl Manager {
             "manager-retire-resume-v1",
             crate::supervisor::manager::QUOTA_RETIRE_CAP,
         ];
-        Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)
-            .is_ok_and(|client| self.cfg.check_supervisor(&client, &caps).is_ok())
+        self.dial_with(caps.to_vec()).is_ok()
     }
 
     pub(super) fn can_replace(&self, cap: &str) -> bool {
         let caps = ["manager-retire", "manager-retire-resume-v1", cap];
-        Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)
-            .is_ok_and(|client| self.cfg.check_supervisor(&client, &caps).is_ok())
+        self.dial_with(caps.to_vec()).is_ok()
     }
 
     pub(super) fn can_retire(&self) -> bool {
         let caps = ["manager-retire", "manager-retire-resume-v1"];
-        Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)
-            .is_ok_and(|client| self.cfg.check_supervisor(&client, &caps).is_ok())
+        self.dial_with(caps.to_vec()).is_ok()
     }
 
     pub(super) fn retirement(&self, checkpoint: &Value, status_only: bool) -> io::Result<String> {
@@ -189,8 +216,7 @@ impl Manager {
         if request["replacement"] == crate::supervisor::manager::EXITED_REPLACEMENT {
             caps.push(crate::supervisor::manager::EXITED_RETIRE_CAP);
         }
-        let mut client = Client::dial(Path::new(self.cfg.text("daemon_socket")), &caps)?;
-        self.cfg.check_supervisor(&client, &caps)?;
+        let mut client = self.dial_with(caps)?;
         let op = if status_only {
             "manager_retire_status"
         } else {
@@ -221,15 +247,30 @@ impl Manager {
     }
 
     pub(super) fn launch_status(&self, operation: &str) -> io::Result<Value> {
-        let mut client = self.dial()?;
-        let reply = client.request_body(
-            json!({
-                "op":"owner_launch_status", "subject_operation_id":operation
-            }),
-            "owner_launch_status",
-        )?;
+        self.launch_status_for(operation, None)
+    }
+
+    pub(super) fn launch_status_for(
+        &self,
+        operation: &str,
+        resume: Option<&Value>,
+    ) -> io::Result<Value> {
+        let mut client = if resume.is_some() {
+            self.recovery_client(false)?
+        } else {
+            self.dial()?
+        };
+        let mut request = json!({"op":"owner_launch_status", "subject_operation_id":operation});
+        let negotiated = client.supports(crate::supervisor::manager::RESUME_RECOVERY_CAP);
+        if let Some(launch) = resume.filter(|_| negotiated) {
+            request["manager_resume_status"] = launch.clone();
+        }
+        let reply = client.request_body(request, "owner_launch_status")?;
         self.verify_endpoint(&client, &reply)?;
-        if reply["subject_operation_id"] != operation || !reply["operation_outcome"].is_object() {
+        if reply["subject_operation_id"] != operation
+            || !reply["operation_outcome"].is_object()
+            || !reply["operation_outcome"]["manager_resume"].is_null() && !negotiated
+        {
             return Err(invalid("uncorrelated scoped manager launch status"));
         }
         Ok(reply["operation_outcome"].clone())
@@ -409,6 +450,9 @@ impl Manager {
         if !self.guild().is_empty() {
             composer["origin"]["guild_id"] = json!(self.guild());
         }
+        if input["decision_origin"].is_object() {
+            composer["origin"]["decision"] = input["decision_origin"].clone();
+        }
         if input["voice_origin"].is_object() {
             composer["origin"] = input["voice_origin"].clone();
         }
@@ -508,7 +552,9 @@ impl Manager {
         let mut client = if let Some(deadline) = deadline {
             use crate::supervisor::late_mail_peer::{self, CAP};
             let mut caps = self.cfg.manager_capabilities();
-            caps.push(CAP);
+            if !caps.contains(&CAP) {
+                caps.push(CAP);
+            }
             let client = late_mail_peer::connect_with(self.late_route()?, &caps, deadline)?;
             self.cfg.check_supervisor(&client, &caps)?;
             client
@@ -3330,13 +3376,13 @@ done
             "unknown_operation"
         );
         if rust.is_some() {
-            assert!(manager.launch(&operation, &request).is_err());
+            assert!(manager.launch(&operation, &request, &Value::Null).is_err());
             let mut inbox = super::super::receipt::Inbox::open(&enrollment, &cfg).unwrap();
             inbox
                 .set_manager(json!({"generation":1,"launch":request,"launch_operation":operation}))
                 .unwrap();
         }
-        let session = manager.launch(&operation, &request).unwrap();
+        let session = manager.launch(&operation, &request, &Value::Null).unwrap();
         let receipt = manager.launch_status(&operation).unwrap();
         assert_eq!(receipt["state"], "applied");
         assert_eq!(receipt["session_id"], session["id"]);
@@ -3349,7 +3395,9 @@ done
                     .as_millis(),
                 3
             );
-            let err = manager.launch(&duplicate, &request).unwrap_err();
+            let err = manager
+                .launch(&duplicate, &request, &Value::Null)
+                .unwrap_err();
             assert!(err.to_string().contains("persisted operation"));
         }
         let id = field(&session, "id");
@@ -4800,7 +4848,11 @@ done
         }
         let mut different = request.clone();
         different["manager"]["conversation_id"] = json!("discord-teammate-different");
-        assert!(manager.launch(&operation, &different).is_err());
+        assert!(
+            manager
+                .launch(&operation, &different, &Value::Null)
+                .is_err()
+        );
         if std::env::var_os("SWARM_DISPATCHER_INPUT_FIXTURE").is_some() {
             dispatcher_input_routes(
                 &go,

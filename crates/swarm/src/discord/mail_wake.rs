@@ -118,7 +118,8 @@ pub(super) fn verify(data: &Value, scope: &Value, root: &Path, composer: &Value)
     if voice {
         super::call_origin::validate(scope, &row["voice_origin"], field(&row, "text"))?;
     }
-    if note["State"] != "queued"
+    if !wake["note_digest"].is_null() && wake["note_digest"] != note_digest(&note)?
+        || note["State"] != "queued"
         || note["Discussion"] != binding["conversation_id"]
         || note["Parent"]
             != field(&row["native_binding"], "session")

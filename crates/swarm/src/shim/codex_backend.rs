@@ -70,6 +70,29 @@ pub(super) struct Channel {
     birth: u64,
     user_agent: String,
     restored: Option<Observation>,
+    clean_start: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct MissingRollout {
+    pub(super) pid: u32,
+    pub(super) birth: u64,
+}
+
+impl std::fmt::Display for MissingRollout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Codex refused to resume the missing rollout")
+    }
+}
+impl std::error::Error for MissingRollout {}
+
+fn missing_rollout(frame: &Value, thread: &str) -> bool {
+    frame["id"] == 2
+        && frame["error"]
+            == json!({"code":-32600,"message":format!("no rollout found for thread id {thread}")})
+        && frame.as_object().is_some_and(|fields| {
+            fields.len() == 2 || fields.len() == 3 && frame["jsonrpc"] == "2.0"
+        })
 }
 
 impl Channel {
@@ -129,12 +152,20 @@ impl Channel {
                 continue;
             };
             if frame["id"] != 2 || !frame["method"].is_null() {
+                self.clean_start = false;
                 observation.apply(&frame, cwd);
                 continue;
             }
+            if self.clean_start && missing_rollout(&frame, thread) {
+                return Err(io::Error::other(MissingRollout {
+                    pid: self.pid,
+                    birth: self.birth,
+                }));
+            }
             let restored = &frame["result"]["thread"];
             let live = field(restored, "cwd");
-            if restored["id"] != thread
+            if !frame["error"].is_null()
+                || restored["id"] != thread
                 || relocated_path
                     .is_some_and(|path| restored["path"].as_str().map(Path::new) != Some(path))
                 || live.is_empty()
@@ -143,7 +174,7 @@ impl Channel {
                 || !observation.schedule_ready()
             {
                 return Err(io::Error::other(
-                    "Codex native resume did not prove the exact idle source thread",
+                    crate::supervisor::manager::IDLE_RESUME_UNPROVEN,
                 ));
             }
             self.restored = Some(observation);
@@ -252,14 +283,20 @@ fn connect(
         }),
     )?;
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut clean_start = true;
     let user_agent = loop {
-        if let Some(message) = read(&mut connection)?
-            && message["id"] == 1
-        {
-            if !message["result"].is_object() {
-                return Err(io::Error::other("Codex app-server refused to initialize"));
+        if let Some(message) = read(&mut connection)? {
+            if message["id"] != 1 {
+                clean_start = false;
+            } else {
+                if !message["result"].is_object()
+                    || !message["error"].is_null()
+                    || !message["method"].is_null()
+                {
+                    return Err(io::Error::other("Codex app-server refused to initialize"));
+                }
+                break field(&message["result"], "userAgent").to_owned();
             }
-            break field(&message["result"], "userAgent").to_owned();
         }
         if Instant::now() >= deadline {
             return Err(io::Error::other(
@@ -283,6 +320,7 @@ fn connect(
         birth,
         user_agent,
         restored: None,
+        clean_start,
     })
 }
 
@@ -295,6 +333,12 @@ fn read(ws: &mut WebSocket<UnixStream>) -> io::Result<Option<Value>> {
     match ws.read() {
         Ok(Message::Text(message)) => {
             let mut frame: Value = serde_json::from_str(message.as_str())?;
+            if frame["id"] == 2
+                && frame.get("error").is_some()
+                && !crate::providers::codex_context_guard::unique_keys(message.as_str())
+            {
+                return Err(io::Error::other("ambiguous Codex resume refusal"));
+            }
             if frame["method"] == "turn/completed"
                 && frame["params"]["turn"]["error"]["codexErrorInfo"] == "usageLimitExceeded"
                 && !crate::providers::codex_context_guard::unique_keys(message.as_str())
@@ -1361,6 +1405,67 @@ pub(super) fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_exact_uncontested_missing_rollout_is_a_resume_refusal() {
+        let id = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+        let exact = json!({"id":2,"error":{"code":-32600,"message":format!("no rollout found for thread id {id}")}});
+        for (extra, reply, expected) in [
+            (None, exact.to_string(), true),
+            (
+                Some(json!({"method":"turn/started","params":{"threadId":id,"turn":{"id":"t"}}})),
+                exact.to_string(),
+                false,
+            ),
+            (None, exact.to_string().replace(id, "other"), false),
+            (None, exact.to_string().replace("-32600", "-32603"), false),
+            (
+                None,
+                exact.to_string().replace("\"id\":2", "\"id\":1,\"id\":2"),
+                false,
+            ),
+            (
+                None,
+                json!({"id":2,"result":{"thread":{"id":"wrong"}}}).to_string(),
+                false,
+            ),
+            (
+                None,
+                json!({"id":2,"error":exact["error"],"result":null}).to_string(),
+                false,
+            ),
+            (None, String::new(), false),
+        ] {
+            let (a, b) = UnixStream::pair().unwrap();
+            let peer = thread::spawn(move || {
+                let mut socket = tungstenite::accept(b).unwrap();
+                let _ = socket.read().unwrap();
+                if let Some(event) = extra {
+                    send(&mut socket, event).unwrap();
+                }
+                if !reply.is_empty() {
+                    socket.send(Message::Text(reply.into())).unwrap();
+                }
+            });
+            let (connection, _) = tungstenite::client("ws://fixture.invalid", a).unwrap();
+            let mut channel = Channel {
+                connection,
+                pid: 123,
+                birth: 1,
+                endpoint: String::new(),
+                user_agent: String::new(),
+                restored: None,
+                clean_start: true,
+            };
+            let error = channel.bind_resume(id, Path::new("/"), None).unwrap_err();
+            assert_eq!(
+                error.get_ref().is_some_and(|e| e.is::<MissingRollout>()),
+                expected,
+                "{error}"
+            );
+            peer.join().unwrap();
+        }
+    }
 
     /// A caller must never give up while a successor may still start: the shim's resume proof
     /// fits inside the daemon's readiness wait, which fits inside the client launch timeout.

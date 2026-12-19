@@ -4,6 +4,7 @@ use crate::ipc::{field, spawn};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{self, ErrorKind};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 fn read(path: &Path, id: &str) -> io::Result<Option<Value>> {
@@ -43,8 +44,33 @@ fn refusal(id: &str, code: &str, error: &str) -> Value {
     json!({"op":"error","operation_id":id,"error_code":code,"error":error})
 }
 
-pub(super) fn handle(state: &State, request: &Value, caps: &[&str]) -> io::Result<Value> {
-    handle_bound(state, request, caps, None)
+pub(super) fn receipt(state: &State, id: &str) -> io::Result<Option<Value>> {
+    let key = Sha256::digest(id);
+    read(
+        &state.root.join("operations").join(format!("{key:x}.json")),
+        id,
+    )
+}
+
+fn recovery_peer(scope: &Value, caps: &[&str], peer: Option<&UnixStream>) -> bool {
+    let issuer = &scope["bridge_issuer"];
+    caps.contains(&super::manager::RESUME_RECOVERY_CAP)
+        && caps.contains(&"manager-launch")
+        && peer
+            .and_then(|peer| runtime::peer_pid(peer).ok())
+            .is_some_and(|pid| {
+                issuer["pid"] == pid
+                    && runtime::birth(pid).is_ok_and(|birth| issuer["birth"] == birth)
+            })
+}
+
+pub(super) fn handle(
+    state: &State,
+    request: &Value,
+    caps: &[&str],
+    peer: &UnixStream,
+) -> io::Result<Value> {
+    handle_bound(state, request, caps, None, Some(peer))
 }
 
 pub(super) fn handle_structured(
@@ -58,6 +84,7 @@ pub(super) fn handle_structured(
         request,
         &["owner-launch"],
         Some((association, verify)),
+        None,
     )
 }
 
@@ -68,8 +95,16 @@ fn handle_bound(
     request: &Value,
     caps: &[&str],
     structured: Option<Structured<'_>>,
+    peer: Option<&UnixStream>,
 ) -> io::Result<Value> {
     let status = request["op"] == "owner_launch_status";
+    if request.get("guard").is_some() || request.get("request_hash").is_some() {
+        return Ok(refusal(
+            "",
+            "invalid_field",
+            "guarded launch requires its own protocol",
+        ));
+    }
     let id = field(
         request,
         if status {
@@ -99,8 +134,19 @@ fn handle_bound(
     let key = Sha256::digest(id);
     let path = state.root.join("operations").join(format!("{key:x}.json"));
     if status {
+        let record = read(&path, id)?;
+        let mut result = outcome(state, record.as_ref());
+        if let Some(record) = record.filter(|record| record["state"] == "outcome_unknown")
+            && let Some(launch) = request.get("manager_resume_status")
+            && caps.contains(&super::manager::RESUME_RECOVERY_CAP)
+            && let Ok(scope) = super::manager::launch_scope(state, launch)
+            && recovery_peer(&scope, caps, peer)
+        {
+            result["manager_resume"] =
+                super::session::manager_recovery::status(state, &scope, &record);
+        }
         return Ok(
-            json!({"op":"owner_launch_status","subject_operation_id":id,"operation_outcome":outcome(state,read(&path,id)?.as_ref())}),
+            json!({"op":"owner_launch_status","subject_operation_id":id,"operation_outcome":result}),
         );
     }
     let _gate = state.operation_locks[usize::from(key[0]) % state.operation_locks.len()]
@@ -181,6 +227,17 @@ fn handle_bound(
     if let Some(scope) = managed.as_mut() {
         let intent = crate::discord::connector_intent(scope)?;
         let manager = &intent["manager"];
+        if scope["discussion_slot"].is_string()
+            && (manager["generation"].as_u64().unwrap_or(0) <= 1
+                || !manager["resume_request"].is_object()
+                || !manager["voice_launch"].is_null())
+        {
+            return Ok(refusal(
+                id,
+                "manager_launch_prerequisite",
+                "voice startup requires a current guarded request",
+            ));
+        }
         if manager["launch_operation"] != id {
             return Ok(refusal(
                 id,
@@ -197,6 +254,24 @@ fn handle_bound(
         }
         scope["launch_operation"] = json!(id);
         scope["request_hash"] = json!(hash);
+        if let Some(source) = crate::discord::resume_source(&intent) {
+            scope["resume_source"] = source;
+        }
+        let claim = &manager["resume_recovery"];
+        if !claim.is_null() || !request["manager_resume_recovery"].is_null() {
+            if !claim.is_object()
+                || request["manager_resume_recovery"] != *claim
+                || !scope["resume_request"].is_object()
+                || !recovery_peer(scope, caps, peer)
+            {
+                return Ok(refusal(
+                    id,
+                    "manager_launch_prerequisite",
+                    "unverified manager resume recovery",
+                ));
+            }
+            scope["resume_recovery"] = claim.clone();
+        }
     }
     let mailbox = if let Some((association, _)) = structured.as_ref() {
         Some(association.clone())
@@ -255,7 +330,7 @@ fn handle_bound(
 
 /// Carries the connector's successor request into its launch scope, including a
 /// reconstruct that suppresses the resume; false when it lacks its exact predecessor.
-fn carry_successor(scope: &mut Value, manager: &Value) -> bool {
+pub(super) fn carry_successor(scope: &mut Value, manager: &Value) -> bool {
     if manager["generation"].as_u64().unwrap_or(0) <= 1 {
         return true;
     }

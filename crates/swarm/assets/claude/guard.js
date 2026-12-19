@@ -4,6 +4,7 @@ let activeTurn = '', externalInput = 0;
 let observation = 0, revalidating = '';
 let projection;
 const admissions = new Map(), nativeTools = new Map(), pendingToolClosures = new Map();
+let lastDrain = Promise.resolve(), completion, waitingForTools = false;
 const recoveryWaiters = new Set();
 const envelopePrefix = '[SWARM_MANAGER_INPUT_V1:';
 const toolPrefix = 'mcp__swarm_voice__';
@@ -70,30 +71,37 @@ const attest = async ($, path, body) => {
     return { value: JSON.parse(response.text) };
   } catch { await retire($); return null; }
 };
-// A canceled native tool hook cannot call host services in its expired context.
-// Close locally immediately, then publish its tombstone from a fresh lifecycle/timer
-// context before publishing completion or accepting another native proof.
-const drainToolClosures = async $ => {
+// A canceled hook or lost response leaves only its exact receipt for a fresh context.
+const flushReceipts = async $ => {
+  if (revoked) return false;
+  if (!pendingToolClosures.size && !completion) return true;
   for (const [id, call] of pendingToolClosures) {
-    if (!await attest($, '/manager-tool-complete', { call })) return false;
+    if (!await current($)) return false;
+    const response = await runtime($, '/manager-tool-complete', { call });
+    if (response.status === 503) return false;
+    if (!response.ok || response.text !== 'null') { await retire($); return false; }
     pendingToolClosures.delete(id);
     nativeTools.delete(id);
   }
-  return true;
-};
-const closeTool = async ($, next, call) => {
-  nativeTools.set(call.call_id, { ...nativeTools.get(call.call_id), closed: true });
-  if (!next.signal.aborted) {
-    try {
-      const response = await runtime($, '/manager-tool-complete', { call });
-      if (!response.ok) await retire($);
-      else nativeTools.delete(call.call_id);
-      return;
-    } catch {
-      if (!next.signal.aborted) { await retire($); return; }
+  if (completion) {
+    for (const tool of nativeTools.values()) {
+      if (tool.started && tool.turn_id === completion.turn.turn_id) return false;
+    }
+    if (!completion.sent) {
+      if (!await current($) || !await attest($, '/turn', { turn: completion.turn })) return false;
+      completion.sent = true;
+    }
+    if (completion.idle && activeTurn === '' && await current($)) {
+      if (!await attest($, '/manager-idle', { turn_id: completion.turn.turn_id })) return false;
+      completion = undefined;
     }
   }
-  pendingToolClosures.set(call.call_id, call);
+  return true;
+};
+// Timer, tool and turn hooks can overlap. Never let completion pass an in-flight close.
+const drainToolClosures = $ => {
+  lastDrain = lastDrain.then(() => flushReceipts($)).catch(() => false);
+  return lastDrain;
 };
 export function register(on) {
   on('command.run', async ($, event, next) => {
@@ -172,17 +180,35 @@ export function register(on) {
   });
   on('tool.call', async ($, event, next) => {
     if (!managerMode() || !event.tool.startsWith(toolPrefix)) return next(event);
+    if (!await current($) || next.signal.aborted) return { deny: 'Missing exact native manager call proof' };
     const native = nativeTools.get(event.tool_use_id);
-    if (!await current($) || next.signal.aborted || !native || native.closed || native.agent_id !== event.agentId || native.tool_name !== event.tool.slice(toolPrefix.length)) return { deny: 'Missing exact native manager call proof' };
-    if (!await drainToolClosures($)) return { deny: 'Native manager call closure unavailable' };
+    if (!native || native.started || completion || native.agent_id !== event.agentId || native.tool_name !== event.tool.slice(toolPrefix.length)) return { deny: 'Missing exact native manager call proof' };
+    nativeTools.set(native.call_id, { ...native, started: true });
+    if (!await drainToolClosures($) || next.signal.aborted || completion) {
+      nativeTools.delete(native.call_id);
+      return { deny: 'Native manager call closure unavailable' };
+    }
     const args = Object.fromEntries(Object.entries(event).filter(([key]) => !['tool', 'tool_use_id', 'agentId', 'consent'].includes(key)));
-    const call = { ...native, arguments: args };
+    const call = JSON.parse(JSON.stringify({ ...native, arguments: args }));
     if (!await attest($, '/manager-tool', { call })) return { deny: 'Native manager call proof unavailable' };
-    try { return await next(event); }
-    finally { await closeTool($, next, call); }
+    try {
+      if (!await current($) || next.signal.aborted || completion) return { deny: 'Native manager call proof expired' };
+      return await next(event);
+    }
+    finally {
+      pendingToolClosures.set(call.call_id, call);
+      if (!next.signal.aborted) await drainToolClosures($);
+    }
+  }).catch((_, event, next) => {
+    if (!next.called && managerMode() && event.tool.startsWith(toolPrefix)) {
+      return { deny: 'Native manager call proof unavailable' };
+    }
+    return next(event);
   });
   on('turn.start', async ($, event, next) => {
     if (event.agentId !== undefined || revalidating) return next(event);
+    waitingForTools = false;
+    if (completion && (!await drainToolClosures($) || completion)) { await retire($); return next(event); }
     const observed = observation;
     activeTurn = event.turnId;
     const input = projection;
@@ -194,16 +220,22 @@ export function register(on) {
     return next(event);
   });
   on('turn.complete', async ($, event, next) => {
-    if (managerMode() && !await drainToolClosures($)) return next(event);
     const observed = observation;
     const main = event.agentId === undefined && event.turnId === activeTurn;
     if (main) {
       activeTurn = '';
+      if (managerMode()) {
+        const done = { turn: { turn_id: event.turnId, state: 'completed', reason: event.reason } };
+        completion = done;
+        await drainToolClosures($);
+        const result = await next(event);
+        done.idle = true;
+        if (done.sent) await drainToolClosures($);
+        return result;
+      }
       if (await current($) && observed === observation) await observe($, '/turn', { turn: { turn_id: event.turnId, state: 'completed', reason: event.reason } });
     }
-    const result = await next(event);
-    if (managerMode() && main && activeTurn === '' && await current($)) await attest($, '/manager-idle', { turn_id: event.turnId });
-    return result;
+    return next(event);
   });
   on('session.start', async ($, event, next) => {
     if (initialized) { await retire($); return next(event); }
@@ -221,7 +253,6 @@ export function register(on) {
       reporting = true;
       try {
         if (!await current($)) { await retire($); return; }
-        if (managerMode() && !await drainToolClosures($)) return;
         const observed = observation, recovering = revalidating;
         const reply = await report($, recovering === 'proof' ? 'revalidate' : '');
         if (!reply.ok) {
@@ -229,6 +260,16 @@ export function register(on) {
           return;
         }
         const result = JSON.parse(reply.text);
+        // A live terminal and both plugins can precede the manager's MCP connection.
+        if (waitingForTools) {
+          const tools = await $.tool.list().catch(() => []);
+          if (['publish', 'swarm_read_note'].every(name =>
+            tools.some(tool => tool.mcp && tool.name === toolPrefix + name)) && await current($) && waitingForTools) {
+            waitingForTools = false;
+            await attest($, '/manager-idle', { turn_id: '' });
+          }
+        }
+        if (managerMode() && !await drainToolClosures($)) return;
         if (recovering === 'proof') {
           if (result === true && !revoked && observed === observation) revalidating = 'confirm';
           return;
@@ -252,7 +293,7 @@ export function register(on) {
       } finally { reporting = false; }
     });
     const result = await next(event);
-    if (managerMode() && activeTurn === '' && await current($)) await attest($, '/manager-idle', { turn_id: '' });
+    waitingForTools = managerMode() && activeTurn === '' && !revoked;
     return result;
   });
 }

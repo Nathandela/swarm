@@ -1,7 +1,9 @@
 pub(crate) mod pilot;
 use crate::flags::options;
+use crate::providers::claude_input::ManagerHold;
 mod actions;
 pub(crate) mod duration;
+pub(crate) mod guarded;
 mod handoff;
 mod message;
 mod reattach;
@@ -320,6 +322,16 @@ impl Client {
                 "error" => {
                     let error = field(&reply, "error");
                     if message["op"] == "manager_runtime"
+                        && reply["error_code"] == ManagerHold::CODE
+                    {
+                        if reply["session_id"] != message["session_id"]
+                            || reply["endpoint_id"] != self.endpoint
+                        {
+                            return Err(io::Error::other("uncorrelated Claude runtime diagnostic"));
+                        }
+                        return Err(io::Error::other(ManagerHold::decode(&reply)));
+                    }
+                    if message["op"] == "manager_runtime"
                         && reply["error_code"] == crate::shim::manager_terminal::CODE
                     {
                         return Err(io::Error::new(
@@ -420,6 +432,42 @@ impl Client {
             _ => Err(io::Error::other("protocol: invalid session roster")),
         }
     }
+}
+
+#[test]
+fn claude_runtime_diagnostics_only_accept_matching_safe_codes() -> io::Result<()> {
+    let (stream, mut peer) = UnixStream::pair()?;
+    let mut client = Client {
+        stream,
+        endpoint: "owner".into(),
+        build_version: String::new(),
+        pushes: VecDeque::new(),
+        capabilities: Vec::new(),
+        late_route: Value::Null,
+    };
+    for (session, code, reason) in [
+        (
+            "manager",
+            "heartbeat_expired",
+            Some(ManagerHold::HeartbeatExpired),
+        ),
+        (
+            "manager",
+            "private diagnostic",
+            Some(ManagerHold::LedgerUnverified),
+        ),
+        ("other", "revoked", None),
+    ] {
+        let reply = json!({"op":"error","endpoint_id":"owner","session_id":session,
+            "error_code":ManagerHold::CODE,"claude_hold":code,"error":"private payload"});
+        wire::write_frame(&mut peer, wire::CONTROL, &serde_json::to_vec(&reply)?)?;
+        let error = client
+            .request("manager_runtime", Some("manager"), "manager_runtime")
+            .unwrap_err();
+        assert_eq!(ManagerHold::from_error(&error), reason);
+        assert!(!error.to_string().contains("private"));
+    }
+    Ok(())
 }
 
 type CliResult = Result<(), (i32, String)>;

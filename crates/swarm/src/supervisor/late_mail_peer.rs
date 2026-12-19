@@ -19,7 +19,7 @@ fn refused() -> io::Error {
     io::Error::other("late mailbox process or supervisor custody is unproved")
 }
 
-fn socket_identity(socket: &Path) -> io::Result<[u64; 2]> {
+pub(crate) fn socket_identity(socket: &Path) -> io::Result<[u64; 2]> {
     let meta = fs::symlink_metadata(socket)?;
     if !socket.is_absolute()
         || !meta.file_type().is_socket()
@@ -82,6 +82,13 @@ pub(crate) fn connect_with(pin: &Value, caps: &[&str], deadline: Instant) -> io:
         return Err(refused());
     }
     let client = Client::dial_before(socket, caps, deadline)?;
+    verify_owner(&client, pin)?;
+    Ok(client)
+}
+
+pub(crate) fn verify_owner(client: &Client, pin: &Value) -> io::Result<()> {
+    let root = Path::new(field(pin, "root"));
+    let socket = Path::new(field(pin, "socket"));
     let owner = runtime::read_json(&root.join(OWNER))?;
     let pid = peer(client.stream())?;
     if !client.supports(CAP)
@@ -98,7 +105,7 @@ pub(crate) fn connect_with(pin: &Value, caps: &[&str], deadline: Instant) -> io:
     {
         return Err(refused());
     }
-    Ok(client)
+    Ok(())
 }
 
 pub(crate) fn peer(stream: &UnixStream) -> io::Result<u32> {

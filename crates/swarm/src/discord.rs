@@ -18,7 +18,10 @@ mod call_origin;
 mod call_room;
 
 mod config;
+pub(crate) mod controls;
+pub(crate) use controls::verify_control_intent;
 mod dispatcher;
+pub(crate) use dispatcher::recovery::resume_source;
 mod doctor;
 pub(crate) mod enrolled_worker;
 mod gateway;
@@ -48,8 +51,16 @@ mod worker;
 mod worker_proof;
 
 use crate::ipc;
+pub(crate) use config::PlaceLock;
 use config::{Config, Place, invalid};
+use controls::registration;
+use controls::slots;
+pub(crate) use local::connect_available;
+pub(crate) use receipt::presentation::tool_schema as presentation_schema;
 pub(crate) use receipt::reply_worker_anchor;
+#[cfg(test)]
+pub(crate) use registration::fixture_control_grant;
+pub(crate) use registration::lock_control_grant;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -67,7 +78,18 @@ pub(crate) fn check_packaged_media() -> u8 {
     }
 }
 
-const USAGE: &str = "swarm discord connect|migrate-state|migrate-supervisor|run|status|doctor|stop-call|resume-manual <discussion> --session ID --instance INSTANCE --external-input COUNT|disconnect|exclude <target>|include <target>|context <ref>|reply <ref> --body-file <file>|propose <ref> --candidate-ids '[\"target\"]'";
+const USAGE: &str = "swarm discord connect|migrate-state|migrate-supervisor|run|status|doctor|controls|stop-call|resume-manual <discussion> --session ID --instance INSTANCE --external-input COUNT|disconnect|exclude <target>|include <target>|context <ref>|reply <ref> --body-file <file>|propose <ref> --candidate-ids '[\"target\"]'
+swarm discord controls show|install|remove [--state-dir DIR] [--dry-run] [--voice-command]";
+
+const CONTROLS_HELP: &str =
+    "swarm discord controls show|install|remove [--state-dir DIR] [--dry-run] [--voice-command]
+  show       Inspect the enrolled personal bot, private DM and global /swarm command.
+  install    Register /swarm in the bot DM. Retry to finish an interrupted install.
+  remove     Disable controls locally, then remove only the verified command.
+  --dry-run  Check access and preview changes without writing anything.
+  --voice-command  With install, require /swarm voice instead of automatically joining.
+                   Configure a private room and speech credentials and stop the connector first.
+                   Removing controls leaves automatic joining off.";
 
 pub(crate) fn manager_nonce(
     discussion: &str,
@@ -90,7 +112,7 @@ pub(crate) fn native_manager_enrollment(launch: &Value) -> io::Result<Value> {
     native_manager_enrollment_at(&ipc::state_path()?, launch)
 }
 
-fn native_manager_enrollment_at(supervisor: &Path, launch: &Value) -> io::Result<Value> {
+pub(crate) fn native_manager_enrollment_at(supervisor: &Path, launch: &Value) -> io::Result<Value> {
     let auth = Path::new(ipc::field(&launch["manager"], "auth_file"));
     let directory = auth
         .parent()
@@ -114,6 +136,14 @@ fn manager_scope_for_directory(
             return manager_scope(&root, &cfg, agent.unwrap_or(cfg.text("manager_cli")));
         }
         if directory.parent() == Some(root.as_path()) {
+            if let Some(provider) = slots::provider(directory) {
+                if agent != Some(provider) {
+                    return Err(invalid(
+                        "voice manager provider differs from its discussion",
+                    ));
+                }
+                return slots::scope(&place, &cfg, provider);
+            }
             for (route, selected) in team_thread::Route::additional(&cfg)? {
                 if route.directory(&root)? == directory {
                     let agent = agent.unwrap_or(selected.text("manager_cli"));
@@ -129,6 +159,19 @@ fn manager_scope_for_directory(
     ))
 }
 
+pub(crate) fn voice_manager_launch(parent: &Path, agent: &str) -> io::Result<Value> {
+    let directory = slots::directory(parent, agent)?;
+    let scope = manager_scope_for_directory(
+        Place::enrolled(&ipc::state_path()?)?,
+        &directory,
+        Some(agent),
+    )?;
+    if scope["discussion_slot"] != agent || scope["call_place"] != json!(parent) {
+        return Err(invalid("missing enrolled voice discussion"));
+    }
+    Ok(scope["launch"].clone())
+}
+
 pub(crate) fn native_manager_available(socket: &str) -> bool {
     static LOGGED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
     let Ok(places) = ipc::state_path().and_then(|root| Place::enrolled(&root)) else {
@@ -138,6 +181,17 @@ pub(crate) fn native_manager_available(socket: &str) -> bool {
         places.iter().map(|(place, cfg)| (place.dir.as_path(), cfg)),
         socket,
     );
+    if launch.is_err()
+        && places.iter().any(|(place, cfg)| {
+            cfg.text("daemon_socket") == socket
+                && cfg.0["calls"]["mode"] == "personal-command"
+                && ["codex", "claude"]
+                    .iter()
+                    .any(|agent| slots::scope(place, cfg, agent).is_ok())
+        })
+    {
+        return true;
+    }
     let mut logged = LOGGED.lock().unwrap_or_else(|poison| poison.into_inner());
     match launch {
         Ok(available) => {
@@ -212,6 +266,7 @@ fn manager_scope(directory: &Path, cfg: &Config, agent: &str) -> io::Result<Valu
     if !cfg.enabled()
         || cfg.text("mode") != "personal" && team_thread::Route::configured(cfg)?.is_none()
         || !matches!(agent, "codex" | "claude")
+        || cfg.0["discussion_slot"].is_string() && cfg.0["discussion_slot"] != agent
     {
         return Err(invalid(
             "qualified Rust manager requires an active enrolled discussion",
@@ -263,7 +318,8 @@ pub(crate) fn connector_intent(scope: &Value) -> io::Result<Value> {
         .ok_or_else(|| invalid("invalid connector custody directory"))?;
     let data = crate::supervisor::runtime::read_json(&place.join("rust-text-v1.json"))?;
     let identity = &data["identity"];
-    if !matches!(data["version"].as_u64(), Some(2 | 3))
+    if !matches!(data["version"].as_u64(), Some(2..=4))
+        || !slots::matches_intent(scope, place, &data)
         || identity[0] != scope["installation_id"]
         || identity[1] != scope["application_id"]
         || identity[2] != scope["owner_id"]
@@ -295,6 +351,27 @@ pub(crate) fn lock_manager_mail_effect(scope: &Value) -> io::Result<std::fs::Fil
     crate::supervisor::runtime::lock(&place.join(".rust-manager-mail-effect.lock"))
 }
 
+pub(crate) fn lock_resume_ledger(root: &Path, scope: &Value) -> io::Result<std::fs::File> {
+    let live = native_manager_enrollment_at(root, &scope["launch"])?;
+    let auth = Path::new(ipc::field(&scope["launch"]["manager"], "auth_file"));
+    if live
+        .as_object()
+        .is_none_or(|fields| fields.iter().any(|(key, value)| scope[key] != *value))
+        || ["projects", "late_mail", "guild_id", "call_place"]
+            .iter()
+            .any(|key| scope[*key] != live[*key])
+        || scope["credential_hash"]
+            != crate::providers::codex_receipt::hash(&crate::manager_mcp::read_credential(auth)?)
+    {
+        return Err(invalid("manager recovery enrollment changed"));
+    }
+    let place = auth
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| invalid("missing manager recovery directory"))?;
+    worker_input::lock_ledger(place)
+}
+
 pub(crate) fn verify_manager_vm_scope(scope: &Value, supervisor: Option<&Path>) -> io::Result<()> {
     if scope["launch"]["manager"]["native_cli"] != true {
         return Ok(());
@@ -309,6 +386,8 @@ pub(crate) fn verify_manager_vm_scope(scope: &Value, supervisor: Option<&Path>) 
             "channel_id",
             "guild_id",
             "supervisor_socket",
+            "discussion_slot",
+            "control_generation",
         ]
         .iter()
         .any(|coordinate| current[*coordinate] != scope[*coordinate])
@@ -343,14 +422,40 @@ pub(crate) fn verify_connector_input(
     }
     let id = input["source_id"]
         .as_str()
-        .filter(|id| config::snowflake(id) || call_origin::key(id))
+        .filter(|id| {
+            config::snowflake(id) || call_origin::key(id) || receipt::presentation::answer_id(id)
+        })
         .ok_or_else(|| invalid("connector has no persisted manager cutover"))?;
     let source = &data["messages"][id];
     let origin = &composer["origin"];
     let voice = call_origin::key(id);
+    if let Some(target) = source.get("reply_target")
+        && (!receipt::valid_reply_source(&data, id)
+            || receipt::reply_original(&data, ipc::field(target, "message_id"))?.as_ref()
+                != Some(target))
+    {
+        return Err(invalid(
+            "Discord reply target changed before native admission",
+        ));
+    }
+    let decision = receipt::presentation::answer_id(id);
+    if decision {
+        receipt::presentation::verify_answer_input(
+            &data,
+            scope,
+            supervisor_root.ok_or_else(|| invalid("missing decision supervisor custody"))?,
+            composer,
+        )?;
+    } else if !origin["decision"].is_null() {
+        return Err(invalid("decision origin requires an exact scoped answer"));
+    }
     if voice {
         call_origin::validate(scope, origin, ipc::field(source, "text"))?;
-        if source["voice_origin"] != *origin || origin["request_id"] != id {
+        if source["voice_origin"] != *origin
+            || origin["request_id"] != id
+            || scope["discussion_slot"].is_string()
+                && !call_origin::matches_binding(origin, &manager["binding"])
+        {
             return Err(invalid("voice origin does not match the persisted cutover"));
         }
     }
@@ -372,6 +477,7 @@ pub(crate) fn verify_connector_input(
         || source["revision"] != composer["origin"]["revision"]
         || source["operation_id"] != composer["origin"]["request_id"]
         || !voice
+            && !decision
             && (!origin["voice"].is_null()
                 || source["route"]["message_id"] != id
                 || composer["origin"]["message_id"] != id)
@@ -412,6 +518,14 @@ pub(crate) fn native_input_enabled() -> bool {
 }
 
 pub(crate) fn run(args: &[String]) -> u8 {
+    if args.first().is_some_and(|arg| arg == "controls")
+        && args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        println!("{CONTROLS_HELP}");
+        return 0;
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "-h" || arg == "--help")
@@ -509,6 +623,10 @@ impl<'a> Request<'a> {
                 ];
                 &[]
             }
+            "controls" => {
+                flags = &["dry-run", "voice-command"];
+                &[]
+            }
             "status" | "stop-call" | "disconnect" | "include" | "exclude" => &[],
             "doctor" => &["channel"],
             "context" => &["offset"],
@@ -517,7 +635,11 @@ impl<'a> Request<'a> {
             "resume-manual" => &["session", "instance", "external-input"],
             _ => return Err(invalid("unknown command")),
         };
-        let id = if matches!(
+        let id = if command == "controls" {
+            rest.next()
+                .filter(|id| matches!(*id, "show" | "install" | "remove"))
+                .ok_or_else(|| invalid("select controls show, install or remove"))?
+        } else if matches!(
             command.as_str(),
             "include" | "exclude" | "context" | "reply" | "propose" | "resume-manual"
         ) {
@@ -550,6 +672,15 @@ impl<'a> Request<'a> {
                 return Err(invalid("unknown option"));
             };
             let values = options.entry(name).or_default();
+            if command == "controls"
+                && (!values.is_empty()
+                    || name == "state-dir" && (value.is_empty() || value.starts_with('-'))
+                    || name == "voice-command" && id != "install")
+            {
+                return Err(invalid(
+                    "invalid controls options. Run swarm discord controls --help",
+                ));
+            }
             if !matches!(name, "guild" | "channel" | "allow-user" | "project") {
                 values.clear();
             }
@@ -801,11 +932,14 @@ fn execute(req: &Request<'_>) -> io::Result<bool> {
             ));
         }
         "run" => service::run(&place.bound(&cfg)?, &cfg, req.on("unattended"))?,
+        "controls" => {
+            let result = registration::execute(&place.bound(&cfg)?, &cfg, req)?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
         "status" => {
-            let status = local::call(&place.dir, "status", "", None)
-                .ok()
-                .filter(|status| status["installation_id"] == cfg.text("installation_id"))
-                .unwrap_or_else(|| cfg.status());
+            let mut status =
+                registration::service_status(&place, &cfg).unwrap_or_else(|| cfg.status());
+            registration::add_status(&place, &cfg, &mut status);
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
         "stop-call" => {
@@ -910,13 +1044,22 @@ fn doctor(place: &Place, cfg: &Config, channel: Option<&str>) -> io::Result<bool
             ));
         }
     }
-    match rest::Discord::connect(cfg) {
+    let status = registration::service_status(place, cfg);
+    let api = rest::Discord::connect(cfg);
+    if cfg.text("mode") == "personal" {
+        findings.push(registration::doctor(
+            place,
+            cfg,
+            api.as_ref().ok(),
+            status.as_ref(),
+        ));
+    }
+    match api {
         Err(err) => findings.push(doctor::finding("bot credential", Err(err))),
         Ok(discord) => match discord.verify_app(cfg) {
             Err(err) => findings.push(doctor::finding("Discord app", Err(err))),
             Ok(username) => {
                 findings.push(doctor::finding("Discord app", Ok(&username)));
-                let status = local::call(&place.dir, "status", "", None).ok();
                 findings.push(doctor::finding(
                     "Gateway",
                     place.probe_gateway(cfg, status.as_ref()),

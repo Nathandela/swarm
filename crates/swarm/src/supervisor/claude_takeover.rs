@@ -24,7 +24,7 @@ pub(super) fn acquire(state: &State, request: &Value) -> io::Result<Vec<Value>> 
             ));
         }
     }
-    let gate = state.launch_gate.lock().unwrap();
+    let mut gate = state.claim_launch()?;
     if state
         .sessions
         .read()
@@ -120,7 +120,7 @@ pub(super) fn acquire(state: &State, request: &Value) -> io::Result<Vec<Value>> 
                     "Claude source custody changed after native stop",
                 ));
             }
-            state.reserve_locked(ready, false, None, None, None, &gate)
+            state.reserve_locked(ready, false, None, None, None, &mut gate)
         })();
         reserved.push((id, result));
     }

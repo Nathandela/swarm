@@ -40,6 +40,7 @@ fn explicit(source: &Value, origin: &Value, scope: &Value) -> bool {
         && source["author"]["id"] == scope["owner_id"]
         && source["supervisor_socket"] == scope["supervisor_socket"]
         && source["received_files"].is_null()
+        && source["reply_target"].is_null()
         && source["voice_origin"].is_null()
         && origin["kind"] == "owner_direct"
         && origin["installation_id"] == scope["installation_id"]

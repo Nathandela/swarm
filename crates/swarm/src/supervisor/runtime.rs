@@ -204,6 +204,26 @@ pub(crate) fn write_json(path: &Path, data: &Value) -> io::Result<()> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_WRITE: std::cell::RefCell<Option<(std::path::PathBuf,bool)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn write_fault(path: &Path, after_rename: bool) -> io::Result<()> {
+    FAIL_WRITE.with(|fault| {
+        if fault
+            .borrow()
+            .as_ref()
+            .is_some_and(|(target, after)| target == path && *after == after_rename)
+        {
+            fault.take();
+            return Err(io::Error::other("injected durable write failure"));
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn write_atomic(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
@@ -220,7 +240,11 @@ pub(crate) fn write_atomic(
             .open(&temp)?;
         write(&mut file)?;
         file.sync_all()?;
+        #[cfg(test)]
+        write_fault(path, false)?;
         fs::rename(&temp, path)?;
+        #[cfg(test)]
+        write_fault(path, true)?;
         File::open(parent)?.sync_all()
     })();
     if result.is_err() {

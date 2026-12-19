@@ -9,6 +9,10 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 
 pub(crate) const NATIVE_CLI_CAP: &str = "manager-native-cli";
+pub(crate) const RESUME_RECOVERY_CAP: &str = "manager-resume-recovery-v1";
+pub(crate) const IDLE_RESUME_UNPROVEN: &str =
+    "Codex native resume did not prove the exact idle source thread";
+pub(crate) const REPLACEMENT_BACKOFF_MS: u64 = 5 * 60_000;
 pub(crate) const QUOTA_RETIRE_CAP: &str = "manager-quota-retire-v1";
 pub(crate) const QUOTA_REPLACEMENT: &str = "provider_exhausted";
 pub(crate) const STEERED_RETIRE_CAP: &str = "manager-steered-retire-v1";
@@ -90,7 +94,11 @@ pub(crate) fn native_resume(scope: &Value) -> Option<&Value> {
 }
 
 pub(super) fn launch_scope(state: &State, launch: &Value) -> io::Result<Value> {
-    let mut scope = crate::discord::native_manager_enrollment(launch)?;
+    let root = state
+        .root
+        .parent()
+        .ok_or_else(|| refusal("missing manager supervisor root"))?;
+    let mut scope = crate::discord::native_manager_enrollment_at(root, launch)?;
     if scope["launch"] != *launch
         || scope["supervisor_socket"] != state.socket.to_string_lossy().as_ref()
     {
@@ -127,7 +135,11 @@ pub(super) fn launch_scope(state: &State, launch: &Value) -> io::Result<Value> {
             "manager bridge endpoint lacks exact private ownership",
         ));
     }
-    let peer = std::os::unix::net::UnixStream::connect(socket)?;
+    let peer = if scope["discussion_slot"].is_string() {
+        crate::discord::connect_available(socket)?
+    } else {
+        std::os::unix::net::UnixStream::connect(socket)?
+    };
     let bridge_pid = crate::supervisor::runtime::peer_pid(&peer)?;
     let bridge_birth = crate::supervisor::runtime::birth(bridge_pid)?;
     let current = fs::symlink_metadata(socket)?;

@@ -9,6 +9,8 @@ usage: swarm [--pilot|pilot|daemon|shim|hook|discord|setup-trust|dispatcher-guid
   swarm hook       post a hook event to the daemon
   swarm schedule   create, manage, and run scheduled agent jobs (schedule help)
   swarm discord    connect this Swarm to Discord, or operate its local bridge
+  swarm discord controls show|install|remove   manage /swarm in the enrolled owner DM
+                   ([--state-dir DIR] [--dry-run] [--voice-command] with install)
   swarm handoff    launch a supervised cross-CLI handoff
                    (--cli agent [--model m] [--name n]
                     [--supervision passive|manual|none] --context-file file)

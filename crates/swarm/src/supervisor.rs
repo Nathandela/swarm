@@ -1,6 +1,8 @@
 mod claude_takeover;
 pub(crate) mod context_guard;
 mod discussions;
+mod guarded;
+pub(crate) use guarded::validate_guarded_operation;
 pub(crate) mod handoff;
 pub(crate) use handoff::verify_handoff_artifact;
 mod late_mail;
@@ -193,7 +195,7 @@ struct State {
     subscribers: Mutex<Vec<Weak<Subscriber>>>,
     pilot_journal: Option<pilot_journal::Journal>,
     context_guard: context_guard::Store,
-    launch_gate: Mutex<()>,
+    launch_gate: Mutex<Option<guarded::Reservation>>,
     maintenance_gate: Mutex<String>,
     operation_locks: [Mutex<()>; 64],
     transactions: RwLock<()>,
@@ -541,10 +543,10 @@ impl State {
                         "Go resume requires an ordinary local source",
                     ));
                 }
-                let reservation = self.launch_gate.lock().unwrap();
+                let mut reservation = self.claim_launch()?;
                 let (prepared, _listener) = store.prepare_resume(launch, &qualified, local)?;
                 runtime::private_dir(&self.root)?;
-                return self.reserve_locked(prepared, false, None, None, None, &reservation);
+                return self.reserve_locked(prepared, false, None, None, None, &mut reservation);
             }
             let session = self.session(&json!({"session_id":qualified}))?;
             if matches!(field(launch, "agent"), "claude" | "claude-code") {
@@ -631,27 +633,31 @@ impl State {
                     "manager cannot inherit an ordinary handoff scope",
                 ));
             }
-            let mut binding = scope.clone();
-            if scope["launch"]["agent"] == "claude"
-                && let Some(previous) = manager::native_resume(scope)
-            {
-                let predecessor =
-                    self.session(&json!({"session_id":previous["binding"]["session"]}))?;
-                if !predecessor.manager_parked(previous)? {
-                    return Err(io::Error::other(
-                        "Claude manager predecessor is not proved parked",
-                    ));
-                }
-                binding["claude_resume"] =
-                    predecessor.claude_park_resume_record(&previous["binding"])?;
-            }
-            prepared.bind_manager(binding)?;
+            self.bind_manager(&mut prepared, scope)?;
         }
         if self.stopped_go.is_some() {
             prepared.bind_go_rollback(&bound)?;
             runtime::private_dir(&self.root)?;
         }
         self.reserve_prepared(prepared, false, source, managed)
+    }
+
+    fn bind_manager(&self, prepared: &mut session::Prepared, scope: &Value) -> io::Result<()> {
+        let mut binding = scope.clone();
+        if scope["launch"]["agent"] == "claude"
+            && let Some(previous) = manager::native_resume(scope)
+        {
+            let predecessor =
+                self.session(&json!({"session_id":previous["binding"]["session"]}))?;
+            if !predecessor.manager_parked(previous)? {
+                return Err(io::Error::other(
+                    "Claude manager predecessor is not proved parked",
+                ));
+            }
+            binding["claude_resume"] =
+                predecessor.claude_park_resume_record(&previous["binding"])?;
+        }
+        prepared.bind_manager(binding)
     }
 
     fn reserve_prepared(
@@ -672,14 +678,14 @@ impl State {
         managed: Option<Value>,
         predecessor: Option<Arc<Session>>,
     ) -> io::Result<Arc<Session>> {
-        let reservation = self.launch_gate.lock().unwrap();
+        let mut reservation = self.claim_launch()?;
         self.reserve_locked(
             prepared,
             scheduled,
             source,
             managed,
             predecessor,
-            &reservation,
+            &mut reservation,
         )
     }
 
@@ -690,7 +696,7 @@ impl State {
         source: Option<(String, String)>,
         managed: Option<Value>,
         predecessor: Option<Arc<Session>>,
-        _reservation: &std::sync::MutexGuard<'_, ()>,
+        reservation: &mut std::sync::MutexGuard<'_, Option<guarded::Reservation>>,
     ) -> io::Result<Arc<Session>> {
         if let Some((local, instance)) = source {
             if !self.sessions.read().unwrap().get(&local).is_some_and(|s| {
@@ -804,6 +810,18 @@ impl State {
         {
             return Err(io::Error::other("OpenCode root already has a worker"));
         }
+        let _recovery_ledger = if let Some(scope) = managed
+            .as_ref()
+            .filter(|scope| !scope["resume_recovery"].is_null())
+        {
+            let root = self
+                .root
+                .parent()
+                .ok_or_else(|| io::Error::other("missing manager supervisor root"))?;
+            Some(crate::discord::lock_resume_ledger(root, scope)?)
+        } else {
+            None
+        };
         let manager_guard = if let Some(scope) = managed.as_ref() {
             let conversation = field(&scope["launch"]["manager"], "conversation_id");
             let guard_root = self.root.join("manager-launches");
@@ -847,7 +865,17 @@ impl State {
                         "manager predecessor is not proved retired",
                     ));
                 }
-                previous_id = Some(local.to_owned());
+                previous_id = Some(if scope["resume_recovery"].is_null() {
+                    local.to_owned()
+                } else {
+                    session::manager_recovery::rollover(
+                        self,
+                        &sessions,
+                        &prepared,
+                        recorded.as_ref(),
+                        existing.as_deref(),
+                    )?
+                });
             } else if existing.is_none()
                 && sessions
                     .values()
@@ -859,6 +887,9 @@ impl State {
             }
             drop(sessions);
             if let Some(session) = existing {
+                if reservation.is_some() {
+                    return Err(io::Error::other("guarded reservation already exists"));
+                }
                 let matches = recorded.as_ref().is_some_and(|record| {
                     record["session_id"] == session.id
                         && record["operation_id"] == scope["launch_operation"]
@@ -873,6 +904,16 @@ impl State {
                         "discussion already has a durable manager reservation",
                     ));
                 }
+                let session = if let Some(rebound) = session.rebind_unstarted_recovery(&prepared)? {
+                    let rebound = Arc::new(rebound);
+                    self.sessions
+                        .write()
+                        .unwrap()
+                        .insert(rebound.id.clone(), rebound.clone());
+                    rebound
+                } else {
+                    session
+                };
                 session.resume_manager_reservation(prepared)?;
                 if !matches {
                     runtime::write_json(
@@ -891,11 +932,22 @@ impl State {
                     "discussion already has a durable manager reservation",
                 ));
             }
-            Some(marker)
+            Some((marker, recorded))
         } else {
             None
         };
-        let session = Arc::new(Session::reserve(&self.root, prepared)?);
+        if let Some(guard) = reservation.as_mut() {
+            guard.claim(
+                &self.root,
+                managed.as_ref(),
+                manager_guard.and_then(|(_, prior)| prior),
+            )?;
+            let session = Arc::new(Session::reserve(&self.root, prepared, Some(guard))?);
+            guard.publish_marker(&self.root)?;
+            // Publication waits until the guarded effect is irrevocable.
+            return Ok(session);
+        }
+        let session = Arc::new(Session::reserve(&self.root, prepared, None)?);
         if let Some(predecessor) = predecessor {
             predecessor.hermes_mark_successor(&session)?;
         }
@@ -903,7 +955,7 @@ impl State {
             .write()
             .unwrap()
             .insert(session.id.clone(), session.clone());
-        if let Some(marker) = manager_guard {
+        if let Some((marker, _)) = manager_guard {
             let scope = managed.as_ref().unwrap();
             runtime::write_json(
                 &marker,
@@ -914,6 +966,14 @@ impl State {
     }
 
     fn start(&self, session: &Session) -> io::Result<Value> {
+        self.start_checked(session, || Ok(None))
+    }
+
+    fn start_checked<'a>(
+        &self,
+        session: &Session,
+        authorize: impl FnOnce() -> io::Result<Option<guarded::Permit<'a>>>,
+    ) -> io::Result<Value> {
         let root = self
             .root
             .parent()
@@ -923,7 +983,7 @@ impl State {
         } else {
             crate::clean::DiagnosticLog::path(root)
         };
-        session.start(&log)?;
+        session.start(&log, authorize()?)?;
         session.await_ready()?;
         self.pilot_refresh(session);
         let _ = self.handoff_wake.try_send(());
@@ -1065,6 +1125,7 @@ fn serve(configured: PathBuf, adopt_tx: Option<&str>) -> io::Result<()> {
     } else {
         runtime::private_dir(&runtime_root)?;
         runtime::private_dir(&runtime_root.join("operations"))?;
+        guarded::recover(&runtime_root, &endpoint)?;
         removal::recover(&runtime_root)?;
         for entry in fs::read_dir(&runtime_root)? {
             let entry = entry?;
@@ -1195,7 +1256,7 @@ fn serve(configured: PathBuf, adopt_tx: Option<&str>) -> io::Result<()> {
         socket,
         sessions: RwLock::new(sessions),
         subscribers: Mutex::new(Vec::new()),
-        launch_gate: Mutex::new(()),
+        launch_gate: Mutex::new(None),
         maintenance_gate: Mutex::new(String::new()),
         operation_locks: std::array::from_fn(|_| Mutex::new(())),
         transactions: RwLock::new(()),
@@ -1332,6 +1393,7 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
                             | manager::STEERED_RETIRE_CAP
                             | manager::EXITED_RETIRE_CAP
                             | manager::NATIVE_CLI_CAP
+                            | manager::RESUME_RECOVERY_CAP
                             | crate::discord::enrolled_worker::CAP
                     )
                 || matches!(
@@ -1341,6 +1403,7 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
                         | "agy-permission-cli-v1"
                         | "subscribe"
                         | "owner-launch"
+                        | ipc::guarded::CAP
                         | "hands-off-handoff"
                         | "claude-batch-takeover-v1"
                         | context_guard::CAPABILITY
@@ -1644,8 +1707,13 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
                 };
                 reply(&writer, state, message)
             }
+            ipc::guarded::LAUNCH | ipc::guarded::STATUS => {
+                guarded::handle(state, &stream, &request, &caps)
+                    .map_err(|_| io::Error::other("guarded launch could not be verified"))
+                    .and_then(|v| reply(&writer, state, v))
+            }
             "owner_launch" | "owner_launch_status" => {
-                reliable::handle(state, &request, &caps)
+                reliable::handle(state, &request, &caps, &stream)
                     .and_then(|v| reply(&writer, state, v))
             }
             "launch" => {
@@ -2474,7 +2542,7 @@ mod manager_reservation_tests {
         );
     }
 
-    fn fixture(root: &std::path::Path, rows: BTreeMap<String, Arc<Session>>) -> State {
+    pub(super) fn fixture(root: &std::path::Path, rows: BTreeMap<String, Arc<Session>>) -> State {
         State {
             late_route: Value::Null,
             lock_identity: [0, 0],
@@ -2493,7 +2561,7 @@ mod manager_reservation_tests {
             socket: root.join("socket"),
             sessions: RwLock::new(rows),
             subscribers: Mutex::new(Vec::new()),
-            launch_gate: Mutex::new(()),
+            launch_gate: Mutex::new(None),
             maintenance_gate: Mutex::new(String::new()),
             operation_locks: std::array::from_fn(|_| Mutex::new(())),
             transactions: RwLock::new(()),

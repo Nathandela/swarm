@@ -422,6 +422,7 @@ fn resolve_call(evidence: &Value, input: &Value, active: bool) -> io::Result<Val
         || active
             && (call["closed"] != false
                 || evidence["current"] != turn
+                || !receipt["pending_close"].is_null()
                 || receipt["closed"] != false)
         || !is_hash(nonce)
     {
