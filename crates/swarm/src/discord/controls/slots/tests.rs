@@ -61,15 +61,19 @@ fn slots_are_disjoint_and_pinned_independently_of_primary_settings() -> io::Resu
     Ok(())
 }
 
+fn observed(status: &Value, state: &Value, row: &Value) -> io::Result<VoiceReadiness> {
+    readiness(status, state, row, &Value::Null, |_| unreachable!())
+}
+
 #[test]
 fn only_own_exact_native_turn_can_keep_a_call_alive() -> io::Result<()> {
     let binding = json!({"session":"ep/one","session_instance":"birth","provider":"codex"});
     let mut state = json!({"binding":binding});
     let mut status = json!({"binding":binding,"native_cli":true,"ready_for_input":true,"turn":{"state":"idle","external_input":0}});
     let row = json!({"status":{"Interaction":"none"}});
-    assert!(idle(&status, &state, &row)?);
+    assert_eq!(observed(&status, &state, &row)?, VoiceReadiness::Idle);
     assert!(
-        idle(
+        observed(
             &status,
             &state,
             &json!({"status":{"Interaction":"permission"}})
@@ -79,18 +83,18 @@ fn only_own_exact_native_turn_can_keep_a_call_alive() -> io::Result<()> {
     for field in ["provider_exhausted", "turn"] {
         let mut lost = status.clone();
         lost[field] = json!(true);
-        assert!(idle(&lost, &state, &row).is_err());
+        assert!(observed(&lost, &state, &row).is_err());
     }
     status["turn"] = json!({"state":"running","native_input_id":"request","native_turn_id":"turn","external_input":0});
-    assert!(idle(&status, &state, &row).is_err());
+    assert!(observed(&status, &state, &row).is_err());
     state["input"] = json!({"turn_id":"turn","composer":{"manager_admission":{
         "binding":binding,"nonce":"request","expected_external_input":0}}});
-    assert!(!idle(&status, &state, &row)?);
+    assert_eq!(observed(&status, &state, &row)?, VoiceReadiness::OwnTurn);
     status["turn"]["externally_steered"] = json!(true);
-    assert!(idle(&status, &state, &row).is_err());
+    assert!(observed(&status, &state, &row).is_err());
     status["turn"]["externally_steered"] = json!(false);
     status["binding"]["session_instance"] = json!("replacement");
-    assert!(idle(&status, &state, &row).is_err());
+    assert!(observed(&status, &state, &row).is_err());
     Ok(())
 }
 
@@ -495,6 +499,98 @@ fn voice_scope(scope: &Value) -> io::Result<Value> {
 }
 
 #[test]
+fn submitted_voice_waits_for_its_native_turn_without_renewing_authority() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let cfg = select(&f.cfg, "codex")?;
+    let dir = directory(&f.root, "codex")?;
+    let mut inbox = f.create("codex")?;
+    let scope = voice_scope(&open_scope(&cfg, &dir)?.unwrap())?;
+    let binding = &scope["binding"];
+    let origin = call_origin::origin(&scope, &"f".repeat(32), 1, 1, "question")?;
+    let id = field(&origin, "request_id");
+    inbox.admit_voice(&scope, origin.clone(), "question")?;
+    let nonce = "a".repeat(64);
+    let composer = json!({"session":binding["session"],"session_instance":binding["session_instance"],
+        "manager_admission":{"binding":binding,"expected_external_input":0,"nonce":nonce},"origin":origin});
+    let state = json!({"binding":binding,"input":{"source_id":id,"composer":composer}});
+    inbox.cutover(id, field(&origin, "revision"), state.clone())?;
+    let message = inbox.message(id);
+    let row = json!({"status":{"Interaction":"none"}});
+    let mut status = json!({"native_cli":true,"binding":binding,"ready_for_input":true,"provider_exhausted":false,
+        "turn":{"state":"idle","external_input":0,"native_input_id":"","native_turn_id":""}});
+    let proof =
+        json!({"state":"prepared","external_input":0,"native_input_id":nonce,"native_turn_id":""});
+    let check = |status: &Value, state: &Value, row: &Value, message: &Value, proof: &Value| {
+        readiness(status, state, row, message, |observed| {
+            assert_eq!(observed, &composer);
+            Ok(proof.clone())
+        })
+    };
+    let pending = VoiceReadiness::Pending;
+    assert_eq!(check(&status, &state, &row, message, &proof)?, pending);
+    status["turn"] = json!({"state":"completed","external_input":0,"externally_steered":false,"native_input_id":"previous","native_turn_id":"last"});
+    assert_eq!(check(&status, &state, &row, message, &proof)?, pending);
+    let mut raced = proof.clone();
+    raced["state"] = json!("running");
+    raced["native_turn_id"] = json!("own");
+    assert_eq!(check(&status, &state, &row, message, &raced)?, pending);
+    for (path, value) in [
+        ("/turn/state", json!("running")),
+        ("/turn/externally_steered", json!(true)),
+        ("/turn/external_input", json!(1)),
+        ("/binding/session_instance", json!("changed")),
+        ("/native_cli", json!(false)),
+        ("/provider_exhausted", json!(true)),
+        ("/ready_for_input", json!(false)),
+    ] {
+        let mut changed = status.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(
+            check(&changed, &state, &row, message, &proof).is_err(),
+            "{path}"
+        );
+    }
+    for (key, value) in [
+        ("state", json!("unknown")),
+        ("state", json!("withdrawn")),
+        ("external_input", json!(1)),
+        ("externally_steered", json!(true)),
+        ("native_input_id", json!("other")),
+        ("native_turn_id", json!("other")),
+    ] {
+        let mut changed = proof.clone();
+        changed[key] = value;
+        assert!(
+            check(&status, &state, &row, message, &changed).is_err(),
+            "{key}"
+        );
+    }
+    let mut changed = state.clone();
+    changed["input"]["turn_id"] = json!("already-admitted");
+    assert!(check(&status, &changed, &row, message, &proof).is_err());
+    assert!(
+        check(
+            &status,
+            &state,
+            &json!({"status":{"Interaction":"permission"}}),
+            message,
+            &proof
+        )
+        .is_err()
+    );
+    assert!(check(&status, &state, &row, &Value::Null, &proof).is_err());
+    assert!(
+        readiness(&status, &state, &row, message, |_| Err(
+            io::ErrorKind::TimedOut.into()
+        ))
+        .is_err()
+    );
+    status["turn"] = raced;
+    assert_eq!(observed(&status, &state, &row)?, VoiceReadiness::OwnTurn);
+    Ok(())
+}
+
+#[test]
 fn renewal_preserves_the_exact_launch_and_late_receipt_but_never_rearms() -> io::Result<()> {
     let f = Fixture::new()?;
     let old = f.shared()?;
@@ -610,7 +706,10 @@ fn followups_queue_behind_the_active_native_turn_in_capture_order() -> io::Resul
     let manager = json!({"binding":binding,"input":{"turn_id":"running","composer":{"manager_admission":admission}}});
     let status = json!({"binding":binding,"native_cli":true,"turn":{"external_input":0,
         "state":"running","native_input_id":"previous","native_turn_id":"running"}});
-    assert!(!idle(&status, &manager, &json!({}))?);
+    assert_eq!(
+        observed(&status, &manager, &json!({}))?,
+        VoiceReadiness::OwnTurn
+    );
     inbox.set_manager(manager.clone())?;
     let call = "f".repeat(32);
     let mut order = Vec::new();

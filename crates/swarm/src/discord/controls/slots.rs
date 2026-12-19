@@ -1,7 +1,7 @@
 //! Two retained personal discussions. Only the parent consumes DM history.
 use super::registration;
 use crate::discord::{
-    Config, Place,
+    Config, Place, call_origin,
     call_runtime::{self, VoiceControl, VoiceStart},
     config::{invalid, snowflake},
     dispatcher::Dispatcher,
@@ -904,7 +904,20 @@ impl Discussion {
     }
 }
 
-fn idle(status: &Value, state: &Value, row: &Value) -> io::Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+enum VoiceReadiness {
+    Idle,
+    OwnTurn,
+    Pending,
+}
+
+fn readiness(
+    status: &Value,
+    state: &Value,
+    row: &Value,
+    message: &Value,
+    observe: impl FnOnce(&Value) -> io::Result<Value>,
+) -> io::Result<VoiceReadiness> {
     let turn = &status["turn"];
     if status["binding"] != state["binding"]
         || status["native_cli"] != true
@@ -914,22 +927,65 @@ fn idle(status: &Value, state: &Value, row: &Value) -> io::Result<bool> {
     {
         return Err(invalid("voice manager has lost its native authority"));
     }
-    if state["input"].is_null() {
-        if status["ready_for_input"] == true && matches!(field(turn, "state"), "idle" | "completed")
-        {
-            return Ok(true);
+    let idle =
+        status["ready_for_input"] == true && matches!(field(turn, "state"), "idle" | "completed");
+    let input = &state["input"];
+    if input.is_null() {
+        if idle {
+            return Ok(VoiceReadiness::Idle);
         }
     } else {
-        let input = &state["input"];
-        let admission = &input["composer"]["manager_admission"];
-        if matches!(field(turn, "state"), "running" | "completed")
-            && admission["binding"] == status["binding"]
+        let composer = &input["composer"];
+        let admission = &composer["manager_admission"];
+        let origin = &composer["origin"];
+        let nonce = &admission["nonce"];
+        let binding = &status["binding"];
+        let exact = admission["binding"] == *binding
             && turn["external_input"] == admission["expected_external_input"]
-            && admission["nonce"].is_string()
-            && turn["native_input_id"] == admission["nonce"]
+            && !field(admission, "nonce").is_empty();
+        if exact
+            && matches!(field(turn, "state"), "running" | "completed")
+            && turn["native_input_id"] == *nonce
             && (input["turn_id"].is_null() || input["turn_id"] == turn["native_turn_id"])
         {
-            return Ok(false);
+            return Ok(VoiceReadiness::OwnTurn);
+        }
+        // A submitted voice input can precede its first native turn event.
+        // A previous idle snapshot cannot renew the lease or admit another input.
+        if exact
+            && idle
+            && status["claude_hold"].is_null()
+            && turn["external_input"].is_u64()
+            && turn["native_input_id"] != *nonce
+            && input["turn_id"].is_null()
+            && input["worker_wake"].is_null()
+            && input["final_nonce"].is_null()
+            && input["publication_nonces"].is_null()
+            && composer["session"] == binding["session"]
+            && composer["session_instance"] == binding["session_instance"]
+            && call_origin::key(field(input, "source_id"))
+            && origin["request_id"] == input["source_id"]
+            && call_origin::matches_binding(origin, binding)
+            && message["state"] == "sending"
+            && message["operation_id"] == input["source_id"]
+            && message["revision"] == origin["revision"]
+            && message["voice_origin"] == *origin
+            && message["native_binding"] == *binding
+            && message["native_input_id"] == *nonce
+            && message["native_turn_id"].is_null()
+        {
+            let proof = observe(composer)?;
+            if proof["native_input_id"] == *nonce
+                && proof["external_input"] == turn["external_input"]
+                && proof["externally_steered"] != true
+                && match field(&proof, "state") {
+                    "prepared" => proof["native_turn_id"] == "",
+                    "running" | "completed" => !field(&proof, "native_turn_id").is_empty(),
+                    _ => false,
+                }
+            {
+                return Ok(VoiceReadiness::Pending);
+            }
         }
     }
     Err(invalid("voice manager has competing input"))
@@ -993,12 +1049,21 @@ impl Discussion {
         {
             return Ok(None);
         }
-        let ready = idle(&status, state, &row)?;
+        let ready = readiness(
+            &status,
+            state,
+            &row,
+            self.inbox.message(field(&state["input"], "source_id")),
+            |composer| dispatcher.owner.input_status(composer),
+        )?;
         if checked.elapsed() > Duration::from_secs(5) {
             return Err(unavailable());
         }
+        if ready == VoiceReadiness::Pending {
+            return Ok(None);
+        }
         if require_idle
-            && (!ready
+            && (ready != VoiceReadiness::Idle
                 || self.inbox.next_prepared().is_some()
                 || self.inbox.prepared_voice().is_some())
         {
