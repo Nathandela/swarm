@@ -1,0 +1,75 @@
+{
+  "version": "1.1.0",
+  "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+  "release": {
+    "url": "https://github.com/Nathandela/swarm/releases/tag/rust/v1.1.0",
+    "tag": "rust/v1.1.0",
+    "id": 489913368,
+    "published_at": "2026-12-20T10:49:39Z",
+    "latest_on_verification": true,
+    "assets_redownloaded_with_matching_sha256": {
+      "checksums.txt": "8253595f4ac6279f709bb4f25c2386acb8571b9b759538d1ab800e57a4d6ab98",
+      "checksums.txt.sig": "dcd608aa3e8811ad2aeb43296db3d50d07a5b849bd744ef3e4c81096ff759ceb",
+      "release-signers.json": "4945322ecf4f25f153808169dfcc7c4ff2911ed4f6915d4817afbdb71592a8cf",
+      "rust-native-preview.json": "7eb376f093da936905477196405dc069749d11bd796da7be1f5a186686fb630d",
+      "swarm-rust-install.md": "aaf0bb8881237860737faa9d559c30202014d2d618cf15968598b2f8035f95fe",
+      "swarm-rust-install.py": "e0cd1eeed0f40fc4f17ca6d29f1684a498d2ae4f8fe61dc86e0e705e7b805869",
+      "swarm-rust_1.1.0_darwin_all.tar.gz": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+      "swarm-rust_1.1.0_linux_amd64.tar.gz": "3e90031480c3bf5630e72d5e53b403c4c2f2fc1a22649e44215875d811c55832",
+      "swarm-rust_1.1.0_linux_arm64.tar.gz": "bb2d53c1c83f868f855214233a4d948fb4ddc7a7590a63594cf859a61c2fb420"
+    }
+  },
+  "public_managed_install": {
+    "platform": "darwin",
+    "machine": "arm64",
+    "binary_sha256": "0331a7764ca04b56e7cf588ce7a37deb7476a90c41d16c27dd6dbed82d2a4fc3",
+    "archive_sha256": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+    "terminal_restored": true,
+    "writer_held_after_daemon_death": true,
+    "writer_released_after_exit": true,
+    "media_self_check": "passed",
+    "cleanup": {
+      "reaped": 0,
+      "removed_sockets": 2,
+      "remaining": []
+    }
+  },
+  "homebrew": {
+    "tap": "Nathandela/homebrew-swarm",
+    "commit": "a90906deae26b76a239e34275c6283ed8024f40b",
+    "changed": [
+      "Casks/swarm-rust.rb"
+    ],
+    "asset": "https://github.com/Nathandela/swarm/releases/download/rust%2Fv1.1.0/swarm-rust_1.1.0_darwin_all.tar.gz",
+    "sha256": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+    "fresh_public_install_sha256": "0331a7764ca04b56e7cf588ce7a37deb7476a90c41d16c27dd6dbed82d2a4fc3",
+    "fresh_public_media": "passed"
+  },
+  "managed_feed": {
+    "tag": "rust-native-preview-v2",
+    "id": 472887873,
+    "prerelease": true,
+    "new_versioned_archives": 3,
+    "changed_metadata_in_order": [
+      "swarm-rust-install.py",
+      "rust-native-preview.json",
+      "checksums.txt.sig",
+      "checksums.txt"
+    ],
+    "unchanged_prior_versioned_archives": 39,
+    "all_nine_files_identical_to_public_release": true,
+    "online_update": {
+      "previous": "e5fb8d6f26e7893ede205a7d3cd669fe3163efc1",
+      "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+      "archive": "swarm-rust_1.1.0_darwin_all.tar.gz",
+      "sha256": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+      "detected": "1.1.0",
+      "stage": "staged",
+      "activation": "activated",
+      "media": "passed",
+      "mode": "temporary macOS arm64 native managed installation, actual remote feed, no --dist or environment override"
+    }
+  },
+  "production_services_changed": false,
+  "live_voice_trial": false
+}

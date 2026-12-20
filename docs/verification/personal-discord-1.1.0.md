@@ -368,7 +368,15 @@ Using the official Linux 1.0.22 archive and release trust root, the clean manage
 
 ## Distribution checks
 
-The [versioned GitHub release](https://github.com/Nathandela/swarm/releases/tag/rust/v1.1.0) targets the tested source. All nine draft assets matched their local SHA-256 digests after download, and the independently trusted verifier accepted all three downloaded archives. The [release runbook](../operations/rust-preview-release.md) keeps the versioned release, Homebrew Cask and delegated feed separate.
+[Rust 1.1.0](https://github.com/Nathandela/swarm/releases/tag/rust/v1.1.0) was published at 10:49 UTC on 20 December 2026 and confirmed as GitHub Latest. The tag resolves to the frozen source. [Distribution receipts](personal-discord-1.1.0-data/distribution.json) · [Release procedure](../operations/rust-preview-release.md)
+
+| Channel | Post-publication check |
+| --- | --- |
+| GitHub | All nine files downloaded independently from the draft and again from the public release matched the signed set. The verifier accepted all three archives. A new managed Mac installation from the public download passed media startup, terminal recovery and writer cleanup. |
+| Homebrew | [The tap update](https://github.com/Nathandela/homebrew-swarm/commit/a90906deae26b76a239e34275c6283ed8024f40b) changed only the version and digest in the Rust Cask. A fresh checkout of the public tap, an empty download cache and a new Homebrew installation directory fetched and installed the exact Darwin archive. The executable digest matched and the media check passed. |
+| Managed updates | The three new versioned archives matched before metadata changed. The checksums file was replaced last. All 39 prior versioned archives were retained. The nine current files on `rust-native-preview-v2` matched the public release. The feed remained a prerelease. A fresh 1.0.22 managed Mac installation discovered, staged and activated 1.1.0 from the actual feed with no distribution override. The trust root stayed unchanged. The selected executable and media check passed. |
+
+The checks used disposable prefixes. They did not change running production services or register any commands with a live application.
 
 ## Remaining release conditions
 
