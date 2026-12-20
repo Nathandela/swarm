@@ -1,0 +1,115 @@
+{
+  "arch": "arm64",
+  "budgets": {
+    "dispatch_seconds": 30,
+    "rejoin_seconds": 15,
+    "swarm_disk_bytes": 268435456,
+    "swarm_fds": 128,
+    "swarm_rss_bytes": 268435456,
+    "whole_run_disk_bytes": 536870912
+  },
+  "cards": 10,
+  "cleanup": "passed",
+  "duration_seconds": 90,
+  "finished_wall": 1797725592.619222,
+  "fixture_mode": "Installed local OpenCode with loopback model and synthetic Discord. Other CLI providers simulated. 90-second calibration.",
+  "fixture_sha256": {
+    "claude": "bf16aac58abe919919b5af97cb8d3138bf36bdb4b460952d17d7c4ec3cfbe419",
+    "codex": "debf967b63d77bd643a7a26130d07f2390745be7f948cfa89661518d0666f2a0",
+    "launch.py": "0e9c1e5bcbe736223161ef7ae7c635781be0a76751b92dc442855bbb7d5176c5",
+    "loopback.py": "9af46826e9521c4e9bc64b99313f4a90c6b0397ebec8aa7bea134ab84c5f2ea2",
+    "mixed.py": "72049e6a4d4cfc33bc1607615fdb983973cf025f0a286822254dadd150b5d212",
+    "processes.py": "ad303a56846f050589882363b442fe7fdde9ede6700341835e58d3b8b0b1b3d4",
+    "soak.py": "8a3c4f3f1ed389682b3ff0e09f3bb46ac57cb1592448f5274b2c5ad029ab4eb2"
+  },
+  "inputs": 21,
+  "interval_seconds": 3,
+  "kernel_release": "27.2.0",
+  "launcher_sha256": "282afbeb5dc3b63b0468432bdf48d83186e18acef35b384bbb73cd8a477f0471",
+  "live_elapsed_seconds": 92.536,
+  "local_provider_calls": 28,
+  "manifest_sha256": "d721d0093da0edfe2149edacdf7310d5852071b45c85f8803617a3f8288c1a2e",
+  "max_dispatch_seconds": 0.2689975840039551,
+  "max_rejoin_seconds": 0.3796652499586344,
+  "maxima": {
+    "daemon": {
+      "cpu_seconds": 0.17389000000000002,
+      "fds": 10,
+      "read_bytes": 0,
+      "rss_bytes": 12763136,
+      "threads": 7,
+      "written_bytes": 614400
+    },
+    "operator_shim": {
+      "cpu_seconds": 0.08968279166666668,
+      "fds": 8,
+      "read_bytes": 0,
+      "rss_bytes": 9453568,
+      "threads": 4,
+      "written_bytes": 4096
+    },
+    "operator_worker": {
+      "cpu_seconds": 0.05298566666666667,
+      "fds": 4,
+      "read_bytes": 0,
+      "rss_bytes": 11911168,
+      "threads": 1,
+      "written_bytes": 94208
+    },
+    "provider": {
+      "cpu_seconds": 20.745687500000003,
+      "fds": 44,
+      "read_bytes": 2723840,
+      "rss_bytes": 1275707392,
+      "threads": 37,
+      "written_bytes": 16887808
+    },
+    "shim": {
+      "cpu_seconds": 0.6741224166666667,
+      "fds": 9,
+      "read_bytes": 0,
+      "rss_bytes": 13238272,
+      "threads": 6,
+      "written_bytes": 937984
+    },
+    "state_disk_bytes": 552960,
+    "total_disk_bytes": 24174592
+  },
+  "metrics_sha256": "64cb2ab42e1dbe36725d893ad3780a51d244cb6ca09c4b4c95cd41214c85c42f",
+  "mixed": {
+    "discord_publications": 21,
+    "operator_attaches": 21,
+    "schedule_ticks": 2,
+    "scheduled_completions": 2,
+    "scheduled_peaks": {
+      "scheduled_shim": {
+        "cpu_seconds": 0.03930033333333333,
+        "fds": 9,
+        "read_bytes": 0,
+        "rss_bytes": 10485760,
+        "threads": 6,
+        "written_bytes": 24576
+      },
+      "scheduled_worker": {
+        "cpu_seconds": 0.0079215,
+        "fds": 5,
+        "read_bytes": 0,
+        "rss_bytes": 12304384,
+        "threads": 5,
+        "written_bytes": 0
+      }
+    }
+  },
+  "opencode_sha256": "6d3e6458fce4b649edf974c19959d5dbfe1e7f255a503dcfc01215b24ad3ea5b",
+  "opencode_version": "1.19.3",
+  "outcome_sources": {
+    "reconciled_snapshot": 21
+  },
+  "private_result_sha256": "1852c57db709974f3530a337adbfd8c20c9b3156fe78a536030934ba4dbe2212",
+  "restarts": 5,
+  "source_sha": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+  "started_wall": 1797725495.1108632,
+  "state": "passed",
+  "swarm_sha256": "0331a7764ca04b56e7cf588ce7a37deb7476a90c41d16c27dd6dbed82d2a4fc3",
+  "target": "Darwin"
+}

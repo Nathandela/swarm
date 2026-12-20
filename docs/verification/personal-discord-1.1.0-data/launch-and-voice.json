@@ -1,0 +1,171 @@
+{
+  "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+  "tree": "c9c477cf96fe8fe23a825702aecb431476733f24",
+  "release": "Unpublished 1.1.0 candidate",
+  "application": "All Discord Gateway, REST and model services in this matrix are local simulations.",
+  "launch": {
+    "agy_registration": {
+      "cases": 4,
+      "full_prefix_verified_for_each_session": true,
+      "normalized_prefix_sha256": "2f5b0dd87517adb7edb42a91377a530f19d80193ee03ef0a9265dfdb45a3ac94",
+      "prefix_bytes_this_layout": 506,
+      "raw_equals_owner_text": false,
+      "same_template_gateway_and_local_cli": true,
+      "unchanged_owner_message_occurrences_per_run": 1
+    },
+    "archive_sha256": "2b800f19bd157e8d078e9afd7e88931da3f3a269a3d45e5f4c00bc43e13f1cf6",
+    "build_jobs": 1,
+    "candidate_sha256": "42cf31c8846952b616f893fd94cc900144fb08d6d50c39d75972911ca1d36ff1",
+    "gateway_callbacks": 16,
+    "gateway_dispatches": 48,
+    "gateway_dispatches_per_launch": 3,
+    "gateway_launches": 16,
+    "gateway_notices": 16,
+    "local_cli_controls": 2,
+    "matching_labels_in_real_board": 18,
+    "matching_worker_and_roster_after_daemon_restart": 18,
+    "opencode_emitted_bridge_sha256": "e4ae89acb1b86982d1098c2315cf2f00383e2e48015daedfc5da8fd7d1fd21bc",
+    "os": "macOS arm64",
+    "owner_input_sha256": {
+      "literal": "8ba491d217dc08c26fada746aad334d7e06bd09191b41b1b6e3297c93dd54af9",
+      "subcommand": "a83a31320d921b888a48fa5edd0b4b5a29984de6e96bf7b8ac7d29ba06caf616"
+    },
+    "sampled_minimum_free_bytes": 120422400000,
+    "sampled_peak_scratch_bytes": 640188416,
+    "single_ordinary_owner_sessions": 18,
+    "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+    "surviving_children": 0,
+    "test": "discord::controls::registration::tests::session::installed_guarded_launch_from_the_gateway_while_the_manager_is_absent",
+    "tested_scope": "Synthetic Discord Gateway and HTTP peers with private installation, candidate daemon, shim, PTY board and deterministic offline provider fixtures. No real agent accounts, remote Discord, hosted models, or billing.",
+    "total_passed": 18,
+    "typed_pid_exit_checks": 74,
+    "variants": [
+      {
+        "agent": "agy",
+        "delivery": "literal argument",
+        "fixture_version": "1.1.0",
+        "gateway_cases": 2,
+        "mode": "classic"
+      },
+      {
+        "agent": "agy",
+        "delivery": "framed argument",
+        "fixture_version": "1.5.12",
+        "gateway_cases": 2,
+        "mode": "classic"
+      },
+      {
+        "agent": "claude",
+        "delivery": "literal argument",
+        "fixture_version": "2.1.353",
+        "gateway_cases": 2,
+        "mode": "classic"
+      },
+      {
+        "agent": "codex",
+        "delivery": "literal argument",
+        "fixture_version": "0.149.0",
+        "gateway_cases": 2,
+        "mode": "classic"
+      },
+      {
+        "agent": "codex",
+        "delivery": "literal argument",
+        "fixture_version": "0.179.0",
+        "gateway_cases": 2,
+        "mode": "managed"
+      },
+      {
+        "agent": "hermes",
+        "delivery": "literal argument",
+        "fixture_version": "0.22.4",
+        "gateway_cases": 2,
+        "mode": "classic"
+      },
+      {
+        "agent": "hermes",
+        "delivery": "literal argument",
+        "fixture_version": "0.22.5",
+        "gateway_cases": 2,
+        "mode": "shared-native"
+      },
+      {
+        "agent": "opencode",
+        "delivery": "TUI Prompt.set + submit",
+        "fixture_version": "1.19.3",
+        "gateway_cases": 2,
+        "mode": "managed"
+      }
+    ]
+  },
+  "voice": {
+    "candidate": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+    "only_test_fixture_delta": true,
+    "cleanup": {
+      "candidate": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+      "codex_rendezvous_retired": true,
+      "matching_processes": 0,
+      "remaining_sockets": 0,
+      "trials": [
+        "r25",
+        "r26"
+      ]
+    },
+    "scope": "Real isolated CLI supervisor, native manager, controlled local Gateway and REST peers, two sets of five distinct synthetic frames, fake speech and loopback model.",
+    "runs": [
+      {
+        "ack_ms": 8,
+        "armed_ms": 5327,
+        "first_reply_ms": 8276,
+        "followup_reply_ms": 2581,
+        "followup_start_ms": 8617,
+        "guarded": true,
+        "hangup_quiescence_ms": 17,
+        "index": 25,
+        "no_children": true,
+        "ordered_frames": true,
+        "prior_answer_in_followup": true,
+        "prior_prompt_in_followup": true,
+        "provider": "claude",
+        "requests": 5,
+        "same_live_call": true,
+        "same_manager_instance": true,
+        "second_reply_ms": 11198,
+        "two_distinct_native_turns": true,
+        "two_labeled_rest_posts": true,
+        "version": "2.1.353",
+        "zero_missed": true
+      },
+      {
+        "ack_ms": 12,
+        "armed_ms": 1923,
+        "first_reply_ms": 4600,
+        "followup_reply_ms": 2698,
+        "followup_start_ms": 4909,
+        "guarded": true,
+        "hangup_quiescence_ms": 13,
+        "index": 26,
+        "no_children": true,
+        "ordered_frames": true,
+        "prior_answer_in_followup": true,
+        "prior_prompt_in_followup": true,
+        "provider": "codex",
+        "requests": 4,
+        "same_live_call": true,
+        "same_manager_instance": true,
+        "second_reply_ms": 7607,
+        "two_distinct_native_turns": true,
+        "two_labeled_rest_posts": true,
+        "version": "codex-cli 0.179.0",
+        "zero_missed": true
+      }
+    ],
+    "limitations": [
+      "Local two-turn timing for each installed CLI.",
+      "Synthetic Gateway, REST, helper PCM, speech and model.",
+      "No live Discord, account, hosted speech, physical playback or recovery fault injection."
+    ]
+  },
+  "voice_manifest_sha256": "bddeb858f0ed0adaa22c96a55c99818c97083ee640a5f1d1d5a294acf4d6e6e8",
+  "launch_summary_sha256": "ed4904a52168335cf0864516aaebd7370ac553594de854d4a6062e7501eb519f"
+}

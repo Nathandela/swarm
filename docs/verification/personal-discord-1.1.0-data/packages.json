@@ -1,0 +1,296 @@
+{
+  "archives": {
+    "swarm-rust_1.1.0_darwin_all.tar.gz": {
+      "app_sha256": "0331a7764ca04b56e7cf588ce7a37deb7476a90c41d16c27dd6dbed82d2a4fc3",
+      "members": 3571
+    },
+    "swarm-rust_1.1.0_linux_amd64.tar.gz": {
+      "app_sha256": "71d02a36080f16c9caa0ad7a1290716e1cd3766054dbb146c570276a71c09c0a",
+      "members": 2118
+    },
+    "swarm-rust_1.1.0_linux_arm64.tar.gz": {
+      "app_sha256": "5c2c9c28174cba792388dfd1810f0c328c74f342d49356b4c95a0f010f5fc324",
+      "members": 2118
+    }
+  },
+  "card": {
+    "channel": "rust-native-preview",
+    "format": 1,
+    "forward_adoption_sources": [],
+    "live_adoption": 1,
+    "managed_format": 1,
+    "media_pins_sha256": "fe25a9b33cf2395c2c07fc2c8728be9b5bb837da61b7363425b7099d2eef1409",
+    "media_protocol": 1,
+    "protocol": 1,
+    "rollback_sources": [],
+    "shimwire": 1,
+    "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+    "state_abi": 1,
+    "upgrade_runtime": 2,
+    "version": "1.1.0"
+  },
+  "files": {
+    "checksums.txt": "8253595f4ac6279f709bb4f25c2386acb8571b9b759538d1ab800e57a4d6ab98",
+    "rust-native-preview.json": "7eb376f093da936905477196405dc069749d11bd796da7be1f5a186686fb630d",
+    "swarm-rust-install.md": "aaf0bb8881237860737faa9d559c30202014d2d618cf15968598b2f8035f95fe",
+    "swarm-rust-install.py": "e0cd1eeed0f40fc4f17ca6d29f1684a498d2ae4f8fe61dc86e0e705e7b805869",
+    "swarm-rust_1.1.0_darwin_all.tar.gz": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+    "swarm-rust_1.1.0_linux_amd64.tar.gz": "3e90031480c3bf5630e72d5e53b403c4c2f2fc1a22649e44215875d811c55832",
+    "swarm-rust_1.1.0_linux_arm64.tar.gz": "bb2d53c1c83f868f855214233a4d948fb4ddc7a7590a63594cf859a61c2fb420"
+  },
+  "signed": false,
+  "build": {
+    "seconds": [
+      726.265,
+      679.75
+    ],
+    "jobs": 3,
+    "target_trees": 2,
+    "comparison_sha256": "107ca8f40306eb9c2c8f4be6c8fd1113c4369da3c519e112b323dad36bd6588b",
+    "preflight_sha256": "acf9bdc02753f2f23403411f8d013805ffe328b2a60cfa62cc900d8b70eb2611",
+    "platform_report_sha256": "25f09ff454e30f95bde3c461badf540251860fc78dfeb708ed89c8cc81900cc7"
+  },
+  "preflight": {
+    "builder_sha256": "e0cd1eeed0f40fc4f17ca6d29f1684a498d2ae4f8fe61dc86e0e705e7b805869",
+    "cargo": {
+      "app": 216,
+      "dave": 231,
+      "unique": 412
+    },
+    "cargo_lock": "d36d68a7a4a3b5b59806ac45fdbc53cc27ea0210aa2e4d40c60dbf0a8e6f707f",
+    "dave": "f5722792638152c75125245acbc7952a33e1330c0bd813ca344788da330d5c91",
+    "node": {
+      "node-v24.17.0-darwin-arm64.tar.xz": "cf7e9152d7bd86c140f6eccf3577abfbaf8960be1ca49d9d900e8484984dcb9a",
+      "node-v24.17.0-darwin-x64.tar.xz": "fe50e386f6a5e0b29ce44b989e543da9fb9a80aed0b91a2f0cb19c55106921fc",
+      "node-v24.17.0-linux-arm64.tar.xz": "67324b9e515e7d13da72571a5dd522bb23145a820f7dde15497897e466759ab3",
+      "node-v24.17.0-linux-x64.tar.xz": "ab343a1b747c7cbf3630dfd7dbf818c5423fab2eb4f5ad1afc896f6bd121a917"
+    },
+    "notices": 660,
+    "notices_sha256": "50c95a7ad8d320dd80445bbcce4755dd939e36cc02a0061575640bd6a152d742",
+    "npm_lock": "737a3dc1724ac600280e5c714d2896e56d49d830b0c17814262f3e88bff2f479",
+    "npm_packages": 30,
+    "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+    "tools": {
+      "arch": "arm64",
+      "cc": "Apple clang version 15.0.0 (clang-1500.3.9.4)\nTarget: arm64-apple-darwin27.2.0\nThread model: posix\nInstalledDir: /Library/Developer/CommandLineTools/usr/bin",
+      "ld": "@(#)PROGRAM:ld PROJECT:ld-1053.12\nBUILD 15:45:29 Feb  3 2024\nconfigured to support archs: armv6 armv7 armv7s arm64 arm64e arm64_32 i386 x86_64 x86_64h armv6m armv7k armv7m armv7em\nwill use ld-classic for: armv6 armv7 armv7s arm64_32 i386 armv6m armv7k armv7m armv7em\nLTO support using: LLVM version 15.0.0 (static support for 29, runtime is 29)\nTAPI support using: Apple TAPI version 15.0.0 (tapi-1500.3.2.2)",
+      "lld": "LLD 23.1.1 (rust-lang/llvm-project 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145) (compatible with GNU linkers)",
+      "openssl": "OpenSSL 3.6.2 7 Apr 2026 (Library: OpenSSL 3.6.2 7 Apr 2026)",
+      "os": "ProductName:\t\tmacOS\nProductVersion:\t\t27.2.1\nBuildVersion:\t\t26B131",
+      "python": "Python 3.11.2",
+      "rust": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: aarch64-apple-darwin\nrelease: 1.99.1\nLLVM version: 23.1.1",
+      "sdk": "14.4",
+      "targets": "aarch64-apple-darwin\naarch64-unknown-linux-musl\nx86_64-apple-darwin\nx86_64-unknown-linux-musl",
+      "zig": "0.17.1"
+    },
+    "version": "1.1.0"
+  },
+  "binaries": [
+    {
+      "archive": "swarm-rust_1.1.0_darwin_all.tar.gz",
+      "bytes": 120591840,
+      "cpu": "arm64",
+      "has_dylib_identity": false,
+      "libs": [
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+        "/usr/lib/libc++.1.dylib",
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "member": "media/darwin-aarch64/node",
+      "minimum": "13.5",
+      "sha256": "f5f9b9db4d95f5e0340982685f083de654c21eef9d9122cab5321081ccaa2601"
+    },
+    {
+      "archive": "swarm-rust_1.1.0_darwin_all.tar.gz",
+      "bytes": 1861632,
+      "cpu": "arm64",
+      "has_dylib_identity": true,
+      "libs": [
+        "/usr/lib/libiconv.2.dylib",
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "member": "media/darwin-aarch64/node_modules/@snazzah/davey-darwin-arm64/davey.darwin-arm64.node",
+      "minimum": "11.0",
+      "sha256": "16a341cd2c038d7960d752626fb09c7c7d3249b1e9e1c96a6a7fd36f326f0813"
+    },
+    {
+      "archive": "swarm-rust_1.1.0_darwin_all.tar.gz",
+      "bytes": 122917328,
+      "cpu": "x86_64",
+      "has_dylib_identity": false,
+      "libs": [
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+        "/usr/lib/libc++.1.dylib",
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "member": "media/darwin-x86_64/node",
+      "minimum": "13.5",
+      "sha256": "bd6cd97b046bd816399fea7893bcf6867e9ec55fd02aef3284875dd32b31e060"
+    },
+    {
+      "archive": "swarm-rust_1.1.0_darwin_all.tar.gz",
+      "bytes": 2129840,
+      "cpu": "x86_64",
+      "has_dylib_identity": true,
+      "libs": [
+        "/usr/lib/libiconv.2.dylib",
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "member": "media/darwin-x86_64/node_modules/@snazzah/davey-darwin-x64/davey.darwin-x64.node",
+      "minimum": "10.13",
+      "sha256": "8e35b4a2184d75d17a40190a227a7a94a5a248acf84cd15aae9b70073931580e"
+    },
+    {
+      "archive": "swarm-rust_1.1.0_darwin_all.tar.gz",
+      "bytes": 41850928,
+      "cpu": "x86_64",
+      "has_dylib_identity": false,
+      "libs": [
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/usr/lib/libiconv.2.dylib",
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "member": "swarm",
+      "minimum": "12.0",
+      "sha256": "0331a7764ca04b56e7cf588ce7a37deb7476a90c41d16c27dd6dbed82d2a4fc3"
+    },
+    {
+      "archive": "swarm-rust_1.1.0_darwin_all.tar.gz",
+      "bytes": 41850928,
+      "cpu": "arm64",
+      "has_dylib_identity": false,
+      "libs": [
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/usr/lib/libiconv.2.dylib",
+        "/usr/lib/libSystem.B.dylib"
+      ],
+      "member": "swarm",
+      "minimum": "12.0",
+      "sha256": "0331a7764ca04b56e7cf588ce7a37deb7476a90c41d16c27dd6dbed82d2a4fc3"
+    },
+    {
+      "abi": [
+        "OS: Linux, ABI: 3.2.0"
+      ],
+      "archive": "swarm-rust_1.1.0_linux_amd64.tar.gz",
+      "bytes": 123459976,
+      "cpu": "Advanced Micro Devices X86-64",
+      "libs": [
+        "ld-linux-x86-64.so.2",
+        "libc.so.6",
+        "libdl.so.2",
+        "libgcc_s.so.1",
+        "libm.so.6",
+        "libpthread.so.0",
+        "libstdc++.so.6"
+      ],
+      "loader": "/lib64/ld-linux-x86-64.so.2",
+      "member": "media/linux-x86_64/node",
+      "required": {
+        "CXXABI": "1.3.11",
+        "GLIBC": "2.28",
+        "GLIBCXX": "3.4.21"
+      },
+      "sha256": "62d66443847de1f527f74afe715900b12884ace52136dc9cd8e91e61acc2f527"
+    },
+    {
+      "abi": [],
+      "archive": "swarm-rust_1.1.0_linux_amd64.tar.gz",
+      "bytes": 2332760,
+      "cpu": "Advanced Micro Devices X86-64",
+      "libs": [
+        "ld-linux-x86-64.so.2",
+        "libc.so.6",
+        "libdl.so.2",
+        "libgcc_s.so.1",
+        "libpthread.so.0",
+        "librt.so.1"
+      ],
+      "loader": null,
+      "member": "media/linux-x86_64/node_modules/@snazzah/davey-linux-x64-gnu/davey.linux-x64-gnu.node",
+      "required": {
+        "CXXABI": null,
+        "GLIBC": "2.14",
+        "GLIBCXX": null
+      },
+      "sha256": "504767230b6ba8d521a56a26738224cc6fc436b9af1dc4dc40e2bb69269f4f82"
+    },
+    {
+      "abi": [],
+      "archive": "swarm-rust_1.1.0_linux_amd64.tar.gz",
+      "bytes": 24308416,
+      "cpu": "Advanced Micro Devices X86-64",
+      "libs": [],
+      "loader": null,
+      "member": "swarm",
+      "required": {
+        "CXXABI": null,
+        "GLIBC": null,
+        "GLIBCXX": null
+      },
+      "sha256": "71d02a36080f16c9caa0ad7a1290716e1cd3766054dbb146c570276a71c09c0a"
+    },
+    {
+      "abi": [
+        "OS: Linux, ABI: 3.7.0"
+      ],
+      "archive": "swarm-rust_1.1.0_linux_arm64.tar.gz",
+      "bytes": 121334552,
+      "cpu": "AArch64",
+      "libs": [
+        "ld-linux-aarch64.so.1",
+        "libc.so.6",
+        "libdl.so.2",
+        "libgcc_s.so.1",
+        "libm.so.6",
+        "libpthread.so.0",
+        "libstdc++.so.6"
+      ],
+      "loader": "/lib/ld-linux-aarch64.so.1",
+      "member": "media/linux-aarch64/node",
+      "required": {
+        "CXXABI": "1.3.11",
+        "GLIBC": "2.28",
+        "GLIBCXX": "3.4.21"
+      },
+      "sha256": "4adeeca28663521e926659041cf26dbe5bded9d104316373c364a8b65ed17f03"
+    },
+    {
+      "abi": [],
+      "archive": "swarm-rust_1.1.0_linux_arm64.tar.gz",
+      "bytes": 1943376,
+      "cpu": "AArch64",
+      "libs": [
+        "libc.so.6",
+        "libdl.so.2",
+        "libgcc_s.so.1",
+        "libpthread.so.0"
+      ],
+      "loader": null,
+      "member": "media/linux-aarch64/node_modules/@snazzah/davey-linux-arm64-gnu/davey.linux-arm64-gnu.node",
+      "required": {
+        "CXXABI": null,
+        "GLIBC": "2.17",
+        "GLIBCXX": null
+      },
+      "sha256": "290d1fef53e7882f5de49b6d2f91db5ec0d7d5265027af4a39493700aa47994e"
+    },
+    {
+      "abi": [],
+      "archive": "swarm-rust_1.1.0_linux_arm64.tar.gz",
+      "bytes": 22320072,
+      "cpu": "AArch64",
+      "libs": [],
+      "loader": null,
+      "member": "swarm",
+      "required": {
+        "CXXABI": null,
+        "GLIBC": null,
+        "GLIBCXX": null
+      },
+      "sha256": "5c2c9c28174cba792388dfd1810f0c328c74f342d49356b4c95a0f010f5fc324"
+    }
+  ]
+}

@@ -1,0 +1,144 @@
+{
+  "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+  "dev_test_binary": {
+    "mac_arm64": "e049f1a671f39d5c7984cceb35c82cdca9c88338e9d453710884ef30be70dd2c",
+    "linux_arm64": "da0f3e7de87c4434ebd9a5ca79fd201f89f4abe0a26353e76c2497aa6dbe06c0"
+  },
+  "counts": {
+    "passed": 30,
+    "excluded": 6,
+    "partial": 3
+  },
+  "records": [
+    {
+      "scope": "first paint",
+      "status": "passed",
+      "condition": "Optimized arm64 unit executable and the packaged app, 50 fixture sessions.",
+      "tests": [
+        "board::tests::real_owner_first_paint"
+      ]
+    },
+    {
+      "scope": "four packaged helper, TLS and OpenCode fixtures",
+      "status": "passed",
+      "tests": [
+        "discord::call_helper::tests::packaged_node_identity_matches_only_the_exact_version",
+        "discord::call_media::tests::exact_pinned_helper_runs_with_descendant_permission_removed",
+        "discord::rest::tests::loopback_tls_distinguishes_definitive_throttle_from_lost_response",
+        "providers::opencode::tests::native_admission_boundary_fixture"
+      ]
+    },
+    {
+      "scope": "live call or hosted speech withheld",
+      "status": "excluded",
+      "tests": [
+        "discord::call_runtime::tests::personal_live_media_marker",
+        "discord::call_speech::tests::hosted_synthetic_speech_round_trip"
+      ]
+    },
+    {
+      "scope": "installed guard fixtures and quiet reply after a later turn",
+      "status": "passed",
+      "tests": [
+        "discord::controls::registration::tests::session::installed_guarded_launch_from_the_gateway_while_the_manager_is_absent",
+        "discord::dispatcher::tests::completed_enrolled_partial_quiet_check_survives_a_later_turn",
+        "supervisor::guarded::tests::installed_guarded_owner_launch_is_literal_pinned_and_exact_across_restart",
+        "supervisor::guarded::tests::installed_guarded_voice_refuses_before_spawn_and_keeps_unknown_after_cutover"
+      ]
+    },
+    {
+      "scope": "stalled control reads",
+      "status": "passed",
+      "condition": "100 trials each on Mac and ARM64 Linux guest with local peers.",
+      "tests": [
+        "discord::controls::registration::tests::session::pressure::integrated_stalled_manager_witness"
+      ]
+    },
+    {
+      "scope": "standalone subprocess fixture excluded",
+      "status": "excluded",
+      "condition": "Auxiliary subprocess for an optional enrolled-worker test. Excluded from this run.",
+      "tests": [
+        "discord::enrolled_worker::authority::replacement_issuer_process"
+      ]
+    },
+    {
+      "scope": "Go and retained state exercises",
+      "status": "passed",
+      "tests": [
+        "discord::legacy_ingress::activation::tests::pending_vm_completion_is_read_only_and_discussion_scoped",
+        "discord::legacy_ingress::publication::tests::altered_go_attachment_payload_cannot_send",
+        "discord::legacy_ingress::publication::tests::original_unexported_or_removed_project_publication_cannot_send",
+        "discord::legacy_ingress::publication::tests::pinned_go_general_files_send_attachment_only_with_exact_multipart_and_nonce",
+        "discord::legacy_ingress::publication::tests::pinned_go_keeps_original_publication_nonce_and_outcome",
+        "discord::legacy_ingress::publication::tests::revocation_during_publication_validation_prevents_send",
+        "discord::legacy_ingress::reply_notice::tests::pinned_go_reply_noise_preserves_original_receipt_and_discussion_window_after_reopen",
+        "discord::legacy_ingress::source_attachment::tests::current_source_attachment_needs_original_go_revision_and_cdn_scope",
+        "discord::legacy_ingress::tests::pinned_go_continues_a_personal_dm_first_captured_by_rust",
+        "discord::legacy_ingress::tests::pinned_go_reopens_rust_personal_input_cutover",
+        "discord::legacy_team::tests::pinned_go_retained_thread_observation_preserves_replay",
+        "discord::manager::tests::late_worker_mailbox_through_running_shims_and_connector",
+        "discord::manager::tests::pinned_go_owner_protocol_and_scoped_launch",
+        "supervisor::mail_files::tests::go_general_files_match_captured_metadata_and_fail_before_mailbox_writes",
+        "supervisor::mail_store::late::tests::old_go_reader_sees_an_empty_legacy_queue_after_a_late_first_write",
+        "supervisor::mail_store::tests::go_and_rust_share_worker_notes_answers_and_pending_order",
+        "supervisor::mail_store::tests::go_reads_the_exact_rust_pinned_worker_files"
+      ]
+    },
+    {
+      "scope": "installed manager with local models",
+      "status": "passed",
+      "tests": [
+        "discord::manager::tests::installed_claude_manager_producer"
+      ]
+    },
+    {
+      "scope": "retained history gap phases only",
+      "status": "partial",
+      "condition": "Nine history-gap phases ran in a separate ARM64 Linux network namespace.",
+      "tests": [
+        "discord::native_go_retained_guild_preparation"
+      ]
+    },
+    {
+      "scope": "copied production ledger excluded",
+      "status": "excluded",
+      "tests": [
+        "discord::receipt::retention::tests::replay_one_save_on_a_copied_ledger"
+      ]
+    },
+    {
+      "scope": "live server and voice room checks withheld",
+      "status": "excluded",
+      "tests": [
+        "discord::rest::live_transport::owner_voice_room_access",
+        "discord::rest::live_transport::personal_guild_text_and_attachment"
+      ]
+    },
+    {
+      "scope": "installed worker with macOS fixture limits",
+      "status": "partial",
+      "condition": "Three synthetic cases ran. The copied Mac fixture omitted the Linux /proc subdirectory assertion.",
+      "tests": [
+        "discord::worker::tests::installed_claude_producer"
+      ]
+    },
+    {
+      "scope": "real package bytes using disposable test signing keys",
+      "status": "partial",
+      "condition": "Original package bytes under disposable signing keys. Production signing remains pending.",
+      "tests": [
+        "upgrade::archive::tests::verify_real_release"
+      ]
+    },
+    {
+      "scope": "service carry scope",
+      "status": "passed",
+      "condition": "The outer test launched the inner helper in a systemd user manager on the isolated ARM64 guest.",
+      "tests": [
+        "upgrade::transaction::carry::live::tests::a_scoped_child_outlives_a_oneshot_unit",
+        "upgrade::transaction::carry::live::tests::scope_probe_child"
+      ]
+    }
+  ]
+}

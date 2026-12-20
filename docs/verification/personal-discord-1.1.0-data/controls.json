@@ -1,0 +1,232 @@
+{
+  "protocol": "Synthetic local peers. Values in microseconds. Independent sequential trial counts. No public network latency.",
+  "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+  "targets": {
+    "darwin-arm64": {
+      "receipt_sha256": "ef233046fd5fad3f40e76a36bfa052344109751c50df30af92e8b49f3299371b",
+      "report": {
+        "arch": "arm64",
+        "binary_sha256": "e049f1a671f39d5c7984cceb35c82cdca9c88338e9d453710884ef30be70dd2c",
+        "integrated": {
+          "injected_503": 100,
+          "latency_us": {
+            "agents": {
+              "n": 100,
+              "p50": 19055.5,
+              "p95": 24436,
+              "worst": 45278
+            },
+            "hangup_fence": {
+              "n": 100,
+              "p50": 845.0,
+              "p95": 5247,
+              "worst": 9927
+            },
+            "hangup_receipt": {
+              "n": 100,
+              "p50": 6009.5,
+              "p95": 9009,
+              "worst": 26260
+            },
+            "heartbeat": {
+              "n": 100,
+              "p50": 467.5,
+              "p95": 984,
+              "worst": 6129
+            },
+            "pending": {
+              "n": 100,
+              "p50": 15149.5,
+              "p95": 19791,
+              "worst": 43260
+            },
+            "queue": {
+              "n": 100,
+              "p50": 11405.0,
+              "p95": 15075,
+              "worst": 29522
+            },
+            "recover": {
+              "n": 100,
+              "p50": 22073.5,
+              "p95": 37870,
+              "worst": 46501
+            },
+            "status": {
+              "n": 100,
+              "p50": 6963.0,
+              "p95": 10674,
+              "worst": 15013
+            }
+          },
+          "max_cpu_seconds": 0.235644,
+          "max_rss_bytes": 27885568,
+          "min_hold_us": 165877,
+          "peak_fds": 24,
+          "reads": 500,
+          "unexpected_misses": 0
+        },
+        "os": "Darwin",
+        "saturation": {
+          "latency_us": {
+            "agents": {
+              "n": 100,
+              "p50": 1755.0,
+              "p95": 3216,
+              "worst": 15171
+            },
+            "pending": {
+              "n": 100,
+              "p50": 1743.5,
+              "p95": 2814,
+              "worst": 35994
+            },
+            "queue": {
+              "n": 100,
+              "p50": 1742.5,
+              "p95": 2664,
+              "worst": 5720
+            },
+            "recover": {
+              "n": 100,
+              "p50": 1736.0,
+              "p95": 3813,
+              "worst": 16070
+            },
+            "status": {
+              "n": 100,
+              "p50": 1960.5,
+              "p95": 4141,
+              "worst": 23116
+            }
+          },
+          "max_cpu_seconds": 0.069516,
+          "max_rss_bytes": 21512192,
+          "rejected": 300,
+          "slowest_of_six_hangups_us": {
+            "n": 100,
+            "p50": 124.0,
+            "p95": 183,
+            "worst": 686
+          }
+        },
+        "trials": 100
+      },
+      "samples": "controls-darwin-arm64.jsonl",
+      "samples_sha256": "0860903850c3f04a0b1b61c5b015c7a0c2797a948e0c9fcbb649c282fc37d735"
+    },
+    "linux-arm64": {
+      "receipt_sha256": "4dcf1fbc76ef08f672f80f531849ace65f6c83ea91623c123354526d34b0270e",
+      "report": {
+        "arch": "aarch64",
+        "binary_sha256": "da0f3e7de87c4434ebd9a5ca79fd201f89f4abe0a26353e76c2497aa6dbe06c0",
+        "integrated": {
+          "injected_503": 100,
+          "latency_us": {
+            "agents": {
+              "n": 100,
+              "p50": 9172.0,
+              "p95": 29972,
+              "worst": 43957
+            },
+            "hangup_fence": {
+              "n": 100,
+              "p50": 918.5,
+              "p95": 8513,
+              "worst": 13072
+            },
+            "hangup_receipt": {
+              "n": 100,
+              "p50": 3085.0,
+              "p95": 10654,
+              "worst": 32331
+            },
+            "heartbeat": {
+              "n": 100,
+              "p50": 191.0,
+              "p95": 1983,
+              "worst": 4178
+            },
+            "pending": {
+              "n": 100,
+              "p50": 7002.5,
+              "p95": 25409,
+              "worst": 36158
+            },
+            "queue": {
+              "n": 100,
+              "p50": 5136.5,
+              "p95": 20706,
+              "worst": 33739
+            },
+            "recover": {
+              "n": 100,
+              "p50": 11648.0,
+              "p95": 36155,
+              "worst": 47251
+            },
+            "status": {
+              "n": 100,
+              "p50": 3564.5,
+              "p95": 11541,
+              "worst": 25184
+            }
+          },
+          "max_cpu_seconds": 0.165107,
+          "max_rss_bytes": 105263104,
+          "min_hold_us": 156371,
+          "peak_fds": 24,
+          "reads": 500,
+          "unexpected_misses": 0
+        },
+        "os": "Linux",
+        "saturation": {
+          "latency_us": {
+            "agents": {
+              "n": 100,
+              "p50": 2840.5,
+              "p95": 4286,
+              "worst": 12813
+            },
+            "pending": {
+              "n": 100,
+              "p50": 2759.0,
+              "p95": 5832,
+              "worst": 36146
+            },
+            "queue": {
+              "n": 100,
+              "p50": 2638.5,
+              "p95": 6517,
+              "worst": 34247
+            },
+            "recover": {
+              "n": 100,
+              "p50": 2756.0,
+              "p95": 4286,
+              "worst": 120152
+            },
+            "status": {
+              "n": 100,
+              "p50": 2422.0,
+              "p95": 4961,
+              "worst": 21345
+            }
+          },
+          "max_cpu_seconds": 0.095455,
+          "max_rss_bytes": 105263104,
+          "rejected": 300,
+          "slowest_of_six_hangups_us": {
+            "n": 100,
+            "p50": 255.5,
+            "p95": 553,
+            "worst": 1078
+          }
+        },
+        "trials": 100
+      },
+      "samples": "controls-linux-arm64.jsonl",
+      "samples_sha256": "d587664c6849acadf39f9032b6fd842972c22dcd500525c90bc43ab67e1d80f7"
+    }
+  }
+}

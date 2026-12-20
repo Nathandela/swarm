@@ -1,0 +1,162 @@
+{
+  "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+  "signatures": "Temporary fixture keys. Public checksums verified on the legacy packages before copying.",
+  "platforms": {
+    "mac": {
+      "private_receipt_sha256": "34e2fdf27686fb2805a1bc0894873ec4fcb9b34314ddcdb93a4156bce29d5c27",
+      "cases": {
+        "1.0.16": {
+          "old_source": "a7ff4e8cb428e4575fb31ea877633e8f76e06cc4",
+          "old_sha256": "82731a4e3e3b39f0ddfd1fa73f243e176ce710da1e2675efb710b1d4ff190b66",
+          "new_sha256": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+          "installed": true,
+          "blocked_direct": true,
+          "bridge": "9339f5750317940b968a40fbc1a38e50b8b98af5",
+          "staged": true,
+          "held": "deferred-wirebump",
+          "activated": true,
+          "media": true,
+          "version": "swarm 1.1.0 (Rust)",
+          "old_pin_names": [
+            "1.0.16-a7ff4e8cb428e4575fb31ea877633e8f76e06cc4"
+          ],
+          "rollback": "refused",
+          "rollback_code": 1,
+          "rollback_target": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+          "old_pin_retained": true
+        },
+        "1.0.16+fresh": {
+          "old_source": "a7ff4e8cb428e4575fb31ea877633e8f76e06cc4",
+          "old_sha256": "82731a4e3e3b39f0ddfd1fa73f243e176ce710da1e2675efb710b1d4ff190b66",
+          "new_sha256": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+          "installed": true,
+          "blocked_direct": true,
+          "parallel": "e5fb8d6f26e7893ede205a7d3cd669fe3163efc1",
+          "staged": true,
+          "held": "deferred-live-switch",
+          "activated": true,
+          "media": true,
+          "version": "swarm 1.1.0 (Rust)",
+          "old_pin_names": [],
+          "rollback": "rolled-back",
+          "rollback_code": 0,
+          "rollback_target": "e5fb8d6f26e7893ede205a7d3cd669fe3163efc1",
+          "original_unchanged": true
+        },
+        "1.0.19": {
+          "old_source": "9339f5750317940b968a40fbc1a38e50b8b98af5",
+          "old_sha256": "cfc2feef9298aff53d16f6dbf41b4b5f4005f1b29f9dd6a6bfee6194cf24c8cd",
+          "new_sha256": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+          "installed": true,
+          "staged": true,
+          "held": "deferred-wirebump",
+          "activated": true,
+          "media": true,
+          "version": "swarm 1.1.0 (Rust)",
+          "old_pin_names": [],
+          "rollback": "rolled-back",
+          "rollback_code": 0,
+          "rollback_target": "9339f5750317940b968a40fbc1a38e50b8b98af5"
+        },
+        "1.0.22": {
+          "old_source": "e5fb8d6f26e7893ede205a7d3cd669fe3163efc1",
+          "old_sha256": "adff683129b4b80f05e4835531d92f9547669e37f51c1ae5a65356d6054d1c5f",
+          "new_sha256": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+          "installed": true,
+          "staged": true,
+          "held": "deferred-live-switch",
+          "activated": true,
+          "media": true,
+          "version": "swarm 1.1.0 (Rust)",
+          "old_pin_names": [],
+          "translated": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+          "translated_media": true,
+          "rollback": "rolled-back",
+          "rollback_code": 0,
+          "rollback_target": "e5fb8d6f26e7893ede205a7d3cd669fe3163efc1",
+          "restage_outcome": "held",
+          "after_marker": {
+            "outcome": "refused"
+          }
+        }
+      }
+    },
+    "linux": {
+      "private_receipt_sha256": "9573e0556e9021a3c8345429f47fc9941c89bdbcc34589c3b3b11a6ccda1fffb",
+      "cases": {
+        "1.0.16": {
+          "old_source": "a7ff4e8cb428e4575fb31ea877633e8f76e06cc4",
+          "old_sha256": "7b0454edf56c8cd2d0ed4a5ece37d571fe094d26075e5d70631265b0b757cce0",
+          "new_sha256": "bb2d53c1c83f868f855214233a4d948fb4ddc7a7590a63594cf859a61c2fb420",
+          "installed": true,
+          "blocked_direct": true,
+          "bridge": "9339f5750317940b968a40fbc1a38e50b8b98af5",
+          "staged": true,
+          "held": "deferred-wirebump",
+          "activated": true,
+          "media": true,
+          "version": "swarm 1.1.0 (Rust)",
+          "old_pin_names": [
+            "1.0.16-a7ff4e8cb428e4575fb31ea877633e8f76e06cc4"
+          ],
+          "rollback": "refused",
+          "rollback_code": 1,
+          "rollback_target": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+          "old_pin_retained": true
+        },
+        "1.0.16+fresh": {
+          "old_source": "a7ff4e8cb428e4575fb31ea877633e8f76e06cc4",
+          "old_sha256": "7b0454edf56c8cd2d0ed4a5ece37d571fe094d26075e5d70631265b0b757cce0",
+          "new_sha256": "bb2d53c1c83f868f855214233a4d948fb4ddc7a7590a63594cf859a61c2fb420",
+          "installed": true,
+          "blocked_direct": true,
+          "parallel": "e5fb8d6f26e7893ede205a7d3cd669fe3163efc1",
+          "staged": true,
+          "held": "deferred-live-switch",
+          "activated": true,
+          "media": true,
+          "version": "swarm 1.1.0 (Rust)",
+          "old_pin_names": [],
+          "rollback": "rolled-back",
+          "rollback_code": 0,
+          "rollback_target": "e5fb8d6f26e7893ede205a7d3cd669fe3163efc1",
+          "original_unchanged": true
+        },
+        "1.0.19": {
+          "old_source": "9339f5750317940b968a40fbc1a38e50b8b98af5",
+          "old_sha256": "391d17b3a677272fbf9f353cfcefd019dc0ca959c652dd11508cb842e04aa3d9",
+          "new_sha256": "bb2d53c1c83f868f855214233a4d948fb4ddc7a7590a63594cf859a61c2fb420",
+          "installed": true,
+          "staged": true,
+          "held": "deferred-wirebump",
+          "activated": true,
+          "media": true,
+          "version": "swarm 1.1.0 (Rust)",
+          "old_pin_names": [],
+          "rollback": "rolled-back",
+          "rollback_code": 0,
+          "rollback_target": "9339f5750317940b968a40fbc1a38e50b8b98af5"
+        },
+        "1.0.22": {
+          "old_source": "e5fb8d6f26e7893ede205a7d3cd669fe3163efc1",
+          "old_sha256": "7488563fa27d38fd0167cbab9b0020abf181ba73823696719a4d0548d7bbda8f",
+          "new_sha256": "bb2d53c1c83f868f855214233a4d948fb4ddc7a7590a63594cf859a61c2fb420",
+          "installed": true,
+          "staged": true,
+          "held": "deferred-live-switch",
+          "activated": true,
+          "media": true,
+          "version": "swarm 1.1.0 (Rust)",
+          "old_pin_names": [],
+          "rollback": "rolled-back",
+          "rollback_code": 0,
+          "rollback_target": "e5fb8d6f26e7893ede205a7d3cd669fe3163efc1",
+          "restage_outcome": "held",
+          "after_marker": {
+            "outcome": "refused"
+          }
+        }
+      }
+    }
+  }
+}
