@@ -850,6 +850,8 @@ impl Calls {
                     .as_mut()
                     .is_none_or(|call| call.media.gateway(&event).is_err())
                 {
+                    // Never log the Gateway payload, which can contain the voice token.
+                    eprintln!("discord: voice media rejected a Gateway update");
                     self.end(socket)?;
                 }
             }

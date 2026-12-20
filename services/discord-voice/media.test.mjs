@@ -184,6 +184,26 @@ function mockConnection(change, ...messages) {
   return {status: result.status, events: result.stdout.trim().split('\n').map(JSON.parse)};
 }
 
+test('Discord voice routing paths reach the adapter unchanged and cannot supply URL options', () => {
+  const routed = (endpoint) => ({...server, data: {...server.data, endpoint}});
+  for (const endpoint of ['weu.discord.media:443/1234567890123456789', 'sweetwater-12345.discord.media:2048']) {
+    const result = mockConnection(
+      `if (this.packets.server.endpoint !== ${JSON.stringify(endpoint)}) throw Error('route changed');`,
+      routed(endpoint), state, {type: 'stop'},
+    );
+    assert.equal(result.status, 0);
+    assert.deepEqual(result.events.map((event) => event.type), ['gateway', 'ready']);
+  }
+  for (const value of [
+    'voice.invalid/123', 'weu.discord.media:65536/1', 'weu.discord.media:443/123?v=8',
+    'weu.discord.media:443/123/456', 'weu.discord.media:443/18446744073709551616',
+  ]) {
+    const result = run(start, routed(value), {type: 'stop'});
+    assert.equal(result.status, 1);
+    assert.equal(JSON.parse(result.stdout.trim().split('\n').at(-1)).code, 'invalid_voice_server');
+  }
+});
+
 test('initial dispatch pair works in either order and exact late duplicates preserve the call', () => {
   for (const pair of [[state, server], [server, state]]) {
     const result = mockConnection('', ...pair, ...pair, {type: 'stop'});

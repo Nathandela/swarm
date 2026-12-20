@@ -8,7 +8,17 @@ import { daveState, frameBytes, frameMS, frameSamples, guardReceiver, maxLine, p
 
 const codec = () => new OpusScript(24000, 1, OpusScript.Application.VOIP);
 const id = (value) => typeof value === 'string' && /^\d{1,20}$/.test(value);
-const endpoint = (value) => typeof value === 'string' && /^[a-z0-9.-]{1,253}(?::443)?$/i.test(value);
+// The adapter adds wss:// and the protocol query. Preserve Discord's numeric routing path.
+function endpoint(value) {
+  if (typeof value !== 'string') return false;
+  const match = /^([a-z0-9.-]{1,253})(?::([1-9]\d{0,4}))?(?:\/([1-9]\d{0,19}))?$/i.exec(value);
+  if (!match) return false;
+  const [, host, port = '443', route] = match;
+  return host.split('.').every(label => label.length > 0 && label.length <= 63 &&
+    !label.startsWith('-') && !label.endsWith('-')) &&
+    ((port === '443' && !route) || host.toLowerCase().endsWith('.discord.media')) &&
+    Number(port) <= 65535 && (!route || BigInt(route) <= 0xffffffffffffffffn);
+}
 const maxSpeakers = 16;
 const maxPlayback = 6;
 const maxReceive = 3;

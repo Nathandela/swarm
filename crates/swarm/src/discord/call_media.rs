@@ -300,13 +300,29 @@ fn credential(value: &Value) -> bool {
 }
 
 fn endpoint(value: &Value) -> bool {
-    value.as_str().is_some_and(|value| {
-        let host = value.strip_suffix(":443").unwrap_or(value);
-        (1..=253).contains(&host.len())
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-    })
+    let Some(value) = value.as_str() else {
+        return false;
+    };
+    // Discord regional servers can route by ID. Forward the complete address to the adapter.
+    let (authority, route) = value
+        .split_once('/')
+        .map_or((value, None), |(host, id)| (host, Some(id)));
+    let (host, port) = authority.split_once(':').unwrap_or((authority, "443"));
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && (port == "443" && route.is_none()
+            || host.to_ascii_lowercase().ends_with(".discord.media"))
+        && port
+            .parse::<u16>()
+            .is_ok_and(|p| p != 0 && p.to_string() == port)
+        && route.is_none_or(snowflake)
 }
 
 impl Drop for Media {
@@ -323,6 +339,36 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn voice_server_accepts_a_single_discord_route_without_url_syntax() {
+        for address in [
+            "voice.invalid",
+            "example.invalid:443",
+            "sweetwater-12345.discord.media:2048",
+            "weu.discord.media:443/1234567890123456789",
+            "weu.discord.media/1234567890123456789",
+        ] {
+            assert!(endpoint(&json!(address)), "{address}");
+        }
+        for address in [
+            "wss://weu.discord.media:443/123",
+            "voice.invalid/123",
+            "voice.invalid:2048",
+            "bad@weu.discord.media:443/123",
+            "weu.discord.media:0/123",
+            "weu.discord.media:65536/123",
+            "weu.discord.media:443/",
+            "weu.discord.media:443/0",
+            "weu.discord.media:443/18446744073709551616",
+            "weu.discord.media:443/123/456",
+            "weu.discord.media:443/../123",
+            "weu.discord.media:443/123?v=8",
+            "weu.discord.media:443/123#x",
+        ] {
+            assert!(!endpoint(&json!(address)), "{address}");
+        }
+    }
 
     fn wait(media: &mut Media) -> io::Result<Event> {
         let limit = Instant::now() + Duration::from_secs(2);
