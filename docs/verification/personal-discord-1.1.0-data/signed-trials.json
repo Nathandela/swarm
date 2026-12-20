@@ -1,0 +1,231 @@
+{
+  "assets": {
+    "checksums.txt": "8253595f4ac6279f709bb4f25c2386acb8571b9b759538d1ab800e57a4d6ab98",
+    "checksums.txt.sig": "dcd608aa3e8811ad2aeb43296db3d50d07a5b849bd744ef3e4c81096ff759ceb",
+    "release-signers.json": "4945322ecf4f25f153808169dfcc7c4ff2911ed4f6915d4817afbdb71592a8cf",
+    "rust-native-preview.json": "7eb376f093da936905477196405dc069749d11bd796da7be1f5a186686fb630d",
+    "swarm-rust-install.md": "aaf0bb8881237860737faa9d559c30202014d2d618cf15968598b2f8035f95fe",
+    "swarm-rust-install.py": "e0cd1eeed0f40fc4f17ca6d29f1684a498d2ae4f8fe61dc86e0e705e7b805869",
+    "swarm-rust_1.1.0_darwin_all.tar.gz": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+    "swarm-rust_1.1.0_linux_amd64.tar.gz": "3e90031480c3bf5630e72d5e53b403c4c2f2fc1a22649e44215875d811c55832",
+    "swarm-rust_1.1.0_linux_arm64.tar.gz": "bb2d53c1c83f868f855214233a4d948fb4ddc7a7590a63594cf859a61c2fb420"
+  },
+  "authorization_expires": "2027-03-07T00:00:00+00:00",
+  "cold_linux_amd64": {
+    "activated": "activated",
+    "available_mib": [
+      5682,
+      5468,
+      5250,
+      5250
+    ],
+    "held": "deferred-live-switch",
+    "media": "passed",
+    "previous": "e5fb8d6f26e7893ede205a7d3cd669fe3163efc1",
+    "restage": "held",
+    "rollback": "rolled-back",
+    "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+    "staged": "staged"
+  },
+  "cold_macos": {
+    "cases": {
+      "1.0.16": {
+        "activated": true,
+        "blocked_direct": true,
+        "bridge": "9339f5750317940b968a40fbc1a38e50b8b98af5",
+        "held": "deferred-wirebump",
+        "installed": true,
+        "legacy_pin_entry_count": 1,
+        "media": true,
+        "new_sha256": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+        "old_sha256": "82731a4e3e3b39f0ddfd1fa73f243e176ce710da1e2675efb710b1d4ff190b66",
+        "old_source": "a7ff4e8cb428e4575fb31ea877633e8f76e06cc4",
+        "rollback": "refused",
+        "rollback_code": 1,
+        "rollback_reason": "swarm upgrade: unexpected or corrupt generation pin entry\n",
+        "rollback_target": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+        "staged": true,
+        "version": "swarm 1.1.0 (Rust)"
+      },
+      "1.0.16+fresh": {
+        "activated": true,
+        "blocked_direct": true,
+        "held": "deferred-live-switch",
+        "installed": true,
+        "legacy_pin_entry_count": 0,
+        "media": true,
+        "new_sha256": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+        "old_sha256": "82731a4e3e3b39f0ddfd1fa73f243e176ce710da1e2675efb710b1d4ff190b66",
+        "old_source": "a7ff4e8cb428e4575fb31ea877633e8f76e06cc4",
+        "original_unchanged": true,
+        "parallel": "e5fb8d6f26e7893ede205a7d3cd669fe3163efc1",
+        "rollback": "rolled-back",
+        "rollback_code": 0,
+        "rollback_target": "e5fb8d6f26e7893ede205a7d3cd669fe3163efc1",
+        "staged": true,
+        "version": "swarm 1.1.0 (Rust)"
+      },
+      "1.0.19": {
+        "activated": true,
+        "held": "deferred-wirebump",
+        "installed": true,
+        "legacy_pin_entry_count": 0,
+        "media": true,
+        "new_sha256": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+        "old_sha256": "cfc2feef9298aff53d16f6dbf41b4b5f4005f1b29f9dd6a6bfee6194cf24c8cd",
+        "old_source": "9339f5750317940b968a40fbc1a38e50b8b98af5",
+        "rollback": "rolled-back",
+        "rollback_code": 0,
+        "rollback_target": "9339f5750317940b968a40fbc1a38e50b8b98af5",
+        "staged": true,
+        "version": "swarm 1.1.0 (Rust)"
+      },
+      "1.0.22": {
+        "activated": true,
+        "after_marker": {
+          "outcome": "refused",
+          "reason": "swarm upgrade: active release may have written; keep it available for read/export and reconcile state offline\n"
+        },
+        "held": "deferred-live-switch",
+        "installed": true,
+        "legacy_pin_entry_count": 0,
+        "media": true,
+        "new_sha256": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+        "old_sha256": "adff683129b4b80f05e4835531d92f9547669e37f51c1ae5a65356d6054d1c5f",
+        "old_source": "e5fb8d6f26e7893ede205a7d3cd669fe3163efc1",
+        "restage_outcome": "held",
+        "rollback": "rolled-back",
+        "rollback_code": 0,
+        "rollback_target": "e5fb8d6f26e7893ede205a7d3cd669fe3163efc1",
+        "staged": true,
+        "translated": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+        "translated_media": true,
+        "version": "swarm 1.1.0 (Rust)"
+      }
+    },
+    "signatures": "official signatures verified using the pinned public root",
+    "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea"
+  },
+  "draft": {
+    "all_nine_equal": true,
+    "id": 489913368
+  },
+  "gatekeeper": "gatekeeper-probe: rejected",
+  "homebrew_private_cache_trial": {
+    "cli_owner_outcome": "refused-owner",
+    "installed_binary": "0331a7764ca04b56e7cf588ce7a37deb7476a90c41d16c27dd6dbed82d2a4fc3",
+    "media_check": true,
+    "owner": "unknown",
+    "sha256": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+    "upgrade_from": "1.0.22",
+    "upgraded_binary": "0331a7764ca04b56e7cf588ce7a37deb7476a90c41d16c27dd6dbed82d2a4fc3",
+    "version": "1.1.0"
+  },
+  "intel_via_rosetta": true,
+  "live_voice_tested": false,
+  "parallel_macos": {
+    "archive": "36ebb651ded5898c49ab21a9995f135eab551271f5d5e9541306773bfd3218ea",
+    "before": "34370ffd70f88bc048e20abd3889a926b6a0003cfe96c6a8e82eea39a9612c4d",
+    "confirmed_stops": 3,
+    "drained": true,
+    "forward_restart": true,
+    "old_prefix_preserved": true,
+    "receipts_after": "d024df22870688b7304ad082152fc0cabaa483aea1a7415fec042c8cb94ed713",
+    "receipts_before": "62298f5235b67b1c2d5e539f28ab261e20f5e9db41f83df619637f37a9473b9f",
+    "receipts_simulated": true,
+    "reopened_original_rows": 2,
+    "rollback_refused": true,
+    "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea"
+  },
+  "rust_archive_verifier": {
+    "includes_wrong_hash_refusal": true,
+    "log_sha256": "8199f90f7ba4080f6550859a37a7dd4b01490929d8f64efb22adfa9fcc538b0b",
+    "result": "passed"
+  },
+  "signed_installs": {
+    "linux-amd64": {
+      "archive_sha256": "3e90031480c3bf5630e72d5e53b403c4c2f2fc1a22649e44215875d811c55832",
+      "binary_sha256": "71d02a36080f16c9caa0ad7a1290716e1cd3766054dbb146c570276a71c09c0a",
+      "bootstrap_sha256": "71d02a36080f16c9caa0ad7a1290716e1cd3766054dbb146c570276a71c09c0a",
+      "both_release_cards_identical": true,
+      "cleanup": {
+        "reaped": 0,
+        "remaining": [],
+        "removed_sockets": 2
+      },
+      "cli_check_media": true,
+      "different_daemon_after_restart": true,
+      "installation": "native CLI install and fresh Python install with managed PTY recovery",
+      "machine": "x86_64",
+      "media_check_seconds": 0.511283562052995,
+      "media_self_check": "passed",
+      "platform": "linux",
+      "receipt_sha256": "6f318a2c92e277e18ad25cf4e3352f56904b5bd68a2e07dcc3aedfd593aa71a6",
+      "terminal_restored": true,
+      "writer_held_after_daemon_death": true,
+      "writer_released_after_exit": true
+    },
+    "linux-arm64": {
+      "archive_sha256": "bb2d53c1c83f868f855214233a4d948fb4ddc7a7590a63594cf859a61c2fb420",
+      "binary_sha256": "5c2c9c28174cba792388dfd1810f0c328c74f342d49356b4c95a0f010f5fc324",
+      "bootstrap_sha256": "5c2c9c28174cba792388dfd1810f0c328c74f342d49356b4c95a0f010f5fc324",
+      "both_release_cards_identical": true,
+      "cleanup": {
+        "reaped": 0,
+        "remaining": [],
+        "removed_sockets": 2
+      },
+      "cli_check_media": true,
+      "different_daemon_after_restart": true,
+      "installation": "native CLI install and fresh Python install with managed PTY recovery",
+      "machine": "aarch64",
+      "media_check_seconds": 0.6338139169999994,
+      "media_self_check": "passed",
+      "platform": "linux",
+      "receipt_sha256": "a5fae1d61e2a1208ab43086f338bf789fdd328c49bb6f50afbc26aae2b93762e",
+      "terminal_restored": true,
+      "writer_held_after_daemon_death": true,
+      "writer_released_after_exit": true
+    },
+    "mac-arm64": {
+      "archive_sha256": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+      "binary_sha256": "0331a7764ca04b56e7cf588ce7a37deb7476a90c41d16c27dd6dbed82d2a4fc3",
+      "bootstrap_sha256": "0331a7764ca04b56e7cf588ce7a37deb7476a90c41d16c27dd6dbed82d2a4fc3",
+      "cleanup": {
+        "reaped": 0,
+        "remaining": [],
+        "removed_sockets": 2
+      },
+      "different_daemon_after_restart": true,
+      "machine": "arm64",
+      "media_check_seconds": 0.8940906249918044,
+      "media_self_check": "passed",
+      "platform": "darwin",
+      "receipt_sha256": "654e05f4faa233a41c7c8a8fc3944a1e9f7f1188bffddbaf0eca61c4eddc2a07",
+      "terminal_restored": true,
+      "writer_held_after_daemon_death": true,
+      "writer_released_after_exit": true
+    },
+    "mac-x86_64": {
+      "archive_sha256": "c81cdab75eb07d5341d3478009399611ad66794c7fa01bfb75a902a0c302ecb9",
+      "binary_sha256": "0331a7764ca04b56e7cf588ce7a37deb7476a90c41d16c27dd6dbed82d2a4fc3",
+      "bootstrap_sha256": "0331a7764ca04b56e7cf588ce7a37deb7476a90c41d16c27dd6dbed82d2a4fc3",
+      "cleanup": {
+        "reaped": 0,
+        "remaining": [],
+        "removed_sockets": 2
+      },
+      "different_daemon_after_restart": true,
+      "machine": "x86_64",
+      "media_check_seconds": 20.507958541973494,
+      "media_self_check": "passed",
+      "platform": "darwin",
+      "receipt_sha256": "3d66d567219b7c55a1510b52dbc6e562381086344934ee46104796b0f7aee979",
+      "terminal_restored": true,
+      "writer_held_after_daemon_death": true,
+      "writer_released_after_exit": true
+    }
+  },
+  "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+  "version": "1.1.0"
+}

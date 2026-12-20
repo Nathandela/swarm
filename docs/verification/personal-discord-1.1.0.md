@@ -1,8 +1,8 @@
-# Personal Discord candidate verification
+# Personal Discord 1.1.0 verification
 
-**19–20 December 2026 · Implementation reviewed · Release on hold.** The candidate at [`c6426b81`](https://github.com/Nathandela/swarm/tree/c6426b81d4af50141a8eb004276ea8f39faa0dea) passed the locked Mac and Linux ARM64 workspace tests. Both installed clients retained context in two-turn local conversations. All seven package files reproduced byte for byte. The external Mac board-launch clock measured 112.98 ms p95 against a 100 ms target. [Timing details](#first-paint-echo-and-idle-cpu-on-the-mac). The only live Discord transport trial was a single quiet private DM with a disabled control. [What remains before promotion](#remaining-release-conditions).
+**19–20 December 2026.** The signed packages come from [`c6426b81`](https://github.com/Nathandela/swarm/tree/c6426b81d4af50141a8eb004276ea8f39faa0dea). The frozen source passed the 770 default tests on macOS arm64, native Linux AMD64 and a Linux ARM64 guest. All three packages reproduced byte for byte. Both installed clients retained context across two turns using local speech fixtures. The single live Discord transport check was a quiet private DM with a disabled control. [Signed upgrade trials](#signed-upgrade-trials) · [Timing results](#additional-mac-timing) · [Limits](#remaining-release-conditions).
 
-Candidate branch [feature/discord-owner-1.1.0](https://github.com/Nathandela/swarm/tree/feature/discord-owner-1.1.0) starts from 1.0.22 at `13da4d27`. [Plan](../specifications/production/personal-discord-1.1.0.md) · [Spike and conditions](https://github.com/Nathandela/swarm/blob/2ce270e2/docs/verification/discord-owner-spike.md) · Beads agents-tracker-twyc.
+The implementation branch [feature/discord-owner-1.1.0](https://github.com/Nathandela/swarm/tree/feature/discord-owner-1.1.0) starts from 1.0.22 at `13da4d27`. [Plan](../specifications/production/personal-discord-1.1.0.md) · [Spike and conditions](https://github.com/Nathandela/swarm/blob/2ce270e2/docs/verification/discord-owner-spike.md) · Beads agents-tracker-twyc.
 
 | Decision | Evidence |
 | --- | --- |
@@ -13,7 +13,7 @@ Candidate branch [feature/discord-owner-1.1.0](https://github.com/Nathandela/swa
 
 ## Scope and design reviews on 19 December 2026
 
-The owner explicitly waived the 24-hour mixed run. This candidate uses a short mixed calibration. The 72-hour program belongs to P2. Current authorization covers only testing in the private owner DM and local audio. No public or shared-room trial, live speech billing or changes to production installations are covered. Production-signed distribution and the [consented listening, timing, one-hour and eight-hour voice trials](../specifications/production/voice.md) remain open.
+The owner explicitly waived the 24-hour mixed run. This candidate uses a short mixed calibration. The 72-hour program belongs to P2. Current authorization covers only testing in the private owner DM and local audio. No public or shared-room trial, live speech billing or changes to production installations are covered. The [consented listening, timing, one-hour and eight-hour voice trials](../specifications/production/voice.md) remain open.
 
 | Revision | Independent findings and outcome |
 | --- | --- |
@@ -48,7 +48,7 @@ The local disposable ARM64 Linux guest uses a pinned LinuxKit kernel and a verif
 
 The first guest run on unmodified 1.0.22 had 19 failing unit cases and one failing Hermes integration case. The guest had no loopback interface enabled. After allowing only local loopback and rechecking the absence of external routes, the same binaries passed all 528 default unit and 21 integration cases, with 31 ignored. Result digest `d790b60eb776e3d13698933a863d2a4182ab13e73211685621e46c94e5868cda`. Cross-build used the existing Zig C wrapper and Rust toolchain LLD with undefined-behavior traps for debug C objects, avoiding a missing sanitizer runtime. Darwin formatting, Clippy with warnings denied and 13 release-tool tests also passed on the unchanged baseline.
 
-The Linux AMD64 baseline also cross-built nine test executables with the same tooling. No native AMD64 run is claimed from that build.
+The earlier Linux AMD64 baseline cross-built nine test executables. The [native AMD64 follow-up](#native-linux-amd64) below covers the final frozen release.
 
 ## Integrated implementation review
 
@@ -112,11 +112,11 @@ For `c6426b81`, use a clean short private `TMPDIR`, a separate Cargo target dire
 
 On an earlier candidate (`d2bb9085`), one three-thread Mac run passed 735 unit cases and failed `an_app_server_still_listening_keeps_the_conversation` immediately after dropping the test listener. The same executable then passed 100 out of 100 isolated attempts and the full one-thread suite. The final candidate passed on its first full run. The transient cause was not established. No timeout, assertion or production ownership check was relaxed. The locked debug checks above used unmodified candidate source. The Mac test binary SHA-256 was `e049f1a671f39d5c7984cceb35c82cdca9c88338e9d453710884ef30be70dd2c` and the corresponding CLI was `42cf31c8846952b616f893fd94cc900144fb08d6d50c39d75972911ca1d36ff1`.
 
-The Linux guest ran on a real ARM64 CPU with no network device. A guest image created for `6b5ec599` lacked empty mount directories and could not boot. After restoring the directories, the pinned self-check confirmed private PTY operation, local-only networking, process cleanup and shutdown. The same test programs subsequently passed. The guest CLI and unit test executable for `c6426b81` came from the same cross-build. The unit test SHA-256 was `da0f3e7de87c4434ebd9a5ca79fd201f89f4abe0a26353e76c2497aa6dbe06c0`. The static AMD64 interpreter was Debian QEMU 7.2.22, digest `16ce7dbb6626f3c0e1f932f831817dbf3b506c848a168d16f2172151e9666594`. Translation checks neither native AMD64 process behavior nor timing. The intended Linux AMD64 machine had critically low free space on both filesystems. At 23:40 UTC on 19 December the 8-vCPU machine had about 225 MiB free on its root filesystem and 282 MiB free on the data volume. Both reported 100% use. No load test, cleanup or deployment ran there.
+The Linux guest ran on a real ARM64 CPU with no network device. A guest image created for `6b5ec599` lacked empty mount directories and could not boot. After restoring the directories, the pinned self-check confirmed private PTY operation, local-only networking, process cleanup and shutdown. The same test programs subsequently passed. The guest CLI and unit test executable for `c6426b81` came from the same cross-build. The unit test SHA-256 was `da0f3e7de87c4434ebd9a5ca79fd201f89f4abe0a26353e76c2497aa6dbe06c0`. The static AMD64 interpreter was Debian QEMU 7.2.22, digest `16ce7dbb6626f3c0e1f932f831817dbf3b506c848a168d16f2172151e9666594`. Translation checks neither native AMD64 process behavior nor timing. The intended Linux AMD64 machine had critically low free space on both filesystems. At 23:40 UTC on 19 December the 8-vCPU machine had about 225 MiB free on its root filesystem and 282 MiB free on the data volume. Both reported 100% use. No load test, cleanup or deployment ran there during that initial attempt.
 
 ### The 39 opt-in tests
 
-[Inventory by exact test name and scope](personal-discord-1.1.0-data/opt-in-inventory.json). The default workspace totals exclude these cases. The additional exercises cover **30 in their stated local scope** and parts of three more. Those three used retained guild preparation for the gap cases only, a Darwin worker fixture without its Linux-specific assertion, and the real release verifier with disposable signatures. Six were excluded. These were live room media, billed synthetic speech, the optional enrolled-worker issuer subprocess, replay of a copied production ledger, a real guild voice permission check and a real private guild thread. No blanket run of ignored tests was used.
+[Inventory by exact test name and scope](personal-discord-1.1.0-data/opt-in-inventory.json). The default workspace totals exclude these cases. The additional exercises cover **30 in their stated local scope** and parts of three more. Those three used retained guild preparation for the gap cases only, a Darwin worker fixture without its Linux-specific assertion, and the real release verifier with disposable signatures. Six were excluded. These were live room media, billed synthetic speech, the optional enrolled-worker issuer subprocess, replay of a copied production ledger, a real guild voice permission check and a real private guild thread. No blanket run of ignored tests was used. The subsequent signed trials also passed the real release verifier against the production signatures. The other two partial cases and the six exclusions remain distinct from the default suite.
 
 ## Provider and historical state checks
 
@@ -251,7 +251,7 @@ This is the shorter replacement for the waived mixed test. It gives no evidence 
 
 ## Distribution rehearsal
 
-Two local builds from `c6426b81d4af50141a8eb004276ea8f39faa0dea` produced seven identical unsigned files. Pass A took 726.265 seconds and B took 679.750 seconds, including their independent target builds. The four targets are the arm64 and x86-64 Mac slices in one universal archive and the ARM64 and AMD64 Linux archives. Both Darwin slices passed the strict ad hoc code signature check. There is no production release signature.
+Two local builds from `c6426b81d4af50141a8eb004276ea8f39faa0dea` produced seven identical unsigned files. Pass A took 726.265 seconds and B took 679.750 seconds, including their independent target builds. The four targets are the arm64 and x86-64 Mac slices in one universal archive and the ARM64 and AMD64 Linux archives. Both Darwin slices passed the strict ad hoc code signature check. These were the unsigned inputs for the [production signature checks](#signed-upgrade-trials).
 
 | File | SHA-256 from both passes |
 | --- | --- |
@@ -284,7 +284,7 @@ Both Linux Swarm executables are static musl builds with no dynamic loader or de
 
 ### Installation and local voice media
 
-The installer checks used copies under disposable test root and delegated signing keys. They verified that the original seven files were unchanged and discarded the private test keys. Both archive verifiers and the [installed board harness](../../scripts/verification/parity/installed_board.py) ran on temporary prefixes. All three PTY runs confirmed media startup, successful reattachment to the same surviving worker after daemon replacement, a held writer until exit, terminal restoration and an empty surviving-process list.
+The first installer checks used temporary root and delegated signing keys. They verified that the original seven files were unchanged and discarded the private test keys. Both archive verifiers and the [installed board harness](../../scripts/verification/parity/installed_board.py) ran on temporary prefixes. All three PTY runs confirmed media startup, successful reattachment to the same surviving worker after daemon replacement, a held writer until exit, terminal restoration and an empty surviving-process list.
 
 | Machine | Installation and PTY receipt SHA-256 | Fresh separate media check |
 | --- | --- | ---: |
@@ -311,17 +311,71 @@ The trigger for the last marker was `swarm discord controls --help`. The managed
 
 Private transition digests for the Mac and Linux guest are `34e2fdf27686fb2805a1bc0894873ec4fcb9b34314ddcdb93a4156bce29d5c27` and `9573e0556e9021a3c8345429f47fc9941c89bdbcc34589c3b3b11a6ccda1fffb` respectively.
 
+## Signed upgrade trials
+
+These follow-up checks used the two matching builds of `c6426b81`. The locally trusted public key matched the tracked PEM. The previous authorization was verified against that root and expires on 7 March 2027 at 00:00 UTC. The release signer signed the exact checksum file from the two builds. A separate Rust verifier unpacked every archive and rejected deliberately incorrect digests. [Signed package hashes and results](personal-discord-1.1.0-data/signed-trials.json).
+
+The Mac trials used a fresh managed installation, a real terminal and a synthetic worker. The packaged helper passed, the terminal was restored, and the worker survived supervisor replacement. The writer lock remained held until the worker exited. The same trial passed under Rosetta. Gatekeeper rejected a quarantined copy. This release has ad hoc Mach-O signatures and a separate release signature. The tests establish neither notarization nor a physical Intel Mac result.
+
+Two isolated Homebrew installations used a private tap and a local download cache. The first installed 1.1.0 directly. The second installed 1.0.22 and ran a Cask upgrade to 1.1.0. Both selected the same executable as the signed Darwin archive and passed `release-check-media`. Native self-update refused the Cask installation with `refused-owner`. The temporary prefix was classified as `unknown`. Homebrew retained responsibility for updates.
+
+The Linux ARM64 guest used an isolated LinuxKit kernel, unprivileged user, ext4 test volume and no network device. An initial guest setup lost directory permissions, then lacked a Python executable on the synthetic worker's restricted PATH. Restoring the pinned userspace and its standard Python path fixed the fixture. The installer rejected a non-private parent as intended. After verification of the archive, the CLI and Python installers independently installed it in private directories. Both returned the frozen release card and passed the media check. The Python-installed managed prefix also passed terminal and supervisor recovery.
+
+### Managed installation and recovery
+
+On macOS the original published 1.0.16, 1.0.19 and 1.0.22 packages and the new packages all verified against the pinned public root. These trials used the production signatures. The earlier [rehearsal under temporary keys](#cold-upgrade-and-rollback) is retained for comparison.
+
+| Starting state | Signed result |
+| --- | --- |
+| Clean 1.0.19 or 1.0.22 | The writer lock deferred activation. After release of the lock, offline activation, media verification and clean rollback passed. Restaging the abandoned release on 1.0.22 returned a hold. |
+| Separate 1.0.22 trial with a potential effect | Even opening `discord controls --help` created a conservative write marker. Rollback refused and the new version stayed selected. |
+| 1.0.16 in place | Direct staging refused before switching. Passing through 1.0.19 activated 1.1.0 but retained an old generation pin that blocked rollback. Keep the pin intact and avoid recommending the in-place bridge. |
+| 1.0.16 with a separate, clean 1.0.22 prefix | The independent prefix activated 1.1.0 and rolled back to 1.0.22 before any new effects. The original prefix stayed on 1.0.16. |
+
+A further Mac trial used a real 1.0.16 supervisor, a synthetic worker and a populated state directory. After the worker and supervisor stopped, the harness saved a private copy and compared the content and modes of the regular files. A separate, signed 1.0.22 prefix was upgraded to 1.1.0 and reopened the drained state. The old stopped row remained visible. A second worker ran and stopped. The updater refused rollback after possible effects. Restarting on 1.1.0 retained both stopped rows and admitted a third worker. The original installation's content and modes were unchanged.
+
+In a separate test-only build from the same source, the real inbox code opened synthetic version 2 and 3 histories. Version 3 held a pending voice request as well as text. The activation path upgraded each to version 4, preserved the messages and pending counts and admitted one additional text request. A second reopen and replay did not duplicate the request or change the saved bytes. No live connector or customer history was used. This evidence covers forward restart and a separate offline inbox transition. It does not establish live transfer of grants, restoration of production backups or a safe downgrade after writes.
+
+## Additional Mac timing
+
+Two further full calibrations measured 100.72 ms p95 with Python 3.12.12 and 132.07 ms with the system Python 3.9.6. A subsequent batch fixed the interpreter at 3.12.12 and ran three complete trials in sequence. Each used 25 cold board launches at 50 sessions, 1,000 echoes, 100 attach cycles and 60 seconds of idle observation per executable. The release executable, Go reference, scripts, timer boundaries and thresholds were unchanged. [Samples from all five runs](personal-discord-1.1.0-data/terminal-rechecks.json).
+
+| Batch run | Rust first paint p95 | Go first paint p95 | Rust echo p95 | Rust idle, one core |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 91.25 ms | 116.08 ms | 0.066 ms | 0.44% |
+| 2 | 97.75 ms | 112.05 ms | 0.054 ms | 0.44% |
+| 3 | 86.77 ms | 112.07 ms | 0.088 ms | 0.43% |
+
+Rust met the numerical budgets in all three batch runs. Go exceeded the first-paint target in each. Neither left surviving processes. These are shared-host calibrations. The operator did not assert that no concurrent workload was present. The [earlier misses](#first-paint-echo-and-idle-cpu-on-the-mac) remain part of the result.
+
+## Native Linux AMD64
+
+The release trial used the signed Linux AMD64 archive and nine separately cross-built tests from the same frozen source. The CLI for integration tests is a test build. The installer, terminal recovery and packaged media used the release binary. [Test identities, previous attempts and results](personal-discord-1.1.0-data/linux-amd64.json).
+
+The initial fixture exposed missing directory birth times on tmpfs, remapped owners of system executables, and an unavailable OpenSSL configuration. A later service test could not find the copy utility used by the simulated service manager. The corrected fixture added the missing utilities, included the system OpenSSL configuration, used a private verified copy of the system shell and ran as an ordinary user on a temporary ext4 volume. The Linux network namespace had only loopback. The host's live Swarm state and project volume were absent. Both the outer and nested PTY environments passed directory and regular-file birth time checks. The service-manager integration test used stand-ins in the test namespace.
+
+The shared machine had limited persistent storage. The test volume used shared memory with more than 5 GiB available after formatting. Each test scope limited memory to 1,200 MiB and CPU to three cores. The signed installer run used 242 MiB of the private volume. The volume was unmounted and its backing image removed at exit. This is a native process and filesystem check. It does not qualify persistent storage growth, a dedicated performance host or a production service cutover.
+
+All 748 unit and 22 integration tests passed on the same binaries, plus eight selected opt-ins. The bundled helper passed 18 Node tests and the DAVE exercise with bidirectional Opus, both RTP modes, counter wrap, replay handling, rekey and removal. Both the native CLI and Python installers verified the release and ran the packaged media check. The release cards matched. The managed Python installation passed supervisor replacement and recovery to the same worker, terminal restoration and writer release with no surviving processes.
+
+The [100 shuffled x86-64 comparisons](personal-discord-1.1.0-data/pty-linux-amd64.jsonl) used the same timed PTY driver, seed order and seven-delay schedule as the Mac and ARM64 checks. All 100 matched the Go behavior. The control matched Go against itself, and three deliberate failures detected an echo mismatch, a timeout and a killed driver. Both sides received the same 700 requested delays. The measured waits varied with scheduling. The watchdog checked memory, memory pressure and test-volume space between runs. The minimum available memory observed at those boundaries was 9,713 MiB. The minimum test-volume reserve was 5,682 MiB. No trial reported a surviving process. The 102 runs including the positive and echo controls took 466.6 seconds in total. These schedules vary the timing of one attach and recovery scenario.
+
+The [native control samples](personal-discord-1.1.0-data/controls-linux-amd64.jsonl) include 100 integrated stalled-manager cases and 100 separate overload cases. All 500 integrated reads returned with zero unexpected misses. The largest p95 across the five operations was 34.61 ms and the slowest single read took 45.29 ms. The run counted 100 deliberately injected failed callbacks and 300 overflow rejections. The slowest logical hangup among the saturated cases took 8.98 ms. These are loopback results.
+
+The unmodified [50-session comparison](personal-discord-1.1.0-data/terminal-rechecks.json) measured **135.78 ms** p95 from PTY start to first complete board for Rust and 439.66 ms for Go on this shared machine. Rust exceeded the 100 ms budget. After connection the Rust render probe measured 3.73 ms p95. The Rust echo p95 was 0.195 ms and idle use was 0.33% of one core. The short render measurement does not replace the full launch result. Both harnesses completed cleanup.
+
+Using the official Linux 1.0.22 archive and release trust root, the clean managed prefix staged 1.1.0, deferred activation with a held writer, activated once released, verified packaged media and rolled back before any possible writes. Restaging returned a hold. The test volume retained at least 5,250 MiB free.
+
+## Distribution checks
+
+The [versioned GitHub release](https://github.com/Nathandela/swarm/releases/tag/rust/v1.1.0) targets the tested source. All nine draft assets matched their local SHA-256 digests after download, and the independently trusted verifier accepted all three downloaded archives. The [release runbook](../operations/rust-preview-release.md) keeps the versioned release, Homebrew Cask and delegated feed separate.
+
 ## Remaining release conditions
 
-The candidate has no production signature or distribution approval. No tag, draft, installation change, live registration, feed change, Cask update or deployment was made. Leave the signed Rust 1.0.22 release in place.
+The [original candidate decision](https://github.com/Nathandela/swarm/blob/9836c5b5395dbbcd88c91d74fe8dc188ab858bc6/docs/verification/personal-discord-1.1.0.md#remaining-release-conditions) predated production signing, native AMD64 trials and the separate-prefix recovery drill. The scope of this release is the tested packages with optional private controls. It does not certify every production workload or a migration of an existing service.
 
-| Beads | What is still required |
-| --- | --- |
-| `agents-tracker-twyc.8.1` | A designated application, private room, authorized speech project and spending limit, explicit listener consent and real desktop and mobile clients. Verify the live commands, buttons, consent changes, interruption, reconnect, wrong-audience exclusion, rekey, mute and leave. Collect the listener-side distributions and one-hour and eight-hour trials in [V6](../specifications/production/voice.md). |
-| `agents-tracker-twyc.8.2` | Native Linux AMD64 with headroom, physical Intel Mac checks, isolated service-manager and hardware trials, remaining lifecycle scenarios, native timing, scale, pressure and continuity checks under the [qualification contract](../specifications/production/qualification.md). The target Linux machine was below the [space floor](../specifications/production/resources.md) on both volumes. No data was deleted and no stress test was run there. |
-| `agents-tracker-twyc.8.3` | Rehearse an operator-safe transition from actual older managed state and retain a tested forward repair for the 1.0.16 prefix. A clean additional prefix leaves the original data to migrate. Do not discard generation pins or use an older reader after new effects. |
-| `agents-tracker-twyc.8.5` | Check a cold install on physical Intel hardware. A fresh translated Mac install and the packaged helper passed separately after the startup fix. |
-| `agents-tracker-twyc.8.7` | Repeat complete board startup measurements on a quiet, isolated host with the original clock. The Mac calibration crossed the 100 ms target. |
-| `agents-tracker-twyc.8.4` | Finish package-owner transitions, installed-byte call checks, Gatekeeper, release-key and authorization checks, final native canary and reproducible release evidence. Follow the [release runbook](../operations/rust-preview-release.md) for draft verification, exact-byte publication, Cask and mirror order. Repeat affected checks on any different artifact. |
+- **Voice and Discord** remain subject to the [live validation program](../specifications/production/voice.md). There was no live slash-command registration, hosted speech test, consenting listener trial, team call, long call or mobile playback measurement. Treat command voice as experimental.
+- **Platforms and load** still need physical Intel Mac evidence, an idle dedicated host for timing, sustained production workload coverage and broader service-manager trials. The Mac tests used Rosetta for x86-64. Neither a clean local signature check nor the Cask installation establishes Apple notarization.
+- **Migration** from a live older service, recovery of external side effects and real-world backup restoration still require operator-specific testing. No legacy pin was removed. There is no qualified automatic adoption or rollback source in this release.
 
-The 24-hour mixed run was explicitly waived. It is absent from the open conditions. No test or release approval follows from elapsed time.
+The 24-hour mixed trial was explicitly waived. The short calibration above is the only mixed duration claimed here.

@@ -1,6 +1,6 @@
 # Personal Discord controls
 
-This guide covers the Rust 1.1.0 candidate. [Verification and open release checks](../verification/personal-discord-1.1.0.md) · [Enrollment and voice configuration](discord.md)
+This guide covers Rust 1.1.0. [Results and limitations](../verification/personal-discord-1.1.0.md) · [Enrollment and voice configuration](discord.md)
 
 ## In your DM
 
@@ -92,6 +92,8 @@ The linked enrollment example uses `--project-access enrolled`. Direct launches,
 
 ### Enable command voice separately
 
+**Experimental.** Local trials covered installed Claude Code and Codex clients, encrypted media and synthetic speech. Live Discord room behavior, hosted speech, mobile playback and listener latency remain unverified. Enable this only for an agreed private test with a spending limit.
+
 Configure the [private voice room and isolated speech project](discord.md#personal-voice-room) on a qualified installation. Confirm the private speech key and billing scope, room permissions, helper identity and native CLI login. Check the installed bundle with `swarm release-check-media`. In this candidate the Mac Node runtime declares macOS 13.5 even though the terminal executable declares 12.0. The Linux media helper needs glibc and the C++ runtime. End any call and stop the existing connector before changing modes.
 
 ```sh
@@ -126,4 +128,10 @@ The first successful activation of personal history writes inbox version 4. This
 
 A managed installation may block rollback as soon as you enter the application. In the rehearsal, even `swarm discord controls --help` marked a possible write. If the new version might have written data, keep it available and repair forward. Never copy individual control files between machines or replay an earlier inbox over newer work.
 
-Before an upgrade, check the current manager, queued work, active calls and available disk space. Rehearse a cold transition on separate state and keep the original installation intact. A 1.0.16 managed installation can refuse a direct stage because it cannot parse the new capability. An intermediate update can leave an old generation pin that prevents rollback. A separate clean prefix helps verify the software while preserving the original. It does not transfer active sessions, grants or pending work. Follow the [release runbook](../operations/rust-preview-release.md) and [candidate qualification notes](../verification/personal-discord-1.1.0.md) before any transition. Never remove the old pin to force a rollback.
+Check current sessions, queued work, calls, pending decisions and available disk space first. Avoid running two connectors for one application. Keep the previous installation intact and keep unresolved work with its original owner.
+
+- **1.0.19 or 1.0.22 managed installations** can stage a signed package. In the cold Mac rehearsal a writer lock deferred activation. Clean rollback worked before a possible write. Check the reported outcome before restarting services. Restaging an abandoned release can return a hold.
+- **1.0.16 managed installations** refused direct staging. The in-place path through 1.0.19 left a legacy generation pin that blocked rollback. Never delete a pin to force a switch. Rehearse with a separate private installation directory and isolated state. Installing another copy does not transfer live sessions, bot grants or pending work.
+- **Homebrew installations** use `brew upgrade --cask Nathandela/swarm/swarm-rust`. The same backup and inbox compatibility limits apply.
+
+In the [parallel installation rehearsal](../verification/personal-discord-1.1.0.md#signed-upgrade-trials), the old supervisor stopped first. A separate 1.0.22 installation was upgraded to 1.1.0, then started against the same drained test state. The original stopped row remained visible, and new work succeeded across a subsequent restart. This used synthetic sessions. Test your service paths, owner permissions and recovery procedure separately before changing a production launcher. See [managed update and recovery](../operations/rust-preview-release.md#managed-rust-updates).

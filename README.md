@@ -25,7 +25,7 @@ Run `swarm` to open the board. Press `n` to choose an installed provider and wor
 
 Swarm supports Claude Code, Codex, agy, Hermes Agent and OpenCode. Each provider has its own native controls and version requirements. [Provider workflows](docs/specifications/rust-migration/workflows.md) · [Terminal qualification](docs/verification/rust-migration.md)
 
-The 1.1.0 candidate adds optional [personal Discord controls](docs/ops/personal-discord.md). Inspect the queue, launch a CLI agent or choose a private voice discussion from the enrolled owner's DM. [Qualification status](docs/verification/personal-discord-1.1.0.md)
+With [personal Discord controls](docs/ops/personal-discord.md) enabled, use `/swarm status` or `/swarm queue` in your bot DM while the manager is busy. With current VM authorization, `/swarm spawn` starts a separate CLI session. Private voice for Codex and Claude Code is experimental. [Upgrade limits](docs/ops/personal-discord.md#upgrading-an-older-installation) · [Verification results](docs/verification/personal-discord-1.1.0.md)
 
 ## Working on Swarm
 

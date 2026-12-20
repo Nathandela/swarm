@@ -1,6 +1,6 @@
 # Connect a local Swarm to Discord
 
-See [personal Discord controls](personal-discord.md) for the 1.1.0 candidate's owner commands, structured choices, worker summaries, private voice discussions and upgrade boundary.
+See [personal Discord controls](personal-discord.md) for the 1.1.0 owner commands, structured choices, worker summaries, private voice discussions and upgrade boundary.
 
 ## Enroll a personal dispatcher
 

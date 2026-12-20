@@ -26,7 +26,7 @@
 | Sessions across a Go–Rust transition | [Live terminal adoption](verification/rust-live-go-shim.md) · [Stopped-state rollback](verification/rust-stopped-go-state.md) |
 | Scheduling and Pilot | [Scheduling](verification/rust-schedules.md) · [Pilot](verification/rust-pilot.md) |
 | Diagnostics and cleanup | [Storage qualification](verification/rust-storage-cleanup.md) |
-| Personal Discord 1.1.0 candidate | [Commands and recovery](ops/personal-discord.md) · [Reviewed design](specifications/production/personal-discord-1.1.0.md) · [Verification and open gates](verification/personal-discord-1.1.0.md) |
+| Personal Discord 1.1.0 | [Commands and recovery](ops/personal-discord.md) · [Reviewed design](specifications/production/personal-discord-1.1.0.md) · [Results and limitations](verification/personal-discord-1.1.0.md) |
 | Discord and calls | [Operator notes](ops/discord.md) · [Personal call verification](verification/rust-discord-personal-calls.md) |
 | Local test harness | [Two-binary terminal comparisons](../scripts/verification/parity/README.md) |
 | Branch scope and source retirement | [Retired surface checks](verification/rust-retirement.md) |

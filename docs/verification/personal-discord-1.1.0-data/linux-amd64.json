@@ -1,0 +1,561 @@
+{
+  "archive_sha256": "3e90031480c3bf5630e72d5e53b403c4c2f2fc1a22649e44215875d811c55832",
+  "build": "cargo test --locked --offline --workspace --target x86_64-unknown-linux-musl --no-run",
+  "built_on": "macOS arm64",
+  "control_samples_sha256": "93840a5d3f1772884a17c5261309edddcdd622cfd4f87713e13c98ac57acab16",
+  "controls": {
+    "arch": "x86_64",
+    "binary_sha256": "b730f6386d681f11fd42ea432914029162be094086d30fc979305ab921496624",
+    "integrated": {
+      "injected_503": 100,
+      "latency_us": {
+        "agents": {
+          "n": 100,
+          "p50": 14095.5,
+          "p95": 28248,
+          "worst": 40145
+        },
+        "hangup_fence": {
+          "n": 100,
+          "p50": 1418.5,
+          "p95": 4396,
+          "worst": 7039
+        },
+        "hangup_receipt": {
+          "n": 100,
+          "p50": 5166.0,
+          "p95": 13318,
+          "worst": 20312
+        },
+        "heartbeat": {
+          "n": 100,
+          "p50": 313.0,
+          "p95": 2461,
+          "worst": 8675
+        },
+        "pending": {
+          "n": 100,
+          "p50": 10982.5,
+          "p95": 24032,
+          "worst": 31986
+        },
+        "queue": {
+          "n": 100,
+          "p50": 8597.5,
+          "p95": 16783,
+          "worst": 24734
+        },
+        "recover": {
+          "n": 100,
+          "p50": 17122.0,
+          "p95": 34613,
+          "worst": 45287
+        },
+        "status": {
+          "n": 100,
+          "p50": 5413.5,
+          "p95": 12307,
+          "worst": 22772
+        }
+      },
+      "max_cpu_seconds": 0.15373699999999998,
+      "max_rss_bytes": 105291776,
+      "min_hold_us": 162029,
+      "peak_fds": 24,
+      "reads": 500,
+      "unexpected_misses": 0
+    },
+    "os": "Linux",
+    "saturation": {
+      "latency_us": {
+        "agents": {
+          "n": 100,
+          "p50": 3101.5,
+          "p95": 8182,
+          "worst": 16754
+        },
+        "pending": {
+          "n": 100,
+          "p50": 2948.0,
+          "p95": 12446,
+          "worst": 20150
+        },
+        "queue": {
+          "n": 100,
+          "p50": 2849.0,
+          "p95": 8872,
+          "worst": 11048
+        },
+        "recover": {
+          "n": 100,
+          "p50": 2958.0,
+          "p95": 8024,
+          "worst": 19021
+        },
+        "status": {
+          "n": 100,
+          "p50": 3123.5,
+          "p95": 7944,
+          "worst": 19537
+        }
+      },
+      "max_cpu_seconds": 0.080121,
+      "max_rss_bytes": 105291776,
+      "rejected": 300,
+      "slowest_of_six_hangups_us": {
+        "n": 100,
+        "p50": 407.5,
+        "p95": 1635,
+        "worst": 8977
+      }
+    },
+    "trials": 100
+  },
+  "earlier_attempts": {
+    "initial environment": {
+      "binary_groups_that_failed": [
+        "managed_layout-7537a660f0beebf1",
+        "setup_trust-b18f12ac4a7e46f7",
+        "swarm-e9592567f139ca49",
+        "runtime-opt-in"
+      ],
+      "raw_receipt_sha256": "840e6ff097e679119a45b59b97ddfa1f7aeb30b7614e8c7bd56236ca7eebb527"
+    },
+    "temporary service fixture": {
+      "binary_groups_that_failed": [
+        "discord-250436722d9cb9db"
+      ],
+      "raw_receipt_sha256": "b61405973a959619080d0c48696c33c9004fa23655f8fc4ac9828f5711f12a9f"
+    }
+  },
+  "host": "shared native x86_64 VM",
+  "mls": {
+    "fixture_sha256": "e4d03ba6da743902f73391c770f04fc71c492784d298773eb8d08d97035fead9",
+    "log_sha256": "55de9a0cc80cee7760e666edcc45d014f1343216b796adad522e81692330fca5",
+    "result": "Native DAVE join, bidirectional Opus over both RTP modes, sequence wrap, replay, rekey and removal passed."
+  },
+  "node": {
+    "log_sha256": "fce7b052c8457dbb209f9ed944c725563b50304e525ca0671b172ec1018c6a6a",
+    "passed": 18,
+    "test_source_sha256": "22769fca75494f18165a7800d91a59f35d67021490a3f56942ec5842ea3cee39",
+    "tests": 18
+  },
+  "packaged_swarm_sha256": "71d02a36080f16c9caa0ad7a1290716e1cd3766054dbb146c570276a71c09c0a",
+  "platform": "Ubuntu Linux x86_64",
+  "post_dial": {
+    "budget_p95_ms": 100,
+    "candidate_sha256": "71d02a36080f16c9caa0ad7a1290716e1cd3766054dbb146c570276a71c09c0a",
+    "cleanup": {
+      "reaped": 101,
+      "remaining": [],
+      "removed_sockets": 37
+    },
+    "geometry": [
+      120,
+      200
+    ],
+    "load_after": [
+      13.54248046875,
+      15.3486328125,
+      23.71044921875
+    ],
+    "load_before": [
+      14.28662109375,
+      15.5234375,
+      23.8115234375
+    ],
+    "machine": "x86_64",
+    "owner_processes": 51,
+    "paint_ms": {
+      "p50": 2.115677,
+      "p95": 3.73018,
+      "p99": 4.346632,
+      "samples": [
+        2.33466,
+        2.357223,
+        3.103139,
+        2.368423,
+        2.634555,
+        2.240212,
+        3.117426,
+        2.545107,
+        2.29784,
+        2.593707,
+        1.819188,
+        3.73018,
+        1.9101,
+        2.115677,
+        1.845899,
+        1.899099,
+        1.763022,
+        1.683142,
+        1.948532,
+        4.346632,
+        2.034795,
+        1.798149,
+        1.780545,
+        1.829769,
+        1.721806
+      ],
+      "tail": [
+        2.634555,
+        3.103139,
+        3.117426,
+        3.73018,
+        4.346632
+      ]
+    },
+    "platform": "Linux-5.15.0-203-generic-x86_64-with-glibc2.35",
+    "private_receipt_sha256": "64c0f4e06b2d8b712c7104b7fae56dba1a433df1667fe9c8cc4183f7a4d72e5b",
+    "result": "passed",
+    "samples_ns": [
+      2334660,
+      2357223,
+      3103139,
+      2368423,
+      2634555,
+      2240212,
+      3117426,
+      2545107,
+      2297840,
+      2593707,
+      1819188,
+      3730180,
+      1910100,
+      2115677,
+      1845899,
+      1899099,
+      1763022,
+      1683142,
+      1948532,
+      4346632,
+      2034795,
+      1798149,
+      1780545,
+      1829769,
+      1721806
+    ],
+    "sessions": 50,
+    "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+    "test_returncode": 0,
+    "test_sha256": "57dcd1ca3e406c345f506c1b950e0b28a7fc126c9729c0185a0a8725d6c8edef",
+    "trials": 25
+  },
+  "pty": {
+    "comparison_receipt_sha256": "414cb836dacf86cefdc9e9603ad9a0fc1ee0f6110636ed7cb9d52dc6469141ab",
+    "comparison_seconds": 466.6,
+    "comparisons": 100,
+    "controls": [
+      {
+        "actual_ns": [
+          [
+            32103330,
+            8088184,
+            3080995,
+            32130681,
+            64103694,
+            1090370,
+            8097883
+          ],
+          [
+            32113599,
+            8084849,
+            6245308,
+            32090896,
+            64108155,
+            1092494,
+            8095247
+          ]
+        ],
+        "cleanup": [
+          {
+            "reaped": 3,
+            "remaining": [],
+            "removed_sockets": 0
+          },
+          {
+            "reaped": 3,
+            "remaining": [],
+            "removed_sockets": 0
+          }
+        ],
+        "delays": [
+          32,
+          8,
+          3,
+          32,
+          64,
+          1,
+          8
+        ],
+        "exit": 0,
+        "kind": "positive",
+        "receipt": "c74884a7e8bcebc6df23c76341c0a7e52d3523064f168384211bb3f25af5a5e2",
+        "result": "passed",
+        "seconds": 3.4338,
+        "seed": 194
+      },
+      {
+        "actual_ns": [
+          [
+            32096567,
+            8096380,
+            3087658,
+            32149998,
+            64183878,
+            1085701,
+            8040315
+          ],
+          [
+            32083353,
+            8088255,
+            5350385,
+            32094724,
+            64113186,
+            1107203,
+            8063488
+          ]
+        ],
+        "cleanup": [
+          {
+            "reaped": 3,
+            "remaining": [],
+            "removed_sockets": 0
+          },
+          {
+            "reaped": 3,
+            "remaining": [],
+            "removed_sockets": 0
+          }
+        ],
+        "delays": [
+          32,
+          8,
+          3,
+          32,
+          64,
+          1,
+          8
+        ],
+        "exit": 1,
+        "kind": "echo",
+        "receipt": "355edc3bb82116799ea8d9b2363cd252c03e9c7db184d4cd3eaf8c0e6251ae6c",
+        "result": "failed",
+        "seconds": 3.1952,
+        "seed": 194
+      },
+      {
+        "actual_ns": [
+          [
+            32097170,
+            8085320,
+            3084342,
+            32109563,
+            64120741,
+            1084741,
+            8091220
+          ],
+          [
+            32099905
+          ]
+        ],
+        "cleanup": [
+          {
+            "reaped": 3,
+            "remaining": [],
+            "removed_sockets": 0
+          },
+          {
+            "reaped": 6,
+            "remaining": [],
+            "removed_sockets": 0
+          }
+        ],
+        "delays": [
+          32
+        ],
+        "exit": 1,
+        "kind": "timeout",
+        "receipt": "e8588e63e8c1aef4491466fad2b6b754cddda3d854f6385d0a6d805a4859ced5",
+        "result": "failed",
+        "seconds": 8.7902,
+        "seed": 194
+      },
+      {
+        "actual_ns": [
+          [
+            32113502,
+            8080040,
+            3356965,
+            32129183,
+            64431200,
+            1130777,
+            8138741
+          ],
+          [
+            32103604
+          ]
+        ],
+        "cleanup": [
+          {
+            "reaped": 3,
+            "remaining": [],
+            "removed_sockets": 0
+          },
+          {
+            "reaped": 5,
+            "remaining": [],
+            "removed_sockets": 0
+          }
+        ],
+        "delays": [
+          32
+        ],
+        "exit": 1,
+        "kind": "driver-kill",
+        "receipt": "89a8c196e83be8f057213c64ecc0fc6dbb553d6c2c82969ffef1e9aafab9fff6",
+        "result": "failed",
+        "seconds": 2.35,
+        "seed": 194
+      }
+    ],
+    "controls_receipt_sha256": "cf23b47b9f9793a5904906027b9b4a292f0304be82e39b83ee745e9a4ad84833",
+    "hashes": {
+      "claude": "bf16aac58abe919919b5af97cb8d3138bf36bdb4b460952d17d7c4ec3cfbe419",
+      "go/swarm": "50a62c51327827568b545ac676e3faa2e26ef7d436bb5b8f4ef45b21f566aeec",
+      "packaged/swarm": "71d02a36080f16c9caa0ad7a1290716e1cd3766054dbb146c570276a71c09c0a",
+      "swarm-parity": "67a7e5cc6714ffcb495701d5856faf6f0132f42d9e1eb846f1d1f8d0de501e2b"
+    },
+    "minimum_before_mem_mib": 9713,
+    "minimum_free_test_mib": 5682,
+    "mode": "full",
+    "passed": true,
+    "pause_seconds": 0,
+    "requested_delays": 700,
+    "seed": 20261219,
+    "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+    "versions": {
+      "go/swarm": "swarm 0.29.32 (go1.26.11)",
+      "packaged/swarm": "swarm 1.1.0 (Rust)"
+    }
+  },
+  "runtime": "unprivileged isolated process, network namespace with loopback only, temporary ext4 on shared memory",
+  "scope": {
+    "cpu_quota_percent": 300,
+    "memory_cap_mib": 1200,
+    "mount_type": "temporary ext4 on shared memory",
+    "native_install_harness_sha256": "d863a1fd8396d6add623d3763eeaf83f5404d56b9060cb8c85aa5dc735a03372",
+    "native_install_observed_mib": {
+      "available_after_format": 5683,
+      "available_after_install_and_pty_check": 5442,
+      "used_after_install_and_pty_check": 242
+    },
+    "record": "systemd-run scope settings and df -Pm readings at test start and finish"
+  },
+  "scope_limit_mib": 1200,
+  "source": "c6426b81d4af50141a8eb004276ea8f39faa0dea",
+  "suite": [
+    {
+      "binary": "discord-250436722d9cb9db",
+      "exit": 0,
+      "ignored": 0,
+      "label": "discord-250436722d9cb9db",
+      "ok": true,
+      "passed": 9,
+      "sha256": "9fcc197129e6f0afde5c7ffefccaaa1d92b94ce5d944c3fc0d7cc9497219f31d"
+    },
+    {
+      "binary": "doctor-e5dc5813185f201f",
+      "exit": 0,
+      "ignored": 0,
+      "label": "doctor-e5dc5813185f201f",
+      "ok": true,
+      "passed": 1,
+      "sha256": "7317ab2a33ba666e186ae40ed19cd4a180e184281e66709598824c26fad0f448"
+    },
+    {
+      "binary": "hermes-1111819f5a6f78f8",
+      "exit": 0,
+      "ignored": 0,
+      "label": "hermes-1111819f5a6f78f8",
+      "ok": true,
+      "passed": 2,
+      "sha256": "e2d1f20bc3b34c291e4721b61d47c9227129e6a91c583b804e8b1ecda1a1e0c9"
+    },
+    {
+      "binary": "managed_layout-7537a660f0beebf1",
+      "exit": 0,
+      "ignored": 0,
+      "label": "managed_layout-7537a660f0beebf1",
+      "ok": true,
+      "passed": 1,
+      "sha256": "3f75db9c6de563234082748f65d44c27a4f81b57aa5996a68a20e5e2ca3b3353"
+    },
+    {
+      "binary": "resume_supersession-28666f17544693f3",
+      "exit": 0,
+      "ignored": 0,
+      "label": "resume_supersession-28666f17544693f3",
+      "ok": true,
+      "passed": 2,
+      "sha256": "5862cbac7ae538303fa51918db3111f1c9e2d5e8738cdbe04152b387ef0b573c"
+    },
+    {
+      "binary": "setup_trust-b18f12ac4a7e46f7",
+      "exit": 0,
+      "ignored": 0,
+      "label": "setup_trust-b18f12ac4a7e46f7",
+      "ok": true,
+      "passed": 1,
+      "sha256": "878a711d60d8807ab27bcc6f09ec8ffcf7c47c934d2f5bc5520f2fa8ca1248c1"
+    },
+    {
+      "binary": "spawn-64dd86dabb87e1b2",
+      "exit": 0,
+      "ignored": 0,
+      "label": "spawn-64dd86dabb87e1b2",
+      "ok": true,
+      "passed": 1,
+      "sha256": "fc681cd282ecf0861bfed4dde4a5d7bcf5c62e41122dcd0b7ed964059bb4be8d"
+    },
+    {
+      "binary": "swarm-e9592567f139ca49",
+      "exit": 0,
+      "ignored": 39,
+      "label": "swarm-e9592567f139ca49",
+      "ok": true,
+      "passed": 748,
+      "sha256": "b730f6386d681f11fd42ea432914029162be094086d30fc979305ab921496624"
+    },
+    {
+      "binary": "teammate-5a2142cb29e0a74f",
+      "exit": 0,
+      "ignored": 0,
+      "label": "teammate-5a2142cb29e0a74f",
+      "ok": true,
+      "passed": 5,
+      "sha256": "9d8ebb6125fa53e2db9218336be2eb41cd6465252cc6dc4d9b8f87235f8df02a"
+    },
+    {
+      "binary": "swarm-e9592567f139ca49",
+      "exit": 0,
+      "ignored": 0,
+      "label": "smoke-opt-in",
+      "ok": true,
+      "passed": 4,
+      "sha256": "b730f6386d681f11fd42ea432914029162be094086d30fc979305ab921496624"
+    },
+    {
+      "binary": "swarm-e9592567f139ca49",
+      "exit": 0,
+      "ignored": 0,
+      "label": "runtime-opt-in",
+      "ok": true,
+      "passed": 4,
+      "sha256": "b730f6386d681f11fd42ea432914029162be094086d30fc979305ab921496624"
+    }
+  ],
+  "target": "x86_64-unknown-linux-musl",
+  "test_cli_sha256": "28a011f4325fc216abdb723c46fbb4b0cf426abbc1bd90ac160ecedea439a7b8",
+  "test_results_sha256": "f6c0de9341bf80d0d4a65aae78dd5bb7be5602a319ec46a0b327e0d53eaf8df8"
+}
