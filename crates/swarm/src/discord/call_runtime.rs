@@ -983,6 +983,7 @@ impl Calls {
                 &self.channel,
                 &self.bot,
                 speakers.clone(),
+                self.command.is_some(),
             ) {
                 Ok(media) => {
                     let transcriber = call_speech::transcription_session();
@@ -1065,7 +1066,13 @@ impl Calls {
                     }
                     publications.bind(Some((call.id.clone(), call.generation)));
                     eprintln!("discord: encrypted voice media ready");
-                    call.output.play = Some((cue(), 0, now));
+                    // Give startup packets one freshness window to signal a gap before the cue.
+                    let cue_at = if self.command.is_some() {
+                        now + super::call_floor::MAX_FRAME_AGE
+                    } else {
+                        now
+                    };
+                    call.output.play = Some((cue(), 0, cue_at));
                     call.output.started = Some(now);
                     if self.backends.live && self.command.is_none() {
                         call.live = Some(super::call_live::Live::start(
@@ -1073,6 +1080,12 @@ impl Calls {
                             call.transcriber.renderer(),
                         ));
                     }
+                }
+                Ok(Some(Event::InputGap)) => {
+                    if self.command.is_none() {
+                        return self.end(socket);
+                    }
+                    call.floor.discard(now);
                 }
                 Ok(Some(Event::Audio { speaker, pcm })) => {
                     let mut bytes = [0; FRAME_BYTES];
@@ -1103,11 +1116,7 @@ impl Calls {
                     }
                 }
                 Err(err) => {
-                    eprintln!(
-                        "discord: voice media stopped ({:?}, ready={})",
-                        err.kind(),
-                        call.ready
-                    );
+                    eprintln!("discord: voice media stopped ({err}, ready={})", call.ready);
                     if err.kind() == io::ErrorKind::ConnectionAborted && self.room.rekey(now) {
                         self.approved = None;
                         self.last_check = None;

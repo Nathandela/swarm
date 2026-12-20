@@ -19,7 +19,7 @@ export function daveState(connection) {
   return dave;
 }
 
-export function guardReceiver(receiver, gate, speakers, retire) {
+export function guardReceiver(receiver, gate, speakers, retire, discard = retire) {
   const parse = receiver.parsePacket.bind(receiver);
   const last = new Map();
   receiver.parsePacket = (rtp, mode, nonce, key, userId, ssrc) => {
@@ -42,9 +42,8 @@ export function guardReceiver(receiver, gate, speakers, retire) {
       retire('receive_discontinuity');
       return null;
     }
-    // The parent segments on PCM arrival, so helper receive time cannot clear a sequence gap.
-    if (!packet || distance !== 1) {
-      retire('receive_discontinuity');
+    if (!packet) {
+      discard('receive_discontinuity');
       return null;
     }
     if (previous && !sameSSRC) {
@@ -52,6 +51,11 @@ export function guardReceiver(receiver, gate, speakers, retire) {
       return null;
     }
     last.set(userId, {ssrc, seq});
+    // Advance only on a verified packet. Never splice across a gap, even across silence.
+    if (distance !== 1) {
+      discard('receive_discontinuity');
+      return null;
+    }
     return packet.payload.equals(silence) ? null : packet;
   };
 }

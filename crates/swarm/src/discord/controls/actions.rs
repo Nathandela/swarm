@@ -233,7 +233,7 @@ fn arm(s: &State, job: &mut Job) -> io::Result<String> {
         "your configured private voice room".into()
     };
     Ok(format!(
-        "**{agent} is ready.** Enter {label} alone and unmuted within 30s. If already there, leave and re-enter. Use /swarm hangup to finish."
+        "**{agent} is ready.** Open {label} and select **Join Voice** within 30s.\nJoin alone and unmuted. If already connected, leave and re-enter.\nWait for the tone, speak, then pause. Use /swarm hangup to finish."
     ))
 }
 

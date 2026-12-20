@@ -146,6 +146,7 @@ const server = {type: 'voice_server', data: {
 }};
 
 function mockConnection(change, ...messages) {
+  const setup = messages[0]?.type === 'start' ? messages.shift() : start;
   const voice = import.meta.resolve('@discordjs/voice');
   const opus = import.meta.resolve('opusscript');
   const mock = `
@@ -175,7 +176,7 @@ function mockConnection(change, ...messages) {
     };
   `;
   const result = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(mock), helper], {
-    input: [start, ...messages].map((message) => JSON.stringify(message) + '\n').join(''),
+    input: [setup, ...messages].map((message) => JSON.stringify(message) + '\n').join(''),
     encoding: 'utf8',
     timeout: childTimeout,
   });
@@ -319,7 +320,14 @@ test('long idle with contiguous RTP and authenticated silence preserves the call
   assert.deepEqual(result.events.map((event) => event.type), ['gateway', 'ready', 'audio', 'audio']);
 });
 
-function receiveAcrossPause(receiveGap, childDelay, contiguous) {
+test('command mode signals a damaged utterance instead of forwarding its suffix across a gap', () => {
+  const result = receiveAcrossPause(870, [55, 10], false, {...start, inputGaps: true});
+  assert.equal(result.status, 0);
+  assert.deepEqual(result.events.map(e => e.type), ['gateway', 'ready', 'audio', 'input_gap']);
+  assert.equal(result.events.at(-1).code, 'receive_discontinuity');
+});
+
+function receiveAcrossPause(receiveGap, childDelay, contiguous, setup = start) {
   return mockConnection(`
     let now = 1000;
     Object.defineProperty(performance, 'now', {value: () => now});
@@ -364,23 +372,47 @@ function receiveAcrossPause(receiveGap, childDelay, contiguous) {
     now = 1000 + ${receiveGap};
     receive(3);
     tickAfter(${childDelay[1]});
-  `, state, server);
+  `, setup, state, server);
 }
 
-test('receive overflow faults before exporting a partial burst', () => {
-  const result = mockConnection(`
+test('short receive bursts drain within three frames without accelerating playback', () => {
+  const result = playbackTrial(`
+    const codec = new OpusScript(24000, 1, OpusScript.Application.VOIP);
+    const stream = this.receiver.subscriptions.get('4');
+    play(silence);
+    play(silence);
+    const receive = () => stream.emit('data', {payload: codec.encode(silence, 480)});
+    receive(); receive(); receive();
+    tick(20);
+    if (packets.length !== 1) throw new Error('playback burst');
+    receive(); receive();
+    tick(40);
+    receive();
+    tick(60);
+    codec.delete();
+  `);
+  assert.equal(result.status, 0);
+  assert.deepEqual(result.events.map(e => e.type), ['gateway', 'ready', ...Array(6).fill('audio')]);
+});
+
+test('only command mode can forward the oldest fresh frame to keep its queue bounded', () => {
+  const burst = `
     const codec = new OpusScript(24000, 1, OpusScript.Application.VOIP);
     const payload = codec.encode(Buffer.alloc(960), 480);
     const stream = this.receiver.subscriptions.get('4');
     for (let i = 0; i < 4; i++) stream.emit('data', {payload});
     codec.delete();
-  `, state, server);
+  `;
+  const result = mockConnection(burst, state, server);
   assert.equal(result.status, 1);
   assert.deepEqual(result.events.map((event) => event.type), ['gateway', 'ready', 'fault']);
   assert.equal(result.events.at(-1).code, 'receive_backlog');
+  const command = mockConnection(burst, {...start, inputGaps: true}, state, server, {type: 'stop'});
+  assert.equal(command.status, 0);
+  assert.deepEqual(command.events.map(event => event.type), ['gateway', 'ready', 'audio']);
 });
 
-function playbackTrial(trial) {
+function playbackTrial(trial, setup = start) {
   return mockConnection(`
     const command = (message) => process.stdin.emit('data', Buffer.from(JSON.stringify(message) + '\\n'));
     const play = (pcm) => command({type: 'play', pcm: pcm.toString('base64')});
@@ -405,7 +437,7 @@ function playbackTrial(trial) {
     let stops = 0;
     this.setSpeaking = (value) => { if (!value) stops++; };
     ${trial}
-  `, state, server);
+  `, setup, state, server);
 }
 
 test('clear discards queued speech and encoder history before the next readout', () => {
@@ -459,6 +491,10 @@ test('clear preserves receive timing and faults still retire the helper', () => 
   const stale = playbackTrial(incoming + 'tick(121);');
   assert.equal(stale.status, 1);
   assert.equal(stale.events.at(-1).code, 'receive_stale');
+  const gap = playbackTrial(incoming + 'tick(121);', {...start, inputGaps: true});
+  assert.equal(gap.status, 0);
+  assert.deepEqual(gap.events.map(event => event.type), ['gateway', 'ready', 'input_gap']);
+  assert.equal(gap.events.at(-1).code, 'receive_stale');
   const broken = playbackTrial(incoming + "process.stdin.emit('error', new Error()); tick(20);");
   assert.equal(broken.status, 1);
   assert.deepEqual(broken.events.map((event) => event.type), ['gateway', 'ready', 'fault']);

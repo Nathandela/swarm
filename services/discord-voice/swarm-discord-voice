@@ -21,8 +21,8 @@ function endpoint(value) {
 }
 const maxSpeakers = 16;
 const maxPlayback = 6;
-const maxReceive = 3;
 const maxFrameAge = 120;
+const maxReceive = 3;
 
 if (version !== '1.0.0-dev.1795176133-cd7400323' || process.versions.node.split('.')[0] !== '24' ||
     Number(process.versions.node.split('.')[1]) < 17) {
@@ -168,13 +168,17 @@ function start(message) {
   });
   connection.on('transitioned', checkReady);
   const receiver = connection.receiver;
-  // shortcut: RTP loss ends this generation until the parent protocol can carry a turn discontinuity.
-  // Personal callers can leave and rejoin. Team callers can send @Bot voice join with current consent.
-  // Wait for the ready tone and repeat the full request, or continue in the linked text discussion.
-  guardReceiver(receiver, gate, speakers, stop);
+  const reportGaps = message.inputGaps === true && allowed.length === 1;
+  function discard(code) {
+    if (!reportGaps) return stop(code);
+    // Drop the queued prefix before the parent invalidates the incomplete utterance.
+    for (const speaker of speakers.values()) speaker.frames.length = 0;
+    if (!send({type: 'input_gap', code})) stop('pipe_blocked');
+  }
+  guardReceiver(receiver, gate, speakers, stop, discard);
   for (const userId of allowed) {
     const decoder = codec();
-    const speaker = {decoder, frames: []};
+    const speaker = {decoder, frames: [], discard};
     speakers.set(userId, speaker);
     const stream = receiver.subscribe(userId);
     stream.on('error', () => stop('receive_error'));
@@ -187,12 +191,24 @@ function start(message) {
       } catch {
         return stop('invalid_opus');
       }
-      if (pcm.length !== frameBytes) return stop('invalid_opus');
-      if (speaker.frames.length === maxReceive) return stop('receive_backlog');
-      speaker.frames.push({pcm, receivedAt: performance.now()});
+      if (pcm.length !== frameBytes) return stop('opus_duration');
+      const receivedAt = performance.now();
+      if (speaker.frames.length === maxReceive) {
+        if (!reportGaps) return stop('receive_backlog');
+        // The command reader can drain a burst. Keep at most three decoded frames here.
+        forwardFrame(userId, speaker, receivedAt);
+        if (closing) return;
+      }
+      speaker.frames.push({pcm, receivedAt});
       scheduleTick();
     });
   }
+}
+
+function forwardFrame(userId, speaker, now) {
+  const frame = speaker.frames.shift();
+  if (now - frame.receivedAt > maxFrameAge) return speaker.discard('receive_stale');
+  if (!send({type: 'audio', userId, pcm: frame.pcm.toString('base64')})) stop('pipe_blocked');
 }
 
 function handoff() {
@@ -270,16 +286,22 @@ function tick() {
   const now = performance.now();
   let pending = false;
   for (const [userId, speaker] of speakers) {
-    const frame = speaker.frames.shift();
-    if (frame && now - frame.receivedAt > maxFrameAge) return stop('receive_stale');
-    if (frame && !send({type: 'audio', userId, pcm: frame.pcm.toString('base64')})) return stop('pipe_blocked');
+    // Discord can deliver several frames together. The parent drains two per speaker per tick.
+    for (let i = 0; i < 2 && speaker.frames.length; i++) {
+      forwardFrame(userId, speaker, now);
+      if (closing) return;
+    }
     pending ||= speaker.frames.length > 0;
   }
   while (playback.length && now - playback[0].receivedAt > maxFrameAge) playback.shift();
   const frame = playback.shift();
   if (frame) {
-    encoder ??= codec();
-    connection.playOpusPacket(encoder.encode(frame.pcm, frameSamples));
+    try {
+      encoder ??= codec();
+      connection.playOpusPacket(encoder.encode(frame.pcm, frameSamples));
+    } catch {
+      return stop('playback_error');
+    }
     speaking = true;
   } else if (speaking) {
     clearPlayback();

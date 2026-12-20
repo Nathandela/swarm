@@ -1,5 +1,20 @@
 # Rust personal Discord call checkpoint
 
+## Private command voice retest
+
+On 20 December 2026 an owner-authorized Mac trial reproduced two distinct failures after the Rust 1.1.0 release. No room, account or session identifiers, speech content or credentials are included here.
+
+| Stage | Evidence and correction |
+|---|---|
+| Signalling | The owner entered unmuted after the ready notice. Discord accepted the bot and sent a regional address with port 443 and a numeric routing path. Both address validators rejected this form. A separate empty-room check reproduced the rejection. The corrected Rust and Node code passed both Gateway updates and preserved the path. See [Discord’s voice connection sequence](https://docs.discord.com/developers/topics/voice-connections). |
+| Media | The next call reached encrypted readiness, then dropped. A two-participant diagnostic with hosted speech disabled reproduced receive overflow and discontinuity. One timing sample counted 19 unavailable frames at startup, followed by 272 usable packets without a sequence gap. A separate stale input failure occurred during that test. |
+| Recovery | Command voice limits the queue to three frames per speaker and keeps the 120 ms age cutoff. A full queue can send its oldest fresh frame. Missing or stale input discards the incomplete turn and its continuation until a full 850 ms pause. The real command stayed encrypted for about 57 seconds until the test client deliberately left. The 30-second entry window starts when the command arms. Opening a channel link can show a preview that still requires **Join Voice**. |
+| Speech | The opt-in hosted synthetic round trip passed using the configured speech project. This checks the renderer and transcription endpoint separately from Discord. The live call had no completed native voice turn. A human request, its written publication and audible answer on the same device remain to be confirmed. |
+
+The command recovery regression sends a damaged prefix, a gap and six frames of trailing speech, waits for the cue, then sends a distinct five-frame utterance. It requires the fresh turn to reach the selected handler, its verified readout to reach the synthetic media peer, and hangup to remove the bot. The original team and automatic modes have no recovery opt-in. Failed transport authentication, changed speakers and lost authorization still stop media.
+
+## Earlier checkpoint
+
 On 26 November the installed client and the integrated Rust candidate both reported the enrolled personal connector connected. The Rust doctor verified the bot identity and one-to-one owner channel through live Discord REST and negotiated the local manager protocol. The existing connector supplied the Gateway status. This read-only exercise sent no messages and captured no audio.
 
 Under four-way concurrent startup, five of 24 Rust manager trials hit the four-second Codex private socket deadline. The reference permits 60 seconds. After aligning the startup and client deadlines, all 24 concurrent trials passed with a deterministic additional five-second delay before the fixture bound its socket. Every successful trial also verified one scoped tool publication against a synthetic Discord endpoint.

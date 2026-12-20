@@ -27,11 +27,13 @@ pub(super) struct Media {
     server: Option<Value>,
     joined: bool,
     ready: bool,
+    input_gaps: bool,
 }
 
 pub(super) enum Event {
     Join,
     Ready,
+    InputGap,
     Audio { speaker: String, pcm: String },
 }
 
@@ -42,9 +44,11 @@ impl Media {
         room: &str,
         bot: &str,
         speakers: Vec<String>,
+        input_gaps: bool,
     ) -> io::Result<Self> {
         if ![guild, room, bot].into_iter().all(snowflake)
             || !(1..=16).contains(&speakers.len())
+            || input_gaps && speakers.len() != 1
             || speakers.iter().enumerate().any(|(i, speaker)| {
                 !snowflake(speaker) || speaker == bot || speakers[..i].contains(speaker)
             })
@@ -78,9 +82,14 @@ impl Media {
             server: None,
             joined: false,
             ready: false,
+            input_gaps,
         };
-        media.send(json!({"type":"start", "guildId":guild, "channelId":room,
-            "botId":bot, "speakers":media.speakers}))?;
+        let mut start = json!({"type":"start", "guildId":guild, "channelId":room,
+            "botId":bot, "speakers":media.speakers});
+        if input_gaps {
+            start["inputGaps"] = json!(true);
+        }
+        media.send(start)?;
         Ok(media)
     }
 
@@ -170,29 +179,33 @@ impl Media {
         let exited = crate::supervisor::runtime::child_exited(&self.child)?;
         // A terminating helper can queue audio before its final rekey fault.
         for _ in 0..32 {
-            let Some(event) = self.read_event(exited)? else {
+            let Some((event, received_at)) = self.read_event(exited)? else {
                 if exited {
                     continue;
                 }
                 return Ok(None);
             };
-            if self.ready && event["type"] == "fault" && event["code"] == "dave_changed" {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "DAVE epoch changed",
-                ));
+            if event["type"] == "fault" {
+                return Err(helper_fault(&event["code"], self.ready));
             }
             if !exited {
-                return self.validate(event).map(Some);
+                let event = self.validate(event)?;
+                if matches!(event, Event::Audio { .. }) && received_at.elapsed() > MAX_FRAME_AGE {
+                    if self.input_gaps {
+                        return Ok(Some(Event::InputGap));
+                    }
+                    return Err(invalid("stale call helper audio"));
+                }
+                return Ok(Some(event));
             }
-            if !self.ready || event["type"] == "fault" {
+            if !self.ready {
                 break;
             }
         }
         Err(invalid("call helper exited"))
     }
 
-    fn read_event(&mut self, exited: bool) -> io::Result<Option<Value>> {
+    fn read_event(&mut self, exited: bool) -> io::Result<Option<(Value, Instant)>> {
         let previous = self.buffered.len();
         let now = Instant::now();
         if !self.buffered.contains(&b'\n') {
@@ -241,15 +254,13 @@ impl Media {
         };
         let event: Value = serde_json::from_slice(&self.buffered[..split])
             .map_err(|_| invalid("invalid call helper event"))?;
-        if !exited && event["type"] == "audio" && self.buffered_at.elapsed() > MAX_FRAME_AGE {
-            return Err(invalid("stale call helper audio"));
-        }
+        let received_at = self.buffered_at;
         self.buffered.drain(..=split);
         // A split line keeps its first byte's age. Its suffix belongs to the newer read.
         if split >= previous {
             self.buffered_at = self.last_empty;
         }
-        Ok(Some(event))
+        Ok(Some((event, received_at)))
     }
 
     fn validate(&mut self, event: Value) -> io::Result<Event> {
@@ -271,6 +282,16 @@ impl Media {
                 self.ready = true;
                 Ok(Event::Ready)
             }
+            Some("input_gap")
+                if self.ready
+                    && self.input_gaps
+                    && matches!(
+                        event["code"].as_str(),
+                        Some("receive_stale" | "receive_discontinuity")
+                    ) =>
+            {
+                Ok(Event::InputGap)
+            }
             Some("audio") if self.ready => {
                 let speaker = event["userId"].as_str().unwrap_or_default();
                 let pcm = event["pcm"].as_str().unwrap_or_default();
@@ -287,10 +308,35 @@ impl Media {
                     pcm: pcm.into(),
                 })
             }
-            Some("fault") => Err(invalid("call helper reported media loss")),
             _ => Err(invalid("invalid call helper event order or scope")),
         }
     }
+}
+
+// A helper can exit before its last event is read. Only fixed diagnostic labels may reach logs.
+fn helper_fault(code: &Value, ready: bool) -> io::Error {
+    if ready && code == "dave_changed" {
+        return io::Error::new(io::ErrorKind::ConnectionAborted, "DAVE epoch changed");
+    }
+    invalid(match code.as_str() {
+        Some("voice_error") => "voice transport error",
+        Some("voice_disconnected") => "voice disconnected",
+        Some("voice_timeout") => "voice connection timeout",
+        Some("dave_required") => "DAVE unavailable",
+        Some("dave_roster_mismatch") => "DAVE roster mismatch",
+        Some("receive_error") => "receive stream error",
+        Some("receive_discontinuity") => "receive discontinuity",
+        Some("receive_backlog") => "receive backlog",
+        Some("receive_stale") => "stale receive frame",
+        Some("speaker_rebound") => "speaker changed stream",
+        Some("invalid_opus") => "invalid Opus packet",
+        Some("opus_duration") => "unexpected Opus frame duration",
+        Some("playback_backlog") => "playback backlog",
+        Some("playback_error") => "playback error",
+        Some("pipe_error" | "pipe_blocked") => "helper pipe unavailable",
+        Some("helper_error") => "voice helper exception",
+        _ => "call helper reported media loss",
+    })
 }
 
 fn credential(value: &Value) -> bool {
@@ -341,6 +387,22 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn helper_diagnostics_do_not_echo_untrusted_details() {
+        assert_eq!(
+            helper_fault(&json!("receive_backlog"), true).to_string(),
+            "receive backlog"
+        );
+        assert_eq!(
+            helper_fault(&json!("fault with private text"), true).to_string(),
+            "call helper reported media loss"
+        );
+        assert_ne!(
+            helper_fault(&json!("dave_changed"), false).kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+    }
+
+    #[test]
     fn voice_server_accepts_a_single_discord_route_without_url_syntax() {
         for address in [
             "voice.invalid",
@@ -387,15 +449,41 @@ mod tests {
         crate::supervisor::runtime::private_dir(&root).unwrap();
         let helper = root.join("helper");
         fs::write(&helper, "read -r start\nread -r stop\n").unwrap();
-        let mut media =
-            Media::start(&Helper::Fixture(helper), "1", "2", "3", vec!["4".into()]).unwrap();
+        let mut media = Media::start(
+            &Helper::Fixture(helper),
+            "1",
+            "2",
+            "3",
+            vec!["4".into()],
+            false,
+        )
+        .unwrap();
         media.ready = true;
         media.buffered =
             serde_json::to_vec(&json!({"type":"audio","userId":"4","pcm":"A".repeat(PCM_ENCODED)}))
                 .unwrap();
         media.buffered.push(b'\n');
+        let frame = media.buffered.clone();
         media.buffered_at = Instant::now() - Duration::from_millis(140);
         assert!(matches!(media.poll(), Err(e) if e.to_string() == "stale call helper audio"));
+        let gap = json!({"type":"input_gap","code":"receive_discontinuity"});
+        assert!(media.validate(gap.clone()).is_err());
+        media.input_gaps = true;
+        assert!(matches!(media.validate(gap), Ok(Event::InputGap)));
+        assert!(
+            media
+                .validate(json!({"type":"input_gap","code":"unknown"}))
+                .is_err()
+        );
+        media.buffered = frame;
+        media.buffered_at = Instant::now() - Duration::from_millis(140);
+        assert!(matches!(media.poll(), Ok(Some(Event::InputGap))));
+        media.ready = false;
+        assert!(
+            media
+                .validate(json!({"type":"input_gap","code":"receive_stale"}))
+                .is_err()
+        );
         drop(media);
         fs::remove_dir_all(root).unwrap();
     }
@@ -424,6 +512,7 @@ read -r stop
             "2",
             "3",
             vec!["4".into()],
+            false,
         )
         .unwrap();
         media.ready = true;
@@ -464,8 +553,15 @@ exit 1
 "#;
         fs::write(&helper, script.replace("FRAME", &"A".repeat(PCM_ENCODED))).unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut media =
-            Media::start(&Helper::Fixture(helper), "1", "2", "3", vec!["4".into()]).unwrap();
+        let mut media = Media::start(
+            &Helper::Fixture(helper),
+            "1",
+            "2",
+            "3",
+            vec!["4".into()],
+            false,
+        )
+        .unwrap();
         assert!(matches!(wait(&mut media).unwrap(), Event::Join));
         media.gateway(&json!({"t":"VOICE_STATE_UPDATE","d":{"guild_id":"1","channel_id":"2","user_id":"3",
             "session_id":"fixture","self_mute":false,"self_deaf":false,"mute":false,"deaf":false,"suppress":false}})).unwrap();
@@ -491,7 +587,7 @@ exit 1
         let root = std::path::PathBuf::from(std::env::var_os("SWARM_TEST_HELPER_ROOT").unwrap());
         let node = fs::canonicalize(std::env::var_os("SWARM_TEST_HELPER_NODE").unwrap()).unwrap();
         let helper = Helper::pinned(&root.join("swarm-discord-voice"), node.clone()).unwrap();
-        let mut media = Media::start(&helper, "1", "2", "3", vec!["4".into()]).unwrap();
+        let mut media = Media::start(&helper, "1", "2", "3", vec!["4".into()], false).unwrap();
         assert!(matches!(wait(&mut media).unwrap(), Event::Join));
         drop(media);
         let denied = std::process::Command::new(node)
@@ -516,8 +612,15 @@ exit 1
         );
         fs::write(&helper, script).unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut media =
-            Media::start(&Helper::Fixture(helper), "1", "2", "3", vec!["4".into()]).unwrap();
+        let mut media = Media::start(
+            &Helper::Fixture(helper),
+            "1",
+            "2",
+            "3",
+            vec!["4".into()],
+            false,
+        )
+        .unwrap();
         assert!(matches!(wait(&mut media),Err(err) if err.to_string() == "call helper exited"));
         let pid: libc::pid_t = fs::read_to_string(pidfile).unwrap().parse().unwrap();
         drop(media);
@@ -580,6 +683,7 @@ exit 1
                 "2",
                 "3",
                 vec!["4".into()],
+                false,
             )
             .unwrap();
             assert!(matches!(wait(&mut media).unwrap(), Event::Join));

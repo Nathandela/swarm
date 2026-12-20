@@ -332,6 +332,13 @@ if [ '{}' = true ]; then
     read -r cue
     printf '%s\n' '{{"type":"fault","code":"dave_changed"}}'
 else
+    if [ -e "$0.gap" ]; then
+        case "$start" in *'"inputGaps":true'*) ;; *) exit 1;; esac
+        printf '%s\n' '{frame}' '{{"type":"input_gap","code":"receive_discontinuity"}}'
+        for n in 1 2 3 4 5 6; do printf '%s\n' '{frame}'; done
+        read -r cue
+        case "$cue" in *'"type":"play"'*) ;; *) exit 1;; esac
+    fi
     for n in 1 2 3 4 5; do printf '%s\n' '{}'; done
 fi
 while read -r frame; do
@@ -647,6 +654,42 @@ fn hangup_during_permission_probe_revokes_before_the_callback_worker_can_continu
     RELEASE.store(true, Ordering::Release);
     assert!(worker.join().unwrap().is_err());
     assert!(voice.quiescent());
+}
+
+#[test]
+fn command_drops_damaged_input_and_accepts_a_fresh_turn_after_the_cue() {
+    let _media = MEDIA_TEST.lock().unwrap();
+    let f = Fixture::open();
+    fs::write(f.dir.join("helper.gap"), "").unwrap();
+    let (driver, mut peer) = gateway(&f, false);
+    let (sent, received) = mpsc::sync_channel(1);
+    f.voice
+        .set_transcript_handler(Arc::new(move |agent, origin, text| {
+            sent.try_send((agent.to_owned(), origin, text)).unwrap();
+            Ok(())
+        }));
+    let start = arm(&f, "codex", 100, 2, true);
+    send(&mut peer, voice(3, "4", Value::Null));
+    send(&mut peer, voice(4, "4", json!("2")));
+    joined(&mut peer, 5);
+    let (agent, origin, text) = received.recv_timeout(Duration::from_secs(4)).unwrap();
+    assert_eq!(agent, "codex");
+    assert_eq!(text, "synthetic turn");
+    assert!(f.voice.current(&start));
+    assert_eq!(driver.status(), "encrypted ready");
+    verify_live(&f.dir, &origin).unwrap();
+    driver
+        .readout
+        .try_send(Readout::Publication(
+            "final".into(),
+            origin,
+            "Verified.".into(),
+        ))
+        .unwrap();
+    wait(|| f.dir.join("helper.rendered").exists());
+    assert!(f.voice.hangup(2, 101, 7));
+    assert!(recv(&mut peer)["d"]["channel_id"].is_null());
+    assert!(received.try_recv().is_err());
 }
 
 #[test]

@@ -1,6 +1,6 @@
 # Personal Discord controls
 
-This guide covers Rust 1.1.0. [Results and limitations](../verification/personal-discord-1.1.0.md) · [Enrollment and voice configuration](discord.md)
+This guide covers Rust 1.1.0 and the [follow-up voice fixes](../verification/rust-discord-personal-calls.md#private-command-voice-retest). [Results and limitations](../verification/personal-discord-1.1.0.md) · [Enrollment and voice configuration](discord.md)
 
 ## In your DM
 
@@ -92,7 +92,7 @@ The linked enrollment example uses `--project-access enrolled`. Direct launches,
 
 ### Enable command voice separately
 
-**Experimental.** Local trials covered installed Claude Code and Codex clients, encrypted media and synthetic speech. Live Discord room behavior, hosted speech, mobile playback and listener latency remain unverified. Enable this only for an agreed private test with a spending limit.
+**Experimental.** Version 1.1.0 rejects some regional Discord voice addresses. A follow-up Mac build established an encrypted connection in a private room. A separate hosted test rendered and transcribed a synthetic phrase. A complete spoken exchange on a phone and listener latency still need verification. Enable voice only for an agreed private test with a spending limit.
 
 Configure the [private voice room and isolated speech project](discord.md#personal-voice-room) on a qualified installation. Confirm the private speech key and billing scope, room permissions, helper identity and native CLI login. Check the installed bundle with `swarm release-check-media`. In this candidate the Mac Node runtime declares macOS 13.5 even though the terminal executable declares 12.0. The Linux media helper needs glibc and the C++ runtime. End any call and stop the existing connector before changing modes.
 
@@ -101,7 +101,12 @@ swarm discord controls install --state-dir "$place" --voice-command --dry-run
 swarm discord controls install --state-dir "$place" --voice-command
 ```
 
-Restart the connector. This replaces automatic personal room entry with explicit command mode. Only one room target can be active. After choosing the provider, enter the configured room **alone and unmuted within 30 seconds of arming**. If you were already there, leave and re-enter. Wait for encrypted media readiness. Leaving, muting or another participant joining stops personal audio. Idle and hard limits are 120 seconds and 30 minutes.
+Restart the connector. This replaces automatic room entry with explicit command mode. Only one voice room can be active.
+
+1. Start outside the room. In the bot DM, use `/swarm voice` and choose a provider.
+2. Wait until the bot says the provider is ready. Open the linked room and select **Join Voice** if prompted. The link alone can open a preview. Enter **alone and unmuted within 30 seconds**. If you were already connected, leave and re-enter.
+3. Wait for the ready tone. Speak one request and pause for a second. If the audio cuts out, wait for a quiet second and repeat the complete request. Check the DM for a receipt before repeating work.
+4. Leave or use `/swarm hangup`. Muting or another participant joining also stops personal audio. The idle limit is 120 seconds and the absolute limit is 30 minutes.
 
 Swarm uses Discord room audio. The configured OpenAI speech project processes finalized utterances and readouts and is billed for them, including when you choose Claude Code. Coding-agent usage follows the selected CLI’s account. Choosing a provider does not automatically set up a spending limit.
 

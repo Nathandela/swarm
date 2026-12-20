@@ -313,7 +313,10 @@ done
         voice(&mut h, agent);
         let receipt = notice(&h, index + 1);
         assert!(
-            receipt.contains(&format!("{agent} is ready")) && receipt.contains("<#566>"),
+            receipt.contains(&format!("{agent} is ready"))
+                && receipt.contains("<#566>")
+                && receipt.contains("Join Voice")
+                && receipt.contains("Wait for the tone"),
             "{receipt}"
         );
         let status = h.command("status", json!([]));

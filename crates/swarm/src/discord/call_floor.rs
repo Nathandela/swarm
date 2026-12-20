@@ -11,6 +11,7 @@ const MAX_UTTERANCE: usize = 1000 * FRAME_BYTES;
 pub(super) struct Floor {
     team: bool,
     turn: Option<Utterance>,
+    gap: Option<Instant>,
     occupied: usize,
     invalid: bool,
     interrupted: bool,
@@ -36,21 +37,30 @@ impl Floor {
         Self {
             team,
             turn: None,
+            gap: None,
             occupied: 0,
             invalid: false,
             interrupted: false,
         }
     }
 
-    pub(super) fn quiet(&self, now: Instant) -> bool {
-        let delay = if self.team {
+    fn pause(&self) -> Duration {
+        if self.team {
             TEAM_QUIET
         } else {
             PERSONAL_QUIET
-        };
-        self.turn
-            .as_ref()
-            .is_none_or(|turn| now >= turn.last_voice + delay)
+        }
+    }
+
+    pub(super) fn quiet(&self, now: Instant) -> bool {
+        self.gap
+            .or_else(|| self.turn.as_ref().map(|turn| turn.last_voice))
+            .is_none_or(|last| now >= last + self.pause())
+    }
+
+    pub(super) fn discard(&mut self, now: Instant) {
+        *self = Self::new(self.team);
+        self.gap = Some(now);
     }
 
     pub(super) fn settle(&mut self, now: Instant) -> Option<Utterance> {
@@ -58,6 +68,7 @@ impl Floor {
             return None;
         }
         let invalid = std::mem::take(&mut self.invalid);
+        self.gap = None;
         self.occupied = 0;
         self.interrupted = false;
         self.turn.take().filter(|turn| !invalid && turn.voiced >= 5)
@@ -67,6 +78,18 @@ impl Floor {
         let complete = self.settle(now);
         let signal = signal_samples(pcm);
         let voiced = signal > 0;
+        // A missing word can reverse the request. Ignore the entire suffix through a full pause.
+        if self.gap.is_some() {
+            if voiced {
+                self.gap = Some(now);
+            }
+            return Ingress {
+                complete: None,
+                started: false,
+                interrupt: false,
+                voiced: false,
+            };
+        }
         let started = voiced && self.turn.is_none();
         if started {
             self.turn = Some(Utterance {
@@ -184,6 +207,35 @@ mod tests {
             sample.copy_from_slice(&1000_i16.to_le_bytes());
         }
         pcm
+    }
+
+    #[test]
+    fn missing_audio_discards_both_sides_of_a_turn_until_a_full_pause() {
+        let mut floor = Floor::new(false);
+        let frame = Duration::from_millis(20);
+        let mut now = Instant::now();
+        let words = pulse(0, 480);
+        for _ in 0..6 {
+            floor.push("owner", &words, now);
+            now += frame;
+        }
+        floor.discard(now);
+        assert!(!floor.quiet(now));
+        for _ in 0..50 {
+            now += frame;
+            let tail = floor.push("owner", &words, now);
+            assert!(!tail.interrupt && !tail.voiced && tail.complete.is_none());
+        }
+        assert!(!floor.quiet(now + PERSONAL_QUIET - Duration::from_millis(1)));
+        assert!(floor.quiet(now + PERSONAL_QUIET));
+        assert!(floor.settle(now + PERSONAL_QUIET).is_none());
+        now += PERSONAL_QUIET;
+        for _ in 0..5 {
+            assert!(floor.push("owner", &words, now).voiced);
+            now += frame;
+        }
+        let turn = floor.settle(now + PERSONAL_QUIET).unwrap();
+        assert_eq!(turn.pcm.len(), 5 * FRAME_BYTES);
     }
 
     #[test]
