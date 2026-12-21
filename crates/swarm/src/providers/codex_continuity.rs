@@ -593,19 +593,30 @@ fn read_rollout(
     }
     let date = day.date();
     let mut found = None;
+    let mut aliased = false;
     for candidate in [Some(date), date.next_day(), date.previous_day()]
         .into_iter()
         .flatten()
     {
-        if let Some(path) = find_rollout_day(home, candidate, thread)?
-            && found.replace(path).is_some()
-        {
-            return Err(io::Error::other(
-                "ambiguous Codex native rollout across dates",
-            ));
+        match find_rollout_day(home, candidate, thread)? {
+            DayRollout::Missing => {}
+            DayRollout::AliasedMissing => aliased = true,
+            DayRollout::Physical(path) => {
+                if found.replace(path).is_some() {
+                    return Err(io::Error::other(
+                        "ambiguous Codex native rollout across dates",
+                    ));
+                }
+            }
         }
     }
-    let path = found.ok_or_else(|| io::Error::other("exact Codex native rollout not found"))?;
+    let path = found.ok_or_else(|| {
+        io::Error::other(if aliased {
+            "Codex rollout directory is an alias"
+        } else {
+            "exact Codex native rollout not found"
+        })
+    })?;
     let file = owned(&path)?;
     let stat = file.metadata()?;
     let mut line = Vec::new();
@@ -759,23 +770,48 @@ fn checked_rollout(
     Ok(current)
 }
 
-fn find_rollout_day(
-    home: &Path,
-    day: time::Date,
-    thread: &str,
-) -> io::Result<Option<std::path::PathBuf>> {
-    let mut rooted = home.to_owned();
+enum DayRollout {
+    Missing,
+    AliasedMissing,
+    Physical(std::path::PathBuf),
+}
+
+fn find_rollout_day(home: &Path, day: time::Date, thread: &str) -> io::Result<DayRollout> {
+    let mut rooted = home.join("sessions");
+    match rooted.symlink_metadata() {
+        Ok(meta) if meta.is_dir() && rooted.canonicalize()? == rooted => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(DayRollout::Missing),
+        Err(error) => return Err(error),
+        Ok(_) => return Err(io::Error::other("Codex rollout directory is an alias")),
+    }
     let year = format!("{:04}", day.year());
     let month = format!("{:02}", u8::from(day.month()));
     let date = format!("{:02}", day.day());
-    for component in ["sessions", &year, &month, &date] {
+    let mut aliased = false;
+    // SAFETY: UID lookup has no process side effects.
+    let uid = unsafe { libc::geteuid() };
+    for component in [&year, &month, &date] {
         rooted.push(component);
         let meta = match rooted.symlink_metadata() {
             Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(DayRollout::Missing);
+            }
             Err(error) => return Err(error),
         };
-        if !meta.is_dir() || rooted.canonicalize()? != rooted {
+        if meta.file_type().is_symlink() {
+            aliased = true;
+            match fs::metadata(&rooted) {
+                Ok(target) if target.is_dir() && target.uid() == uid => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(DayRollout::AliasedMissing);
+                }
+                _ => return Err(io::Error::other("Codex rollout directory is an alias")),
+            }
+        } else if !meta.is_dir()
+            || (aliased && meta.uid() != uid)
+            || (!aliased && rooted.canonicalize()? != rooted)
+        {
             return Err(io::Error::other("Codex rollout directory is an alias"));
         }
     }
@@ -788,13 +824,19 @@ fn find_rollout_day(
         }
         let entry = entry?;
         if entry.file_name().to_str().and_then(rollout_id) == Some(thread) {
+            if aliased {
+                return Err(io::Error::other("Codex rollout directory is an alias"));
+            }
             if result.is_some() {
                 return Err(io::Error::other("ambiguous Codex native rollout"));
             }
             result = Some(entry.path());
         }
     }
-    Ok(result)
+    Ok(match result {
+        Some(path) => DayRollout::Physical(path),
+        None => DayRollout::Missing,
+    })
 }
 
 pub(crate) fn verify_handoff(session_dir: &Path, lineage: &Value) -> io::Result<()> {
@@ -1611,6 +1653,99 @@ mod tests {
         std::os::unix::fs::symlink(&saved, &file).unwrap();
         assert!(rollout(&home, &cwd, id).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn archived_neighbor_day_and_month_symlinks_do_not_block_physical_rollout() -> io::Result<()> {
+        let root = crate::test_temp::root()
+            .canonicalize()?
+            .join(format!("codex-archive-neighbor-{}", runtime::random_id()?));
+        let home = root.join("home/.codex");
+        let cwd = root.join("work");
+        let archive_day = root.join("archive/2026/11/25");
+        let day = home.join("sessions/2026/11/26");
+        runtime::private_dir(&day)?;
+        runtime::private_dir(&archive_day)?;
+        runtime::private_dir(&cwd)?;
+        std::os::unix::fs::symlink(&archive_day, home.join("sessions/2026/11/25"))?;
+
+        let id = "01a21552-fdc6-7e60-94f0-3311a05424eb";
+        let file = day.join(format!("rollout-2026-11-26T00-48-10-{id}.jsonl"));
+        runtime::write_json(
+            &file,
+            &json!({"type":"session_meta","payload":{"cwd":cwd,"id":id}}),
+        )?;
+        // An unrelated archived neighboring day does not prevent resuming the physical rollout.
+        assert_eq!(rollout(&home, &cwd, id)?["path"], file.to_str().unwrap());
+
+        // A dangling symlink on the other neighboring day also does not block the physical rollout.
+        std::os::unix::fs::symlink(
+            root.join("archive/missing-day"),
+            home.join("sessions/2026/11/27"),
+        )?;
+        assert_eq!(rollout(&home, &cwd, id)?["path"], file.to_str().unwrap());
+
+        // A dangling symlink on the thread's own day still reports the alias refusal.
+        let dangling_id = "01a21a93-9560-7000-8000-000000000001";
+        assert_eq!(
+            rollout(&home, &cwd, dangling_id).unwrap_err().to_string(),
+            "Codex rollout directory is an alias"
+        );
+
+        // A duplicate matching file inside the symlinked neighboring day is still refused.
+        let duplicate = archive_day.join(format!("rollout-2026-11-25T23-59-00-{id}.jsonl"));
+        runtime::write_json(
+            &duplicate,
+            &json!({"type":"session_meta","payload":{"cwd":cwd,"id":id}}),
+        )?;
+        assert_eq!(
+            rollout(&home, &cwd, id).unwrap_err().to_string(),
+            "Codex rollout directory is an alias"
+        );
+        fs::remove_file(&duplicate)?;
+
+        // A rollout whose own day directory is symlinked is still refused.
+        let archived_id = "01a2103c-0a60-7000-8000-000000000001";
+        let archived_file =
+            archive_day.join(format!("rollout-2026-11-25T01-05-00-{archived_id}.jsonl"));
+        runtime::write_json(
+            &archived_file,
+            &json!({"type":"session_meta","payload":{"cwd":cwd,"id":archived_id}}),
+        )?;
+        assert_eq!(
+            rollout(&home, &cwd, archived_id).unwrap_err().to_string(),
+            "Codex rollout directory is an alias"
+        );
+
+        // A symlinked previous month does not block a physical Dec 1 rollout.
+        let archive_month = root.join("archive/2026/11-month");
+        runtime::private_dir(&archive_month.join("30"))?;
+        let dec1_home = root.join("dec1/.codex");
+        let dec1_day = dec1_home.join("sessions/2026/12/01");
+        runtime::private_dir(&dec1_day)?;
+        std::os::unix::fs::symlink(&archive_month, dec1_home.join("sessions/2026/11"))?;
+        let dec1_id = "01a22eeb-43e0-7000-8000-000000000001";
+        let dec1_file = dec1_day.join(format!("rollout-2026-12-01T00-05-00-{dec1_id}.jsonl"));
+        runtime::write_json(
+            &dec1_file,
+            &json!({"type":"session_meta","payload":{"cwd":cwd,"id":dec1_id}}),
+        )?;
+        assert_eq!(
+            rollout(&dec1_home, &cwd, dec1_id)?["path"],
+            dec1_file.to_str().unwrap()
+        );
+
+        // Symlinking the sessions root itself is still refused.
+        let aliased_home = root.join("aliased/.codex");
+        runtime::private_dir(&aliased_home)?;
+        std::os::unix::fs::symlink(home.join("sessions"), aliased_home.join("sessions"))?;
+        assert_eq!(
+            rollout(&aliased_home, &cwd, id).unwrap_err().to_string(),
+            "Codex rollout directory is an alias"
+        );
+
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 }
 
