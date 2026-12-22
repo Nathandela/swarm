@@ -1,6 +1,6 @@
 mod support;
 
-use std::{fs, path::Path, process::Command};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 fn clean(home: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     let out = Command::new(support::executable())
@@ -47,4 +47,19 @@ fn automatic_worktree_cleanup_is_an_explicit_saved_choice() {
     assert_eq!(code, Some(0));
     assert!(!stdout.contains("worktrees"), "{stdout}");
     fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn an_unreadable_schedule_catalog_does_not_hide_the_rest_of_the_report() {
+    let home = std::env::temp_dir().join(format!("sw-clean-bad-{}", std::process::id()));
+    let schedules = home.join("state/schedules");
+    fs::create_dir_all(&schedules).unwrap();
+    fs::set_permissions(&schedules, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (code, stdout, _) = clean(&home, &["--json"]);
+    fs::remove_dir_all(&home).unwrap();
+    assert_eq!(code, Some(1));
+    assert!(stdout.contains("diagnostic-log"), "{stdout}");
+    assert!(stdout.contains("scheduled-worktrees"), "{stdout}");
+    assert!(stdout.contains("\"complete\": false"), "{stdout}");
 }

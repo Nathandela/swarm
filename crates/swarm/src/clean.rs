@@ -223,8 +223,13 @@ fn report(apply: bool) -> io::Result<Report> {
         items.push(Item::new(&root, "inventory").finish(Err(error)));
     }
     let in_use = |path: &Path| Ok(crate::checkout::in_use(&root, path)?);
-    let worktrees = reclaim::preview(&root, jiff::Timestamp::now(), &in_use)
-        .map_err(|e| io::Error::other(format!("scheduled worktrees: {e}")))?;
+    let worktrees = reclaim::preview(&root, jiff::Timestamp::now(), &in_use);
+    let complete = complete && worktrees.is_ok();
+    let worktrees = worktrees.unwrap_or_else(|error| {
+        let failed = Err(io::Error::other(error.to_string()));
+        items.push(Item::new(&root, "scheduled-worktrees").finish(failed));
+        None
+    });
     Ok(Report {
         mode: if apply { "apply" } else { "preview" },
         complete,
