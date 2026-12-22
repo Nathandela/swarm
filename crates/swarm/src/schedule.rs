@@ -3,6 +3,7 @@ mod calendar;
 pub(crate) mod catalog;
 mod cli;
 mod engine;
+pub(crate) mod reclaim;
 mod rpc;
 mod store;
 mod timer;

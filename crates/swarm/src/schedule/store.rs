@@ -79,6 +79,12 @@ pub(crate) struct Occurrence {
     pub released_at: Timestamp,
     #[serde(default = "zero_time")]
     pub completed_at: Timestamp,
+    /// Set before a finished worktree is removed, so an interrupted removal is recognized.
+    #[serde(default = "zero_time", skip_serializing_if = "is_zero_time")]
+    pub workspace_removal_started_at: Timestamp,
+    /// The workspace path is history once this is set. Its branch was kept.
+    #[serde(default = "zero_time", skip_serializing_if = "is_zero_time")]
+    pub workspace_reclaimed_at: Timestamp,
     #[serde(flatten)]
     additional: serde_json::Map<String, serde_json::Value>,
 }
@@ -120,6 +126,10 @@ pub(super) struct Attempt {
 
 pub(super) fn zero_time() -> Timestamp {
     ZERO.parse().expect("valid zero time")
+}
+
+fn is_zero_time(at: &Timestamp) -> bool {
+    *at == zero_time()
 }
 
 impl Occurrence {
@@ -197,6 +207,8 @@ impl Occurrence {
             projected_at: zero_time(),
             released_at: zero_time(),
             completed_at: zero_time(),
+            workspace_removal_started_at: zero_time(),
+            workspace_reclaimed_at: zero_time(),
         };
         run.request_hash = run.hash()?;
         Ok(run)
@@ -866,6 +878,10 @@ impl Store {
 
     pub fn occurrence(&self, id: &str) -> Result<Occurrence> {
         self.view(|tx| require(tx, RUNS, id))
+    }
+
+    pub(super) fn runs(&self) -> Result<Vec<Occurrence>> {
+        self.view(|tx| records(tx, RUNS))
     }
 
     pub fn active(&self) -> Result<Vec<Occurrence>> {

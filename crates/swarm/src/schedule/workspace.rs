@@ -14,7 +14,7 @@ pub(super) fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-fn root(state: &Path) -> Result<PathBuf> {
+pub(super) fn root(state: &Path) -> Result<PathBuf> {
     let hash = format!("{:x}", Sha256::digest(state.as_os_str().as_encoded_bytes()));
     Ok(state
         .parent()
@@ -129,12 +129,8 @@ pub(super) fn preview(
     Ok(())
 }
 
-pub(super) fn ensure(state: &Path, run: &Occurrence) -> Result<()> {
-    let workspace = Path::new(&run.workspace);
-    let source = Path::new(&run.source_directory);
-    if workspace == source {
-        return canonical_dir(workspace);
-    }
+/// The worktree root the scheduler assigned to this isolated run.
+pub(super) fn assigned(state: &Path, run: &Occurrence) -> Result<PathBuf> {
     if !super::valid_id(&run.id)
         && !(run.id.len() == 64
             && run
@@ -144,12 +140,21 @@ pub(super) fn ensure(state: &Path, run: &Occurrence) -> Result<()> {
     {
         return Err("invalid scheduled occurrence ID".into());
     }
-    let root = root(state)?;
-    crate::supervisor::runtime::private_dir(&root)?;
-    let target = root.join(&run.id);
-    if !workspace.starts_with(&target) {
+    let target = root(state)?.join(&run.id);
+    if !Path::new(&run.workspace).starts_with(&target) {
         return Err("scheduled workspace escaped its assigned worktree".into());
     }
+    Ok(target)
+}
+
+pub(super) fn ensure(state: &Path, run: &Occurrence) -> Result<()> {
+    let workspace = Path::new(&run.workspace);
+    let source = Path::new(&run.source_directory);
+    if workspace == source {
+        return canonical_dir(workspace);
+    }
+    let target = assigned(state, run)?;
+    crate::supervisor::runtime::private_dir(&root(state)?)?;
     let branch = format!("swarm/automation/{}", run.id);
     match fs::symlink_metadata(&target) {
         Ok(_) => {}
@@ -195,27 +200,46 @@ fn canonical_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn string_path(path: &Path) -> Result<&str> {
+pub(super) fn string_path(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| "directory path must contain valid UTF-8 text".into())
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+    git_within(cwd, args, 64 * 1024, Duration::from_secs(20))
+}
+
+pub(super) fn git_within(
+    cwd: &Path,
+    args: &[&str],
+    limit: usize,
+    timeout: Duration,
+) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd)
         .args(["-c", "core.hooksPath=/dev/null"])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .args(args);
     for (key, _) in env::vars_os() {
         if key.as_encoded_bytes().starts_with(b"GIT_") {
             cmd.env_remove(key);
         }
     }
+    bounded(cmd, &format!("git {}", args[0]), limit, timeout)
+}
+
+/// Runs a command in its own process group with bounded output and time.
+pub(super) fn bounded(
+    mut cmd: Command,
+    name: &str,
+    limit: usize,
+    timeout: Duration,
+) -> Result<String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
     let mut child = cmd.spawn()?;
-    let mut stdout = child.stdout.take().ok_or("Git stdout unavailable")?;
+    let mut stdout = child.stdout.take().ok_or("command output unavailable")?;
     let result = (|| -> Result<String> {
         // Do not let Git's descendants hold a pipe or its dispatch transaction indefinitely.
         if unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
@@ -223,14 +247,14 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
         }
         let mut text = Vec::new();
         let mut buf = [0; 4096];
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + timeout;
         loop {
             let idle = match stdout.read(&mut buf) {
                 Ok(0) => true,
                 Ok(n) => {
                     text.extend_from_slice(&buf[..n]);
-                    if text.len() > 64 * 1024 {
-                        return Err("Git output exceeds 64 KiB".into());
+                    if text.len() > limit {
+                        return Err(format!("{name}: output exceeds {limit} bytes").into());
                     }
                     false
                 }
@@ -240,7 +264,7 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
             };
             if idle && let Some(status) = child.try_wait()? {
                 if !status.success() {
-                    return Err(format!("git {}: {status}", args[0]).into());
+                    return Err(format!("{name}: {status}").into());
                 }
                 let mut output = String::from_utf8(text)?;
                 if output.ends_with('\n') {
@@ -249,7 +273,7 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
                 return Ok(output);
             }
             if Instant::now() >= deadline {
-                return Err(format!("git {} timed out", args[0]).into());
+                return Err(format!("{name} timed out").into());
             }
             if idle {
                 thread::sleep(Duration::from_millis(10));
