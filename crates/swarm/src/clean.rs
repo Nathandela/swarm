@@ -3,7 +3,7 @@ mod files;
 pub(crate) use diagnostic::DiagnosticLog;
 mod hooks;
 
-use crate::{flags, ipc};
+use crate::{flags, ipc, schedule::reclaim};
 use files::{Directory, LockedFile, unsafe_target};
 use rustix::fs::{Dir, OFlags};
 use serde::Serialize;
@@ -139,6 +139,8 @@ struct Report {
     mode: &'static str,
     complete: bool,
     items: Vec<Item>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktrees: Option<reclaim::Preview>,
     preserved: &'static str,
 }
 fn inventory(root: &Path, lock: &Path, apply: bool, items: &mut Vec<Item>) -> io::Result<()> {
@@ -220,10 +222,14 @@ fn report(apply: bool) -> io::Result<Report> {
     if let Err(error) = scan {
         items.push(Item::new(&root, "inventory").finish(Err(error)));
     }
+    let in_use = |path: &Path| Ok(crate::checkout::in_use(&root, path)?);
+    let worktrees = reclaim::preview(&root, jiff::Timestamp::now(), &in_use)
+        .map_err(|e| io::Error::other(format!("scheduled worktrees: {e}")))?;
     Ok(Report {
         mode: if apply { "apply" } else { "preview" },
         complete,
         items,
+        worktrees,
         preserved: PRESERVED,
     })
 }
@@ -261,6 +267,27 @@ fn write_report(mut w: impl Write, r: &Report, json: bool) -> io::Result<()> {
         }
         writeln!(w)?;
     }
+    if let Some(report) = &r.worktrees {
+        writeln!(
+            w,
+            "Finished scheduled worktrees: automatic removal is {}",
+            if report.automatic {
+                "on"
+            } else {
+                "off; turn it on with swarm clean --auto on"
+            }
+        )?;
+        for row in &report.worktrees {
+            let bytes = row
+                .allocated_bytes
+                .map_or("unknown".into(), |bytes| bytes.to_string());
+            writeln!(
+                w,
+                "{} scheduled-worktree run {}: {}; allocated={bytes} bytes",
+                row.status, row.run, row.reason
+            )?;
+        }
+    }
     writeln!(w, "{}", r.preserved)?;
     if r.mode == "preview" {
         writeln!(
@@ -272,7 +299,13 @@ fn write_report(mut w: impl Write, r: &Report, json: bool) -> io::Result<()> {
 }
 pub(crate) fn run(args: &[String]) -> u8 {
     let (mut apply, mut json) = (false, false);
-    let parsed = flags::options(args, &["apply", "json"], &["apply", "json"], |k, v| {
+    let mut auto = "";
+    let options = ["apply", "auto", "json"];
+    let parsed = flags::options(args, &options, &["apply", "json"], |k, v| {
+        if k == "auto" {
+            auto = v;
+            return Ok(());
+        }
         let b = flags::parse_bool(k, v)?;
         if k == "apply" {
             apply = b
@@ -290,13 +323,31 @@ pub(crate) fn run(args: &[String]) -> u8 {
         Err(e) => {
             if e.is_empty() {
                 eprintln!(
-                    "Usage of clean:\n  -apply\n    \tapply proven cleanup (default is preview)\n  -json\n    \tprint results as JSON"
+                    "Usage of clean:\n  -apply\n    \tapply proven cleanup (default is preview)\n  -auto string\n    \ton|off: let the schedule timer remove finished scheduled worktrees, then exit\n  -json\n    \tprint results as JSON"
                 );
             } else {
                 eprintln!("{e}");
             }
             return 2;
         }
+    }
+    if !auto.is_empty() {
+        if !matches!(auto, "on" | "off") || apply || json {
+            eprintln!("clean: --auto takes on or off, without other options");
+            return 2;
+        }
+        let saved = crate::upgrade::writer(&["clean".into()])
+            .and_then(|_installation| reclaim::set_enabled(&ipc::state_path()?, auto == "on"));
+        return match saved {
+            Ok(()) => {
+                println!("automatic worktree cleanup: {auto}");
+                0
+            }
+            Err(e) => {
+                eprintln!("clean: {e}");
+                1
+            }
+        };
     }
     match report(apply).and_then(|r| {
         write_report(io::stdout().lock(), &r, json)?;
