@@ -37,8 +37,10 @@ An independent review of the first version found that the probe ignored a worker
 | `an_exiting_worker_is_not_idle_even_with_an_idle_observation` | the probe accepted a worker being stopped | passed for stopping, exited and reaped workers |
 | `an_unmatched_receipt_lets_the_next_occurrence_start_after_the_worker_exits` | a worker at its usage limit was never stopped | passed for running and usage-limit workers |
 
-The second test uses a recurring job without overlap. It also starts a new turn right after the idle proof: the run keeps its slot and no other run starts until the worker exits. Then the next occurrence starts.
+The second test uses a recurring job without overlap. It also starts a new turn between the idle proof and the saved completion: the run keeps its slot and no other run starts until the worker exits. Then the next occurrence starts.
 
 Both native witness variants were repeated on the corrected build with Claude Code 2.1.355 and passed.
+
+A second review suspected that a late reply about the Codex opening turn could hide a newer one. `late_opening_history_never_hides_a_newer_turn` reproduced it through the real send path: after a follow-up was accepted, the reply cleared it and the thread read as idle, so completion and the automatic stop could end active work. The reply now settles only the opening turn. The test covers a follow-up sent through Swarm, one started in the terminal, one seen only as a status change, and an opening turn whose completion event was missed.
 
 Not covered natively: a real background notification turn, and Codex or agy workers.

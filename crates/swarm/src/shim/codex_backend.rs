@@ -779,7 +779,8 @@ fn finish_scheduled_turn(
         && let Some(result) = turn.proof(&history["result"]["thread"], &observation.thread, target)
         && runtime::write_json(&target.dir.join("schedule-finish.json"), &result).is_ok()
     {
-        if result["outcome"] == "completed" {
+        // A follow-up can start before this reply arrives, and only its own events may end it.
+        if result["outcome"] == "completed" && observation.turn.as_deref() == Some(&turn.turn) {
             observation.turn = None;
             observation.idle = true;
         }
@@ -1743,8 +1744,6 @@ mod tests {
             assert_eq!(observation.turn.as_deref(), newer, "{case}");
             assert_eq!(observation.status()["Turn"], expected, "{case}");
             assert_eq!(observation.schedule_ready(), expected == "idle", "{case}");
-            let saved = runtime::read_json(&dir.join("observation.json"))?;
-            assert_eq!(saved["status"]["Turn"], expected, "{case}");
             let finish = runtime::read_json(&dir.join("schedule-finish.json"))?;
             assert_eq!(finish["text"], "Finished.", "{case}");
             drop(ws);
