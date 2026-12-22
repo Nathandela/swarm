@@ -28,6 +28,7 @@ impl Session {
             "call_place",
             "projects",
             "claude_home",
+            "claude_gateway",
             "project_authority",
         ] {
             if current[key] != self.manager[key] {
@@ -185,6 +186,11 @@ impl Session {
                     "bridge_socket":self.manager["launch"]["manager"]["bridge_socket"],
                     "auth_file":self.manager["launch"]["manager"]["auth_file"]
                 }});
+                if codex_proof::authentication_failed(&evidence) {
+                    view["manager_runtime"]["authentication_failed"] = json!(true);
+                } else if codex_proof::turn_succeeded(&evidence) {
+                    view["manager_runtime"]["turn_succeeded"] = json!(true);
+                }
                 if pending && !exhausted {
                     view["manager_runtime"]["completion_pending"] = json!(true);
                     view["manager_runtime"]["retirement_ready"] = json!(false);

@@ -143,7 +143,7 @@ impl Prepared {
                     "Claude manager refuses explicit API credential substitution",
                 ));
             }
-            providers::claude::manager_account(&home)?
+            providers::claude::manager_account(&home, &scope["claude_gateway"])?
         } else {
             super::manager::account(&home)?
         });

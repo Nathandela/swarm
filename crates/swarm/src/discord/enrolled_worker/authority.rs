@@ -245,18 +245,7 @@ pub(crate) fn guard(
     }
     let verify_place = || -> io::Result<()> {
         let current = native_manager_enrollment_at(supervisor, &scope["launch"])?;
-        if [
-            "launch",
-            "installation_id",
-            "channel_id",
-            "guild_id",
-            "owner_id",
-            "application_id",
-            "projects",
-            "supervisor_socket",
-        ]
-        .iter()
-        .any(|key| current[*key] != scope[*key])
+        if place_changed(&current, scope)
             || !boot_alive()
             || runtime::read_json(&parent_dir.join("owner.json"))? != owner
             || codex_receipt::hash(&crate::manager_mcp::read_credential(Path::new(field(
@@ -483,5 +472,36 @@ fn replacement_issuer_process() {
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The live enrollment no longer authorizes the manager that issued a worker send.
+fn place_changed(current: &Value, scope: &Value) -> bool {
+    [
+        "launch",
+        "installation_id",
+        "channel_id",
+        "guild_id",
+        "owner_id",
+        "application_id",
+        "projects",
+        "supervisor_socket",
+        "claude_home",
+        "claude_gateway",
+    ]
+    .iter()
+    .any(|key| current[*key] != scope[*key])
+}
+
+#[test]
+fn a_worker_send_requires_the_enrolled_gateway_and_home() {
+    let scope = json!({"launch":{"agent":"claude"},"channel_id":"1","claude_home":"/home/fixture",
+        "claude_gateway":"https://gateway.example"});
+    assert!(!place_changed(&scope, &scope));
+    for key in ["channel_id", "claude_home", "claude_gateway"] {
+        let mut current = scope.clone();
+        current[key] = Value::Null;
+        assert!(place_changed(&current, &scope), "{key}");
+        assert!(place_changed(&scope, &current), "{key}");
     }
 }

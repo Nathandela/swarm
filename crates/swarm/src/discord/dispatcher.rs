@@ -7,7 +7,10 @@ use super::receipt::{
     publication_nonce, verify_publication,
 };
 use super::rest::{Discord, Post};
-use super::{controls::registration, receipt::presentation};
+use super::{
+    controls::registration,
+    receipt::{manager_notice, presentation},
+};
 use super::{
     mail_wake,
     manager::{Manager, ManagerSession},
@@ -723,6 +726,14 @@ impl Dispatcher {
         if status["turn"]["externally_steered"] == true {
             return self.replace_steered(inbox, state, &status);
         }
+        // The failure can be observed after its input retired, and only an answer disproves it.
+        let refused = status["authentication_failed"] == true;
+        if refused != (state["authentication_failed"] == true)
+            && (refused || status["turn_succeeded"] == true)
+        {
+            state["authentication_failed"] = json!(refused);
+            inbox.set_manager(state.clone())?;
+        }
         self.native_verified_at
             .set(Some(crate::ipc::spawn::now_ms()));
         self.held_reason.borrow_mut().clear();
@@ -959,6 +970,10 @@ impl Dispatcher {
                         sentence.to_owned(),
                     ))
                 });
+                if status["authentication_failed"] == true && publications.is_empty() {
+                    let source = field(&state["input"], "source_id").to_owned();
+                    inbox.stage_manager_notice(&source, "authentication")?;
+                }
                 inbox.retire_completed_input(
                     state,
                     &observation,
@@ -2162,7 +2177,7 @@ impl Dispatcher {
         } else if cfg.text("mode") == "personal"
             && recipient.is_none()
             && (proof["arguments"]["final"] == false
-                || proof["kind"] == "manager_notice" && proof["cause"] != "permission"
+                || proof["kind"] == "manager_notice" && !manager_notice::about_turn(proof)
                 || proof["kind"] == "manager_activation_hold"
                 || proof["kind"] == "unverified_reply")
         {
@@ -3453,7 +3468,7 @@ pub(super) fn notice_stall(
         }
         let manager = inbox.manager().clone();
         match inbox.claim_publication(&key, &manager, &entry, |inbox| {
-            if proof["cause"] == "permission" {
+            if manager_notice::about_turn(proof) {
                 api.verify(cfg)?;
                 Dispatcher::publication_text_source(
                     cfg,
@@ -5157,6 +5172,316 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn an_oauth_park_starts_fresh_under_the_gateway_and_replies() {
+        oauth_park_to_gateway(GatewayTurn::Answered);
+    }
+
+    #[test]
+    fn a_rejected_gateway_token_is_told_to_the_requester_and_the_operator() {
+        oauth_park_to_gateway(GatewayTurn::Rejected);
+    }
+
+    #[test]
+    fn another_failure_does_not_clear_a_refused_login() {
+        oauth_park_to_gateway(GatewayTurn::Overloaded);
+    }
+
+    #[test]
+    fn a_refused_login_seen_after_its_turn_settled_is_still_reported() {
+        oauth_park_to_gateway(GatewayTurn::LateFailure);
+    }
+
+    #[derive(PartialEq)]
+    enum GatewayTurn {
+        Answered,
+        Rejected,
+        Overloaded,
+        LateFailure,
+    }
+
+    /// A conversation parked under the OAuth login meets a host that moved to a gateway. The
+    /// supervisor is a fixture; its refusal and new login epoch come from the real account check.
+    fn oauth_park_to_gateway(case: GatewayTurn) {
+        use crate::providers::claude::manager_account;
+        const GATEWAY: &str = "https://gateway.example/v1";
+        let dir =
+            crate::test_temp::root().join(format!("g-{}", &runtime::random_id().unwrap()[..12]));
+        runtime::private_dir(&dir.join("h/.claude")).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let home = dir.join("h");
+        runtime::write_json(
+            &home.join(".claude.json"),
+            &json!({"oauthAccount":{"accountUuid":"account","organizationUuid":"org"}}),
+        )
+        .unwrap();
+        let oauth = manager_account(&home, &Value::Null).unwrap();
+        runtime::write_json(
+            &home.join(".claude/settings.json"),
+            &json!({"env":{"ANTHROPIC_BASE_URL":GATEWAY,"ANTHROPIC_AUTH_TOKEN":"secret-token"}}),
+        )
+        .unwrap();
+        let gateway = manager_account(&home, &json!(GATEWAY)).unwrap();
+        // The account a resume names, and the one the host uses now.
+        let accounts = Arc::new(Mutex::new((oauth.clone(), gateway.clone())));
+
+        let socket = dir.join("daemon.sock");
+        let digest = format!("{:x}", Sha256::digest(dir.as_os_str().as_encoded_bytes()));
+        let endpoint = format!("ep-{}", &digest[..8]);
+        let cfg = Config(
+            json!({"version":1,"enabled":true,"name":"fixture","mode":"personal",
+            "installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400",
+            "daemon_socket":socket,"work_dir":dir,"manager_cli":"claude","manager_gateway":GATEWAY,
+            "supervisor":{"state_dir":dir}}),
+        );
+        crate::manager_prompt::save(&dir, &"P".repeat(800)).unwrap();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("99").unwrap();
+        let old = format!("{endpoint}/old");
+        let listener = runtime::bind(&socket).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new(Record {
+            controls: false,
+            row: Value::Null,
+            binding: Value::Null,
+            launch: Value::Null,
+            composer: Value::Null,
+            sends: 0,
+            refusal: Value::Null,
+            input_observed: false,
+            direct_input: false,
+            wrong_turn: false,
+            wrong_binding: false,
+            snapshot_busy: false,
+            custody_changed: false,
+            completed: false,
+            startup_receipt: None,
+            provider: "claude",
+            note: crate::manager_prompt::successor_note("parked", "claude", "conv", &old).unwrap(),
+        }));
+        let server = {
+            let (done, state, refused) = (done.clone(), state.clone(), refused.clone());
+            let (place, accounts) = (dir.clone(), accounts.clone());
+            let endpoint = endpoint.clone();
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    if wire::read_frame(&mut socket).is_err() {
+                        continue;
+                    }
+                    let mut caps = personal_caps();
+                    caps.extend([
+                        "manager-retire",
+                        "manager-retire-resume-v1",
+                        crate::supervisor::manager::EXITED_RETIRE_CAP,
+                    ]);
+                    let (oauth, gateway) = accounts.lock().unwrap().clone();
+                    runtime::write_control(
+                        &mut socket,
+                        &json!({"op":"hello","protocol_version":1,"endpoint_id":endpoint,"capabilities":caps}),
+                    )
+                    .unwrap();
+                    let Ok(request) = runtime::read_control(&mut socket) else {
+                        continue;
+                    };
+                    let ledger = runtime::read_json(&place.join("rust-text-v1.json")).unwrap();
+                    let resume = crate::supervisor::manager::native_resume(&ledger["manager"]);
+                    let mut response = if request["op"] == "owner_launch"
+                        && resume.is_some_and(|resume| resume["binding"]["login_epoch"] != gateway)
+                    {
+                        assert_eq!(resume.unwrap()["binding"]["login_epoch"], oauth);
+                        refused
+                            .lock()
+                            .unwrap()
+                            .push(request["operation_id"].clone());
+                        json!({"op":"error","operation_id":request["operation_id"],
+                            "error_code":"invalid_field",
+                            "error":"launch: Claude parking transcript has another native identity"})
+                    } else {
+                        let mut record = state.lock().unwrap();
+                        let reply = record.respond(&endpoint, request.clone());
+                        if request["op"] == "owner_launch" {
+                            record.binding["login_epoch"] = json!(gateway);
+                        }
+                        reply
+                    };
+                    response["endpoint_id"] = json!(endpoint);
+                    runtime::write_control(&mut socket, &response).unwrap();
+                }
+            })
+        };
+        let dispatcher = Dispatcher::open(&cfg, &dir).unwrap().unwrap();
+        let launch = dispatcher.scope(&cfg)["launch"].clone();
+        let binding = json!({"provider":"claude","session":old,"session_instance":"parked",
+            "conversation_id":launch["manager"]["conversation_id"],"native_session_id":"conv",
+            "native_generation":"native","observation_generation":"observed","login_epoch":oauth});
+        let request = json!({"generation":1,"binding":binding,
+            "expected_turn":{"state":"idle","external_input":0}});
+        let retired = crate::supervisor::manager::retirement_id(&request).unwrap();
+        inbox
+            .set_manager(json!({"generation":1,"launch_operation":"launch:1:fixture",
+                "launch":launch,"manager_cli":"claude","session":old,"binding":binding,
+                "retirement":{"operation_id":retired,"request":request}}))
+            .unwrap();
+        state.lock().unwrap().row =
+            json!({"id":old,"status":{"Process":"exited"},"retired":retired});
+        let api = MockDiscord {
+            source: std::cell::Cell::new(LiveSource::Exact).into(),
+            outcome: RefCell::new(Post::Acknowledged(Value::Null)),
+            posted: RefCell::new(Vec::new()),
+        };
+
+        // Nothing happens until a message arrives; it is refused once, then launched fresh.
+        dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+        assert!(refused.lock().unwrap().is_empty() && state.lock().unwrap().launch.is_null());
+        inbox.admit(&source(&cfg, "101")).unwrap();
+        for _ in 0..12 {
+            // The fixture refuses the first send as a draft, which the dispatcher retries.
+            let _ = dispatcher.tick(&cfg, &mut inbox, &api);
+            if state.lock().unwrap().sends == 2 {
+                break;
+            }
+        }
+        assert_eq!(refused.lock().unwrap().len(), 1);
+        assert_eq!(state.lock().unwrap().sends, 2);
+        assert_eq!(inbox.manager()["binding"]["login_epoch"], json!(gateway));
+        state.lock().unwrap().input_observed = true;
+        dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+        assert_eq!(inbox.manager()["input"]["turn_id"], "authorized-turn");
+
+        let admission = inbox.manager()["input"]["composer"]["manager_admission"].clone();
+        let finish = |outcome: &str| {
+            let mut native = state.lock().unwrap();
+            native.completed = true;
+            let mut runtime = json!({"ready_for_input":true,"binding":native.binding,"turn":{
+                "native_input_id":admission["nonce"],"native_turn_id":"authorized-turn",
+                "state":"completed","external_input":0}});
+            if !outcome.is_empty() {
+                runtime[outcome] = json!(true);
+            }
+            native.row["fixture_runtime"] = runtime;
+        };
+        let route = |inbox: &Inbox| {
+            crate::discord::service::routes::entry(
+                &cfg,
+                inbox,
+                true,
+                Some(&dispatcher),
+                true,
+                false,
+            )
+        };
+        if case == GatewayTurn::Rejected {
+            finish("authentication_failed");
+            for _ in 0..3 {
+                dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            }
+            assert!(inbox.manager()["input"].is_null());
+            let posted = api.posted.borrow().clone();
+            assert_eq!(posted.len(), 1, "one notice: {posted:?}");
+            assert!(posted[0].1.contains("login"), "{posted:?}");
+            assert_eq!(route(&inbox)["last_failure"], "authentication_failed");
+            // It survives a connector restart until a turn succeeds.
+            drop(inbox);
+            let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+            assert_eq!(route(&inbox)["last_failure"], "authentication_failed");
+            // A worker may already run, so the requester is not told to repeat the request.
+            assert!(posted[0].1.contains("status update before"), "{posted:?}");
+
+            // Rotating the token under the running dispatcher holds it until it is stopped.
+            runtime::write_json(
+                &home.join(".claude/settings.json"),
+                &json!({"env":{"ANTHROPIC_BASE_URL":GATEWAY,"ANTHROPIC_AUTH_TOKEN":"rotated"}}),
+            )
+            .unwrap();
+            let rotated = manager_account(&home, &json!(GATEWAY)).unwrap();
+            *accounts.lock().unwrap() = (gateway.clone(), rotated.clone());
+            state.lock().unwrap().custody_changed = true;
+            inbox.admit(&source(&cfg, "104")).unwrap();
+            assert!(dispatcher.tick(&cfg, &mut inbox, &api).is_err());
+            assert!(inbox.manager()["input"].is_null());
+            {
+                let mut native = state.lock().unwrap();
+                let session = field(&native.row, "id").to_owned();
+                native.note = crate::manager_prompt::successor_note(
+                    "exited",
+                    "claude",
+                    "provider-thread",
+                    &session,
+                )
+                .unwrap();
+                native.row["status"]["Process"] = json!("exited");
+                native.custody_changed = false;
+                native.input_observed = false;
+                native.completed = false;
+                native.launch = Value::Null;
+                native.composer = Value::Null;
+                native.sends = 0;
+            }
+            for _ in 0..12 {
+                let _ = dispatcher.tick(&cfg, &mut inbox, &api);
+                if state.lock().unwrap().sends == 2 {
+                    break;
+                }
+            }
+            assert_eq!(state.lock().unwrap().sends, 2);
+            assert_eq!(refused.lock().unwrap().len(), 2);
+            assert_eq!(inbox.manager()["binding"]["login_epoch"], json!(rotated));
+            assert_eq!(inbox.manager()["input"]["source_id"], "104");
+            // The new token is not proven until a turn succeeds.
+            assert_eq!(route(&inbox)["last_failure"], "authentication_failed");
+        } else if case == GatewayTurn::LateFailure {
+            let request = json!({"version":1,
+                "conversation_id":inbox.manager()["binding"]["conversation_id"],"session_id":"local",
+                "call":{"name":"publish","meta":{"claudecode/toolUseId":"tool","callId":"tool"},
+                    "arguments":{"output_id":"note","sequence":1,"text":"Working on it.","final":false}}});
+            let reply = publish_request(&dispatcher, &cfg, &mut inbox, &api, &request);
+            assert_eq!(reply["data"]["state"], "prepared", "{reply}");
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            finish("completion_pending");
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            assert!(inbox.manager()["input"].is_null());
+            assert!(route(&inbox)["last_failure"].is_null());
+            finish("authentication_failed");
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            assert_eq!(route(&inbox)["last_failure"], "authentication_failed");
+            assert_eq!(api.posted.borrow().len(), 1);
+        } else {
+            let mut manager = inbox.manager().clone();
+            manager["authentication_failed"] = json!(true);
+            inbox.set_manager(manager).unwrap();
+            let request = json!({"version":1,
+                "conversation_id":inbox.manager()["binding"]["conversation_id"],"session_id":"local",
+                "call":{"name":"publish","meta":{"claudecode/toolUseId":"tool","callId":"tool"},
+                    "arguments":{"output_id":"reply","sequence":1,"text":"Hello again.","final":true}}});
+            let reply = publish_request(&dispatcher, &cfg, &mut inbox, &api, &request);
+            assert_eq!(reply["data"]["state"], "prepared", "{reply}");
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            if case == GatewayTurn::Overloaded {
+                finish("");
+                dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+                assert!(inbox.manager()["input"].is_null());
+                assert_eq!(route(&inbox)["last_failure"], "authentication_failed");
+            }
+            finish("turn_succeeded");
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            let posted = api.posted.borrow().clone();
+            assert_eq!(posted.len(), 1, "{posted:?}");
+            assert_eq!(posted[0].1, "Hello again.");
+            assert!(inbox.manager()["input"].is_null());
+            assert_ne!(route(&inbox)["last_failure"], "authentication_failed");
+        }
+        let ledger = fs::read_to_string(dir.join("rust-text-v1.json")).unwrap();
+        assert!(!ledger.contains("secret-token"));
+
+        done.store(true, Ordering::Relaxed);
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
+        server.join().unwrap();
+        drop(dispatcher);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     type RefusingSupervisor = (
         Arc<AtomicBool>,
         Arc<Mutex<Vec<String>>>,
@@ -5847,7 +6172,17 @@ mod tests {
                 "meta":{"callId":tool_id,"threadId":"provider-thread","sessionId":"provider-thread",
                     "x-codex-turn-metadata":{"turn_id":"authorized-turn","thread_id":"provider-thread","session_id":"provider-thread"}}}
         });
-        let body = serde_json::to_vec(&request).unwrap();
+        publish_request(dispatcher, cfg, inbox, api, &request)
+    }
+
+    fn publish_request(
+        dispatcher: &Dispatcher,
+        cfg: &Config,
+        inbox: &mut Inbox,
+        api: &impl Audience,
+        request: &Value,
+    ) -> Value {
+        let body = serde_json::to_vec(request).unwrap();
         let mut stream = std::os::unix::net::UnixStream::connect(&dispatcher.socket).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))

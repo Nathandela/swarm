@@ -13,7 +13,7 @@ pub(in crate::discord) mod queue;
 mod quiet_reply;
 pub(crate) use quiet_reply::reply_worker_anchor;
 #[path = "receipt_manager_notice.rs"]
-mod manager_notice;
+pub(super) mod manager_notice;
 #[path = "receipt_replies.rs"]
 mod replies;
 #[path = "receipt_reply_notice.rs"]
@@ -975,7 +975,7 @@ impl Inbox {
         };
         let entry = &self.data["outbox"][nonce];
         let proof = &entry["proof"];
-        let audience = if proof["kind"] == manager_notice::KIND && proof["cause"] == "permission" {
+        let audience = if manager_notice::about_turn(proof) {
             if !self.permission_notice_target(proof) {
                 return Ok(false);
             }

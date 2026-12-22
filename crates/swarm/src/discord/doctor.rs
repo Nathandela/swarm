@@ -72,6 +72,9 @@ pub(super) fn route_help(state: &str, reason: &str) -> Option<&'static str> {
         "composer_blocked" => {
             "Check the Claude terminal for a draft, permission request or dialog."
         }
+        "authentication_failed" => {
+            "Claude's login or gateway token was refused. Renew it. If the token or settings changed, stop the running dispatcher with swarm kill. Then send a new message to check it."
+        }
         "receipt_commit" => {
             "Storage confirmation failed. Check disk space and reconcile local receipts."
         }
@@ -226,6 +229,28 @@ mod tests {
         assert!(!json!(all).to_string().contains("private"));
         assert_eq!(route_findings(&status, Some("1")), [all[0].clone()]);
         assert_eq!(all[0]["detail"], "publication_unconfirmed");
+    }
+
+    #[test]
+    fn a_failed_login_is_a_doctor_warning_with_its_fix() {
+        let status = json!({"connector":{"routes":[{"channel_id":"1","state":"intervention",
+            "last_failure":"authentication_failed"}]}});
+        let finding = &route_findings(&status, None)[0];
+        assert_eq!(finding["status"], "warn");
+        assert!(
+            finding["fix"].as_str().unwrap().contains("gateway token"),
+            "{finding}"
+        );
+    }
+
+    #[test]
+    fn a_replaced_gateway_token_needs_the_running_dispatcher_stopped() {
+        let help = route_help("intervention", "authentication_failed").unwrap();
+        let stop = help.find("swarm kill").expect(help);
+        assert!(
+            stop < help.find("new message").expect(help),
+            "stop it before sending: {help}"
+        );
     }
 
     #[test]

@@ -488,6 +488,7 @@ impl Place {
             ("mode", "mode"),
             ("manager", "manager_cli"),
             ("manager-fallback", "manager_fallback"),
+            ("manager-gateway", "manager_gateway"),
             ("project-access", "project_access"),
             ("receptionist-cli", "receptionist_cli"),
             ("receptionist-model", "receptionist_model"),
@@ -498,6 +499,10 @@ impl Place {
         }
         if cfg.text("manager_fallback") == "none" {
             cfg.0["manager_fallback"] = json!("");
+        }
+        // Dropped rather than emptied: older versions refuse a config with this key.
+        if cfg.text("manager_gateway") == "none" {
+            cfg.0.as_object_mut().unwrap().remove("manager_gateway");
         }
         for (flag, key) in [("workdir", "work_dir"), ("token-file", "token_file")] {
             if let Some(value) = req.get(flag) {
@@ -585,17 +590,19 @@ impl Place {
         } else {
             if req.get("manager").is_some()
                 || req.get("manager-fallback").is_some()
+                || req.get("manager-gateway").is_some()
                 || req.get("project").is_some()
                 || req.get("project-access").is_some()
             {
                 return Err(invalid(
-                    "--manager, --manager-fallback, --project and --project-access require teammate or personal mode",
+                    "--manager, --manager-fallback, --manager-gateway, --project and --project-access require teammate or personal mode",
                 ));
             }
             for key in [
                 "mode",
                 "manager_cli",
                 "manager_fallback",
+                "manager_gateway",
                 "projects",
                 "supervisor",
                 "project_access",
@@ -795,6 +802,7 @@ impl Config {
             "mode",
             "manager_cli",
             "manager_fallback",
+            "manager_gateway",
             "installation_id",
             "name",
             "application_id",
@@ -883,6 +891,13 @@ impl Config {
         {
             return Err(invalid(
                 "a manager fallback must be the other Codex or Claude manager",
+            ));
+        }
+        if !self.0["manager_gateway"].is_null()
+            && (!self.managed() || !crate::providers::claude::gateway_url(text("manager_gateway")))
+        {
+            return Err(invalid(
+                "a manager gateway must be an https URL of a teammate or personal manager",
             ));
         }
         if let Some(projects) = self.0["projects"].as_object()
@@ -1086,6 +1101,30 @@ mod registry_tests {
             "token_file":"/tmp/token","daemon_socket":"/tmp/swarm.sock","work_dir":"/tmp"}));
         legacy.validate().unwrap();
         legacy.0["manager_fallback"] = json!("claude");
+        assert!(legacy.validate().is_err());
+    }
+
+    #[test]
+    fn a_manager_gateway_is_an_https_route_of_a_managed_place() {
+        let mut cfg = Config(json!({"version":1,"enabled":true,"mode":"personal",
+            "name":"Fixture","installation_id":"fixture","manager_cli":"claude",
+            "owner_id":"10","application_id":"20","dm_channel_id":"30",
+            "token_file":"/tmp/token","daemon_socket":"/tmp/swarm.sock","work_dir":"/tmp",
+            "manager_gateway":"https://gateway.example/v1"}));
+        cfg.validate().unwrap();
+        for gateway in [
+            json!(""),
+            json!(true),
+            json!("http://gateway.example"),
+            json!("https://user:pass@gateway.example"),
+        ] {
+            cfg.0["manager_gateway"] = gateway.clone();
+            assert!(cfg.validate().is_err(), "{gateway}");
+        }
+        let legacy = Config(json!({"version":1,"enabled":true,"name":"Fixture",
+            "installation_id":"fixture","owner_id":"10","application_id":"20",
+            "token_file":"/tmp/token","daemon_socket":"/tmp/swarm.sock","work_dir":"/tmp",
+            "manager_gateway":"https://gateway.example/v1"}));
         assert!(legacy.validate().is_err());
     }
 

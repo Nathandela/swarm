@@ -304,6 +304,218 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    const GATEWAY: &str = "https://gateway.example/v1/connect/claude";
+
+    /// A HOME whose native OAuth login predates the gateway, as on a migrated host.
+    fn gateway_home(settings: &Value) -> std::path::PathBuf {
+        use crate::supervisor::runtime;
+        let root =
+            crate::test_temp::root().join(format!("gw-{}", &runtime::random_id().unwrap()[..12]));
+        runtime::private_dir(&root.join(".claude")).unwrap();
+        let home = std::fs::canonicalize(&root).unwrap();
+        runtime::write_json(
+            &home.join(".claude.json"),
+            &json!({"oauthAccount":{"accountUuid":"account","organizationUuid":"org"}}),
+        )
+        .unwrap();
+        runtime::write_json(&home.join(".claude/settings.json"), settings).unwrap();
+        home
+    }
+
+    fn gateway_settings(url: &str, token: &str) -> Value {
+        json!({"model":"opus","env":{"DISABLE_AUTOUPDATER":"1",
+            "ANTHROPIC_BASE_URL":url,"ANTHROPIC_AUTH_TOKEN":token}})
+    }
+
+    #[test]
+    fn a_manager_uses_only_its_enrolled_gateway_from_private_settings() {
+        use crate::supervisor::runtime::write_json;
+        use std::os::unix::fs::PermissionsExt;
+        let home = gateway_home(&gateway_settings(GATEWAY, "secret-token"));
+        let settings = home.join(".claude/settings.json");
+        let enrolled = json!(GATEWAY);
+        let account = manager_account(&home, &enrolled).unwrap();
+        assert_eq!(account.len(), 64);
+        assert_eq!(account, manager_account(&home, &enrolled).unwrap());
+
+        // Without the operator's enrollment, or under another one, the route stays refused.
+        for other in [json!(null), json!(""), json!("https://other.example/v1")] {
+            let error = manager_account(&home, &other).unwrap_err().to_string();
+            assert!(!error.contains("secret-token"), "{error}");
+        }
+        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(manager_account(&home, &enrolled).is_err());
+        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(manager_account(&home, &enrolled).is_ok());
+
+        let with = |key: &str, value: Value| {
+            let mut settings = gateway_settings(GATEWAY, "secret-token");
+            settings["env"][key] = value;
+            settings
+        };
+        let top = |key: &str, value: Value| {
+            let mut settings = gateway_settings(GATEWAY, "secret-token");
+            settings[key] = value;
+            settings
+        };
+        for refused in [
+            json!({"model":"opus"}),
+            json!({"env":{"ANTHROPIC_BASE_URL":GATEWAY}}),
+            json!({"env":{"ANTHROPIC_AUTH_TOKEN":"secret-token"}}),
+            gateway_settings(GATEWAY, ""),
+            gateway_settings(GATEWAY, " \t"),
+            gateway_settings(GATEWAY, "two words"),
+            gateway_settings(GATEWAY, "line\n"),
+            gateway_settings("https://other.example/v1", "secret-token"),
+            with("ANTHROPIC_API_KEY", json!("key")),
+            with("CLAUDE_CODE_OAUTH_TOKEN", json!("token")),
+            with("CLAUDE_CODE_USE_BEDROCK", json!("1")),
+            with("CLAUDE_CODE_USE_VERTEX", json!("1")),
+            with("CLAUDE_CODE_GATEWAY_URL", json!("https://other.example")),
+            with("CLAUDE_CONFIG_DIR", json!("/other")),
+            with("ANTHROPIC_CUSTOM_HEADERS", json!("Host: other.example")),
+            with("HTTPS_PROXY", json!("http://proxy")),
+            with("NODE_EXTRA_CA_CERTS", json!("/ca.pem")),
+            with("NODE_TLS_REJECT_UNAUTHORIZED", json!("0")),
+            top("apiKeyHelper", json!("helper")),
+            top("forceLoginMethod", json!("console")),
+            top("modelProviders", json!({"other":{}})),
+        ] {
+            write_json(&settings, &refused).unwrap();
+            let error = manager_account(&home, &enrolled).unwrap_err().to_string();
+            assert!(!error.contains("secret-token"), "{error}");
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_changed_gateway_token_or_login_is_another_manager_account() {
+        use crate::supervisor::runtime::write_json;
+        let home = gateway_home(&json!({"model":"opus"}));
+        let settings = home.join(".claude/settings.json");
+        let oauth = manager_account(&home, &Value::Null).unwrap();
+        let read = |url: &str, token: &str| {
+            write_json(&settings, &gateway_settings(url, token)).unwrap();
+            manager_account(&home, &json!(url)).unwrap()
+        };
+        let original = read(GATEWAY, "first");
+        assert_ne!(oauth, original);
+        assert_ne!(original, read(GATEWAY, "second"));
+        assert_ne!(original, read("https://other.example/v1", "first"));
+        assert_eq!(original, read(GATEWAY, "first"));
+
+        // Custody checks compare the same enrolled route, and the OAuth scope no longer holds.
+        let scope = |account: &str, gateway: Value| {
+            let mut scope = json!({"launch":{"agent":"claude","cwd":home},"account_home":home,
+                "claude_home":home,"account":account,
+                "project_authority":project_authority(&home, &home).unwrap()});
+            if !gateway.is_null() {
+                scope["claude_gateway"] = gateway;
+            }
+            scope
+        };
+        verify_manager_origin(&scope(&original, json!(GATEWAY)), &home).unwrap();
+        assert!(verify_manager_origin(&scope(&original, Value::Null), &home).is_err());
+        assert!(verify_manager_origin(&scope(&oauth, Value::Null), &home).is_err());
+        assert!(verify_manager_origin(&scope(&oauth, json!(GATEWAY)), &home).is_err());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_settings_swap_never_yields_another_routes_account() {
+        use crate::supervisor::runtime::write_json;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let home = gateway_home(&gateway_settings(GATEWAY, "enrolled"));
+        let enrolled = json!(GATEWAY);
+        let account = manager_account(&home, &enrolled).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let settings = home.join(".claude/settings.json");
+                while !done.load(Ordering::Relaxed) {
+                    write_json(
+                        &settings,
+                        &gateway_settings("https://other.example", "other"),
+                    )
+                    .unwrap();
+                    write_json(&settings, &gateway_settings(GATEWAY, "enrolled")).unwrap();
+                }
+            });
+            let wrong = (0..4000)
+                .filter_map(|_| manager_account(&home, &enrolled).ok())
+                .filter(|found| *found != account)
+                .count();
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(wrong, 0, "validated one settings file and hashed another");
+        });
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_gateway_manager_refuses_project_trust_stores() {
+        use crate::supervisor::runtime::write_json;
+        let home = gateway_home(&gateway_settings(GATEWAY, "secret-token"));
+        let cwd = home.join("work");
+        std::fs::create_dir_all(cwd.join(".claude")).unwrap();
+        let scope = |gateway: Value| {
+            json!({"launch":{"agent":"claude","cwd":cwd},"account_home":home,"claude_home":home,
+                "account":manager_account(&home, &gateway).unwrap(),"claude_gateway":gateway,
+                "project_authority":project_authority(&home, &cwd).unwrap()})
+        };
+        for file in ["settings.json", "settings.local.json"] {
+            let path = cwd.join(".claude").join(file);
+            for key in [
+                "NODE_EXTRA_CA_CERTS",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
+                "NODE_TLS_REJECT_UNAUTHORIZED",
+            ] {
+                write_json(&path, &json!({"env":{key:"0"}})).unwrap();
+                // Other sessions keep the existing rule.
+                let scope = scope(json!(GATEWAY));
+                assert!(verify_manager_origin(&scope, &cwd).is_err(), "{file} {key}");
+            }
+            write_json(&path, &json!({"env":{"EDITOR":"vi"}})).unwrap();
+            verify_manager_origin(&scope(json!(GATEWAY)), &cwd).unwrap();
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_gateway_is_one_plain_https_endpoint() {
+        for url in [
+            GATEWAY,
+            "https://gateway.example",
+            "https://gateway.example:8443/v1",
+        ] {
+            assert!(gateway_url(url), "{url}");
+        }
+        for url in [
+            "",
+            "https://",
+            "https:///v1",
+            "http://gateway.example",
+            "http://127.0.0.1:3",
+            "HTTPS://gateway.example",
+            "https://user@gateway.example/v1",
+            "https://user:pass@gateway.example",
+            "https://gateway.example/v1?key=1",
+            "https://gateway.example/#x",
+            "https://gateway.example/a b",
+            "https://gateway.example\\@other.example",
+            "https://gateway.example/\n",
+            "https://gateway.example:",
+            "https://gateway.example:bad",
+            "https://gateway.example:0",
+            "https://gateway.example:65536",
+            "https://gateway.example:443:443",
+            "https://gateway..example",
+            "https://%67ateway.example",
+        ] {
+            assert!(!gateway_url(url), "{url:?}");
+        }
+    }
+
     #[test]
     fn floor_version_and_option_arguments() {
         assert!(version("1.9.9 (Claude Code)").is_err());
@@ -798,6 +1010,16 @@ pub(crate) fn profile(
     supplied: &Value,
     options: &Value,
 ) -> io::Result<Value> {
+    Ok(profile_settings(env, supplied, options)?.0)
+}
+
+/// The profile with the user settings it was computed from and that file's mode, so a caller
+/// can check them without opening the file again.
+fn profile_settings(
+    env: &[(String, String)],
+    supplied: &Value,
+    options: &Value,
+) -> io::Result<(Value, Value, u32)> {
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     let env_value = |name: &str| {
@@ -850,7 +1072,7 @@ pub(crate) fn profile(
     }
     let home = original.canonicalize()?;
     let info = home.metadata()?;
-    let settings = read_private_optional(&home.join(".claude/settings.json"))?;
+    let (settings, mode) = read_config_file(&home.join(".claude/settings.json"), false)?;
     if dynamic_settings(&settings)
         || [
             "apiKeyHelper",
@@ -883,12 +1105,13 @@ pub(crate) fn profile(
     } else {
         return Err(io::Error::other("Claude native account is not proved"));
     };
-    Ok(json!({
+    let profile = json!({
         "home":home,"home_id":[info.dev(),info.ino()],"path":env_value("PATH"),
         "origin":origin,"settings":text_hash(&settings.to_string()),
         "routing":settings_routing(&settings),
         "options":options.as_object().cloned().unwrap_or_default(),
-    }))
+    });
+    Ok((profile, settings, mode))
 }
 
 /// Resume keeps the native home. Claude and its user rewrite settings.json, so a settings change
@@ -970,14 +1193,59 @@ pub(crate) fn go_api_profile(
     Ok(profile)
 }
 
-/// Claude managers grant effects under one native OAuth profile only.
-pub(crate) fn manager_account(home: &std::path::Path) -> io::Result<String> {
-    let current = profile(
+/// An enrolled gateway is one HTTPS endpoint without userinfo, query or fragment.
+pub(crate) fn gateway_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (host, port) = authority
+        .split_once(':')
+        .map_or((authority, None), |(host, port)| (host, Some(port)));
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) && port.is_none_or(|port| {
+        port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|n| n > 0)
+    }) && path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~/".contains(&b))
+}
+
+/// The one route an enrolled gateway manager may use: its URL and a bearer token, both from the
+/// owner's private settings, with no other credential, endpoint, proxy or trust store beside them.
+fn verify_gateway(settings: &Value, mode: u32, gateway: &str) -> io::Result<()> {
+    let env = &settings["env"];
+    let token = env["ANTHROPIC_AUTH_TOKEN"].as_str().unwrap_or_default();
+    let route = json!({"env":{"ANTHROPIC_AUTH_TOKEN":token,"ANTHROPIC_BASE_URL":gateway}});
+    if !gateway_url(gateway)
+        || token.is_empty()
+        || !token.bytes().all(|b| b.is_ascii_graphic())
+        || settings_routing(settings) != settings_routing(&route)
+        || !env["NODE_TLS_REJECT_UNAUTHORIZED"].is_null()
+    {
+        return Err(io::Error::other(
+            "Claude manager gateway requires exactly its enrolled ANTHROPIC_BASE_URL and an ANTHROPIC_AUTH_TOKEN in ~/.claude/settings.json",
+        ));
+    }
+    if mode & 0o077 != 0 {
+        return Err(io::Error::other(
+            "~/.claude/settings.json holds the gateway token and must be private (chmod 600)",
+        ));
+    }
+    Ok(())
+}
+
+/// Claude managers grant effects under one native OAuth profile, or under the gateway their
+/// operator enrolled. The account hash covers the login or the route and token fingerprint.
+pub(crate) fn manager_account(home: &std::path::Path, gateway: &Value) -> io::Result<String> {
+    let (current, settings, mode) = profile_settings(
         &[("HOME".into(), home.to_string_lossy().into_owned())],
         &Value::Null,
         &Value::Null,
     )?;
-    let settings = read_private_optional(&home.join(".claude/settings.json"))?;
     let override_name = |key: &str| {
         matches!(
             key,
@@ -990,9 +1258,16 @@ pub(crate) fn manager_account(home: &std::path::Path) -> io::Result<String> {
         ) || key.starts_with("CLAUDE_CODE_USE_")
             || key.starts_with("CLAUDE_CODE_GATEWAY_")
     };
-    if current["origin"]["kind"] != "oauth"
-        || std::env::vars_os()
-            .any(|(key, value)| !value.is_empty() && key.to_str().is_some_and(override_name))
+    if std::env::vars_os()
+        .any(|(key, value)| !value.is_empty() && key.to_str().is_some_and(override_name))
+    {
+        return Err(io::Error::other(
+            "Claude manager refuses credential or endpoint overrides in its environment",
+        ));
+    }
+    if !gateway.is_null() {
+        verify_gateway(&settings, mode, gateway.as_str().unwrap_or_default())?;
+    } else if current["origin"]["kind"] != "oauth"
         || settings["env"].as_object().is_some_and(|env| {
             env.iter().any(|(key, value)| {
                 override_name(key) && value.as_str().is_some_and(|value| !value.is_empty())
@@ -1012,13 +1287,21 @@ pub(crate) fn verify_manager_origin(scope: &Value, cwd: &std::path::Path) -> io:
     if scope["launch"]["agent"] != "claude"
         || scope["claude_home"] != serde_json::json!(home)
         || scope["launch"]["cwd"] != serde_json::json!(cwd)
-        || scope["account"] != manager_account(home)?
+        || scope["account"] != manager_account(home, &scope["claude_gateway"])?
     {
         return Err(io::Error::other(
             "Claude manager origin or account custody changed",
         ));
     }
-    verify_project_authority(home, cwd, &scope["project_authority"])
+    if !scope["project_authority"].is_string()
+        || manager_project_authority(home, cwd, &scope["claude_gateway"])?
+            != scope["project_authority"]
+    {
+        return Err(io::Error::other(
+            "Claude project settings or ancestor identity changed",
+        ));
+    }
+    Ok(())
 }
 
 fn read_private_optional(path: &std::path::Path) -> io::Result<Value> {
@@ -1026,6 +1309,11 @@ fn read_private_optional(path: &std::path::Path) -> io::Result<Value> {
 }
 
 fn read_owned_config(path: &std::path::Path, allow_system: bool) -> io::Result<Value> {
+    Ok(read_config_file(path, allow_system)?.0)
+}
+
+/// The parsed config and the mode of the file it was read from; null and 0 when absent.
+fn read_config_file(path: &std::path::Path, allow_system: bool) -> io::Result<(Value, u32)> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let file = match OpenOptions::new()
@@ -1034,7 +1322,7 @@ fn read_owned_config(path: &std::path::Path, allow_system: bool) -> io::Result<V
         .open(path)
     {
         Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Value::Null),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((Value::Null, 0)),
         Err(err) => return Err(err),
     };
     let info = file.metadata()?;
@@ -1065,7 +1353,7 @@ fn read_owned_config(path: &std::path::Path, allow_system: bool) -> io::Result<V
     if !value.is_object() {
         return Err(io::Error::other("invalid Claude native config"));
     }
-    Ok(value)
+    Ok((value, info.mode()))
 }
 
 pub(crate) fn release(value: &str) -> Option<(u32, u32, u32)> {
@@ -1255,17 +1543,19 @@ fn routing_env(key: &str) -> bool {
         )
 }
 
+/// Environment keys that select the certificates Claude trusts.
+fn trust_env(key: &str) -> bool {
+    matches!(
+        key,
+        "NODE_EXTRA_CA_CERTS" | "SSL_CERT_FILE" | "SSL_CERT_DIR"
+    )
+}
+
 /// Digest of the credential routing user settings may carry (ADR-032 D5); the default routing
 /// is named so a profile saved without this field can still be compared.
 fn settings_routing(settings: &Value) -> Value {
     // Trust stores redirect TLS like an endpoint does, so they count for resume only.
-    let digest_env = |key: &str| {
-        routing_env(key)
-            || matches!(
-                key,
-                "NODE_EXTRA_CA_CERTS" | "SSL_CERT_FILE" | "SSL_CERT_DIR"
-            )
-    };
+    let digest_env = |key: &str| routing_env(key) || trust_env(key);
     let mut routing: Vec<(&str, &Value)> = [
         "forceLoginMethod",
         "forceLoginOrgUUID",
@@ -1311,6 +1601,24 @@ pub(crate) fn project_authority(
     home: &std::path::Path,
     cwd: &std::path::Path,
 ) -> io::Result<Value> {
+    settings_authority(home, cwd, false)
+}
+
+/// A gateway manager sends its token to one endpoint, so project and managed settings may not
+/// change the certificates it trusts either.
+pub(crate) fn manager_project_authority(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    gateway: &Value,
+) -> io::Result<Value> {
+    settings_authority(home, cwd, !gateway.is_null())
+}
+
+fn settings_authority(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    trust: bool,
+) -> io::Result<Value> {
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     fn safe_directory(path: &Path) -> io::Result<Option<Value>> {
@@ -1354,7 +1662,7 @@ pub(crate) fn project_authority(
         Ok(identity)
     }
 
-    fn settings(path: &Path) -> io::Result<Value> {
+    fn settings(path: &Path, trust: bool) -> io::Result<Value> {
         let source = read_owned_config(path, true)?;
         if source.is_null() {
             return Ok(Value::Null);
@@ -1372,8 +1680,12 @@ pub(crate) fn project_authority(
             .into_iter()
             .any(|key| !source[key].is_null() && source[key] != "")
             || source.get("env").is_some_and(|env| {
-                env.as_object()
-                    .is_none_or(|vars| vars.keys().any(|key| routing_env(key)))
+                env.as_object().is_none_or(|vars| {
+                    vars.keys().any(|key| {
+                        routing_env(key)
+                            || trust && (trust_env(key) || key == "NODE_TLS_REJECT_UNAUTHORIZED")
+                    })
+                })
             })
         {
             return Err(io::Error::other(
@@ -1401,9 +1713,9 @@ pub(crate) fn project_authority(
         let standard = if directory == user {
             Value::Null
         } else {
-            settings(&directory.join("settings.json"))?
+            settings(&directory.join("settings.json"), trust)?
         };
-        let local = settings(&directory.join("settings.local.json"))?;
+        let local = settings(&directory.join("settings.local.json"), trust)?;
         records.push(json!([
             ancestor,
             safe_directory(ancestor)?,
@@ -1436,7 +1748,7 @@ pub(crate) fn project_authority(
                     let name = item.file_name().into_string().map_err(|_| {
                         io::Error::other("Claude managed setting has an unqualified file name")
                     })?;
-                    files.push((name, settings(&item.path())?));
+                    files.push((name, settings(&item.path(), trust)?));
                 }
             }
         }
@@ -1445,7 +1757,7 @@ pub(crate) fn project_authority(
             root,
             root_id,
             children,
-            settings(&root.join("managed-settings.json"))?,
+            settings(&root.join("managed-settings.json"), trust)?,
             files
         ]));
     }

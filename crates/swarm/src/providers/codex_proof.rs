@@ -507,6 +507,24 @@ pub(crate) fn provider_exhausted(evidence: &Value) -> bool {
     }
 }
 
+/// Claude ended its closed turn because the provider refused the login or gateway token.
+pub(crate) fn authentication_failed(evidence: &Value) -> bool {
+    field(&evidence["binding"], "provider") == "claude"
+        && evidence["turns"][field(evidence, "current")]["closed"] == true
+        && evidence["thread_state"] == "idle"
+        && evidence["observed_failure"] == "authentication_failed"
+}
+
+/// Claude's own result for the closed turn is an answer, so its login or token was accepted.
+pub(crate) fn turn_succeeded(evidence: &Value) -> bool {
+    let turn = &evidence["turns"][field(evidence, "current")];
+    field(&evidence["binding"], "provider") == "claude"
+        && turn["closed"] == true
+        && turn["reason"] == "answer"
+        && evidence["thread_state"] == "idle"
+        && evidence["observed_failure"].is_null()
+}
+
 /// The exhausted turn both the runtime view and the park compare against.
 pub(crate) fn exhausted_turn(evidence: &Value) -> Value {
     let mut turn = input_status(
@@ -737,6 +755,52 @@ mod tests {
         assert!(completion_pending(&e) && !provider_exhausted(&e));
         e["thread_state"] = json!("idle");
         assert!(completion_pending(&e) && provider_exhausted(&e));
+    }
+
+    #[test]
+    fn claude_authentication_fails_only_on_its_observed_closed_turn() {
+        let failed = json!({"binding":{"provider":"claude"},"blocked":false,
+            "thread_state":"idle","current":"t1","external_input":0,
+            "turns":{"t1":{"nonce":"a".repeat(64),"closed":true,"reason":"error"}},
+            "observed_failure":"authentication_failed"});
+        assert!(authentication_failed(&failed));
+        assert!(!completion_pending(&failed) && !provider_exhausted(&failed));
+        for (key, value) in [
+            ("observed_failure", json!("rate_limit")),
+            ("observed_failure", Value::Null),
+            ("thread_state", json!("active")),
+            ("current", json!("t2")),
+            ("binding", json!({"provider":"codex"})),
+        ] {
+            let mut changed = failed.clone();
+            changed[key] = value;
+            assert!(!authentication_failed(&changed), "{key}");
+        }
+        let mut running = failed.clone();
+        running["turns"]["t1"]["closed"] = json!(false);
+        assert!(!authentication_failed(&running));
+    }
+
+    #[test]
+    fn only_an_answered_claude_turn_proves_its_login() {
+        let answered = json!({"binding":{"provider":"claude"},"thread_state":"idle","current":"t1",
+            "turns":{"t1":{"closed":true,"reason":"answer"}},"observed_failure":null});
+        assert!(turn_succeeded(&answered));
+        for (path, value) in [
+            ("/turns/t1/reason", json!("error")),
+            ("/turns/t1/reason", json!("aborted")),
+            ("/turns/t1/reason", Value::Null),
+            ("/turns/t1/closed", json!(false)),
+            ("/observed_failure", json!("overloaded")),
+            ("/observed_failure", json!("authentication_failed")),
+            ("/thread_state", json!("active")),
+            ("/current", json!("t2")),
+            ("/binding/provider", json!("codex")),
+        ] {
+            let mut changed = answered.clone();
+            *changed.pointer_mut(path).unwrap() = value.clone();
+            assert!(!turn_succeeded(&changed), "{path} {value}");
+        }
     }
 
     #[test]
