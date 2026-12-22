@@ -290,10 +290,7 @@ impl<B: Backend> Engine<B> {
             return self.stop(run, worker, now);
         }
         if let Some(report) = &run.completion {
-            if self
-                .backend
-                .closing_matches(&attempt.session_id, &attempt.id, &report.summary)
-            {
+            if self.settled(&attempt.session_id, &attempt.id, report) {
                 return self.finalize(run, None, now);
             }
             if stopped(worker) {
@@ -302,7 +299,7 @@ impl<B: Backend> Engine<B> {
             }
             if run.state != "needs-input" && elapsed(now, attempt.updated_at, 5 * 60) {
                 return self.transition(run, "needs-input", &attempt.state, None,
-                    "Open the worker chat and ask it to include the saved completion summary in its closing message.", now);
+                    "Completion was received, but the worker is not idle yet. Open its chat to answer or finish it.", now);
             }
             return Ok(());
         }
@@ -438,9 +435,7 @@ impl<B: Backend> Engine<B> {
             return Ok(());
         };
         if let Some(receipt) = &run.completion
-            && self
-                .backend
-                .closing_matches(session, &a.id, &receipt.summary)
+            && self.settled(session, &a.id, receipt)
         {
             return self.finalize(run, Some(session), now);
         }
@@ -712,6 +707,14 @@ impl<B: Backend> Engine<B> {
             return Err(err);
         }
         Ok(())
+    }
+
+    /// The receipt is authenticated when saved. It settles once the closing message repeats it, or
+    /// once the worker is idle, since that message can arrive in a later turn or be worded freely.
+    fn settled(&self, session: &str, attempt: &str, report: &Completion) -> bool {
+        self.backend
+            .closing_matches(session, attempt, &report.summary)
+            || self.backend.completed_idle(session, attempt)
     }
 
     fn finalize(&self, run: &Occurrence, session: Option<&str>, now: Timestamp) -> Result<()> {
@@ -1333,7 +1336,10 @@ mod tests {
             if parked == "needs-input" {
                 engine.tick(later).unwrap();
             } else if parked == "attention" {
-                engine.mark(&run, "attention", "fixture").unwrap();
+                let current = engine.store.occurrence(&run).unwrap();
+                engine
+                    .transition(&current, "attention", "unknown", None, "fixture", now)
+                    .unwrap();
                 engine.tick(later).unwrap();
             }
             let waiting = engine.store.occurrence(&run).unwrap();

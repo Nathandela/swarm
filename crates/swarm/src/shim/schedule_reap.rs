@@ -52,6 +52,8 @@ fn claude_observation_matches(observed: &ProviderObservation, saved: &Value) -> 
         && observed.state.status() == saved["status"]
 }
 
+/// A `schedule_idle` request runs the same checks without claiming the stop. It precedes the
+/// projection of the completion, which only an actual stop requires.
 pub(super) fn claim(state: &State, request: &Value, native_idle: bool) -> io::Result<()> {
     let busy = || {
         io::Error::new(
@@ -59,6 +61,7 @@ pub(super) fn claim(state: &State, request: &Value, native_idle: bool) -> io::Re
             "scheduled worker is not verifiably idle",
         )
     };
+    let probe = request["type"] == "schedule_idle";
     let _control = state.control.try_lock().map_err(|_| busy())?;
     let binding = state
         .schedule
@@ -83,7 +86,7 @@ pub(super) fn claim(state: &State, request: &Value, native_idle: bool) -> io::Re
     if meta["token"] != state.token
         || meta["schedule"]["run_id"] != binding.run_id
         || meta["schedule"]["attempt_id"] != binding.attempt_id
-        || meta["schedule_projected"] != true
+        || !probe && meta["schedule_projected"] != true
         || state.manager
         || meta["role"] == "manager"
         || !meta["lineage"]["worker_discussion"].is_null()
@@ -118,6 +121,9 @@ pub(super) fn claim(state: &State, request: &Value, native_idle: bool) -> io::Re
     .is_err()
     {
         return Err(busy());
+    }
+    if probe {
+        return Ok(());
     }
     let intent = json!({
         "token":state.token, "run":binding.run_id, "attempt":binding.attempt_id,

@@ -1691,8 +1691,8 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
             };
             runtime::write_control(&mut stream, &reply)
         }
-        "maintenance_stop" | "schedule_reap" => {
-            let result = if request["type"] == "schedule_reap" {
+        "maintenance_stop" | "schedule_reap" | "schedule_idle" => {
+            let result = if request["type"] != "maintenance_stop" {
                 schedule_reap::request(state, &request)
             } else {
                 maintenance_stop(state, &request)
