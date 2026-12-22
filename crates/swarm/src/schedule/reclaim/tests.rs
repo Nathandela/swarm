@@ -1,7 +1,7 @@
 use super::*;
 use crate::schedule::{
     Calendar, Spec, Temp, id,
-    store::{Attempt, Completion, Store},
+    store::{Attempt, Completion, Occurrence, Store},
     workspace,
 };
 use std::{
@@ -102,8 +102,8 @@ impl Fixture {
         }
     }
 
-    /// A run whose worker finished at the given hour, with one pushed commit.
-    fn finished(&self, hour: i64) -> (String, PathBuf) {
+    /// A finished run whose worktree does not exist yet.
+    fn record(&self, hour: i64) -> (Occurrence, PathBuf) {
         let run = self
             .store
             .claim_manual(&self.job, &id(at(hour)).unwrap(), at(hour))
@@ -134,8 +134,14 @@ impl Fixture {
                 Ok(())
             })
             .unwrap();
-        workspace::ensure(&self.state, &run).unwrap();
         let tree = workspace::assigned(&self.state, &run).unwrap();
+        (run, tree)
+    }
+
+    /// A run whose worker finished at the given hour, with one pushed commit.
+    fn finished(&self, hour: i64) -> (String, PathBuf) {
+        let (run, tree) = self.record(hour);
+        workspace::ensure(&self.state, &run).unwrap();
         fs::write(tree.join("work.txt"), &run.id).unwrap();
         git(&tree, &["add", "."]);
         git(&tree, &["commit", "-qm", "work"]);
@@ -143,11 +149,17 @@ impl Fixture {
         (run.id, tree)
     }
 
-    /// The oldest of three finished runs, so it is not among the newest two.
+    /// Two later runs, so earlier ones are not among the newest two. Only their presence counts,
+    /// and plain directories keep the number of Git processes in the suite down.
+    fn newer(&self) {
+        for hour in [60, 61] {
+            fs::create_dir_all(self.record(hour).1).unwrap();
+        }
+    }
+
     pub(crate) fn oldest(&self) -> (String, PathBuf) {
         let oldest = self.finished(0);
-        self.finished(1);
-        self.finished(2);
+        self.newer();
         oldest
     }
 
@@ -164,6 +176,19 @@ impl Fixture {
             .find(|row| row.run == run)
             .map(|row| (row.status, row.reason))
             .expect("a listed worktree")
+    }
+
+    #[track_caller]
+    fn all_kept(&self, runs: &[(String, &str)]) {
+        self.newer();
+        let shown = preview(&self.state, at(72), &|_| Ok(false))
+            .unwrap()
+            .unwrap();
+        for (run, reason) in runs {
+            let row = shown.worktrees.iter().find(|row| row.run == *run).unwrap();
+            assert_eq!((row.status, row.reason), ("kept", *reason));
+        }
+        assert_eq!(self.sweep(), None);
     }
 
     #[track_caller]
@@ -204,8 +229,9 @@ fn a_finished_pushed_worktree_is_removed_and_its_branch_and_history_stay() {
 #[test]
 fn one_sweep_removes_at_most_one_worktree() {
     let f = Fixture::new();
-    let first = f.oldest().1;
-    f.finished(3);
+    let first = f.finished(0).1;
+    f.finished(1);
+    f.newer();
     let remaining = || fs::read_dir(first.parent().unwrap()).unwrap().count();
     assert!(f.sweep().is_some());
     assert_eq!(remaining(), 3);
@@ -235,9 +261,9 @@ fn the_newest_two_and_anything_younger_than_48_hours_stay() {
 
 #[test]
 fn an_unfinished_or_unreleased_run_stays() {
+    let f = Fixture::new();
+    let (run, tree) = f.oldest();
     for state in ["working", "needs-input", "attention", "queued", "blocked"] {
-        let f = Fixture::new();
-        let (run, tree) = f.oldest();
         f.store
             .update(&run, |run| {
                 run.state = state.into();
@@ -261,8 +287,7 @@ fn an_unfinished_or_unreleased_run_stays() {
         })
         .unwrap();
     workspace::ensure(&f.state, &run).unwrap();
-    f.finished(1);
-    f.finished(2);
+    f.newer();
     let tree = PathBuf::from(&run.workspace);
     f.kept(&run.id, &tree, "run is not finished and released");
 }
@@ -331,12 +356,13 @@ fn uncommitted_work_and_unknown_ignored_files_stay() {
             "submodule or hidden index entry",
         ),
     ];
-    for (change, reason) in cases {
-        let f = Fixture::new();
-        let (run, tree) = f.oldest();
+    let f = Fixture::new();
+    let kept = cases.map(|(change, reason)| {
+        let (run, tree) = f.finished(0);
         change(&tree);
-        f.kept(&run, &tree, reason);
-    }
+        (run, reason)
+    });
+    f.all_kept(&kept);
 }
 
 #[test]
@@ -371,12 +397,13 @@ fn commits_that_exist_nowhere_else_stay() {
             git(t, &["checkout", "-q", "-"]);
         },
     ];
-    for change in cases {
-        let f = Fixture::new();
-        let (run, tree) = f.oldest();
+    let f = Fixture::new();
+    let kept = cases.map(|change| {
+        let (run, tree) = f.finished(0);
         change(&tree);
-        f.kept(&run, &tree, "commits not on a remote or the source branch");
-    }
+        (run, "commits not on a remote or the source branch")
+    });
+    f.all_kept(&kept);
 }
 
 #[test]
@@ -401,7 +428,7 @@ fn unfinished_git_operations_locks_submodules_and_stashes_stay() {
     }
     type Change = fn(&Fixture, &Path);
     let busy = "Git operation, lock or worktree setting in place";
-    let cases: [(Change, &str); 9] = [
+    let cases: [(Change, &str); 8] = [
         (
             |f, t| {
                 git(&f.repo, &["worktree", "lock", t.to_str().unwrap()]);
@@ -460,30 +487,27 @@ fn unfinished_git_operations_locks_submodules_and_stashes_stay() {
             },
             "stash made from its branch",
         ),
-        (
-            |_, t| {
-                git(t, &["checkout", "-q", "--detach"]);
-                fs::write(t.join("file.txt"), "wip").unwrap();
-                git(t, &["stash", "push", "-qm", "named"]);
-            },
-            "stash made from its branch",
-        ),
     ];
-    for (change, reason) in cases {
-        let f = Fixture::new();
-        let (run, tree) = f.oldest();
+    let f = Fixture::new();
+    let kept = cases.map(|(change, reason)| {
+        let (run, tree) = f.finished(0);
         change(&f, &tree);
-        f.kept(&run, &tree, reason);
-    }
+        (run, reason)
+    });
+    f.all_kept(&kept);
 }
 
 #[test]
-fn a_stash_from_the_source_checkout_does_not_hold_a_worktree() {
+fn a_stash_holds_a_worktree_unless_it_names_another_branch() {
     let f = Fixture::new();
-    let (run, _) = f.oldest();
+    let (run, tree) = f.oldest();
     fs::write(f.repo.join("file.txt"), "wip").unwrap();
     git(&f.repo, &["stash", "push", "-q"]);
-    assert_eq!(f.sweep(), Some(run));
+    assert_eq!(f.row(&run, at(72), false).0, "eligible");
+    git(&tree, &["checkout", "-q", "--detach"]);
+    fs::write(tree.join("file.txt"), "wip").unwrap();
+    git(&tree, &["stash", "push", "-qm", "named"]);
+    f.kept(&run, &tree, "stash made from its branch");
 }
 
 #[test]
@@ -538,8 +562,7 @@ fn a_run_in_a_subdirectory_reclaims_its_whole_worktree_only() {
     git(&f.repo, &["add", "."]);
     git(&f.repo, &["commit", "-qm", "sub"]);
     git(&f.repo, &["push", "-q", "origin", "main"]);
-    f.finished(1);
-    f.finished(2);
+    f.newer();
     let run = f
         .store
         .claim_manual(&f.job, &id(at(0)).unwrap(), at(0))
