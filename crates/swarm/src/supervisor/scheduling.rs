@@ -1,6 +1,8 @@
 use super::{State, runtime, session::Session};
 use crate::ipc::field;
-use crate::schedule::{Backend, Engine, Launch, LaunchOutcome, Result, WorkerState, worker};
+use crate::schedule::{
+    Backend, Engine, Launch, LaunchOutcome, Result, WorkerState, reclaim, worker,
+};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -10,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
     thread,
+    time::{Duration, Instant},
 };
 
 pub(super) const CAPS: &[&str] = &[
@@ -63,7 +66,7 @@ fn engine(state: &State) -> Result<Engine<Scheduled<'_>>> {
     )
 }
 
-pub(super) fn handle(state: &State, request: &Value, caps: &[&str]) -> Result<Value> {
+pub(super) fn handle(state: &Arc<State>, request: &Value, caps: &[&str]) -> Result<Value> {
     let op = field(request, "op");
     match op {
         "schedule_native_status" if caps.contains(&"schedule-native") => {
@@ -74,7 +77,9 @@ pub(super) fn handle(state: &State, request: &Value, caps: &[&str]) -> Result<Va
             Ok(json!({"op":op}))
         }
         "schedule_tick" if caps.contains(&"schedule") => {
-            engine(state)?.tick(Timestamp::now())?;
+            let ticked = engine(state)?.tick(Timestamp::now());
+            reclaim_worktrees(state);
+            ticked?;
             Ok(json!({"op":op}))
         }
         crate::schedule::catalog::MANUAL_OP
@@ -125,6 +130,57 @@ pub(super) fn handle(state: &State, request: &Value, caps: &[&str]) -> Result<Va
     }
 }
 
+/// Removes at most one finished worktree on its own thread, so a slow removal or a damaged setting
+/// never delays or fails a scheduled run. A pass that removes nothing rests for an hour.
+fn reclaim_worktrees(state: &Arc<State>) {
+    let state = state.clone();
+    thread::spawn(move || {
+        let Ok(mut after) = state.reclaim_after.try_lock() else {
+            return;
+        };
+        if after.is_some_and(|after| Instant::now() < after) {
+            return;
+        }
+        let pass = (|| {
+            let root = state.root.parent().ok_or("missing scheduler state path")?;
+            if !reclaim::enabled(root)? {
+                return Ok(true);
+            }
+            let in_use = |path: &Path| Ok(crate::checkout::in_use(root, path)?);
+            let removed = reclaim::sweep(root, Timestamp::now(), &in_use, &|path| {
+                hold_worktree(&state, path)
+            });
+            *state.reclaiming.lock().unwrap() = None;
+            if let Some(run) = &removed? {
+                eprintln!("daemon: reclaimed the finished worktree of scheduled run {run}");
+                return Ok(true);
+            }
+            Result::Ok(false)
+        })();
+        if let Err(err) = &pass {
+            eprintln!("daemon: scheduled worktree cleanup: {err}");
+        }
+        if !pass.unwrap_or(false) {
+            *after = Some(Instant::now() + Duration::from_secs(60 * 60));
+        }
+    });
+}
+
+/// Refuses new sessions in the path once every launch already under way has been recorded.
+fn hold_worktree(state: &State, path: &Path) -> bool {
+    for _ in 0..200 {
+        if let Ok(_drained) = state.transactions.try_write() {
+            let switching = state.live_switch.lock().unwrap().is_some();
+            if !switching {
+                *state.reclaiming.lock().unwrap() = Some(path.to_owned());
+            }
+            return !switching;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
 pub(super) fn require_release(state: &State, worker: &Session) -> io::Result<()> {
     if let Some(binding) = &worker.schedule {
         let session = format!("{}/{}", state.endpoint, worker.id);
@@ -148,6 +204,11 @@ pub(super) fn activation_readiness(state: &State, spec: &crate::schedule::Spec) 
 }
 
 pub(super) fn conflict(state: &State, path: &Path, scheduled: bool) -> Option<String> {
+    if let Some(tree) = state.reclaiming.lock().unwrap().as_deref()
+        && (path.starts_with(tree) || tree.starts_with(path))
+    {
+        return Some(tree.display().to_string());
+    }
     let sessions: Vec<_> = state.sessions.read().unwrap().values().cloned().collect();
     sessions.iter().find_map(|session| {
         let occupied = (scheduled || session.schedule.is_some()) && session.workspace_unconfirmed();
@@ -316,5 +377,121 @@ impl Backend for Scheduled<'_> {
         self.exact(session, attempt)
             .and_then(|worker| worker.scheduled_handoff(session, attempt))
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schedule::reclaim::tests::Fixture;
+    use std::{collections::BTreeMap, process::Command};
+
+    const CASE: &str =
+        "supervisor::scheduling::tests::a_tick_reclaims_in_the_background_only_when_enabled";
+
+    fn supervisor(root: &Path) -> Arc<State> {
+        let sessions = root.join("rust-v1");
+        runtime::private_dir(&sessions).unwrap();
+        Arc::new(super::super::manager_reservation_tests::fixture(
+            &sessions,
+            BTreeMap::new(),
+        ))
+    }
+
+    fn tick(state: &Arc<State>) {
+        handle(state, &json!({"op":"schedule_tick"}), &["schedule"]).unwrap();
+    }
+
+    #[test]
+    fn a_tick_reclaims_in_the_background_only_when_enabled() {
+        // The ownership inventory reads the account's own configuration, so isolate it.
+        let Some(home) = std::env::var_os("SWARM_TEST_RECLAIM_HOME") else {
+            let home =
+                crate::test_temp::root().join(format!("rc-{}", runtime::random_id().unwrap()));
+            runtime::private_dir(&home).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CASE])
+                .env("SWARM_TEST_RECLAIM_HOME", &home)
+                .env("SWARM_DAEMON_STATE", home.join("unused"))
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .status()
+                .unwrap();
+            std::fs::remove_dir_all(&home).unwrap();
+            assert!(status.success());
+            return;
+        };
+        assert!(Path::new(&home).is_dir());
+        let fixture = Fixture::new();
+        let (_, tree) = fixture.oldest();
+        let state = supervisor(&fixture.state);
+        let reclaimed = |within: Duration| {
+            let end = Instant::now() + within;
+            while tree.exists() && Instant::now() < end {
+                thread::sleep(Duration::from_millis(20));
+            }
+            !tree.exists()
+        };
+
+        tick(&state);
+        assert!(!reclaimed(Duration::from_secs(1)), "off by default");
+        reclaim::set_enabled(&fixture.state, true).unwrap();
+
+        // A session without a verified exit keeps the worktree and the pass rests.
+        let (id, token) = ("0123456789abcdef01234567", "fedcba9876543210fedcba98");
+        let session = state.root.join(id);
+        runtime::private_dir(&session).unwrap();
+        let record =
+            json!({"schema":1,"id":id,"token":token,"cwd":tree,"provider":{"name":"codex"}});
+        runtime::write_json(&session.join("session.json"), &record).unwrap();
+        tick(&state);
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end
+            && state
+                .reclaim_after
+                .try_lock()
+                .is_ok_and(|after| after.is_none())
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(state.reclaim_after.lock().unwrap().take().is_some());
+        assert!(tree.exists());
+
+        let exit = json!({"token":token,"error":"refused before launch"});
+        runtime::write_json(&session.join("exit.json"), &exit).unwrap();
+        tick(&state);
+        assert!(reclaimed(Duration::from_secs(20)));
+        let end = Instant::now() + Duration::from_secs(5);
+        while state.reclaiming.lock().unwrap().is_some() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(*state.reclaiming.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn no_session_can_start_in_a_worktree_being_removed() {
+        let root = crate::test_temp::root().join(format!("rh-{}", runtime::random_id().unwrap()));
+        runtime::private_dir(&root).unwrap();
+        let state = supervisor(&root);
+        let tree = Path::new("/scheduled/run");
+        *state.reclaiming.lock().unwrap() = Some(tree.into());
+        for scheduled in [false, true] {
+            assert!(conflict(&state, &tree.join("sub"), scheduled).is_some());
+            assert!(conflict(&state, Path::new("/scheduled/other"), scheduled).is_none());
+        }
+        *state.reclaiming.lock().unwrap() = None;
+        assert!(conflict(&state, tree, true).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_setting_or_catalog_never_fails_the_tick() {
+        let fixture = Fixture::new();
+        let (_, tree) = fixture.oldest();
+        let state = supervisor(&fixture.state);
+        std::fs::write(fixture.state.join("worktree-cleanup.json"), "broken").unwrap();
+        tick(&state);
+        thread::sleep(Duration::from_millis(300));
+        assert!(tree.exists());
     }
 }
