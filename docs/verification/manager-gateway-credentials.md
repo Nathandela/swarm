@@ -22,7 +22,7 @@ The tests were written against stubs: `gateway_url` returned false, and `manager
 
 ## Green
 
-All of the tests above pass. The full workspace run, including the review follow-up below, passed 784 tests with 0 failures and 39 ignored. The ignored tests need installed providers or an isolated host.
+All of the tests above pass. The full workspace run, including both review follow-ups below, passed three times in a row: 788 tests, 0 failures and 39 ignored each time. The ignored tests need installed providers or an isolated host.
 
 ## Login probe
 
@@ -48,6 +48,20 @@ An independent static review found gaps. Each was confirmed in the code, then gi
 The swap test is a race, so its red result is probabilistic. The fixed code opens the settings once, so it cannot fail that way.
 
 `an_oauth_park_starts_fresh_under_the_gateway_and_replies` passed before these changes. A parked OAuth conversation receives a message, its resume is refused once, a fresh dispatcher launches and its first reply is posted. The real connector code runs. The supervisor, Claude and Discord are fixtures; the refusal compares account identities from the real account check.
+
+## Second review follow-up
+
+A second static review found three defects in the new authentication warning. Each was confirmed in the code and given a test that failed first.
+
+| Test | Red result |
+|---|---|
+| `another_failure_does_not_clear_a_refused_login` | a turn that ended without an answer cleared the warning |
+| `a_refused_login_seen_after_its_turn_settled_is_still_reported` | a progress post retired the input, and the later failure was never recorded |
+| `only_an_answered_claude_turn_proves_its_login` | failed against a stub returning false |
+| `a_replaced_gateway_token_needs_the_running_dispatcher_stopped` | doctor only said to send a new message |
+| `a_rejected_gateway_token_is_told_to_the_requester_and_the_operator` (added assertion) | the notice asked for a resend |
+
+The last test now also follows the documented recovery. The token is replaced while the dispatcher runs, which holds the next message. Once the dispatcher has exited, that message goes to a fresh one under the new account, and the warning stays until a turn is answered. The exit is a fixture; `swarm kill` itself is not run.
 
 ## Rejected token, real Claude Code
 

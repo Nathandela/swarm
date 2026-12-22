@@ -35,7 +35,15 @@ While a gateway is enrolled, the native login is refused. Conversations parked u
 
 Versions without this option refuse a configuration that contains it, so `--manager-gateway none` is needed before a rollback. It is not sufficient: activation still refuses to go back once the newer version has written state, unless the older version is a qualified rollback source.
 
-If the provider refuses the login or token, the requester gets one notice in the thread, and `status` and `doctor` report `authentication_failed` for that discussion until a later turn succeeds. This applies to the native login too. Claude Code retries a 401 before giving up, so the notice can take about three minutes. [ADR-042](../adr/ADR-042-manager-gateway-credentials.md)
+If the provider refuses the login or token, the requester gets one notice in the thread, and `status` and `doctor` report `authentication_failed` for that discussion until Claude answers a later message. This applies to the native login too. The notice asks people to check the status before resending, because a worker may already have started. Claude Code retries a 401 before giving up, so the notice can take about three minutes.
+
+To recover:
+
+1. Renew the credential. For the native login, sign in again with the same account. For a gateway, replace `ANTHROPIC_AUTH_TOKEN` in the settings file.
+2. If the settings file or the account changed, stop every dispatcher that is still running with `swarm kill SESSION`. A running dispatcher keeps its old identity: it is held, takes no Discord input and cannot park. Dispatchers that are already parked need nothing. The gateway URL is unchanged, so do not enroll it again.
+3. Send a new message. The conversation continues after a renewed native login and starts fresh after a changed token. The warning clears once Claude answers.
+
+[ADR-042](../adr/ADR-042-manager-gateway-credentials.md)
 
 Use `--install` on `connect` to register the per-user service and `swarm discord status --state-dir "$place"` to inspect it. A failure during service activation can leave the place configured. Doctor checks the bot, selected discussion, supervisor and native provider. For a teammate in a guild, use `--mode teammate --guild "$guild"` and run the channel-specific check with `swarm discord doctor --state-dir "$place" --channel "$channel"`. [Service behavior](../verification/rust-discord-service.md) · [Retained Go state](../verification/rust-discord-retained-state.md)
 
