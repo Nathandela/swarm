@@ -15,6 +15,21 @@ swarm discord run --state-dir "$place"
 
 The example enrolls a personal Codex dispatcher with access to its registered workspaces. Select `--manager claude` for a qualified installed Claude Code. On a new placement, the historical default is `--project-access vm`; choosing `enrolled` restricts project operations to enrolled tools. The connect response reports the effective selection and the verified DM channel. Text the bot in that DM to start a discussion. Changing `--manager` later does not restart a running dispatcher: it keeps its provider, and the next replacement dispatcher (after an idle park, exit, direct terminal input or quota) starts under the new one as a fresh conversation. That switch needs `--project-access vm`, no calls, and a provider that `swarm discord doctor` would report as installed and logged in. Add `--manager-fallback claude` (or `codex`; `none` clears it) to fail over when the active provider reports its usage limit: the replacement runs under the other provider with the same requirements, and the message the exhausted dispatcher had accepted is sent to it once.
 
+### Run a Claude dispatcher through a gateway
+
+By default a Claude dispatcher requires the native Claude login. To use a subscription gateway instead:
+
+1. Let the running dispatcher park, or stop it with `swarm kill`. An existing private voice discussion cannot move to another account and stays refused after the switch.
+2. Put `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` under `env` in `~/.claude/settings.json`, and run `chmod 600` on it. Keep other `ANTHROPIC_*`, cloud provider, proxy and trust-store variables out of the file and out of the service environment.
+3. Enroll the same URL, exactly as written in the settings file, then restart the connector and run doctor.
+
+```sh
+swarm discord connect --manager-gateway "$gateway_url" --state-dir "$place"
+swarm discord doctor --state-dir "$place"
+```
+
+While a gateway is enrolled, the native login is refused. Conversations parked under the previous login start fresh on their next message. The same happens after a token rotation. Use `--manager-gateway none` to return to the native login, and before rolling back to a version without this option. [ADR-042](../adr/ADR-042-manager-gateway-credentials.md)
+
 Use `--install` on `connect` to register the per-user service and `swarm discord status --state-dir "$place"` to inspect it. A failure during service activation can leave the place configured. Doctor checks the bot, selected discussion, supervisor and native provider. For a teammate in a guild, use `--mode teammate --guild "$guild"` and run the channel-specific check with `swarm discord doctor --state-dir "$place" --channel "$channel"`. [Service behavior](../verification/rust-discord-service.md) · [Retained Go state](../verification/rust-discord-retained-state.md)
 
 When a DM is delayed, inspect the connector status. Use `prepared_admissions` to count queued messages and `sending_admissions` to count admissions awaiting confirmation. `manager_input` distinguishes waiting for native admission from waiting for the current turn and its publications to settle. A progress reply can reach Discord while the manager is still working. When a newer DM is queued, the next authenticated Discord tool result can ask the manager to finish at a safe point. For linked workers, return after delegating and let their mailbox notes wake the manager. If the bound manager exits, `manager_exit_held` reports that the connector is preserving the current admission and queued messages for reconciliation. `manager_startup_exit_held` identifies a confirmed exit before Swarm bound the manager.
