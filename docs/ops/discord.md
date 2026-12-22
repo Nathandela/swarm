@@ -21,14 +21,21 @@ By default a Claude dispatcher requires the native Claude login. To use a subscr
 
 1. Let the running dispatcher park, or stop it with `swarm kill`. An existing private voice discussion cannot move to another account and stays refused after the switch.
 2. Put `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` under `env` in `~/.claude/settings.json`, and run `chmod 600` on it. Keep other `ANTHROPIC_*`, cloud provider, proxy and trust-store variables out of the file and out of the service environment.
-3. Enroll the same URL, exactly as written in the settings file, then restart the connector and run doctor.
+3. Disconnect the connector. `connect` refuses to change a place while its `bridge.sock` exists, and stopping the service alone leaves that file behind. `disconnect` stops the connector, removes the socket and any installed service, and keeps the configuration and conversations.
+4. Enroll the same URL, exactly as written in the settings file. Use `--install` if the connector ran as a service; otherwise leave it out and start `swarm discord run` again.
+5. Check the reported manager, supervisor and project access, then run doctor and send a test message. Doctor cannot prove that the gateway accepts the token.
 
 ```sh
-swarm discord connect --manager-gateway "$gateway_url" --state-dir "$place"
+swarm discord disconnect --state-dir "$place"
+swarm discord connect --manager-gateway "$gateway_url" --install --state-dir "$place"
 swarm discord doctor --state-dir "$place"
 ```
 
-While a gateway is enrolled, the native login is refused. Conversations parked under the previous login start fresh on their next message. The same happens after a token rotation. Use `--manager-gateway none` to return to the native login, and before rolling back to a version without this option. [ADR-042](../adr/ADR-042-manager-gateway-credentials.md)
+While a gateway is enrolled, the native login is refused. Conversations parked under the previous login start fresh on their next message. The same happens after a token rotation. To return to the native login, remove both variables from the settings file and repeat steps 3 to 5 with `--manager-gateway none`.
+
+Versions without this option refuse a configuration that contains it, so `--manager-gateway none` is needed before a rollback. It is not sufficient: activation still refuses to go back once the newer version has written state, unless the older version is a qualified rollback source.
+
+If the provider refuses the login or token, the requester gets one notice in the thread, and `status` and `doctor` report `authentication_failed` for that discussion until a later turn succeeds. This applies to the native login too. Claude Code retries a 401 before giving up, so the notice can take about three minutes. [ADR-042](../adr/ADR-042-manager-gateway-credentials.md)
 
 Use `--install` on `connect` to register the per-user service and `swarm discord status --state-dir "$place"` to inspect it. A failure during service activation can leave the place configured. Doctor checks the bot, selected discussion, supervisor and native provider. For a teammate in a guild, use `--mode teammate --guild "$guild"` and run the channel-specific check with `swarm discord doctor --state-dir "$place" --channel "$channel"`. [Service behavior](../verification/rust-discord-service.md) · [Retained Go state](../verification/rust-discord-retained-state.md)
 
