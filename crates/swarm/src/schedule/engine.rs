@@ -911,6 +911,7 @@ mod tests {
         projected: RefCell<BTreeMap<String, String>>,
         closing: RefCell<BTreeMap<String, (String, String)>>,
         idle: RefCell<Option<(String, String)>>,
+        turn_after_proof: Cell<bool>,
     }
 
     impl Backend for &Fixture {
@@ -974,7 +975,9 @@ mod tests {
             if self.reap_error.get() {
                 return Err("fixture lost termination reply".into());
             }
-            if self.reap_exits.get() {
+            // The shim checks idle again before it stops the worker.
+            let turn_running = self.turn_after_proof.get() && self.idle.borrow().is_none();
+            if self.reap_exits.get() && !turn_running {
                 self.launches
                     .borrow_mut()
                     .iter_mut()
@@ -1018,10 +1021,15 @@ mod tests {
         }
 
         fn completed_idle(&self, session: &str, attempt: &str) -> bool {
-            self.idle
+            let proven = self
+                .idle
                 .borrow()
                 .as_ref()
-                .is_some_and(|(s, a)| s == session && a == attempt)
+                .is_some_and(|(s, a)| s == session && a == attempt);
+            if proven && self.turn_after_proof.get() {
+                *self.idle.borrow_mut() = None;
+            }
+            proven
         }
 
         fn project(&self, session: &str, attempt: &str) -> Result<()> {
@@ -1402,15 +1410,17 @@ mod tests {
                 summary: "Artifact ready".into(),
                 links: vec![],
             };
+            // A turn starts right after the idle proof, before the completion is saved. It refuses
+            // the stop, so the slot stays taken.
             *backend.idle.borrow_mut() = Some((session.clone(), attempt.clone()));
+            backend.turn_after_proof.set(true);
+            backend.reap_exits.set(true);
             engine
                 .complete(&run, &attempt, &session, &token, report, at(1))
                 .unwrap();
             engine.tick(at(1)).unwrap();
             assert_eq!(engine.store.occurrence(&run).unwrap().state, "ready");
 
-            // A turn that starts after the idle proof refuses the stop, so the slot stays taken.
-            *backend.idle.borrow_mut() = None;
             engine.tick(at(2)).unwrap();
             let held = engine.store.occurrence(&run).unwrap();
             assert_eq!(held.state, "ready");
@@ -1418,7 +1428,7 @@ mod tests {
             assert_eq!(backend.launches.borrow().len(), 1);
             assert!(backend.reaps.get() > 0, "a {case} worker is never stopped");
 
-            backend.reap_exits.set(true);
+            *backend.idle.borrow_mut() = Some((session, attempt));
             engine.tick(at(3)).unwrap();
             assert_eq!(engine.store.occurrence(&run).unwrap().released_at, at(3));
             assert_eq!(backend.launches.borrow().len(), 2);

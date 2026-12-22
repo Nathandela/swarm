@@ -770,6 +770,24 @@ fn observe_frame(observation: &mut Observation, message: &Value, target: &Semant
     }
 }
 
+fn finish_scheduled_turn(
+    observation: &mut Observation,
+    history: &Value,
+    target: &SemanticTarget<'_>,
+) {
+    if let Some(turn) = &observation.scheduled_turn
+        && let Some(result) = turn.proof(&history["result"]["thread"], &observation.thread, target)
+        && runtime::write_json(&target.dir.join("schedule-finish.json"), &result).is_ok()
+    {
+        if result["outcome"] == "completed" {
+            observation.turn = None;
+            observation.idle = true;
+        }
+        observation.scheduled_turn = None;
+        persist_observation(observation, target);
+    }
+}
+
 fn bind_manager_proof(
     observation: &mut Observation,
     target: &SemanticTarget<'_>,
@@ -1327,19 +1345,7 @@ pub(super) fn observe(
                 if history.is_some_and(|(id, _)| message["id"] == id) && message["method"].is_null()
                 {
                     history = None;
-                    if let Some(turn) = &observation.scheduled_turn
-                        && let Some(result) =
-                            turn.proof(&message["result"]["thread"], &observation.thread, &target)
-                        && runtime::write_json(&target.dir.join("schedule-finish.json"), &result)
-                            .is_ok()
-                    {
-                        if result["outcome"] == "completed" {
-                            observation.turn = None;
-                            observation.idle = true;
-                        }
-                        observation.scheduled_turn = None;
-                        persist_observation(&mut observation, &target);
-                    }
+                    finish_scheduled_turn(&mut observation, &message, &target);
                 } else if join.as_ref().is_some_and(|(id, _, _)| message["id"] == *id)
                     && message["method"].is_null()
                 {
@@ -1638,6 +1644,114 @@ mod tests {
         );
         thread["id"] = json!("019dc0a0-6bd5-71e1-9bd7-629de956bfe5");
         assert!(turn.proof(&thread, id, &target).is_none());
+    }
+
+    #[test]
+    fn late_opening_history_never_hides_a_newer_turn() -> io::Result<()> {
+        let thread = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+        let started = json!({"method":"turn/started","params":{"threadId":thread,
+            "turn":{"id":"newer"}}});
+        let active = json!({"method":"thread/status/changed","params":{"threadId":thread,
+            "status":{"type":"active"}}});
+        // The newer turn comes from a follow-up send, the terminal, or only a status change.
+        // Without one, history still settles an opening turn whose completion was never seen.
+        for (case, frame, newer, expected) in [
+            ("send", None, Some("newer"), "active"),
+            ("terminal", Some(started), Some("newer"), "active"),
+            ("status", Some(active), None, "unknown"),
+            ("none", None, None, "idle"),
+        ] {
+            let root = crate::test_temp::root().join(runtime::random_id()?);
+            runtime::private_dir(&root)?;
+            let root = root.canonicalize()?;
+            let dir = root.join("worker");
+            runtime::private_dir(&dir)?;
+            let binding = worker::Binding {
+                run_id: "run".into(),
+                attempt_id: "attempt".into(),
+                operation_id: "schedule:operation".into(),
+                authority: "agent-default".into(),
+            };
+            let target = SemanticTarget {
+                dir: &dir,
+                manager: &Value::Null,
+                token: "fixture",
+                schedule: Some(&binding),
+                state: None,
+                cwd: &root,
+            };
+            let mut observation = joined_idle_manager(thread);
+            let (a, b) = UnixStream::pair()?;
+            let peer = thread::spawn(move || {
+                let mut socket = tungstenite::accept(b).unwrap();
+                for turn in ["opening", "newer"] {
+                    let Ok(Message::Text(request)) = socket.read() else {
+                        return;
+                    };
+                    let request: Value = serde_json::from_str(&request).unwrap();
+                    assert_eq!(request["method"], "turn/start");
+                    send(
+                        &mut socket,
+                        json!({"id":request["id"],"result":{"turn":{"id":turn}}}),
+                    )
+                    .unwrap();
+                }
+            });
+            let (mut ws, _) = tungstenite::client("ws://fixture.invalid", a).unwrap();
+            let mut start = |observation: &mut Observation, attempt: Option<&str>| {
+                let operation = codex_receipt::operation()?;
+                let instance = codex_receipt::instance("fixture");
+                codex_receipt::bind(&root, &operation, "ep/worker", &instance, "hello")?;
+                let action = SemanticAction {
+                    operation,
+                    session: "ep/worker".into(),
+                    text: "hello".into(),
+                    schedule_attempt: attempt.map(str::to_owned),
+                    composer: Value::Null,
+                    enrolled: Value::Null,
+                    answer: std::sync::mpsc::sync_channel(1).0,
+                    not_after: Instant::now() + Duration::from_secs(5),
+                };
+                let receipt = submit(&mut ws, observation, 7, &action, &target)?;
+                assert_eq!(receipt["state"], "native_accepted");
+                io::Result::Ok(())
+            };
+            start(&mut observation, Some("attempt"))?;
+            if case != "none" {
+                observe_frame(
+                    &mut observation,
+                    &json!({"method":"turn/completed","params":{"threadId":thread,
+                        "turn":{"id":"opening","status":"completed"}}}),
+                    &target,
+                );
+                assert_eq!(observation.status()["Turn"], "idle");
+                assert!(observation.scheduled_turn.is_some());
+            }
+            if case == "send" {
+                start(&mut observation, None)?;
+            } else if let Some(frame) = frame {
+                observe_frame(&mut observation, &frame, &target);
+            }
+
+            finish_scheduled_turn(
+                &mut observation,
+                &json!({"id":9,"result":{"thread":{"id":thread,"cwd":root,"turns":[{
+                    "id":"opening","status":"completed","itemsView":"full",
+                    "items":[{"type":"agentMessage","id":"final","text":"Finished."}]}]}}}),
+                &target,
+            );
+            assert_eq!(observation.turn.as_deref(), newer, "{case}");
+            assert_eq!(observation.status()["Turn"], expected, "{case}");
+            assert_eq!(observation.schedule_ready(), expected == "idle", "{case}");
+            let saved = runtime::read_json(&dir.join("observation.json"))?;
+            assert_eq!(saved["status"]["Turn"], expected, "{case}");
+            let finish = runtime::read_json(&dir.join("schedule-finish.json"))?;
+            assert_eq!(finish["text"], "Finished.", "{case}");
+            drop(ws);
+            peer.join().unwrap();
+            std::fs::remove_dir_all(root)?;
+        }
+        Ok(())
     }
 
     fn joined_idle_manager(thread: &str) -> Observation {
