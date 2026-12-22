@@ -669,6 +669,60 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_login_is_told_in_the_thread_after_its_turn_settled() {
+        use super::super::receipt::Observation;
+        let dir = crate::test_temp::root().join(runtime::random_id().unwrap());
+        runtime::private_dir(&dir).unwrap();
+        let cfg = Config(json!({"mode":"teammate","installation_id":"fixture",
+            "application_id":"3","owner_id":"4","guild_ids":["1"],
+            "team_discussion":{"guild_id":"1","thread_id":"8"}}));
+        let route = Route::configured(&cfg).unwrap().unwrap();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("").unwrap();
+        for (id, withdrawn) in [("11", false), ("12", true)] {
+            let source = json!({"id":id,"type":0,"channel_id":"8","guild_id":"1",
+                "author":{"id":"5"},"attachments":[],"content":"request"});
+            let admitted = inbox.admit_team(&cfg, &route, &source).unwrap().unwrap();
+            let state = json!({"generation":1,"launch":{"manager":{"conversation_id":"linked"}},
+                "input":{"source_id":id,"composer":{"origin":{"message_id":id,
+                    "revision":admitted["revision"]},"manager_admission":{"nonce":id.repeat(32)}}}});
+            inbox
+                .cutover(id, admitted["revision"].as_str().unwrap(), state)
+                .unwrap();
+            let mut accepted = inbox.manager().clone();
+            accepted["input"]["turn_id"] = json!(id);
+            inbox.settled_input(id, accepted.clone()).unwrap();
+            inbox.stage_manager_notice(id, "authentication").unwrap();
+            accepted["input"] = Value::Null;
+            accepted["generation"] = json!(2);
+            inbox.set_manager(accepted.clone()).unwrap();
+            let (nonce, waiting) = inbox.manager_notices().pop().unwrap();
+            assert!(waiting);
+            if withdrawn {
+                inbox.withdraw(id).unwrap();
+                assert!(inbox.manager_notice_source(&nonce).is_err());
+                continue;
+            }
+            let entry = inbox.publication(&nonce);
+            assert_eq!(entry["proof"]["channel_id"], "8");
+            assert!(
+                inbox
+                    .claim_publication(&nonce, &accepted, &entry, |inbox| {
+                        inbox.manager_notice_source(&nonce)
+                    })
+                    .is_ok()
+            );
+            let mut post = json!({"id":"211","nonce":nonce,"channel_id":"9",
+                "author":{"id":"3","bot":true},"content":entry["body"]});
+            assert!(!inbox.observe(&post, Observation::Rest).unwrap());
+            post["channel_id"] = json!("8");
+            assert!(inbox.observe(&post, Observation::Rest).unwrap());
+            assert_eq!(inbox.publication(&nonce)["state"], "sent");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn permission_notices_settle_only_in_the_original_thread() {
         use super::super::receipt::Observation;
         let dir = crate::test_temp::root().join(runtime::random_id().unwrap());

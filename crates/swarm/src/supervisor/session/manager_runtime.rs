@@ -186,6 +186,9 @@ impl Session {
                     "bridge_socket":self.manager["launch"]["manager"]["bridge_socket"],
                     "auth_file":self.manager["launch"]["manager"]["auth_file"]
                 }});
+                if codex_proof::authentication_failed(&evidence) {
+                    view["manager_runtime"]["authentication_failed"] = json!(true);
+                }
                 if pending && !exhausted {
                     view["manager_runtime"]["completion_pending"] = json!(true);
                     view["manager_runtime"]["retirement_ready"] = json!(false);

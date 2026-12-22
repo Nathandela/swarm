@@ -22,10 +22,18 @@ fn body(cause: &str) -> Option<&'static str> {
         "permission" => Some(
             "This request is waiting for a permission decision. The Swarm operator needs to review it before I can continue.",
         ),
+        "authentication" => Some(
+            "I could not finish this request because the provider refused my login. The Swarm operator needs to renew it. Please send your message again afterwards.",
+        ),
         "unavailable" => Some(MANAGER_UNAVAILABLE),
         "interrupted" => Some(MANAGER_INTERRUPTED),
         _ => None,
     }
+}
+
+/// Notices about an accepted turn reach the thread it came from; the others only the owner's DM.
+pub(in crate::discord) fn about_turn(proof: &Value) -> bool {
+    proof["kind"] == KIND && matches!(field(proof, "cause"), "permission" | "authentication")
 }
 
 fn known_body(cause: &str, text: &str) -> bool {
@@ -145,7 +153,7 @@ impl Inbox {
     fn stage_notice(&mut self, source_id: &str, cause: &str, body: &str) -> io::Result<()> {
         let source = &self.data["messages"][source_id];
         if !snowflake(source_id)
-            || if cause == "permission" {
+            || if matches!(cause, "permission" | "authentication") {
                 !self.permission_source(source_id)
             } else {
                 source["authority"] != "owner_direct"
@@ -190,7 +198,15 @@ impl Inbox {
                 // Older pending notices may include a private socket path in the error.
                 let waiting = (proof["cause"] != "disabled" || proof["body"] == disabled_body())
                     && source["revision"] == proof["revision"]
-                    && if proof["cause"] == "permission" {
+                    && if proof["cause"] == "authentication" {
+                        // Its turn is settled, so only the message itself must be unchanged.
+                        self.permission_notice_target(proof)
+                            && self.matches_owner_admission(
+                                field(proof, "source_id"),
+                                &proof["revision"],
+                                "accepted",
+                            )
+                    } else if proof["cause"] == "permission" {
                         proof["generation"] == self.manager()["generation"]
                             && self.permission_notice_target(proof)
                             && self.permission_source(field(proof, "source_id"))
