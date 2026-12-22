@@ -164,7 +164,7 @@ impl<B: Backend> Engine<B> {
             && !attempt.session_id.is_empty()
             && matches!(
                 self.backend.session(&attempt.session_id, &attempt.id),
-                Some(WorkerState::Running)
+                Some(WorkerState::Running | WorkerState::Quota)
             )
         {
             self.backend
@@ -299,7 +299,7 @@ impl<B: Backend> Engine<B> {
             }
             if run.state != "needs-input" && elapsed(now, attempt.updated_at, 5 * 60) {
                 return self.transition(run, "needs-input", &attempt.state, None,
-                    "Completion was received, but the worker is not idle yet. Open its chat to answer or finish it.", now);
+                    "Completion was received, but the worker is not verifiably idle. Check its chat, then stop the worker to release the job. Typing in the chat turns off automatic release.", now);
             }
             return Ok(());
         }

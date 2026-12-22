@@ -28,4 +28,17 @@ The engine test covers a working run and runs already in `needs-input` and `atte
 
 The shim test replays the hook order of the blocked nightly run: the opening prompt stops with a progress message and a background notification starts a second turn that carries the closing message. It checks that the probe is refused for an active turn, a pending permission, typed terminal input, an attached controller, another attempt and a changed conversation, and that it never claims a stop.
 
+## Review follow-up
+
+An independent review of the first version found that the probe ignored a worker that was exiting, and that a Codex worker reaching its usage limit after saving its receipt was never stopped. Both tests below failed first.
+
+| Check | Red | Green |
+|---|---|---|
+| `an_exiting_worker_is_not_idle_even_with_an_idle_observation` | the probe accepted a worker being stopped | passed for stopping, exited and reaped workers |
+| `an_unmatched_receipt_lets_the_next_occurrence_start_after_the_worker_exits` | a worker at its usage limit was never stopped | passed for running and usage-limit workers |
+
+The second test uses a recurring job without overlap. It also starts a new turn right after the idle proof: the run keeps its slot and no other run starts until the worker exits. Then the next occurrence starts.
+
+Both native witness variants were repeated on the corrected build with Claude Code 2.1.355 and passed.
+
 Not covered natively: a real background notification turn, and Codex or agy workers.

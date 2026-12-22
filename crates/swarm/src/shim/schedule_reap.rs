@@ -123,7 +123,8 @@ pub(super) fn claim(state: &State, request: &Value, native_idle: bool) -> io::Re
         return Err(busy());
     }
     if probe {
-        return Ok(());
+        // An exiting worker keeps its last idle observation until the shim reports the exit.
+        return super::worker_live(state).map_err(|_| busy());
     }
     let intent = json!({
         "token":state.token, "run":binding.run_id, "attempt":binding.attempt_id,
