@@ -291,7 +291,11 @@ fn manager_scope(directory: &Path, cfg: &Config, agent: &str) -> io::Result<Valu
             .ok_or_else(|| invalid("Claude manager HOME is missing"))?
             .canonicalize()?;
         // Reject authority overrides before probing or launching the provider.
-        let authority = crate::providers::claude::project_authority(&home, cwd)?;
+        let authority = crate::providers::claude::manager_project_authority(
+            &home,
+            cwd,
+            &cfg.0["manager_gateway"],
+        )?;
         crate::providers::claude_manager_runtime(cwd)?;
         Some((home, authority))
     } else {
@@ -412,6 +416,8 @@ fn current_manager_scope(scope: &Value, supervisor: Option<&Path>) -> io::Result
             "supervisor_socket",
             "discussion_slot",
             "call_place",
+            "claude_home",
+            "claude_gateway",
         ]
         .iter()
         .any(|coordinate| current[*coordinate] != scope[*coordinate])

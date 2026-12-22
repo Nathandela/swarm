@@ -687,6 +687,9 @@ fn renewal_preserves_the_exact_launch_and_late_receipt_but_never_rearms() -> io:
     assert!(pinned(&scope, &state));
     assert!(same_enrollment(&scope, &prior));
     assert!(crate::discord::verify_manager_vm_scope(&prior, Some(&f.root)).is_ok());
+    let mut routed = prior.clone();
+    routed["claude_gateway"] = json!("https://withdrawn.example");
+    assert!(crate::discord::verify_manager_vm_scope(&routed, Some(&f.root)).is_err());
     assert!(crate::discord::call_origin::validate(&scope, &origin, "question").is_err());
     let resumed = Discussion::open(&renewed, &cfg, &dir, false)?;
     assert!(resumed.target.is_none() && resumed.dispatcher.is_none());
