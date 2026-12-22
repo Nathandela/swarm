@@ -28,6 +28,7 @@ impl Session {
             "call_place",
             "projects",
             "claude_home",
+            "claude_gateway",
             "project_authority",
         ] {
             if current[key] != self.manager[key] {

@@ -49,7 +49,8 @@ impl Session {
                 != codex_receipt::provider_instance("claude", &self.token)
             || binding["native_session_id"] != id
             || binding["login_epoch"] != self.manager["account"]
-            || self.manager["account"] != providers::claude::manager_account(home)?
+            || self.manager["account"]
+                != providers::claude::manager_account(home, &self.manager["claude_gateway"])?
         {
             return Err(io::Error::other(
                 "Claude parking transcript has another native identity",
@@ -228,4 +229,57 @@ pub(in crate::supervisor) fn retire_deleted(
     witness["retire"] = json!({"request":request});
     crate::supervisor::manager::save_deletion(root, &witness)?;
     Ok(reply("retired"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn a_claude_park_from_the_oauth_login_never_resumes_under_the_gateway() {
+        let root = crate::test_temp::root().join(runtime::random_id().unwrap());
+        runtime::private_dir(&root.join(".claude")).unwrap();
+        let home = std::fs::canonicalize(&root).unwrap();
+        runtime::write_json(
+            &home.join(".claude.json"),
+            &json!({"oauthAccount":{"accountUuid":"account","organizationUuid":"org"}}),
+        )
+        .unwrap();
+        let account = providers::claude::manager_account(&home, &Value::Null).unwrap();
+        let (id, token) = (runtime::random_id().unwrap(), runtime::random_id().unwrap());
+        let native = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+        let dir = home.join(&id);
+        runtime::private_dir(&dir).unwrap();
+        let meta = home.metadata().unwrap();
+        runtime::write_json(
+            &dir.join("session.json"),
+            &json!({"schema":1,"id":id,"token":token,"created_at":"2026-12-22T00:00:00Z","name":"fixture","cwd":home,
+                "cwd_identity":[meta.dev(),meta.ino()],
+                "provider":{"name":"claude","mode":"managed"},
+                "manager":{"account":account,"account_home":home}}),
+        )
+        .unwrap();
+        runtime::write_json(
+            &dir.join("observation.json"),
+            &json!({"token":token,"conversation_id":native}),
+        )
+        .unwrap();
+        let session = Session::load(dir).unwrap();
+        let binding = json!({"provider":"claude","native_session_id":native,"login_epoch":account,
+            "session_instance":codex_receipt::provider_instance("claude", &token)});
+        // The unchanged login passes the account check and stops only at the missing authority.
+        let error = session.claude_park_resume_record(&binding).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+
+        runtime::write_json(
+            &home.join(".claude/settings.json"),
+            &json!({"env":{"ANTHROPIC_BASE_URL":"https://gateway.example/v1",
+                "ANTHROPIC_AUTH_TOKEN":"secret-token"}}),
+        )
+        .unwrap();
+        let error = session.claude_park_resume_record(&binding).unwrap_err();
+        assert!(error.to_string().contains("OAuth account"), "{error}");
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }
