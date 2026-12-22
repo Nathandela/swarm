@@ -260,7 +260,15 @@ fn manager_launch_findings(dir: &Path, cfg: &Config) -> Vec<Value> {
         .map(|agent| {
             doctor::finding(
                 &format!("manager launch ({agent})"),
-                manager_scope(dir, cfg, agent).map(|_| "qualified for native launch"),
+                manager_scope(dir, cfg, agent).and_then(|scope| {
+                    if let Some(home) = scope["claude_home"].as_str() {
+                        crate::providers::claude::manager_account(
+                            Path::new(home),
+                            &scope["claude_gateway"],
+                        )?;
+                    }
+                    Ok("qualified for native launch")
+                }),
             )
         })
         .collect()
@@ -303,6 +311,9 @@ fn manager_scope(directory: &Path, cfg: &Config, agent: &str) -> io::Result<Valu
     if let Some((home, authority)) = claude_origin {
         scope["claude_home"] = json!(home);
         scope["project_authority"] = authority;
+        if !cfg.text("manager_gateway").is_empty() {
+            scope["claude_gateway"] = cfg.0["manager_gateway"].clone();
+        }
     }
     if cfg.0["projects"].is_object() {
         scope["projects"] = cfg.0["projects"].clone();
@@ -711,6 +722,7 @@ impl<'a> Request<'a> {
                     "mode",
                     "manager",
                     "manager-fallback",
+                    "manager-gateway",
                     "project-access",
                     "project",
                     "receptionist-cli",
@@ -867,6 +879,15 @@ impl<'a> Request<'a> {
                     .is_some_and(|value| !matches!(value, "codex" | "claude" | "none")) =>
             {
                 Err(invalid("--manager-fallback must be codex, claude or none"))
+            }
+            "connect"
+                if self.get("manager-gateway").is_some_and(|value| {
+                    value != "none" && !crate::providers::claude::gateway_url(value)
+                }) =>
+            {
+                Err(invalid(
+                    "--manager-gateway must be an https URL without credentials, or none",
+                ))
             }
             "resume-manual"
                 if !["session", "instance"]
@@ -1272,6 +1293,27 @@ fn connect_accepts_only_a_qualified_manager_fallback() {
     }
     assert!(parse("opencode").is_err());
     assert!(parse("").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn connect_accepts_only_an_https_manager_gateway() {
+    let parse = |value: &str| {
+        let args = ["connect", "--manager-gateway", value].map(String::from);
+        Request::parse(&args).map(|req| req.get("manager-gateway").map(str::to_owned))
+    };
+    for value in ["https://gateway.example/v1", "none"] {
+        assert_eq!(parse(value).unwrap().as_deref(), Some(value));
+    }
+    for value in [
+        "",
+        "http://gateway.example",
+        "https://user:pass@gateway.example",
+    ] {
+        let error = parse(value).err().unwrap().to_string();
+        assert!(!error.contains("pass"), "{error}");
+        assert!(error.contains("--manager-gateway must be"), "{error}");
+    }
 }
 
 #[cfg(test)]
