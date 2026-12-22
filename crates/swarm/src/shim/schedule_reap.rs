@@ -155,4 +155,170 @@ mod tests {
             assert!(!idle_status(&status));
         }
     }
+
+    const CONVERSATION: &str = "11111111-1111-4111-8111-111111111111";
+
+    fn worker(dir: &std::path::Path) -> State {
+        let binding = crate::schedule::worker::Binding {
+            run_id: "run".into(),
+            attempt_id: "attempt".into(),
+            operation_id: "schedule:operation".into(),
+            authority: "agent-default".into(),
+        };
+        runtime::write_json(
+            &dir.join("session.json"),
+            &json!({"token":"token","schedule":{"run_id":"run","attempt_id":"attempt"}}),
+        )
+        .unwrap();
+        runtime::write_json(
+            &dir.join("schedule-prompt.json"),
+            &json!({"token":"token","operation":"prompt","session":"ep/worker",
+                "attempt":"attempt","conversation_id":CONVERSATION}),
+        )
+        .unwrap();
+        State {
+            token: "token".into(),
+            hook_token: "hook".into(),
+            provider: "claude".into(),
+            semantic: None,
+            agy_broker: None,
+            claude_broker: None,
+            schedule: Some(binding),
+            claude_go_resume_path: None,
+            claude_schedule: Some(CONVERSATION.into()),
+            manager: false,
+            manager_terminal: Default::default(),
+            terminal_input: false.into(),
+            context_guard_busy: false.into(),
+            context_guard_activity: 0.into(),
+            opencode: None,
+            dir: dir.to_owned(),
+            working_dir: dir.to_owned(),
+            observations: std::sync::Mutex::new(ProviderObservation {
+                claude_dispatch: Some(("prompt".into(), "paste-hash".into())),
+                ..ProviderObservation::default()
+            }),
+            master: File::open("/dev/null").unwrap(),
+            screen: std::sync::Mutex::new(super::super::ScreenState {
+                parser: vt100::Parser::new(24.try_into().unwrap(), 80.try_into().unwrap(), 0),
+                mouse: crate::terminal_mouse::Tracker::new(crate::terminal_mouse::Modes::at_reset()),
+                subscriber: None,
+                agy_pending: None,
+            }),
+            control: std::sync::Mutex::new(0),
+            generation: 1.into(),
+            child: std::sync::Mutex::new(None),
+            terminate_at: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn hook(state: &State, event: &str, conversation: &str, mut payload: Value) {
+        payload["hook_event_name"] = json!(event);
+        payload["session_id"] = json!(conversation);
+        payload["cwd"] = json!(state.dir.canonicalize().unwrap());
+        let (mut stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        super::super::hook_observation(
+            &mut stream,
+            state,
+            &json!({"event":event,"token":"hook","payload":payload}),
+        )
+        .unwrap();
+    }
+
+    fn idle(state: &State) -> io::Result<()> {
+        request(
+            state,
+            &json!({"type":"schedule_idle","attempt":"attempt","session":"ep/worker"}),
+        )
+    }
+
+    #[test]
+    fn a_later_claude_turn_proves_idle_without_replacing_the_opening_reply() {
+        use std::os::unix::fs::DirBuilderExt;
+        let root = std::env::temp_dir().join(format!("swarm-idle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut state = worker(&root);
+        state.working_dir = root.canonicalize().unwrap();
+        let first = "22222222-2222-4222-8222-222222222222";
+        let later = "33333333-3333-4333-8333-333333333333";
+        let refused = |state: &State| {
+            assert_eq!(idle(state).unwrap_err().kind(), ErrorKind::WouldBlock);
+        };
+
+        hook(
+            &state,
+            "UserPromptSubmit",
+            CONVERSATION,
+            json!({"prompt_id":first,"scheduled_paste_hash":"paste-hash"}),
+        );
+        refused(&state);
+        hook(
+            &state,
+            "Stop",
+            CONVERSATION,
+            json!({"prompt_id":first,"last_assistant_message":"Waiting for the test run."}),
+        );
+        // A background notification starts another turn, which carries the real closing message.
+        hook(
+            &state,
+            "UserPromptSubmit",
+            CONVERSATION,
+            json!({"prompt_id":later}),
+        );
+        refused(&state);
+        hook(
+            &state,
+            "Stop",
+            CONVERSATION,
+            json!({"prompt_id":later,"last_assistant_message":"Artifact ready"}),
+        );
+        let finish = runtime::read_json(&root.join("schedule-finish.json")).unwrap();
+        assert_eq!(finish["text"], "Waiting for the test run.");
+        idle(&state).unwrap();
+        assert!(!root.join(INTENT).exists(), "a probe must not claim a stop");
+        assert!(state.terminate_at.lock().unwrap().is_none());
+
+        // The same worker still cannot be stopped before its completion is projected.
+        assert_eq!(
+            request(
+                &state,
+                &json!({"type":"schedule_reap","attempt":"attempt","session":"ep/worker"})
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::WouldBlock
+        );
+        assert!(request(&state, &json!({"type":"schedule_idle","attempt":"other"})).is_err());
+
+        state.terminal_input.store(true, Ordering::Release);
+        refused(&state);
+        state.terminal_input.store(false, Ordering::Release);
+        *state.control.lock().unwrap() = 1;
+        refused(&state);
+        *state.control.lock().unwrap() = 0;
+
+        hook(
+            &state,
+            "PermissionRequest",
+            CONVERSATION,
+            json!({"prompt_id":later}),
+        );
+        refused(&state);
+        hook(
+            &state,
+            "Stop",
+            CONVERSATION,
+            json!({"prompt_id":later,"last_assistant_message":"Artifact ready"}),
+        );
+        idle(&state).unwrap();
+        hook(
+            &state,
+            "Stop",
+            "44444444-4444-4444-8444-444444444444",
+            json!({"prompt_id":later}),
+        );
+        refused(&state);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

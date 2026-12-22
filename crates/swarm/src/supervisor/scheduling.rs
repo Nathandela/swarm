@@ -292,6 +292,16 @@ impl Backend for Scheduled<'_> {
             .is_some_and(|worker| worker.scheduled_closing(session, attempt, summary))
     }
 
+    fn completed_idle(&self, session: &str, attempt: &str) -> bool {
+        self.exact(session, attempt).is_some_and(|worker| {
+            worker
+                .status_exchange(
+                    &json!({"type":"schedule_idle","attempt":attempt,"session":session}),
+                )
+                .is_ok_and(|reply| reply["type"] == "ok")
+        })
+    }
+
     fn project(&self, session: &str, attempt: &str) -> Result<()> {
         let session = self
             .exact(session, attempt)
