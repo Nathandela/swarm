@@ -166,19 +166,14 @@ fn reclaim_worktrees(state: &Arc<State>) {
     });
 }
 
-/// Refuses new sessions in the path once every launch already under way has been recorded.
+/// Refuses new sessions in the path. The launch gate waits for any launch being recorded.
 fn hold_worktree(state: &State, path: &Path) -> bool {
-    for _ in 0..200 {
-        if let Ok(_drained) = state.transactions.try_write() {
-            let switching = state.live_switch.lock().unwrap().is_some();
-            if !switching {
-                *state.reclaiming.lock().unwrap() = Some(path.to_owned());
-            }
-            return !switching;
-        }
-        thread::sleep(Duration::from_millis(50));
+    if state.live_switch.lock().unwrap().is_some() {
+        return false;
     }
-    false
+    let _launches = state.launch_gate.lock().unwrap();
+    *state.reclaiming.lock().unwrap() = Some(path.to_owned());
+    true
 }
 
 pub(super) fn require_release(state: &State, worker: &Session) -> io::Result<()> {
