@@ -33,6 +33,17 @@ An earlier attempt at the first group failed because of a relative remote path i
 | Interruption | removal finished but unrecorded, removal finished with a stale registration, and a partly deleted worktree |
 | Tick | off by default; a session without a verified exit keeps the worktree; a damaged setting does not fail the tick |
 
+## Full suite
+
+`cargo fmt --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` are clean. `cargo test --workspace --locked` ran three times on the final code: 818 passed twice, and once 816 passed with two failures. 39 opt-in tests were not run.
+
+| Failed test | Seen on unmodified main |
+|---|---|
+| `an_app_server_still_listening_keeps_the_conversation` | yes, in one of three runs the same day |
+| `more_than_sixty_four_withdrawn_questions_compact_without_inventing_discord_ids` | not in those three runs |
+
+The second fails with "another instance is already running" when it reopens a lock. A child process starting in a parallel test can briefly hold a copy of that lock. This is the likely cause, not a proven one. The first version of these tests started many more Git processes and made it fail in two of three runs, so the tests now share repositories. They may still make it a little more likely.
+
 ## Not covered
 
 - macOS. Open files are read with `lsof` there, and that code has not been compiled or run.
