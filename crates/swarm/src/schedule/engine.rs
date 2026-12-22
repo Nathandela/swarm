@@ -1363,6 +1363,69 @@ mod tests {
     }
 
     #[test]
+    fn an_unmatched_receipt_lets_the_next_occurrence_start_after_the_worker_exits() {
+        // Codex can save its receipt and then reach its usage limit.
+        for (case, worker_state) in [
+            ("running", WorkerState::Running),
+            ("quota", WorkerState::Quota),
+        ] {
+            let dir = Temp::new();
+            let backend = Fixture::default();
+            let at = |minute: i64| {
+                "2026-01-01T12:00:00Z"
+                    .parse::<Timestamp>()
+                    .unwrap()
+                    .checked_add(jiff::Span::new().minutes(minute))
+                    .unwrap()
+            };
+            let engine =
+                Engine::open(&dir.0.join("state"), Path::new("/etc/localtime"), &backend).unwrap();
+            let ids = scenario(&dir, &engine, at(0), "directory");
+            let mut spec = engine.store.job(&ids.job).unwrap().spec;
+            spec.allow_overlap = false;
+            engine.store.edit(&ids.job, None, spec, at(0)).unwrap();
+            engine.store.set_state(&ids.job, "active", at(0)).unwrap();
+            engine.tick(at(1)).unwrap();
+            engine.tick(at(1)).unwrap();
+            let run = engine.store.active().unwrap().remove(0).id;
+            let (session, attempt, token) = {
+                let mut launches = backend.launches.borrow_mut();
+                assert_eq!(launches.len(), 1);
+                launches[0].state = worker_state;
+                (
+                    launches[0].session.clone(),
+                    launches[0].attempt.clone(),
+                    launches[0].token.clone(),
+                )
+            };
+            let report = Completion {
+                summary: "Artifact ready".into(),
+                links: vec![],
+            };
+            *backend.idle.borrow_mut() = Some((session.clone(), attempt.clone()));
+            engine
+                .complete(&run, &attempt, &session, &token, report, at(1))
+                .unwrap();
+            engine.tick(at(1)).unwrap();
+            assert_eq!(engine.store.occurrence(&run).unwrap().state, "ready");
+
+            // A turn that starts after the idle proof refuses the stop, so the slot stays taken.
+            *backend.idle.borrow_mut() = None;
+            engine.tick(at(2)).unwrap();
+            let held = engine.store.occurrence(&run).unwrap();
+            assert_eq!(held.state, "ready");
+            assert!(held.reserves());
+            assert_eq!(backend.launches.borrow().len(), 1);
+            assert!(backend.reaps.get() > 0, "a {case} worker is never stopped");
+
+            backend.reap_exits.set(true);
+            engine.tick(at(3)).unwrap();
+            assert_eq!(engine.store.occurrence(&run).unwrap().released_at, at(3));
+            assert_eq!(backend.launches.borrow().len(), 2);
+        }
+    }
+
+    #[test]
     fn recurring_reap_requires_projected_completion_and_verified_exit() {
         for once in [false, true] {
             let dir = Temp::new();

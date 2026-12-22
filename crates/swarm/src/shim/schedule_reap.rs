@@ -213,7 +213,12 @@ mod tests {
             }),
             control: std::sync::Mutex::new(0),
             generation: 1.into(),
-            child: std::sync::Mutex::new(None),
+            child: std::sync::Mutex::new(Some(
+                std::process::Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .unwrap(),
+            )),
             terminate_at: std::sync::Mutex::new(None),
         }
     }
@@ -325,6 +330,55 @@ mod tests {
             json!({"prompt_id":later}),
         );
         refused(&state);
+        reap(&state);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn reap(state: &State) {
+        let mut child = state.child.lock().unwrap().take().unwrap();
+        let _ = child.kill();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn an_exiting_worker_is_not_idle_even_with_an_idle_observation() {
+        use std::os::unix::fs::DirBuilderExt;
+        let root = std::env::temp_dir().join(format!("swarm-exiting-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut state = worker(&root);
+        state.working_dir = root.canonicalize().unwrap();
+        hook(&state, "Stop", CONVERSATION, json!({}));
+        idle(&state).unwrap();
+
+        *state.terminate_at.lock().unwrap() = Some(Instant::now());
+        let stopping = idle(&state);
+        *state.terminate_at.lock().unwrap() = None;
+        state
+            .child
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .kill()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !super::super::pty::child_exited(state.child.lock().unwrap().as_ref().unwrap())
+            .unwrap()
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let exited = idle(&state);
+        reap(&state);
+        let gone = idle(&state);
+        fs::remove_dir_all(root).unwrap();
+        for (case, result) in [("stopping", stopping), ("exited", exited), ("gone", gone)] {
+            assert_eq!(
+                result.map_err(|error| error.kind()),
+                Err(ErrorKind::WouldBlock),
+                "{case}"
+            );
+        }
     }
 }
