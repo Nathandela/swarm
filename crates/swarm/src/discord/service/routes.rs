@@ -161,7 +161,7 @@ pub(in crate::discord) fn entry(
         ("reconciling", Some(code))
     } else if inbox.manager_exit_held() {
         ("reconciling", Some("manager_exit"))
-    } else if manager["authentication_failed"] == true {
+    } else if manager["authentication_failed"] == true && manager["launch"]["agent"] == "claude" {
         ("intervention", Some("authentication_failed"))
     } else if selected.is_some_and(Dispatcher::parked)
         && held == 0

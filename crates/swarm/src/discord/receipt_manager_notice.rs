@@ -23,7 +23,7 @@ fn body(cause: &str) -> Option<&'static str> {
             "This request is waiting for a permission decision. The Swarm operator needs to review it before I can continue.",
         ),
         "authentication" => Some(
-            "I could not finish this request because the provider refused my login. The Swarm operator needs to renew it. Please send your message again afterwards.",
+            "The provider refused my login while I was handling this message. The Swarm operator needs to renew it. Some of the work may already have started, so ask me for a status update before resending.",
         ),
         "unavailable" => Some(MANAGER_UNAVAILABLE),
         "interrupted" => Some(MANAGER_INTERRUPTED),

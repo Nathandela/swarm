@@ -188,6 +188,8 @@ impl Session {
                 }});
                 if codex_proof::authentication_failed(&evidence) {
                     view["manager_runtime"]["authentication_failed"] = json!(true);
+                } else if codex_proof::turn_succeeded(&evidence) {
+                    view["manager_runtime"]["turn_succeeded"] = json!(true);
                 }
                 if pending && !exhausted {
                     view["manager_runtime"]["completion_pending"] = json!(true);

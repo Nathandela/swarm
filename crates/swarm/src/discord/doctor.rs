@@ -73,7 +73,7 @@ pub(super) fn route_help(state: &str, reason: &str) -> Option<&'static str> {
             "Check the Claude terminal for a draft, permission request or dialog."
         }
         "authentication_failed" => {
-            "Claude's last turn was refused. Renew its login or gateway token, then send a new message to check it."
+            "Claude's login or gateway token was refused. Renew it. If the token or settings changed, stop the running dispatcher with swarm kill. Then send a new message to check it."
         }
         "receipt_commit" => {
             "Storage confirmation failed. Check disk space and reconcile local receipts."
@@ -240,6 +240,16 @@ mod tests {
         assert!(
             finding["fix"].as_str().unwrap().contains("gateway token"),
             "{finding}"
+        );
+    }
+
+    #[test]
+    fn a_replaced_gateway_token_needs_the_running_dispatcher_stopped() {
+        let help = route_help("intervention", "authentication_failed").unwrap();
+        let stop = help.find("swarm kill").expect(help);
+        assert!(
+            stop < help.find("new message").expect(help),
+            "stop it before sending: {help}"
         );
     }
 
