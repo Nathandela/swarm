@@ -67,6 +67,8 @@ pub(crate) trait Backend {
     ) -> Result<()>;
     /// Evidence must come from a completed assistant message in the same bound native chat and run.
     fn closing_matches(&self, session: &str, attempt: &str, summary: &str) -> bool;
+    /// Proves the bound worker is idle right now, under the same checks that authorize a reap.
+    fn completed_idle(&self, session: &str, attempt: &str) -> bool;
     /// Projection is idempotent, verified against the bound session, including after a lost response.
     fn project(&self, session: &str, attempt: &str) -> Result<()>;
     fn handoff(&self, session: &str, attempt: &str) -> String;
@@ -162,7 +164,7 @@ impl<B: Backend> Engine<B> {
             && !attempt.session_id.is_empty()
             && matches!(
                 self.backend.session(&attempt.session_id, &attempt.id),
-                Some(WorkerState::Running)
+                Some(WorkerState::Running | WorkerState::Quota)
             )
         {
             self.backend
@@ -288,10 +290,7 @@ impl<B: Backend> Engine<B> {
             return self.stop(run, worker, now);
         }
         if let Some(report) = &run.completion {
-            if self
-                .backend
-                .closing_matches(&attempt.session_id, &attempt.id, &report.summary)
-            {
+            if self.settled(&attempt.session_id, &attempt.id, report) {
                 return self.finalize(run, None, now);
             }
             if stopped(worker) {
@@ -300,7 +299,7 @@ impl<B: Backend> Engine<B> {
             }
             if run.state != "needs-input" && elapsed(now, attempt.updated_at, 5 * 60) {
                 return self.transition(run, "needs-input", &attempt.state, None,
-                    "Open the worker chat and ask it to include the saved completion summary in its closing message.", now);
+                    "Completion was received, but the worker is not verifiably idle. Check its chat, then stop the worker to release the job. Typing in the chat turns off automatic release.", now);
             }
             return Ok(());
         }
@@ -436,9 +435,7 @@ impl<B: Backend> Engine<B> {
             return Ok(());
         };
         if let Some(receipt) = &run.completion
-            && self
-                .backend
-                .closing_matches(session, &a.id, &receipt.summary)
+            && self.settled(session, &a.id, receipt)
         {
             return self.finalize(run, Some(session), now);
         }
@@ -712,6 +709,14 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
+    /// The receipt is authenticated when saved. It settles once the closing message repeats it, or
+    /// once the worker is idle, since that message can arrive in a later turn or be worded freely.
+    fn settled(&self, session: &str, attempt: &str, report: &Completion) -> bool {
+        self.backend
+            .closing_matches(session, attempt, &report.summary)
+            || self.backend.completed_idle(session, attempt)
+    }
+
     fn finalize(&self, run: &Occurrence, session: Option<&str>, now: Timestamp) -> Result<()> {
         let saved = self.change(run, |current, a| {
             if current.completion.is_none() {
@@ -905,6 +910,8 @@ mod tests {
         project_calls: Cell<usize>,
         projected: RefCell<BTreeMap<String, String>>,
         closing: RefCell<BTreeMap<String, (String, String)>>,
+        idle: RefCell<Option<(String, String)>>,
+        turn_after_proof: Cell<bool>,
     }
 
     impl Backend for &Fixture {
@@ -968,7 +975,9 @@ mod tests {
             if self.reap_error.get() {
                 return Err("fixture lost termination reply".into());
             }
-            if self.reap_exits.get() {
+            // The shim checks idle again before it stops the worker.
+            let turn_running = self.turn_after_proof.get() && self.idle.borrow().is_none();
+            if self.reap_exits.get() && !turn_running {
                 self.launches
                     .borrow_mut()
                     .iter_mut()
@@ -1009,6 +1018,18 @@ mod tests {
                 .borrow()
                 .get(session)
                 .is_some_and(|(a, body)| a == attempt && body.contains(summary))
+        }
+
+        fn completed_idle(&self, session: &str, attempt: &str) -> bool {
+            let proven = self
+                .idle
+                .borrow()
+                .as_ref()
+                .is_some_and(|(s, a)| s == session && a == attempt);
+            if proven && self.turn_after_proof.get() {
+                *self.idle.borrow_mut() = None;
+            }
+            proven
         }
 
         fn project(&self, session: &str, attempt: &str) -> Result<()> {
@@ -1277,6 +1298,141 @@ mod tests {
             2,
             "due successor must dispatch"
         );
+    }
+
+    #[test]
+    fn saved_receipt_releases_an_idle_worker_without_a_matching_closing_message() {
+        // A run already parked by the earlier rule must recover too.
+        for parked in ["", "needs-input", "attention"] {
+            let dir = Temp::new();
+            let backend = Fixture::default();
+            let now: Timestamp = "2026-01-01T12:00:00Z".parse().unwrap();
+            let later = now.checked_add(jiff::Span::new().minutes(6)).unwrap();
+            let engine =
+                Engine::open(&dir.0.join("state"), Path::new("/etc/localtime"), &backend).unwrap();
+            let ids = scenario(&dir, &engine, now, "directory");
+            let run = engine.run(&ids.job, &ids.invocation, now).unwrap();
+            engine.tick(now).unwrap();
+            let (session, attempt, token) = {
+                let launches = backend.launches.borrow();
+                let worker = &launches[0];
+                (
+                    worker.session.clone(),
+                    worker.attempt.clone(),
+                    worker.token.clone(),
+                )
+            };
+            let worker = (session.clone(), attempt.clone());
+
+            // Idle without a receipt is not completion.
+            *backend.idle.borrow_mut() = Some(worker.clone());
+            engine.tick(now).unwrap();
+            assert_eq!(engine.store.occurrence(&run).unwrap().state, "working");
+            assert_eq!(backend.reaps.get(), 0);
+
+            // A busy worker, or proof for another attempt, leaves the receipt waiting.
+            *backend.idle.borrow_mut() = Some((session.clone(), "another-attempt".into()));
+            let report = Completion {
+                summary: "Artifact ready".into(),
+                links: vec![],
+            };
+            engine
+                .complete(&run, &attempt, &session, &token, report, now)
+                .unwrap();
+            engine.tick(now).unwrap();
+            assert_eq!(engine.store.occurrence(&run).unwrap().state, "working");
+            if parked == "needs-input" {
+                engine.tick(later).unwrap();
+            } else if parked == "attention" {
+                let current = engine.store.occurrence(&run).unwrap();
+                engine
+                    .transition(&current, "attention", "unknown", None, "fixture", now)
+                    .unwrap();
+                engine.tick(later).unwrap();
+            }
+            let waiting = engine.store.occurrence(&run).unwrap();
+            assert!(parked.is_empty() || waiting.state == parked);
+            assert!(waiting.reserves());
+
+            *backend.idle.borrow_mut() = Some(worker);
+            backend.closing.borrow_mut().insert(
+                session.clone(),
+                (attempt.clone(), "Still waiting for the test run.".into()),
+            );
+            backend.reap_exits.set(true);
+            engine.tick(later).unwrap();
+            let ready = engine.store.occurrence(&run).unwrap();
+            assert_eq!(ready.state, "ready", "parked as {parked:?}");
+            assert_eq!(ready.attempts[0].state, "complete");
+            assert_eq!(ready.released_at, later);
+            assert_eq!(backend.reaps.get(), 1);
+            assert!(!ready.reserves());
+        }
+    }
+
+    #[test]
+    fn an_unmatched_receipt_lets_the_next_occurrence_start_after_the_worker_exits() {
+        // Codex can save its receipt and then reach its usage limit.
+        for (case, worker_state) in [
+            ("running", WorkerState::Running),
+            ("quota", WorkerState::Quota),
+        ] {
+            let dir = Temp::new();
+            let backend = Fixture::default();
+            let at = |minute: i64| {
+                "2026-01-01T12:00:00Z"
+                    .parse::<Timestamp>()
+                    .unwrap()
+                    .checked_add(jiff::Span::new().minutes(minute))
+                    .unwrap()
+            };
+            let engine =
+                Engine::open(&dir.0.join("state"), Path::new("/etc/localtime"), &backend).unwrap();
+            let ids = scenario(&dir, &engine, at(0), "directory");
+            let mut spec = engine.store.job(&ids.job).unwrap().spec;
+            spec.allow_overlap = false;
+            engine.store.edit(&ids.job, None, spec, at(0)).unwrap();
+            engine.store.set_state(&ids.job, "active", at(0)).unwrap();
+            engine.tick(at(1)).unwrap();
+            engine.tick(at(1)).unwrap();
+            let run = engine.store.active().unwrap().remove(0).id;
+            let (session, attempt, token) = {
+                let mut launches = backend.launches.borrow_mut();
+                assert_eq!(launches.len(), 1);
+                launches[0].state = worker_state;
+                (
+                    launches[0].session.clone(),
+                    launches[0].attempt.clone(),
+                    launches[0].token.clone(),
+                )
+            };
+            let report = Completion {
+                summary: "Artifact ready".into(),
+                links: vec![],
+            };
+            // A turn starts right after the idle proof, before the completion is saved. It refuses
+            // the stop, so the slot stays taken.
+            *backend.idle.borrow_mut() = Some((session.clone(), attempt.clone()));
+            backend.turn_after_proof.set(true);
+            backend.reap_exits.set(true);
+            engine
+                .complete(&run, &attempt, &session, &token, report, at(1))
+                .unwrap();
+            engine.tick(at(1)).unwrap();
+            assert_eq!(engine.store.occurrence(&run).unwrap().state, "ready");
+
+            engine.tick(at(2)).unwrap();
+            let held = engine.store.occurrence(&run).unwrap();
+            assert_eq!(held.state, "ready");
+            assert!(held.reserves());
+            assert_eq!(backend.launches.borrow().len(), 1);
+            assert!(backend.reaps.get() > 0, "a {case} worker is never stopped");
+
+            *backend.idle.borrow_mut() = Some((session, attempt));
+            engine.tick(at(3)).unwrap();
+            assert_eq!(engine.store.occurrence(&run).unwrap().released_at, at(3));
+            assert_eq!(backend.launches.borrow().len(), 2);
+        }
     }
 
     #[test]

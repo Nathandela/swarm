@@ -1691,8 +1691,8 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
             };
             runtime::write_control(&mut stream, &reply)
         }
-        "maintenance_stop" | "schedule_reap" => {
-            let result = if request["type"] == "schedule_reap" {
+        "maintenance_stop" | "schedule_reap" | "schedule_idle" => {
+            let result = if request["type"] != "maintenance_stop" {
                 schedule_reap::request(state, &request)
             } else {
                 maintenance_stop(state, &request)
@@ -2241,7 +2241,7 @@ fn queue_agy_prompt(state: &State, request: &Value) -> io::Result<()> {
             "Antigravity scheduled prompt is not authorized",
         ));
     }
-    agy_worker_live(state)?;
+    worker_live(state)?;
     let observation = runtime::read_json(&state.dir.join("observation.json"))?;
     let prompt = runtime::read_json(&state.dir.join("schedule-prompt.json"))?;
     let path = state.dir.join("agy-prompt.json");
@@ -2274,7 +2274,7 @@ fn queue_agy_prompt(state: &State, request: &Value) -> io::Result<()> {
     )
 }
 
-fn agy_worker_live(state: &State) -> io::Result<()> {
+fn worker_live(state: &State) -> io::Result<()> {
     let worker = state.child.lock().unwrap();
     if let Some(worker) = worker.as_ref()
         && state.terminate_at.lock().unwrap().is_none()
@@ -2282,7 +2282,7 @@ fn agy_worker_live(state: &State) -> io::Result<()> {
     {
         return Ok(());
     }
-    Err(io::Error::other("Antigravity worker is stopping"))
+    Err(io::Error::other("worker is stopping"))
 }
 
 fn register_agy(stream: &mut UnixStream, state: &State, request: &Value) -> io::Result<()> {
@@ -2291,9 +2291,9 @@ fn register_agy(stream: &mut UnixStream, state: &State, request: &Value) -> io::
         .as_ref()
         .ok_or_else(|| io::Error::other("Antigravity native input is disabled"))?;
     let mut joined = broker.joined.lock().unwrap();
-    agy_worker_live(state)?;
+    worker_live(state)?;
     let source = broker.validate_registration(request)?;
-    agy_worker_live(state)?;
+    worker_live(state)?;
     if joined.as_ref().is_some_and(|current| current != &source) {
         return Err(io::Error::other(
             "Antigravity registration changed after joining",
@@ -2325,9 +2325,9 @@ fn agy_ready(state: &State) -> io::Result<Value> {
     let source = joined.as_ref().ok_or_else(|| {
         io::Error::other("Antigravity has no qualified native input registration")
     })?;
-    agy_worker_live(state)?;
+    worker_live(state)?;
     broker.verify(source)?;
-    agy_worker_live(state)?;
+    worker_live(state)?;
     Ok(json!({"type":"ok", "conversation_id":source.conversation()}))
 }
 
@@ -2340,8 +2340,8 @@ fn agy_send(state: &State, request: &Value) -> io::Result<Value> {
     let source = joined.as_ref().ok_or_else(|| {
         io::Error::other("Antigravity has no qualified native input registration")
     })?;
-    agy_worker_live(state)?;
-    broker.send(source, &state.token, request, || agy_worker_live(state))
+    worker_live(state)?;
+    broker.send(source, &state.token, request, || worker_live(state))
 }
 
 fn claude_composer(state: &State) -> bool {

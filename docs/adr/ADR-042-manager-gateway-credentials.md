@@ -1,6 +1,6 @@
 # ADR-042: A Claude dispatcher may use an enrolled gateway
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-22
 - Decider: owner
 
