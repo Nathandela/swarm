@@ -399,4 +399,37 @@ for (const fault of ['refused', 'retired']) {
   assert(f.canceled());
   assert.deepEqual(f.events().map(c => c.path), ['/manager-tool-complete']);
 }
+// A stalled host delays the check of a prompt. Waiting for it must not retire the dispatcher.
+async function busyPrompt(refusals, status = 503) {
+  const f = await fixture(true, true);
+  let left = refusals, asked = 0;
+  f.$.clock.sleep = async () => {};
+  f.response('/manager-prompt', async () => {
+    asked++;
+    return left-- > 0 ? {ok:false, status, text:'null'} : {ok:true, status:200, text:'{"nonce":"' + 'a'.repeat(64) + '"}'};
+  });
+  const event = {text:'[SWARM_MANAGER_INPUT_V1:' + 'a'.repeat(64) + ']\nhello', origin:{kind:'plugin', name:'manager-sender@inline'}};
+  const result = await f.hooks.get('prompt.submit')(f.$, event, f.next);
+  return { f, event, result, asked: () => asked };
+}
+{
+  const busy = await busyPrompt(3);
+  assert.equal(busy.result, busy.event);
+  assert.equal(busy.asked(), 4);
+  assert(!busy.f.canceled(), 'a busy broker retired the dispatcher');
+  const stuck = await busyPrompt(Infinity);
+  assert(stuck.result.drop && stuck.f.canceled(), 'an endless hold must still retire');
+  assert(stuck.asked() <= 41);
+  const refused = await busyPrompt(1, 409);
+  assert(refused.result.drop && refused.f.canceled());
+  assert.equal(refused.asked(), 1);
+}
+{
+  const f = await fixture(true, true);
+  let left = 2;
+  f.$.clock.sleep = async () => {};
+  f.turnReply(async () => left-- > 0 ? {ok:false, status:503, text:'null'} : {ok:true, status:200, text:'null'});
+  await f.hooks.get('turn.start')(f.$, {turnId:'main'}, f.next);
+  assert(!f.canceled(), 'a busy broker retired the dispatcher at its turn');
+}
 console.log('plugin lifecycle interleavings passed');

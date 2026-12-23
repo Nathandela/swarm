@@ -125,6 +125,24 @@ impl Ledger {
         Ok(data)
     }
 
+    /// No later evidence can clear this ledger.
+    pub(crate) fn blocked(&self) -> bool {
+        self.write_failed || self.data["blocked"] != false
+    }
+
+    /// Forget an input that never reached the transcript, so it can be admitted again.
+    pub(crate) fn release(&mut self, operation: &str, nonce: &str) -> io::Result<()> {
+        let prior = &self.data["prepared"][nonce];
+        if prior["operation_id"] != operation || !prior["message_id"].is_null() {
+            return Ok(());
+        }
+        let mut next = self.data.clone();
+        if let Some(prepared) = next["prepared"].as_object_mut() {
+            prepared.shift_remove(nonce);
+        }
+        self.commit(next)
+    }
+
     pub(crate) fn prepare(
         &mut self,
         operation: &str,

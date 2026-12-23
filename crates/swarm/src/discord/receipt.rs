@@ -819,6 +819,33 @@ impl Inbox {
         Ok(manager)
     }
 
+    /// Return the current input, which never reached the model, to the queue it came from.
+    pub(super) fn requeue_refused(&mut self) -> io::Result<()> {
+        let mut next = self.data.clone();
+        let input = next["manager"]["input"].take();
+        if input["worker_wake"].is_object() {
+            if let Some(wakes) = next["manager"]["worker_wakes"].as_object_mut() {
+                wakes.shift_remove(field(&input["worker_wake"], "key"));
+            }
+            return self.save(next);
+        }
+        let row = &mut next["messages"][field(&input, "source_id")];
+        if row["state"] != "sending"
+            || row["native_input_id"] != input["composer"]["manager_admission"]["nonce"]
+        {
+            return Err(invalid("refused input no longer matches its message"));
+        }
+        row["state"] = json!("prepared");
+        if let Some(fields) = row.as_object_mut() {
+            fields.shift_remove("native_input_id");
+            fields.shift_remove("native_binding");
+        }
+        if input["successor_note"].is_string() {
+            next["manager"]["successor_note"] = input["successor_note"].clone();
+        }
+        self.save(next)
+    }
+
     pub(super) fn withdraw_draft_retry(&mut self, id: &str) -> io::Result<()> {
         let input = &self.data["manager"]["input"];
         if input["draft_retry"] != "prepared"

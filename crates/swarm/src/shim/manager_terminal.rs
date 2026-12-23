@@ -14,6 +14,13 @@ pub(super) struct Input {
     deletion_uncertain: bool,
 }
 
+#[cfg(test)]
+impl Input {
+    pub(super) fn fixture_draft(&mut self) {
+        self.durable_draft = true;
+    }
+}
+
 pub(super) fn unresolved(state: &State) -> bool {
     if !state.manager {
         return false;

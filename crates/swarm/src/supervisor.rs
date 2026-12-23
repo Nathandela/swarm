@@ -45,6 +45,13 @@ use std::time::{Duration, Instant};
 const DISPATCHER_INPUT_ROUTE: &str = "use Discord or a bound worker note (swarm teammate message) to contact this dispatcher, or attach for manual input";
 
 const SESSION_LIMIT: usize = 64;
+/// Slots beyond the limit that only an enrolled dispatcher may take.
+const DISPATCHER_SLOTS: usize = 4;
+pub(crate) const FULL: &str = "session limit reached";
+
+fn has_slot(live: usize, dispatcher: bool) -> bool {
+    live < SESSION_LIMIT + if dispatcher { DISPATCHER_SLOTS } else { 0 }
+}
 
 pub(crate) fn export_stopped_go() -> io::Result<()> {
     stopped_go::export::run()
@@ -721,7 +728,7 @@ impl State {
             }
             prepared.lineage["source_instance"] = json!(instance);
         }
-        if self
+        let live = self
             .sessions
             .read()
             .unwrap()
@@ -731,10 +738,9 @@ impl State {
             + self
                 .stopped_go
                 .as_ref()
-                .map_or(0, |store| store.live_ids().len())
-            >= SESSION_LIMIT
-        {
-            return Err(io::Error::other("session limit reached"));
+                .map_or(0, |store| store.live_ids().len());
+        if !has_slot(live, managed.is_some()) {
+            return Err(io::Error::other(FULL));
         }
         if let Some(predecessor) = &predecessor {
             if !self
@@ -2562,6 +2568,14 @@ mod manager_reservation_tests {
             resume_refusal("x\ndaemon: forged", "e"),
             "daemon: resume refused for \"x\\ndaemon: forged\": e"
         );
+    }
+
+    #[test]
+    fn workers_cannot_take_the_last_slots_a_dispatcher_needs() {
+        assert!(has_slot(SESSION_LIMIT - 1, false));
+        assert!(!has_slot(SESSION_LIMIT, false));
+        assert!(has_slot(SESSION_LIMIT, true));
+        assert!(!has_slot(SESSION_LIMIT + DISPATCHER_SLOTS, true));
     }
 
     pub(super) fn fixture(root: &std::path::Path, rows: BTreeMap<String, Arc<Session>>) -> State {
