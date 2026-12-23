@@ -140,7 +140,7 @@ pub(super) fn claim(state: &State, request: &Value, native_idle: bool) -> io::Re
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -165,7 +165,7 @@ mod tests {
 
     const CONVERSATION: &str = "11111111-1111-4111-8111-111111111111";
 
-    fn worker(dir: &std::path::Path) -> State {
+    pub(in crate::shim) fn worker(dir: &std::path::Path) -> State {
         let binding = crate::schedule::worker::Binding {
             run_id: "run".into(),
             attempt_id: "attempt".into(),
@@ -211,6 +211,7 @@ mod tests {
                 mouse: crate::terminal_mouse::Tracker::new(crate::terminal_mouse::Modes::at_reset()),
                 subscriber: None,
                 agy_pending: None,
+                output_at: std::time::Instant::now(),
             }),
             control: std::sync::Mutex::new(0),
             generation: 1.into(),

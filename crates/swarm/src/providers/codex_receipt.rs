@@ -458,6 +458,14 @@ pub(crate) fn reject_unadmitted(
     )
 }
 
+/// Speech, decisions and worker notes retry their own operation. A plain message does not.
+pub(crate) fn plain(origin: &Value) -> bool {
+    ["voice", "decision", "worker_wake"]
+        .iter()
+        .all(|key| origin[*key].is_null())
+        && !crate::ipc::field(origin, "request_id").starts_with("mail_")
+}
+
 pub(crate) fn unadmitted_rejection(
     root: &Path,
     operation: &str,
@@ -502,6 +510,11 @@ pub(crate) fn unadmitted_rejection(
 fn operation_path(root: &Path, operation: &str) -> PathBuf {
     root.join("operations")
         .join(format!("semantic-{:x}.json", Sha256::digest(operation)))
+}
+
+/// Undo a binding whose request never left the supervisor.
+pub(crate) fn unbind(root: &Path, operation: &str) -> io::Result<()> {
+    std::fs::remove_file(operation_path(root, operation))
 }
 
 fn bind_operation(

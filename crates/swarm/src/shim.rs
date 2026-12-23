@@ -1,5 +1,6 @@
 mod agy_permission;
 mod codex_backend;
+mod lost_manager;
 pub(crate) mod manager_terminal;
 pub(crate) mod opencode_backend;
 mod pty;
@@ -176,6 +177,7 @@ struct ScreenState {
     mouse: crate::terminal_mouse::Tracker,
     subscriber: Option<Subscriber>,
     agy_pending: Option<agy_permission::Pending>,
+    output_at: Instant,
 }
 
 struct Subscriber {
@@ -876,6 +878,7 @@ fn serve(dir: &Path) -> io::Result<()> {
             mouse: crate::terminal_mouse::Tracker::new(crate::terminal_mouse::Modes::at_reset()),
             subscriber: None,
             agy_pending: None,
+            output_at: Instant::now(),
         }),
         control: Mutex::new(0),
         generation: AtomicU64::new(1),
@@ -976,10 +979,12 @@ fn serve(dir: &Path) -> io::Result<()> {
         && (state.manager || config["mailbox"]["discussion"].is_string() || schedule.is_some());
     let mut next_offer_check = Instant::now();
     let mut offer = Offer::default();
+    let mut lost_since = None;
     let status = loop {
         if unattended_claude && Instant::now() >= next_offer_check {
             next_offer_check = Instant::now() + Duration::from_secs(1);
             offer.check(&state);
+            lost_manager::stop(&state, &mut lost_since);
         }
         if let Some(log) = &mut diagnostic_log {
             log.tick();
@@ -1342,6 +1347,7 @@ fn drain(state: Arc<State>, pending: Option<Arc<PendingStatus>>, replies: SyncSe
         }
         let mut screen = state.screen.lock().unwrap();
         screen.parser.process(&bytes[..n]);
+        screen.output_at = Instant::now();
         // The screen emulator collapses conflicting DEC mouse modes to a single
         // effective mode. The attach controller also needs the full native mask.
         let subscriber = screen.subscriber.as_ref().map(|sub| sub.replies.clone());
@@ -1783,6 +1789,12 @@ fn connection(mut stream: UnixStream, state: &State) -> io::Result<()> {
                     .ok_or_else(|| io::Error::other("Claude native input broker is unavailable"))?
                     .submit(&request)
             })();
+            if let (true, Err(error), Some(broker)) =
+                (state.manager, &result, state.claude_broker.as_ref())
+                && error.to_string() != manager_terminal::UNRESOLVED
+            {
+                let _ = broker.refuse(&request);
+            }
             runtime::write_control(
                 &mut stream,
                 &result.map_or_else(
@@ -2673,6 +2685,9 @@ fn attach(mut stream: UnixStream, state: &State, agy_permission: bool) -> io::Re
         schedule_reap::require_open(state)?;
         if state.manager && state.dir.join("manager-retire.json").try_exists()? {
             return Err(io::Error::other("manager retirement owns the terminal"));
+        }
+        if state.manager && state.terminate_at.lock().unwrap().is_some() {
+            return Err(io::Error::other("manager is stopping"));
         }
         let mut screen = state.screen.lock().unwrap();
         snap = screen::snapshot(screen.parser.screen(), &screen.mouse)?;

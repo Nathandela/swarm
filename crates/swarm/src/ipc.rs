@@ -159,6 +159,11 @@ pub(crate) fn refused_with(err: &io::Error, detail: &str) -> bool {
         .is_some_and(|err| err.0 == detail)
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_refusal(reply: &Value) -> io::Error {
+    io::Error::other(Refusal(field(reply, "error").to_owned(), false))
+}
+
 /// The supervisor refused a launch before it took effect.
 pub(crate) fn launch_refused(err: &io::Error) -> bool {
     err.get_ref()

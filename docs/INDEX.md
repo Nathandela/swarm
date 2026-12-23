@@ -27,7 +27,7 @@
 | Scheduling and Pilot | [Scheduling](verification/rust-schedules.md) · [Pilot](verification/rust-pilot.md) |
 | Diagnostics and cleanup | [Storage qualification](verification/rust-storage-cleanup.md) |
 | Personal Discord 1.1.0 | [Commands and recovery](ops/personal-discord.md) · [Reviewed design](specifications/production/personal-discord-1.1.0.md) · [Results and limitations](verification/personal-discord-1.1.0.md) |
-| Discord and calls | [Operator notes](ops/discord.md) · [Personal call verification](verification/rust-discord-personal-calls.md) |
+| Discord and calls | [Operator notes](ops/discord.md) · [Personal call verification](verification/rust-discord-personal-calls.md) · [Dispatcher availability](verification/dispatcher-availability.md) |
 | Local test harness | [Two-binary terminal comparisons](../scripts/verification/parity/README.md) |
 | Branch scope and source retirement | [Retired surface checks](verification/rust-retirement.md) |
 | Architecture decisions and system requirements | [Decision index](adr/README.md) · [Requirements](specifications/system-spec.md) · [Invariants](invariants/system-invariants.md) |

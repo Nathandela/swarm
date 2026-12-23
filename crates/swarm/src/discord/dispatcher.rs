@@ -207,6 +207,8 @@ pub(super) struct Dispatcher {
     launch_hold: std::cell::Cell<Option<(&'static str, Option<u64>)>>,
     protocol_hold: std::cell::Cell<Option<&'static str>>,
     blocked_since: std::cell::Cell<Option<Instant>>,
+    /// Refusals since a dispatcher last took an input.
+    refusals: std::cell::Cell<u32>,
     claude_hold: std::cell::Cell<Option<(crate::providers::claude_input::ManagerHold, Instant)>>,
     parked: std::cell::Cell<bool>,
     native_verified_at: std::cell::Cell<Option<u64>>,
@@ -270,6 +272,7 @@ impl Dispatcher {
             launch_hold: Default::default(),
             protocol_hold: Default::default(),
             blocked_since: Default::default(),
+            refusals: Default::default(),
             claude_hold: Default::default(),
             native_verified_at: Default::default(),
             parked: Default::default(),
@@ -560,6 +563,19 @@ impl Dispatcher {
                         Err(_) if !state["resume_recovery"].is_null() => {
                             return self.hold_launch("launch_unconfirmed", None);
                         }
+                        // A full supervisor says nothing about the conversation. Keep it.
+                        Err(err)
+                            if crate::ipc::launch_refused(&err)
+                                && err.to_string().contains(crate::supervisor::FULL) =>
+                        {
+                            state["launch_after"] =
+                                json!(millis()?.saturating_add(CAPACITY_RETRY_MS));
+                            inbox.set_manager(state)?;
+                            self.report_hold(
+                                "discord: dispatcher waits for a free session slot; stop an unused session to start it",
+                            );
+                            return Ok(());
+                        }
                         Err(err)
                             if crate::ipc::launch_refused(&err)
                                 && !state["resume_request"].is_null() =>
@@ -776,6 +792,17 @@ impl Dispatcher {
                     state["input"]["draft_retry"] = json!("prepared");
                     inbox.set_manager(state)?;
                     return Ok(());
+                }
+                if self.slot_scope.is_none() && never_submitted(input, &receipt) {
+                    let issued = field(input, "operation").split(':').nth(1);
+                    let issued = issued.and_then(|at| at.parse::<u64>().ok());
+                    let refusals = self.refusals.get();
+                    let wait = REFUSAL_RETRY_MS << refusals.min(6);
+                    if millis()? < issued.unwrap_or_default().saturating_add(wait) {
+                        return Ok(());
+                    }
+                    self.refusals.set(refusals.saturating_add(1));
+                    return inbox.requeue_refused();
                 }
                 if self.slot_scope.is_some() || input["composer"]["origin"]["voice"].is_object() {
                     admission_refusal = Some(receipt);
@@ -1485,7 +1512,7 @@ impl Dispatcher {
 
     /// A bound dispatcher that stopped or was deleted cannot take Discord input again. Once
     /// the supervisor verifies its exit, resume its conversation under a successor.
-    fn replace_exited(&self, inbox: &mut Inbox, state: Value) -> io::Result<()> {
+    fn replace_exited(&self, inbox: &mut Inbox, mut state: Value) -> io::Result<()> {
         self.idle_since.set(None);
         // Only a send that may have crossed the network needs readback.
         if inbox.turn_publications(&state)?.iter().any(|nonce| {
@@ -1526,6 +1553,22 @@ impl Dispatcher {
             "discord: dispatcher {} stopped; resuming its conversation under a successor",
             field(&state, "session")
         );
+        let input = &state["input"];
+        if self.slot_scope.is_none() && input.is_object() {
+            match self
+                .owner
+                .semantic_receipt(field(input, "operation"), field(&state, "session"))
+            {
+                Ok(receipt) if never_submitted(input, &receipt) => {
+                    inbox.requeue_refused()?;
+                    state = inbox.manager().clone();
+                }
+                Ok(_) => {}
+                // Only a deleted dispatcher has no answer to give. Ask any other again.
+                Err(err) if deleted_session(&err, field(&state, "session")) => {}
+                Err(err) => return Err(err),
+            }
+        }
         // Its DM may be half answered: tell the owner rather than replay it.
         let interrupted = field(&state["input"], "source_id").to_owned();
         self.checkpoint_retirement(
@@ -2002,6 +2045,7 @@ impl Dispatcher {
             if input["turn_id"].is_null() {
                 let id = field(input, "source_id").to_owned();
                 state["input"]["turn_id"] = json!(native_turn);
+                self.refusals.set(0);
                 if state["input"]["worker_wake"].is_null() {
                     inbox.settled_input(&id, state.clone())?;
                 } else {
@@ -3126,6 +3170,35 @@ fn quota_input_settled(state: &Value, turn: &Value) -> bool {
             })
 }
 
+fn deleted_session(err: &io::Error, session: &str) -> bool {
+    crate::ipc::refused_with(
+        err,
+        &format!("semantic_status: unknown session {session:?}"),
+    )
+}
+
+/// The broker refuses a message only before Claude submits it, so it can be sent again.
+fn never_submitted(input: &Value, receipt: &Value) -> bool {
+    let composer = &input["composer"];
+    let origin = &composer["origin"];
+    input["operation"].is_string()
+        && input["turn_id"].is_null()
+        && origin["voice"].is_null()
+        && origin["decision"].is_null()
+        && !super::late_mail::late_note(&input["worker_wake"])
+        && receipt["operation_id"] == input["operation"]
+        && receipt["session"] == composer["session"]
+        && receipt["session_instance"] == composer["session_instance"]
+        // Its supervisor names no dispatcher when it refused before reaching one.
+        && (receipt["agent"].is_null() && receipt["native_generation"].is_null()
+            || receipt["agent"] == "claude"
+                && receipt["native_generation"]
+                    == composer["manager_admission"]["binding"]["native_generation"])
+        && receipt["state"] == "rejected"
+        && receipt["rejection_code"].is_null()
+        && receipt["native_turn_id"].is_null()
+}
+
 fn exact_draft_refusal(input: &Value, receipt: &Value) -> bool {
     let composer = &input["composer"];
     let instance = &composer["session_instance"];
@@ -3652,6 +3725,12 @@ fn activation_direct_input(manager: &Value, runtime: &Value) -> Option<bool> {
 
 /// The quiet period before replacing a dispatcher that stopped soon after its own replacement.
 use crate::supervisor::manager::REPLACEMENT_BACKOFF_MS;
+
+/// How long after a refused message the same live dispatcher is offered it again.
+const REFUSAL_RETRY_MS: u64 = 5_000;
+
+/// How long a successor waits when every session slot is taken.
+const CAPACITY_RETRY_MS: u64 = 15_000;
 
 /// How long a hold lasts before Discord hears why.
 pub(super) const STALL_NOTICE_AFTER: Duration = Duration::from_secs(120);
@@ -4734,6 +4813,9 @@ mod tests {
                     }
                 }
                 "semantic_status" => {
+                    if self.refusal["unanswered"] == true {
+                        return json!({"op":"error","error_code":"internal","error":"receipt read failed"});
+                    }
                     json!({"op":"semantic_status","operation_id":request["operation_id"],
                     "semantic_receipt":if request["operation_id"] == self.refusal["operation_id"] {
                         self.refusal.clone()
@@ -4840,6 +4922,16 @@ mod tests {
     #[test]
     fn exited_bound_manager_holds_exact_input_and_newly_queued_dm() {
         owner_dm_after_draft(ReplyFixture::BoundExit);
+    }
+
+    #[test]
+    fn a_dm_the_live_dispatcher_never_received_is_sent_again() {
+        owner_dm_after_draft(ReplyFixture::Refused { exited: false });
+    }
+
+    #[test]
+    fn a_dm_a_stopped_dispatcher_never_received_waits_for_its_successor() {
+        owner_dm_after_draft(ReplyFixture::Refused { exited: true });
     }
 
     #[test]
@@ -5490,6 +5582,15 @@ mod tests {
 
     /// A supervisor that refuses every owner launch deterministically, recording each one.
     fn refusing_supervisor(dir: &Path, socket: &Path) -> RefusingSupervisor {
+        // A Claude predecessor that never wrote its transcript.
+        refusing_supervisor_with(dir, socket, "launch: No such file or directory")
+    }
+
+    fn refusing_supervisor_with(
+        dir: &Path,
+        socket: &Path,
+        refusal: &'static str,
+    ) -> RefusingSupervisor {
         let digest = format!("{:x}", Sha256::digest(dir.as_os_str().as_encoded_bytes()));
         let endpoint = format!("ep-{}", &digest[..8]);
         let listener = runtime::bind(socket).unwrap();
@@ -5531,9 +5632,8 @@ mod tests {
                                 .lock()
                                 .unwrap()
                                 .push(field(&request, "operation_id").to_owned());
-                            // A Claude predecessor that never wrote its transcript.
                             json!({"op":"error","operation_id":request["operation_id"],
-                                "error_code":"invalid_field","error":"launch: No such file or directory"})
+                                "error_code":"invalid_field","error":refusal})
                         }
                         op => panic!("unexpected supervisor request {op}"),
                     };
@@ -5819,6 +5919,59 @@ mod tests {
     }
 
     #[test]
+    fn a_full_supervisor_delays_the_successor_without_dropping_its_conversation() {
+        let dir =
+            crate::test_temp::root().join(format!("f-{}", &runtime::random_id().unwrap()[..12]));
+        runtime::private_dir(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let socket = dir.join("daemon.sock");
+        let cfg = Config(
+            json!({"version":1,"enabled":true,"name":"fixture","mode":"personal",
+            "installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400",
+            "daemon_socket":socket,"work_dir":dir,"manager_cli":"claude","supervisor":{"state_dir":dir}}),
+        );
+        let (done, launches, server) =
+            refusing_supervisor_with(&dir, &socket, "launch: session limit reached");
+        crate::manager_prompt::save(&dir, &"P".repeat(800)).unwrap();
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox.checkpoint("99").unwrap();
+        let dispatcher = Dispatcher::open(&cfg, &dir).unwrap().unwrap();
+        let launch = dispatcher.scope(&cfg)["launch"].clone();
+        let request = json!({"generation":1,
+            "replacement":crate::supervisor::manager::EXITED_REPLACEMENT,
+            "binding":{"provider":"claude","session":"ep/old","native_session_id":"conv"},
+            "expected_turn":{"state":"unknown","external_input":2}});
+        inbox
+            .set_manager(json!({"generation":2,"launch_operation":"launch:2:fixture",
+                "launch":launch,"manager_cli":"claude","resume_request":request}))
+            .unwrap();
+        inbox.admit(&source(&cfg, "101")).unwrap();
+        let api = MockDiscord {
+            source: std::cell::Cell::new(LiveSource::Exact).into(),
+            outcome: RefCell::new(Post::Acknowledged(Value::Null)),
+            posted: RefCell::new(Vec::new()),
+        };
+        let now = 1_000_000;
+        for attempt in 0..3 {
+            dispatcher.fixture_reply_clock(Some(now + attempt * CAPACITY_RETRY_MS));
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            dispatcher.tick(&cfg, &mut inbox, &api).unwrap();
+            assert_eq!(launches.lock().unwrap().len() as u64, attempt + 1);
+            let state = inbox.manager();
+            assert!(crate::supervisor::manager::native_resume(state).is_some());
+            assert!(state["successor_note"].is_null() && state["primary_failed"].is_null());
+        }
+        dispatcher.fixture_reply_clock(None);
+
+        done.store(true, Ordering::Relaxed);
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
+        server.join().unwrap();
+        drop(dispatcher);
+        drop(inbox);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_retry_after_the_backoff_launches_under_a_fresh_operation() {
         let dir =
             crate::test_temp::root().join(format!("o-{}", &runtime::random_id().unwrap()[..12]));
@@ -6065,6 +6218,12 @@ mod tests {
                 observed.composer["manager_admission"]["nonce"]
             );
             assert_eq!(inbox.manager()["input"]["source_id"], "101");
+            // Sent again after a refusal, it is still the same message to Discord.
+            inbox.requeue_refused().unwrap();
+            let waiting = inbox.message("101").clone();
+            assert_eq!(waiting["state"], "prepared");
+            let seen = inbox.admit(&source(&cfg, "101")).unwrap().unwrap();
+            assert_eq!(seen, waiting);
         } else {
             assert_eq!(observed.sends, 0);
             assert_eq!(replayed["state"], "accepted");
@@ -6156,6 +6315,7 @@ mod tests {
         QuotaRace,
         EarlyPublish,
         RetiredReplay,
+        Refused { exited: bool },
     }
 
     fn publish_bridge(
@@ -7136,7 +7296,9 @@ mod tests {
         }
         if matches!(
             fixture,
-            ReplyFixture::ExitAfterLostAck | ReplyFixture::ExitAfterThrottle
+            ReplyFixture::ExitAfterLostAck
+                | ReplyFixture::ExitAfterThrottle
+                | ReplyFixture::Refused { exited: true }
         ) {
             caps.extend([
                 "manager-retire",
@@ -7658,6 +7820,9 @@ mod tests {
                 }
             }
             ReplyFixture::StartupExit => unreachable!("startup fixture ends before admission"),
+            ReplyFixture::Refused { exited } => {
+                refused_dm_is_sent_again(&dispatcher, &cfg, inbox, &api, &state, exited);
+            }
             ReplyFixture::BoundExit => {
                 bound_exit_holds_receipts(&dispatcher, &cfg, inbox, &api, &state, &dir);
             }
@@ -7886,6 +8051,162 @@ mod tests {
         assert_eq!(fs::read(&ledger).unwrap(), prepared);
         assert_eq!(state.lock().unwrap().sends, 2);
         assert!(api.posted.borrow().is_empty());
+    }
+
+    /// The dispatcher's broker refused the message before Claude saw it.
+    fn refused_dm_is_sent_again(
+        dispatcher: &Dispatcher,
+        cfg: &Config,
+        mut inbox: Inbox,
+        api: &MockDiscord,
+        state: &Mutex<Record>,
+        exited: bool,
+    ) {
+        let input = inbox.manager()["input"].clone();
+        let nonce = input["composer"]["manager_admission"]["nonce"].clone();
+        {
+            let mut mock = state.lock().unwrap();
+            mock.input_observed = false;
+            mock.refusal = json!({"operation_id":input["operation"],"session":mock.row["id"],
+                "session_instance":input["composer"]["session_instance"],"state":"rejected",
+                "agent":"claude","native_generation":"native"});
+            if exited {
+                mock.row["status"]["Process"] = json!("exited");
+            }
+        }
+        if exited {
+            // An unanswered question is not an answer: keep the message until it is known.
+            let receipt = std::mem::take(&mut state.lock().unwrap().refusal);
+            state.lock().unwrap().refusal =
+                json!({"operation_id":input["operation"],"unanswered":true});
+            assert!(dispatcher.tick(cfg, &mut inbox, api).is_err());
+            assert_eq!(inbox.manager()["input"], input);
+            let session = field(inbox.manager(), "session");
+            for (reason, deleted) in [
+                (
+                    format!("semantic_status: unknown session {session:?}"),
+                    true,
+                ),
+                ("semantic_status: receipt read failed".to_owned(), false),
+            ] {
+                let answer = json!({"op":"error","error_code":"internal","error":reason});
+                assert_eq!(
+                    deleted_session(&crate::ipc::fixture_refusal(&answer), session),
+                    deleted
+                );
+            }
+            state.lock().unwrap().refusal = receipt;
+        } else {
+            // A refusal that just happened waits, so a lasting one cannot spin.
+            dispatcher.tick(cfg, &mut inbox, api).unwrap();
+            assert_eq!(inbox.manager()["input"], input);
+            dispatcher.fixture_reply_clock(Some(crate::ipc::spawn::now_ms() + REFUSAL_RETRY_MS));
+        }
+        dispatcher.tick(cfg, &mut inbox, api).unwrap();
+        let row = inbox.message("101");
+        assert_eq!(row["state"], "prepared");
+        assert_eq!(row["text"], "hello");
+        assert!(row["native_input_id"].is_null() && row["native_binding"].is_null());
+        assert!(inbox.manager()["input"].is_null());
+        assert_eq!(
+            inbox.manager()["retirement"]["request"]["replacement"],
+            if exited {
+                json!(crate::supervisor::manager::EXITED_REPLACEMENT)
+            } else {
+                Value::Null
+            }
+        );
+        // Nothing was interrupted, so the owner is not asked to check on it.
+        assert!(inbox.pending_publications().is_empty());
+        if !exited {
+            {
+                let mut mock = state.lock().unwrap();
+                mock.sends = 1;
+                mock.composer = Value::Null;
+            }
+            assert!(dispatcher.tick(cfg, &mut inbox, api).is_err());
+            assert_eq!(state.lock().unwrap().sends, 2);
+            let again = &inbox.manager()["input"];
+            assert_eq!(again["composer"]["manager_admission"]["nonce"], nonce);
+            assert_ne!(again["operation"], input["operation"]);
+            // Refused again, it waits longer.
+            let again = again.clone();
+            state.lock().unwrap().refusal["operation_id"] = again["operation"].clone();
+            let issued = field(&again, "operation").split(':').nth(1).unwrap();
+            let now: u64 = issued.parse().unwrap();
+            for (wait, waiting) in [(REFUSAL_RETRY_MS, true), (2 * REFUSAL_RETRY_MS, false)] {
+                dispatcher.fixture_reply_clock(Some(now + wait));
+                dispatcher.tick(cfg, &mut inbox, api).unwrap();
+                assert_eq!(
+                    inbox.manager()["input"] == again,
+                    waiting,
+                    "after {wait} ms"
+                );
+            }
+            dispatcher.fixture_reply_clock(None);
+        }
+    }
+
+    #[test]
+    fn only_a_message_that_never_reached_the_model_is_sent_again() {
+        let input = json!({"operation":"semantic:1:a","composer":{"session":"ep/dispatcher",
+            "session_instance":"instance","origin":{},
+            "manager_admission":{"binding":{"native_generation":"current"}}}});
+        let receipt = json!({"operation_id":"semantic:1:a","session":"ep/dispatcher","agent":"claude",
+            "session_instance":"instance","native_generation":"current","state":"rejected"});
+        assert!(never_submitted(&input, &receipt));
+        // Its supervisor refused it before any dispatcher saw it.
+        let mut unsent = receipt.clone();
+        unsent["agent"] = Value::Null;
+        unsent["native_generation"] = Value::Null;
+        assert!(never_submitted(&input, &unsent));
+        for (key, value) in [
+            ("operation_id", "semantic:2:b"),
+            ("session", "ep/other"),
+            ("session_instance", "previous"),
+            ("state", "outcome_unknown"),
+            ("state", "submitted"),
+            ("rejection_code", "structured_unsupported"),
+            ("native_turn_id", "turn"),
+            ("native_generation", "replaced"),
+            ("agent", "codex"),
+        ] {
+            let mut changed = receipt.clone();
+            changed[key] = json!(value);
+            assert!(!never_submitted(&input, &changed), "{key}");
+        }
+        for (path, value) in [
+            ("/turn_id", json!("turn")),
+            ("/composer/origin/voice", json!({"call_id":"call"})),
+            ("/composer/origin/decision", json!({"nonce":"n"})),
+        ] {
+            let mut changed = input.clone();
+            changed["turn_id"] = Value::Null;
+            changed["composer"]["origin"] = json!({"voice":null,"decision":null});
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(!never_submitted(&changed, &receipt), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_refused_worker_wake_returns_its_note_to_the_queue() {
+        let dir = crate::test_temp::root().join(format!("w-{}", runtime::random_id().unwrap()));
+        runtime::private_dir(&dir).unwrap();
+        let cfg = Config(
+            json!({"installation_id":"fixture","application_id":"200","owner_id":"300","dm_channel_id":"400"}),
+        );
+        let mut inbox = Inbox::open(&dir, &cfg).unwrap();
+        inbox
+            .set_manager(
+                json!({"generation":1,"worker_wakes":{"refused":true,"seen":true},
+                "input":{"source_id":"101","worker_wake":{"key":"refused"}}}),
+            )
+            .unwrap();
+        inbox.requeue_refused().unwrap();
+        assert!(inbox.manager()["input"].is_null());
+        assert_eq!(inbox.manager()["worker_wakes"], json!({"seen":true}));
+        drop(inbox);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A missing daemon socket proves nothing about the dispatcher, which may still be running.

@@ -55,18 +55,27 @@ const loseObservation = () => {
   activeTurn = '';
   finishRecovery(false);
 };
+// A busy host can delay a check past its deadline. Waiting is not a refusal.
+const settled = async ($, path, body) => {
+  for (let tries = 0; ; tries++) {
+    const response = await runtime($, path, body);
+    if (response.status !== 503 || tries === 20 || revoked) return response;
+    await $.clock.sleep(250);
+    if (!(await report($)).ok) return response;
+  }
+};
 const observe = async ($, path, body) => {
   if (!config.native_turns || revalidating) return;
   const observed = observation;
   try {
-    if ((await runtime($, path, body)).ok) return;
+    if ((await settled($, path, body)).ok) return;
   } catch {}
   if (managerMode()) await retire($);
   else if (!revoked && observed === observation) loseObservation();
 };
 const attest = async ($, path, body) => {
   try {
-    const response = await runtime($, path, body);
+    const response = await settled($, path, body);
     if (!response.ok) { await retire($); return null; }
     return { value: JSON.parse(response.text) };
   } catch { await retire($); return null; }
@@ -132,6 +141,7 @@ export function register(on) {
     if (machine) {
       if (!owned(event) || !event.text.startsWith(envelopePrefix) || next.signal.aborted) return { drop: 'Unattested machine input envelope' };
       const proof = await attest($, '/manager-prompt', { text: event.text });
+      if (next.signal.aborted) return { drop: 'Swarm native prompt was canceled' };
       if (!proof || !proof.value?.nonce || admissions.has(proof.value.nonce)) return { drop: 'Unattested or repeated machine input envelope' };
       admissions.set(proof.value.nonce, event.text);
       admittedNonce=proof.value.nonce;
