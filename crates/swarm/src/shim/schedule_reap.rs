@@ -211,6 +211,7 @@ pub(super) mod tests {
                 mouse: crate::terminal_mouse::Tracker::new(crate::terminal_mouse::Modes::at_reset()),
                 subscriber: None,
                 agy_pending: None,
+                output_at: std::time::Instant::now(),
             }),
             control: std::sync::Mutex::new(0),
             generation: 1.into(),

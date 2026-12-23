@@ -141,6 +141,7 @@ export function register(on) {
     if (machine) {
       if (!owned(event) || !event.text.startsWith(envelopePrefix) || next.signal.aborted) return { drop: 'Unattested machine input envelope' };
       const proof = await attest($, '/manager-prompt', { text: event.text });
+      if (next.signal.aborted) return { drop: 'Swarm native prompt was canceled' };
       if (!proof || !proof.value?.nonce || admissions.has(proof.value.nonce)) return { drop: 'Unattested or repeated machine input envelope' };
       admissions.set(proof.value.nonce, event.text);
       admittedNonce=proof.value.nonce;

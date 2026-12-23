@@ -1847,6 +1847,38 @@ impl Session {
         self.semantic_send_inner(request, session, state, None)
     }
 
+    fn reports_unsent(&self, body: &Value) -> bool {
+        self.is_discord_manager()
+            && !self.manager["discussion_slot"].is_string()
+            && codex_receipt::plain(&body["origin"])
+    }
+
+    /// The dispatcher never received this complete request, so `record_unsent` may close it.
+    pub(super) fn unbind_undelivered(&self, operation: &str, body: &Value, state: &super::State) {
+        if self.reports_unsent(body) {
+            let _operation = state.lock_operation(operation);
+            let _ = codex_receipt::unbind(&state.root, operation);
+        }
+    }
+
+    /// A plain message refused before its operation was bound never reached the dispatcher.
+    /// Record that, or its connector waits for a receipt that cannot come. The others retry
+    /// their own operation, which this would close.
+    pub(super) fn record_unsent(
+        &self,
+        operation: &str,
+        session: &str,
+        body: &Value,
+        state: &super::State,
+    ) {
+        if !self.reports_unsent(body) {
+            return;
+        }
+        let _operation = state.lock_operation(operation);
+        let current = codex_receipt::provider_instance(&self.agent, &self.token);
+        let _ = codex_receipt::reject_unadmitted(&state.root, operation, session, &current, body);
+    }
+
     fn semantic_send_inner(
         &self,
         request: &Value,
@@ -2072,7 +2104,7 @@ impl Session {
         if scheduled.is_none() && self.manager.is_null() {
             self.semantic_target()?;
         }
-        let mut shim = self.dial()?;
+        let sent = self.dial().and_then(|mut shim| {
         shim.set_read_timeout(Some(Duration::from_secs(if self.agent == "agy" {
             12
         } else {
@@ -2086,6 +2118,15 @@ impl Session {
                 "manager_admission":body["manager_admission"],"composer_send":body
             }),
         )?;
+        Ok(shim)
+        });
+        let mut shim = match sent {
+            Ok(shim) => shim,
+            Err(err) => {
+                self.unbind_undelivered(operation, body, state);
+                return Err(err);
+            }
+        };
         let reply = runtime::read_control(&mut shim)?;
         if reply["type"] != "semantic_result" {
             return Err(io::Error::other(field(&reply, "error").to_owned()));

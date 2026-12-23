@@ -400,10 +400,12 @@ for (const fault of ['refused', 'retired']) {
   assert.deepEqual(f.events().map(c => c.path), ['/manager-tool-complete']);
 }
 // A stalled host delays the check of a prompt. Waiting for it must not retire the dispatcher.
-async function busyPrompt(refusals, status = 503) {
+async function busyPrompt(refusals, status = 503, cancel = false) {
   const f = await fixture(true, true);
+  const person = new AbortController();
+  f.next.signal = person.signal;
   let left = refusals, asked = 0;
-  f.$.clock.sleep = async () => {};
+  f.$.clock.sleep = async () => { if (cancel) person.abort(); };
   f.response('/manager-prompt', async () => {
     asked++;
     return left-- > 0 ? {ok:false, status, text:'null'} : {ok:true, status:200, text:'{"nonce":"' + 'a'.repeat(64) + '"}'};
@@ -420,6 +422,9 @@ async function busyPrompt(refusals, status = 503) {
   const stuck = await busyPrompt(Infinity);
   assert(stuck.result.drop && stuck.f.canceled(), 'an endless hold must still retire');
   assert(stuck.asked() <= 41);
+  const canceled = await busyPrompt(1, 503, true);
+  assert(canceled.result.drop, 'a prompt canceled while it waited was still submitted');
+  assert(!canceled.f.canceled());
   const refused = await busyPrompt(1, 409);
   assert(refused.result.drop && refused.f.canceled());
   assert.equal(refused.asked(), 1);

@@ -658,6 +658,9 @@ impl Inbox {
         } else if !old["last_cancelled"].is_null() {
             receipt["last_cancelled"] = old["last_cancelled"].clone();
         }
+        if !old["replayed_from"].is_null() && old["revision"] == receipt["revision"] {
+            receipt["replayed_from"] = old["replayed_from"].clone();
+        }
         if old["state"] == "withdrawn" || old == &receipt {
             return Ok((old == &receipt).then(|| old.clone()));
         }

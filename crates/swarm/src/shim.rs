@@ -177,6 +177,7 @@ struct ScreenState {
     mouse: crate::terminal_mouse::Tracker,
     subscriber: Option<Subscriber>,
     agy_pending: Option<agy_permission::Pending>,
+    output_at: Instant,
 }
 
 struct Subscriber {
@@ -877,6 +878,7 @@ fn serve(dir: &Path) -> io::Result<()> {
             mouse: crate::terminal_mouse::Tracker::new(crate::terminal_mouse::Modes::at_reset()),
             subscriber: None,
             agy_pending: None,
+            output_at: Instant::now(),
         }),
         control: Mutex::new(0),
         generation: AtomicU64::new(1),
@@ -1345,6 +1347,7 @@ fn drain(state: Arc<State>, pending: Option<Arc<PendingStatus>>, replies: SyncSe
         }
         let mut screen = state.screen.lock().unwrap();
         screen.parser.process(&bytes[..n]);
+        screen.output_at = Instant::now();
         // The screen emulator collapses conflicting DEC mouse modes to a single
         // effective mode. The attach controller also needs the full native mask.
         let subscriber = screen.subscriber.as_ref().map(|sub| sub.replies.clone());

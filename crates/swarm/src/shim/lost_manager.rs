@@ -4,32 +4,32 @@ use super::*;
 
 use crate::providers::claude_input::Custody;
 
-/// How long a running turn may finish, or silent plugins may answer again.
-const TURN_GRACE: Duration = Duration::from_secs(120);
+/// How long silent plugins may take to answer again, or a turn to show it is still working.
+const GRACE: Duration = Duration::from_secs(120);
 
 pub(super) fn stop(state: &State, since: &mut Option<Instant>) {
-    let custody = match &state.claude_broker {
-        Some(broker) if state.manager => broker.custody(),
-        _ => Custody::Live,
-    };
-    if custody == Custody::Live {
-        *since = None;
+    let Some(broker) = state.claude_broker.as_ref().filter(|_| state.manager) else {
         return;
-    }
-    let waited = since.get_or_insert_with(Instant::now).elapsed() >= TURN_GRACE;
-    // Hold the terminal so nobody attaches between this check and the stop.
+    };
+    // Hold the terminal so nobody attaches between these checks and the stop.
     let Ok(owner) = state.control.try_lock() else {
         return;
     };
-    if *owner != 0 || manager_terminal::unresolved(state) {
+    let custody = broker.custody();
+    if custody == Custody::Live || *owner != 0 || manager_terminal::unresolved(state) {
+        *since = None;
         return;
     }
-    let idle = || {
-        runtime::read_json(&state.dir.join("observation.json")).is_ok_and(|observed| {
-            observed["token"] == state.token && observed["status"]["Turn"] == "idle"
-        })
-    };
-    if waited || custody == (Custody::Lost { settled: true }) && idle() {
+    let waited = since.get_or_insert_with(Instant::now).elapsed() >= GRACE;
+    let observed = runtime::read_json(&state.dir.join("observation.json")).unwrap_or(Value::Null);
+    let status = &observed["status"];
+    if matches!(field(status, "Interaction"), "permission" | "prompt") {
+        return;
+    }
+    let idle = observed["token"] == state.token && status["Turn"] == "idle";
+    // A working turn keeps drawing. One that has stopped drawing will not finish either.
+    let silent = state.screen.lock().unwrap().output_at.elapsed() >= GRACE;
+    if idle && custody == (Custody::Lost { settled: true }) || waited && (idle || silent) {
         let _ = terminate(state);
     }
 }
@@ -47,7 +47,11 @@ mod tests {
     }
 
     fn turn(state: &State, turn: &str) {
-        let observed = json!({"token":"token","status":{"Process":"running","Turn":turn,"Interaction":"none"}});
+        observe(state, turn, "none");
+    }
+
+    fn observe(state: &State, turn: &str, interaction: &str) {
+        let observed = json!({"token":"token","status":{"Process":"running","Turn":turn,"Interaction":interaction}});
         runtime::write_json(&state.dir.join("observation.json"), &observed).unwrap();
     }
 
@@ -118,14 +122,44 @@ mod tests {
     }
 
     #[test]
-    fn a_running_turn_gets_time_to_finish_but_not_forever() {
+    fn a_turn_still_producing_output_is_left_to_finish() {
         check("turn", |state, since| {
             turn(state, "active");
             stop(state, since);
             assert!(!stopped(state));
-            *since = Some(Instant::now() - TURN_GRACE);
+            *since = Some(Instant::now() - GRACE);
+            stop(state, since);
+            assert!(!stopped(state), "a working turn was interrupted");
+            state.screen.lock().unwrap().output_at = Instant::now() - GRACE;
             stop(state, since);
             assert!(stopped(state));
+        });
+    }
+
+    #[test]
+    fn a_question_waiting_for_a_person_is_not_an_idle_dispatcher() {
+        check("question", |state, since| {
+            observe(state, "idle", "permission");
+            stop(state, since);
+            assert!(!stopped(state));
+            *since = Some(Instant::now() - GRACE);
+            state.screen.lock().unwrap().output_at = Instant::now() - GRACE;
+            stop(state, since);
+            assert!(!stopped(state), "the question was discarded");
+        });
+    }
+
+    #[test]
+    fn time_spent_attached_does_not_count_as_silence() {
+        check("detach", |state, since| {
+            turn(state, "active");
+            state.screen.lock().unwrap().output_at = Instant::now() - GRACE;
+            *since = Some(Instant::now() - GRACE);
+            *state.control.lock().unwrap() = 7;
+            stop(state, since);
+            *state.control.lock().unwrap() = 0;
+            stop(state, since);
+            assert!(!stopped(state));
         });
     }
 }

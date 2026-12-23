@@ -301,6 +301,13 @@ impl State {
             .live(&self.endpoint, field(request, "session_id"))
     }
 
+    fn lock_operation(&self, operation: &str) -> std::sync::MutexGuard<'_, ()> {
+        let digest = Sha256::digest(operation);
+        self.operation_locks[usize::from(digest[0]) % self.operation_locks.len()]
+            .lock()
+            .unwrap()
+    }
+
     fn session(&self, request: &Value) -> io::Result<Arc<Session>> {
         let id = field(request, "session_id");
         let Some((endpoint, local)) = id.split_once('/') else {
@@ -2044,7 +2051,10 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
                     Err(err) if session.requires_worker_origin_cap() && err.kind() == io::ErrorKind::Interrupted => {
                         return reply(&writer,state,json!({"op":"error","operation_id":operation,"error_code":"outcome_unknown","error":"Current connector authorization is unconfirmed; inspect --status"}));
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        session.record_unsent(operation, field(&request,"session_id"), body, state);
+                        return Err(err);
+                    }
                 };
                 let response = match field(&receipt,"state") {
                     "native_accepted" | "submitted" | "completed" | "failed" | "cancelled" | "declined" => json!({"op":"ok","operation_id":operation}),
@@ -2576,6 +2586,57 @@ mod manager_reservation_tests {
         assert!(!has_slot(SESSION_LIMIT, false));
         assert!(has_slot(SESSION_LIMIT, true));
         assert!(!has_slot(SESSION_LIMIT + DISPATCHER_SLOTS, true));
+    }
+
+    #[test]
+    fn a_plain_message_refused_before_it_was_bound_is_known_to_be_unsent() -> io::Result<()> {
+        use crate::providers::codex_receipt;
+        let root = crate::test_temp::root().join(runtime::random_id()?);
+        let (id, token) = (runtime::random_id()?, runtime::random_id()?);
+        let dir = root.join("sessions").join(&id);
+        runtime::private_dir(&root)?;
+        runtime::private_dir(&root.join("sessions"))?;
+        runtime::private_dir(&dir)?;
+        runtime::write_json(
+            &dir.join("session.json"),
+            &json!({"schema":1,"id":id,"token":token,"created_at":"now","name":"fixture",
+                "cwd":dir,"provider":{"name":"claude","mode":"managed"},
+                "manager":{"launch":{"manager":{"conversation_id":"discord-teammate-fixture"}}}}),
+        )?;
+        let session = Session::load(dir)?;
+        let state = fixture(&root, BTreeMap::new());
+        let body = json!({"session":"ep/manager","text":"hello","origin":{"message_id":"101"},
+            "session_instance":codex_receipt::provider_instance("claude", &token)});
+        let recorded = |body: &Value, bound: bool| {
+            let operation = codex_receipt::operation()?;
+            if bound {
+                let instance = field(body, "session_instance");
+                codex_receipt::bind(&root, &operation, "ep/manager", instance, "hello")?;
+            }
+            session.record_unsent(&operation, "ep/manager", body, &state);
+            codex_receipt::unadmitted_rejection(&root, &operation, "ep/manager")
+        };
+        assert_eq!(recorded(&body, false)?.unwrap()["state"], "rejected");
+        assert!(recorded(&body, true)?.is_none(), "it may have been sent");
+        let operation = codex_receipt::operation()?;
+        let instance = field(&body, "session_instance");
+        codex_receipt::bind(&root, &operation, "ep/manager", instance, "hello")?;
+        session.unbind_undelivered(&operation, &body, &state);
+        session.record_unsent(&operation, "ep/manager", &body, &state);
+        let refused = codex_receipt::unadmitted_rejection(&root, &operation, "ep/manager")?;
+        assert_eq!(refused.unwrap()["state"], "rejected");
+        // These retry their own operation, so it must stay usable.
+        for (key, value) in [
+            ("voice", json!({"key":"value"})),
+            ("decision", json!({"key":"value"})),
+            ("worker_wake", json!({"key":"value"})),
+            ("request_id", json!("mail_note")),
+        ] {
+            let mut retried = body.clone();
+            retried["origin"][key] = value;
+            assert!(recorded(&retried, false)?.is_none(), "{key}");
+        }
+        fs::remove_dir_all(root)
     }
 
     pub(super) fn fixture(root: &std::path::Path, rows: BTreeMap<String, Arc<Session>>) -> State {

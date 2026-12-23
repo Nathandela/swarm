@@ -8,11 +8,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const MAX_RECORDS: usize = 1024;
+/// What one more input and its turn may record.
+const TURN_RECORDS: usize = 16;
 
 pub(crate) struct Ledger {
     file: PathBuf,
     data: Value,
     write_failed: bool,
+    exhausted: bool,
 }
 
 impl Ledger {
@@ -46,6 +49,7 @@ impl Ledger {
             file,
             data,
             write_failed: false,
+            exhausted: false,
         })
     }
 
@@ -127,20 +131,42 @@ impl Ledger {
 
     /// No later evidence can clear this ledger.
     pub(crate) fn blocked(&self) -> bool {
-        self.write_failed || self.data["blocked"] != false
+        self.write_failed || self.exhausted || self.data["blocked"] != false
     }
 
-    /// Forget an input that never reached the transcript, so it can be admitted again.
-    pub(crate) fn release(&mut self, operation: &str, nonce: &str) -> io::Result<()> {
+    #[cfg(test)]
+    pub(crate) fn fixture_append(&mut self) {
+        let mut next = self.data.clone();
+        for prepared in next["prepared"].as_object_mut().unwrap().values_mut() {
+            prepared["message_id"] = json!("message");
+        }
+        self.commit(next).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_fill(&mut self) {
+        let mut next = self.data.clone();
+        for id in 1..MAX_RECORDS - 8 {
+            next["calls"][id.to_string()] = json!({});
+        }
+        self.commit(next).unwrap();
+    }
+
+    /// Forget an input so it can be admitted again. False if it reached the transcript.
+    pub(crate) fn release(&mut self, operation: &str, nonce: &str) -> io::Result<bool> {
         let prior = &self.data["prepared"][nonce];
-        if prior["operation_id"] != operation || !prior["message_id"].is_null() {
-            return Ok(());
+        if prior["operation_id"] != operation {
+            return Ok(true);
+        }
+        if !prior["message_id"].is_null() {
+            return Ok(false);
         }
         let mut next = self.data.clone();
         if let Some(prepared) = next["prepared"].as_object_mut() {
             prepared.shift_remove(nonce);
         }
-        self.commit(next)
+        self.commit(next)?;
+        Ok(true)
     }
 
     pub(crate) fn prepare(
@@ -150,8 +176,15 @@ impl Ledger {
         text: &str,
         external: u64,
     ) -> io::Result<bool> {
+        // Only the next input gives up a full ledger. The last answer may still be on its way.
+        if self.data["binding"]["provider"] == "claude"
+            && records(&self.data) + TURN_RECORDS > MAX_RECORDS
+        {
+            self.exhausted = true;
+        }
         if self.write_failed
             || self.data["blocked"] != false
+            || self.exhausted
             || self.data["system_error"] == true
             || self.data["external_input"] != external
             || !is_hash(nonce)
@@ -382,11 +415,7 @@ impl Ledger {
     }
 
     fn commit(&mut self, next: Value) -> io::Result<()> {
-        let existing: usize = ["prepared", "turns", "calls", "messages"]
-            .iter()
-            .map(|key| next[*key].as_object().unwrap().len())
-            .sum();
-        if existing > MAX_RECORDS {
+        if records(&next) > MAX_RECORDS {
             return Err(refusal("manager evidence exceeds its capacity"));
         }
         if self.write_failed {
@@ -398,6 +427,13 @@ impl Ledger {
         self.data = next;
         Ok(())
     }
+}
+
+fn records(data: &Value) -> usize {
+    ["prepared", "turns", "calls", "messages"]
+        .iter()
+        .map(|key| data[*key].as_object().unwrap().len())
+        .sum()
 }
 
 fn withdrawal_marker(data: &Value, operation: &str, certificate: &Value) -> io::Result<Value> {

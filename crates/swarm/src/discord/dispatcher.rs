@@ -207,6 +207,8 @@ pub(super) struct Dispatcher {
     launch_hold: std::cell::Cell<Option<(&'static str, Option<u64>)>>,
     protocol_hold: std::cell::Cell<Option<&'static str>>,
     blocked_since: std::cell::Cell<Option<Instant>>,
+    /// Refusals since a dispatcher last took an input.
+    refusals: std::cell::Cell<u32>,
     claude_hold: std::cell::Cell<Option<(crate::providers::claude_input::ManagerHold, Instant)>>,
     parked: std::cell::Cell<bool>,
     native_verified_at: std::cell::Cell<Option<u64>>,
@@ -270,6 +272,7 @@ impl Dispatcher {
             launch_hold: Default::default(),
             protocol_hold: Default::default(),
             blocked_since: Default::default(),
+            refusals: Default::default(),
             claude_hold: Default::default(),
             native_verified_at: Default::default(),
             parked: Default::default(),
@@ -792,15 +795,14 @@ impl Dispatcher {
                 }
                 if self.slot_scope.is_none() && never_submitted(input, &receipt) {
                     let issued = field(input, "operation").split(':').nth(1);
-                    let retry_at = issued
-                        .and_then(|at| at.parse::<u64>().ok())
-                        .unwrap_or_default()
-                        .saturating_add(REFUSAL_RETRY_MS);
-                    return if millis()? < retry_at {
-                        Ok(())
-                    } else {
-                        inbox.requeue_refused()
-                    };
+                    let issued = issued.and_then(|at| at.parse::<u64>().ok());
+                    let refusals = self.refusals.get();
+                    let wait = REFUSAL_RETRY_MS << refusals.min(6);
+                    if millis()? < issued.unwrap_or_default().saturating_add(wait) {
+                        return Ok(());
+                    }
+                    self.refusals.set(refusals.saturating_add(1));
+                    return inbox.requeue_refused();
                 }
                 if self.slot_scope.is_some() || input["composer"]["origin"]["voice"].is_object() {
                     admission_refusal = Some(receipt);
@@ -1552,15 +1554,20 @@ impl Dispatcher {
             field(&state, "session")
         );
         let input = &state["input"];
-        if self.slot_scope.is_none()
-            && input.is_object()
-            && self
+        if self.slot_scope.is_none() && input.is_object() {
+            match self
                 .owner
                 .semantic_receipt(field(input, "operation"), field(&state, "session"))
-                .is_ok_and(|receipt| never_submitted(input, &receipt))
-        {
-            inbox.requeue_refused()?;
-            state = inbox.manager().clone();
+            {
+                Ok(receipt) if never_submitted(input, &receipt) => {
+                    inbox.requeue_refused()?;
+                    state = inbox.manager().clone();
+                }
+                Ok(_) => {}
+                // Only a deleted dispatcher has no answer to give. Ask any other again.
+                Err(err) if deleted_session(&err, field(&state, "session")) => {}
+                Err(err) => return Err(err),
+            }
         }
         // Its DM may be half answered: tell the owner rather than replay it.
         let interrupted = field(&state["input"], "source_id").to_owned();
@@ -2038,6 +2045,7 @@ impl Dispatcher {
             if input["turn_id"].is_null() {
                 let id = field(input, "source_id").to_owned();
                 state["input"]["turn_id"] = json!(native_turn);
+                self.refusals.set(0);
                 if state["input"]["worker_wake"].is_null() {
                     inbox.settled_input(&id, state.clone())?;
                 } else {
@@ -3162,6 +3170,13 @@ fn quota_input_settled(state: &Value, turn: &Value) -> bool {
             })
 }
 
+fn deleted_session(err: &io::Error, session: &str) -> bool {
+    crate::ipc::refused_with(
+        err,
+        &format!("semantic_status: unknown session {session:?}"),
+    )
+}
+
 /// The broker refuses a message only before Claude submits it, so it can be sent again.
 fn never_submitted(input: &Value, receipt: &Value) -> bool {
     let composer = &input["composer"];
@@ -3174,9 +3189,11 @@ fn never_submitted(input: &Value, receipt: &Value) -> bool {
         && receipt["operation_id"] == input["operation"]
         && receipt["session"] == composer["session"]
         && receipt["session_instance"] == composer["session_instance"]
-        && receipt["agent"] == "claude"
-        && receipt["native_generation"]
-            == composer["manager_admission"]["binding"]["native_generation"]
+        // Its supervisor names no dispatcher when it refused before reaching one.
+        && (receipt["agent"].is_null() && receipt["native_generation"].is_null()
+            || receipt["agent"] == "claude"
+                && receipt["native_generation"]
+                    == composer["manager_admission"]["binding"]["native_generation"])
         && receipt["state"] == "rejected"
         && receipt["rejection_code"].is_null()
         && receipt["native_turn_id"].is_null()
@@ -4796,6 +4813,9 @@ mod tests {
                     }
                 }
                 "semantic_status" => {
+                    if self.refusal["unanswered"] == true {
+                        return json!({"op":"error","error_code":"internal","error":"receipt read failed"});
+                    }
                     json!({"op":"semantic_status","operation_id":request["operation_id"],
                     "semantic_receipt":if request["operation_id"] == self.refusal["operation_id"] {
                         self.refusal.clone()
@@ -6198,6 +6218,12 @@ mod tests {
                 observed.composer["manager_admission"]["nonce"]
             );
             assert_eq!(inbox.manager()["input"]["source_id"], "101");
+            // Sent again after a refusal, it is still the same message to Discord.
+            inbox.requeue_refused().unwrap();
+            let waiting = inbox.message("101").clone();
+            assert_eq!(waiting["state"], "prepared");
+            let seen = inbox.admit(&source(&cfg, "101")).unwrap().unwrap();
+            assert_eq!(seen, waiting);
         } else {
             assert_eq!(observed.sends, 0);
             assert_eq!(replayed["state"], "accepted");
@@ -8048,7 +8074,29 @@ mod tests {
                 mock.row["status"]["Process"] = json!("exited");
             }
         }
-        if !exited {
+        if exited {
+            // An unanswered question is not an answer: keep the message until it is known.
+            let receipt = std::mem::take(&mut state.lock().unwrap().refusal);
+            state.lock().unwrap().refusal =
+                json!({"operation_id":input["operation"],"unanswered":true});
+            assert!(dispatcher.tick(cfg, &mut inbox, api).is_err());
+            assert_eq!(inbox.manager()["input"], input);
+            let session = field(inbox.manager(), "session");
+            for (reason, deleted) in [
+                (
+                    format!("semantic_status: unknown session {session:?}"),
+                    true,
+                ),
+                ("semantic_status: receipt read failed".to_owned(), false),
+            ] {
+                let answer = json!({"op":"error","error_code":"internal","error":reason});
+                assert_eq!(
+                    deleted_session(&crate::ipc::fixture_refusal(&answer), session),
+                    deleted
+                );
+            }
+            state.lock().unwrap().refusal = receipt;
+        } else {
             // A refusal that just happened waits, so a lasting one cannot spin.
             dispatcher.tick(cfg, &mut inbox, api).unwrap();
             assert_eq!(inbox.manager()["input"], input);
@@ -8081,6 +8129,20 @@ mod tests {
             let again = &inbox.manager()["input"];
             assert_eq!(again["composer"]["manager_admission"]["nonce"], nonce);
             assert_ne!(again["operation"], input["operation"]);
+            // Refused again, it waits longer.
+            let again = again.clone();
+            state.lock().unwrap().refusal["operation_id"] = again["operation"].clone();
+            let issued = field(&again, "operation").split(':').nth(1).unwrap();
+            let now: u64 = issued.parse().unwrap();
+            for (wait, waiting) in [(REFUSAL_RETRY_MS, true), (2 * REFUSAL_RETRY_MS, false)] {
+                dispatcher.fixture_reply_clock(Some(now + wait));
+                dispatcher.tick(cfg, &mut inbox, api).unwrap();
+                assert_eq!(
+                    inbox.manager()["input"] == again,
+                    waiting,
+                    "after {wait} ms"
+                );
+            }
             dispatcher.fixture_reply_clock(None);
         }
     }
@@ -8093,6 +8155,11 @@ mod tests {
         let receipt = json!({"operation_id":"semantic:1:a","session":"ep/dispatcher","agent":"claude",
             "session_instance":"instance","native_generation":"current","state":"rejected"});
         assert!(never_submitted(&input, &receipt));
+        // Its supervisor refused it before any dispatcher saw it.
+        let mut unsent = receipt.clone();
+        unsent["agent"] = Value::Null;
+        unsent["native_generation"] = Value::Null;
+        assert!(never_submitted(&input, &unsent));
         for (key, value) in [
             ("operation_id", "semantic:2:b"),
             ("session", "ep/other"),

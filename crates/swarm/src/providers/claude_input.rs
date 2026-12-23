@@ -21,7 +21,7 @@ const HEARTBEAT: Duration = Duration::from_secs(2);
 const HANDOFF: Duration = Duration::from_secs(3);
 const NATIVE_SUBMIT: &str = "const pending = $.prompt.submit({ text: message.text });";
 const TIMED_SUBMIT: &str = r#"if (!Number.isSafeInteger(message.expires_ms) || Date.now() >= message.expires_ms) {
-          await request($, '/exchange', { operation_id: message.operation_id, state: 'uncertain' });
+          await request($, '/exchange', { operation_id: message.operation_id, state: 'expired' });
           return;
         }
         const pending = $.prompt.submit({ text: message.text });"#;
@@ -112,6 +112,8 @@ struct Pending {
     intent: String,
     result: Value,
     claimed: bool,
+    /// Never submitted, and waiting for that to be recorded.
+    refused: bool,
     hold: Option<Effect>,
 }
 
@@ -260,8 +262,12 @@ impl Broker {
     }
 
     pub(crate) fn custody(&self) -> Custody {
-        let joined = self.joined.lock().unwrap();
-        if joined.revoked
+        let mut joined = self.joined.lock().unwrap();
+        let refused = joined.operations.iter().filter(|(_, entry)| entry.refused);
+        for operation in refused.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
+            let _ = self.reject(&mut joined, &operation);
+        }
+        let custody = if joined.revoked
             || joined
                 .proof
                 .as_ref()
@@ -274,11 +280,25 @@ impl Broker {
             Custody::Silent
         } else {
             Custody::Live
+        };
+        // Its connector can only replace a dispatcher it bound and is not already retiring.
+        if custody != Custody::Live
+            && !crate::discord::connector_intent(&self.manager).is_ok_and(|intent| {
+                let manager = &intent["manager"];
+                manager["binding"]["native_generation"] == self.generation
+                    && manager["retirement"].is_null()
+            })
+        {
+            return Custody::Live;
         }
+        custody
     }
 
     #[cfg(test)]
     pub(crate) fn fixture_retired(dir: &Path) -> Arc<Self> {
+        let (manager, composer, _) =
+            receipt::voice_fixture(&dir.join("connector"), "claude").unwrap();
+        let native = &composer["manager_admission"]["binding"]["native_generation"];
         Arc::new(Self {
             dir: dir.to_owned(),
             supervisor: dir.to_owned(),
@@ -286,10 +306,10 @@ impl Broker {
             installation: String::new(),
             token: String::new(),
             auth: String::new(),
-            generation: String::new(),
+            generation: native.as_str().unwrap().into(),
             provider_version: String::new(),
             session: String::new(),
-            manager: Value::Null,
+            manager,
             sender_name: SENDER.into(),
             joined: Mutex::new(Joined {
                 revoked: true,
@@ -313,6 +333,7 @@ impl Broker {
                 intent: String::new(),
                 result: Value::Null,
                 claimed: true,
+                refused: false,
                 hold: None,
             },
         );
@@ -439,26 +460,32 @@ impl Broker {
                 &composer,
             )?;
         }
-        receipt::fence_for(
+        let result = self.outcome(operation, session, &native, &origin, "outcome_unknown");
+        let saved = receipt::fence_for(
             &self.dir,
             operation,
             session,
             &self.token,
             &native,
             "claude",
-        )?;
-        let result = self.outcome(operation, session, &native, &origin, "outcome_unknown");
-        receipt::save(&self.dir, operation, &intent, &result)?;
+        )
+        .and_then(|_| receipt::save(&self.dir, operation, &intent, &result));
+        let refused = saved.is_err();
+        if refused && (!manager || !origin["voice"].is_null() || !origin["decision"].is_null()) {
+            return saved.map(|()| result);
+        }
         joined.operations.insert(
             operation.into(),
             Pending {
                 composer,
                 intent,
                 result: result.clone(),
-                claimed: false,
+                claimed: refused,
+                refused,
                 hold: None,
             },
         );
+        saved?;
         let (mut joined, _) = self
             .progress
             .wait_timeout_while(joined, Duration::from_secs(3), |state| {
@@ -591,6 +618,7 @@ impl Broker {
                     .iter()
                     .find(|(_, entry)| {
                         entry.claimed
+                            && !entry.refused
                             && codex_proof::claude::envelope(
                                 field(&entry.composer["manager_admission"], "nonce"),
                                 field(&entry.composer, "text"),
@@ -692,7 +720,18 @@ impl Broker {
             else {
                 return Err(refused());
             };
-            let disposition = field(req, "state");
+            let disposition = match field(req, "state") {
+                // Speech and decisions reconcile an unknown outcome themselves.
+                "expired"
+                    if ["voice", "decision"]
+                        .iter()
+                        .any(|key| !entry.composer["origin"][*key].is_null()) =>
+                {
+                    "uncertain"
+                }
+                "expired" => "rejected",
+                state => state,
+            };
             if !matches!(
                 disposition,
                 "submitted" | "started" | "rejected" | "uncertain"
@@ -857,23 +896,37 @@ impl Broker {
         })
     }
 
-    /// Settle an input Claude never submitted. Remove it first: a failed save must not leave
-    /// a refused input that can still be delivered.
+    /// Settle an input Claude never submitted. From here on it cannot be delivered, even if
+    /// recording that fails and `custody` has to try again.
     fn reject(&self, joined: &mut Joined, operation: &str) -> io::Result<()> {
-        let Some(mut entry) = joined.operations.remove(operation) else {
+        let Some(entry) = joined.operations.get_mut(operation) else {
             return Ok(());
         };
-        if entry.composer["origin"]["voice"].is_null()
-            && let Some(proof) = joined.proof.as_mut()
-        {
-            let nonce = field(&entry.composer["manager_admission"], "nonce");
-            let _ = proof.release(operation, nonce);
-        }
-        self.settle(&mut entry, "rejected")
+        (entry.claimed, entry.refused) = (true, true);
+        entry.hold.take();
+        let unsent = match &mut joined.proof {
+            Some(proof) if entry.composer["origin"]["voice"].is_null() => {
+                let nonce = field(&entry.composer["manager_admission"], "nonce");
+                // A failed write ends this process, and its successor gets a new nonce.
+                proof.release(operation, nonce).unwrap_or(true)
+            }
+            _ => true,
+        };
+        self.settle(
+            entry,
+            if unsent {
+                "rejected"
+            } else {
+                "outcome_unknown"
+            },
+        )?;
+        joined.operations.remove(operation);
+        Ok(())
     }
 
-    /// Record that a dispatcher message failed before it was admitted. Without this receipt
-    /// its connector cannot tell the failure from a lost reply and waits forever.
+    /// Record that a plain message failed before it was admitted. Without this receipt its
+    /// connector cannot tell the failure from a lost reply and waits forever. The others
+    /// retry their own operation.
     pub(crate) fn refuse(&self, request: &Value) -> io::Result<()> {
         let composer = &request["composer_send"];
         let origin = &composer["origin"];
@@ -885,6 +938,9 @@ impl Broker {
         if self.manager["discussion_slot"].is_string()
             || !origin["voice"].is_null()
             || !origin["decision"].is_null()
+            // A note retries its own operation, unless this process can take nothing more.
+            || !receipt::plain(origin)
+                && !joined.proof.as_ref().is_some_and(codex_proof::Ledger::blocked)
             || joined.operations.contains_key(operation)
             || receipt::load_for(&self.dir, operation, session, &self.token, native, "claude")?
                 .is_some()
@@ -1010,6 +1066,7 @@ mod tests {
                 intent,
                 result: result.clone(),
                 claimed,
+                refused: false,
                 hold: None,
             };
             let worker = json!({"native_session_id":native,"generation":"9ee3ad51-2785-46aa-a173-9da51d2c61fd","version":"2.1.329"});
@@ -1091,13 +1148,25 @@ mod tests {
         let mut ledger = runtime::read_json(&file)?;
         ledger["manager"]["launch"] = manager["launch"].clone();
         ledger["manager"]["input"] = json!({"composer":composer,"source_id":"101","operation":op});
-        ledger["messages"] = json!({"101":{"operation_id":"request","revision":origin_revision(&composer),
+        ledger["messages"] = json!({"101":{"operation_id":"request","revision":composer["origin"]["revision"],
             "text":"hello","route":{"message_id":"101"},"state":"sending",
             "native_input_id":composer["manager_admission"]["nonce"],
             "native_binding":composer["manager_admission"]["binding"]}});
         runtime::write_json(&file, &ledger)?;
 
         let dir = root.join("session");
+        // The fixture recorded this dispatch as speech.
+        for entry in fs::read_dir(dir.join("semantic"))? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("dispatcher-")
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        assert!(!receipt::manager_dispatch(&dir, &op, &composer, false)?);
         let binding = &composer["manager_admission"]["binding"];
         let nonce = field(&composer["manager_admission"], "nonce");
         let mut proof = codex_proof::Ledger::open(&dir, binding)?;
@@ -1144,6 +1213,7 @@ mod tests {
                         intent,
                         result,
                         claimed: true,
+                        refused: false,
                         hold: None,
                     },
                 )]),
@@ -1153,10 +1223,6 @@ mod tests {
         let request = json!({"generation":broker.generation,"text":codex_proof::claude::envelope(nonce, "hello")?,
             "worker":{"native_session_id":native,"generation":"e39c2a76-8551-4ef2-9da3-be5ee2db0dba","version":"2.1.329"}});
         Ok((broker, op, request))
-    }
-
-    fn origin_revision(composer: &Value) -> Value {
-        composer["origin"]["revision"].clone()
     }
 
     #[test]
@@ -1170,6 +1236,164 @@ mod tests {
         let proof = broker.exchange("/manager-prompt", &request)?;
         assert_eq!(proof["nonce"].as_str().map(str::len), Some(64));
         assert!(broker.exchange("/manager-prompt", &request).is_err());
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn an_expired_handoff_is_sent_again_unless_its_kind_settles_itself() -> io::Result<()> {
+        assert!(TIMED_SUBMIT.contains("state: 'expired'"));
+        for (kind, state) in [
+            ("", "rejected"),
+            ("voice", "outcome_unknown"),
+            ("decision", "outcome_unknown"),
+        ] {
+            let root = crate::test_temp::root().join(runtime::random_id()?);
+            let (broker, op, mut request) = claimed_text(&root)?;
+            let mut joined = broker.joined.lock().unwrap();
+            let entry = joined.operations.get_mut(&op).unwrap();
+            if !kind.is_empty() {
+                entry.composer["origin"][kind] = json!({"key":"value"});
+            }
+            drop(joined);
+            request["worker"]["generation"] = json!("9ee3ad51-2785-46aa-a173-9da51d2c61fd");
+            request["operation_id"] = json!(op);
+            request["state"] = json!("expired");
+            broker.exchange("/exchange", &request)?;
+            let native = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+            let saved =
+                receipt::load_for(&broker.dir, &op, "ep/manager", "fixture", native, "claude")?;
+            assert_eq!(saved.unwrap()["receipt"]["state"], state, "{kind}");
+            fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_that_could_not_be_saved_is_saved_later_and_never_delivered() -> io::Result<()> {
+        let root = crate::test_temp::root().join(runtime::random_id()?);
+        let (broker, op, request) = claimed_text(&root)?;
+        let saved = || {
+            receipt::load_for(
+                &broker.dir,
+                &op,
+                "ep/manager",
+                "fixture",
+                "019dc0a0-6bd5-71e1-9bd7-629de956bfe4",
+                "claude",
+            )
+            .map(|record| record.unwrap()["receipt"]["state"].clone())
+        };
+        let semantic = broker.dir.join("semantic");
+        let writable = |mode| {
+            fs::set_permissions(
+                &semantic,
+                std::os::unix::fs::PermissionsExt::from_mode(mode),
+            )
+        };
+        let mut joined = broker.joined.lock().unwrap();
+        joined.operations.get_mut(&op).unwrap().claimed = false;
+        joined.revoked = true;
+        writable(0o500)?;
+        assert!(broker.reject(&mut joined, &op).is_err());
+        assert!(joined.operations[&op].claimed, "it can still be delivered");
+        drop(joined);
+        assert!(broker.exchange("/manager-prompt", &request).is_err());
+        assert_eq!(broker.custody(), Custody::Lost { settled: false });
+        writable(0o700)?;
+        assert_eq!(saved()?, "outcome_unknown");
+        assert_eq!(broker.custody(), Custody::Lost { settled: true });
+        assert_eq!(saved()?, "rejected");
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn a_prompt_already_in_the_transcript_is_never_reported_as_unsent() -> io::Result<()> {
+        let root = crate::test_temp::root().join(runtime::random_id()?);
+        let (broker, op, request) = claimed_text(&root)?;
+        broker.exchange("/manager-prompt", &request)?;
+        let mut joined = broker.joined.lock().unwrap();
+        let proof = joined.proof.as_mut().unwrap();
+        proof.fixture_append();
+        broker.reject(&mut joined, &op)?;
+        drop(joined);
+        let record = receipt::load_for(
+            &broker.dir,
+            &op,
+            "ep/manager",
+            "fixture",
+            "019dc0a0-6bd5-71e1-9bd7-629de956bfe4",
+            "claude",
+        )?;
+        assert_eq!(record.unwrap()["receipt"]["state"], "outcome_unknown");
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn only_a_dispatcher_its_connector_uses_is_given_up() -> io::Result<()> {
+        let root = crate::test_temp::root().join(runtime::random_id()?);
+        let broker = Broker::fixture_retired(&root);
+        let lost = Custody::Lost { settled: true };
+        assert_eq!(broker.custody(), lost);
+        let file = root.join("connector/rust-text-v1.json");
+        let bound = runtime::read_json(&file)?;
+        for (key, value) in [
+            ("binding", Value::Null),
+            ("retirement", json!({"request":{}})),
+        ] {
+            let mut ledger = bound.clone();
+            ledger["manager"][key] = value;
+            runtime::write_json(&file, &ledger)?;
+            assert_eq!(broker.custody(), Custody::Live, "{key}");
+        }
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn a_worker_note_a_full_ledger_refused_is_known_to_be_unsent() -> io::Result<()> {
+        let root = crate::test_temp::root().join(runtime::random_id()?);
+        let (broker, op, _) = claimed_text(&root)?;
+        let mut composer = broker.joined.lock().unwrap().operations[&op]
+            .composer
+            .clone();
+        composer["origin"]["request_id"] = json!("mail_note");
+        let next = receipt::operation()?;
+        let request = json!({"operation_id":next,"session":"ep/manager","text":"hello","composer_send":composer});
+        let saved = || {
+            let native = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+            receipt::load_for(
+                &broker.dir,
+                &next,
+                "ep/manager",
+                "fixture",
+                native,
+                "claude",
+            )
+        };
+        broker.refuse(&request)?;
+        assert!(saved()?.is_none(), "a note retries its own operation");
+        let mut joined = broker.joined.lock().unwrap();
+        let proof = joined.proof.as_mut().unwrap();
+        proof.fixture_fill();
+        assert!(proof.prepare(&next, &"c".repeat(64), "hello", 0).is_err());
+        drop(joined);
+        broker.refuse(&request)?;
+        assert_eq!(saved()?.unwrap()["receipt"]["state"], "rejected");
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn a_full_ledger_can_take_no_more_input() -> io::Result<()> {
+        let root = crate::test_temp::root().join(runtime::random_id()?);
+        let (broker, _, _) = claimed_text(&root)?;
+        let mut joined = broker.joined.lock().unwrap();
+        let proof = joined.proof.as_mut().unwrap();
+        assert!(!proof.blocked());
+        proof.fixture_fill();
+        assert!(!proof.blocked(), "its last answer may still be on its way");
+        let next = receipt::operation()?;
+        assert!(proof.prepare(&next, &"c".repeat(64), "hello", 0).is_err());
+        assert!(proof.blocked());
+        drop(joined);
         fs::remove_dir_all(root)
     }
 
