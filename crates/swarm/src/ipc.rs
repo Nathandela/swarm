@@ -299,6 +299,11 @@ impl Client {
         expected: &str,
         timeout: Duration,
     ) -> io::Result<Value> {
+        if !message["launch"]["profile"].is_null() && !self.supports(crate::launch_profiles::CAP) {
+            return Err(io::Error::other(
+                "launch profiles require an updated daemon",
+            ));
+        }
         message["endpoint_id"] = json!(self.endpoint);
         if field(&message, "session_id").is_empty() {
             message

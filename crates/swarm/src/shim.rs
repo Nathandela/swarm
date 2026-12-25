@@ -290,6 +290,16 @@ fn serve(dir: &Path) -> io::Result<()> {
         let mut relay = Command::new(std::env::current_exe()?);
         relay.arg("schedule-agy-worker").arg(dir);
         relay
+    } else if let Some(profile) = config["lineage"].get("launch_profile") {
+        if provider["name"] != "claude"
+            || !scope.is_null()
+            || !config["mailbox"].is_null()
+            || schedule.is_some()
+            || !config["guarded_launch"].is_null()
+        {
+            return Err(io::Error::other("unsupported launch profile"));
+        }
+        crate::launch_profiles::command(profile, executable)?
     } else {
         Command::new(executable)
     };
