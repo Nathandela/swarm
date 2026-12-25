@@ -15,7 +15,7 @@ usage: swarm [--pilot|pilot|daemon|shim|hook|discord|setup-trust|dispatcher-guid
                    (--cli agent [--model m] [--name n]
                     [--supervision passive|manual|none] --context-file file)
   swarm spawn      launch a new session with context
-                   (--cli agent [--dir d] [--model m] [--worktree] [--name n],
+                   (--cli agent [--dir d] [--model m] [--profile name (Claude)] [--worktree] [--name n],
                     one of --prompt text | --handoff file | --delegate file)
   swarm reattach   import existing Claude background or Codex conversations
                    (--cli claude|codex [--session ID (codex)] [--app-server with a Codex ID]

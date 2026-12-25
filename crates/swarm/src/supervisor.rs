@@ -434,6 +434,14 @@ impl State {
                 "launch operation requires the reliable owner launch protocol",
             ));
         }
+        if !request["launch"]["profile"].is_null()
+            && (!caps.contains(&crate::launch_profiles::CAP)
+                || managed.is_some()
+                || mailbox.is_some()
+                || self.stopped_go.is_some())
+        {
+            return Err(io::Error::other("launch profile unavailable on this route"));
+        }
         let mut request = request.clone();
         // The caller cannot stamp a linked launch; only resolving an owned source can.
         if let Some(fields) = request.as_object_mut() {
@@ -1414,6 +1422,7 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
                         | "agy-permission-cli-v1"
                         | "subscribe"
                         | "owner-launch"
+                        | crate::launch_profiles::CAP
                         | crate::discord::INBOX_V4
                         | "hands-off-handoff"
                         | "claude-batch-takeover-v1"

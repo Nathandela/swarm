@@ -15,11 +15,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const NEW_ID: &str = "new-operation-id";
 const OWNER: &str = "owner-launch";
 const MAIL: &str = "dispatcher-worker-mail";
-pub(super) const CAPS: &[&str] = &[OWNER, MAIL];
+pub(super) const CAPS: &[&str] = &[OWNER, MAIL, crate::launch_profiles::CAP];
 const FLAGS: &[&str] = &[
     "cli",
     "dir",
     "model",
+    "profile",
     "worktree",
     "name",
     "prompt",
@@ -325,6 +326,11 @@ pub(super) fn run(client: &mut Client, args: &[String]) -> CliResult {
         ));
     }
     let agent = get("cli");
+    if fields.contains_key("profile")
+        && (!matches!(agent, "claude" | "claude-code") || get("profile").is_empty())
+    {
+        return Err((2, "--profile requires Claude and a profile name".into()));
+    }
     if agent.is_empty() {
         return Err((2,"--cli is required: swarm spawn --cli <agent> (--prompt t | --handoff f | --delegate f)".into()));
     }
@@ -410,6 +416,9 @@ pub(super) fn run(client: &mut Client, args: &[String]) -> CliResult {
         crate::environment::reliable(agent, env)
     };
     let mut launch = json!({"agent":agent,"cwd":cwd.to_string_lossy(),"options":options,"env":env,"cols":80,"rows":24,"initial_prompt":prompt});
+    if !get("profile").is_empty() && get("profile") != crate::launch_profiles::DEFAULT {
+        launch["profile"] = json!(get("profile"));
+    }
     if !get("name").is_empty() {
         launch["name"] = json!(get("name"));
     }

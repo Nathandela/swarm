@@ -44,6 +44,7 @@ const ROSTER_CAPS: &[&str] = &[
     "opencode-observation",
     resume::CAP,
     handoff::CAP,
+    crate::launch_profiles::CAP,
     context_settings::CAP,
     CATALOG_CAP,
     CATALOG_CONTROL,

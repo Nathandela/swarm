@@ -27,6 +27,12 @@ Swarm supports Claude Code, Codex, agy, Hermes Agent and OpenCode. Each provider
 
 With [personal Discord controls](docs/ops/personal-discord.md) enabled, use `/swarm status` or `/swarm queue` in your bot DM while the manager is busy. With current VM authorization, `/swarm spawn` starts a separate CLI session. Private voice for Codex and Claude Code is experimental. [Upgrade limits](docs/ops/personal-discord.md#upgrading-an-older-installation) · [Verification results](docs/verification/personal-discord-1.1.0.md)
 
+### Optional Claude profiles
+
+**default** launches Claude with its usual settings in `~/.claude`. To add a choice, place a private file such as `work.toml` in `~/.config/swarm/profiles/claude/` and set its permissions to `0600`. The **Profile** field appears when the directory contains additional profiles. Use the arrow keys to choose one, or run `swarm spawn --cli claude --profile work --prompt "Review the changes"`.
+
+For a named profile, install your executable or symlink at `~/.config/swarm/profile-launcher`. Swarm passes it `run --config <absolute TOML path> -- <Claude executable> [arguments...]`. The launcher interprets the file. Resuming a session requires the original profile contents. The default launch needs no profile file or launcher.
+
 ## Working on Swarm
 
 | Area | Where to start |
