@@ -50,7 +50,7 @@ def subscription_login(home, account, organization):
         scopes=["user:inference", "user:profile"], subscriptionType="max")})
 
 
-def verify(swarm, installed, root, server, *, worktree=False, through_board=False, external=False, go_owner=None, capacity=False, relocate=False, subscription=False):
+def verify(swarm, installed, root, server, *, worktree=False, through_board=False, external=False, go_owner=None, capacity=False, relocate=False, subscription=False, hooks=False):
     home, work, state, tools = [root / name for name in ("home", "work", "s", "bin")]
     for directory in (home, work, state, tools, home / ".claude"):
         directory.mkdir(mode=0o700)
@@ -339,6 +339,10 @@ esac
                 cli("watch",identity,"--until","completed","--timeout","5s")
                 print("Claude Agent View external acquisition preserved prior answer and did not replay the user turn; source was live before takeover:",live)
                 return
+            if hooks:
+                settings=work/".claude/settings.local.json"
+                settings.parent.mkdir(mode=0o700, exist_ok=True)
+                save(settings,{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"true"}]}]}})
             if worktree:
                 created=wire(dict(agent="claude",name="resume fixture",cwd=str(work),worktree=True,
                                   initial_prompt=TASK,cols=100,rows=30))
@@ -368,6 +372,12 @@ esac
             launch=dict(agent="claude",name="resume fixture",cwd=str(work),
                         options={"resume_from":original},cols=100,rows=30)
             assert wire(launch)["op"]=="error"
+            if hooks:
+                plan=("restore","--session",original,"--json")
+                gap=json.loads((source/"claude-authority-unavailable.json").read_text())
+                assert gap == {"token":initial["token"],"reason":"project_active_settings"}
+                live,=json.loads(cli(*plan))["sessions"]
+                assert live["action"]=="held" and "hooks" in live["next"],live
             cli("kill",original)
             eventually(lambda:(source/"exit.json").exists(),"durable stopped worker")
             exited=json.loads((source/"owner.json").read_text())
@@ -376,6 +386,25 @@ esac
                 if isinstance(actual,tuple): actual=actual[0]*1_000_000+actual[1]
                 return actual is None or int(actual)!=exited["birth"]
             eventually(reaped,"shim reaped")
+            if hooks:
+                blocked,=json.loads(cli(*plan))["sessions"]
+                assert blocked["reason"]=="project_active_settings" and "hooks" in blocked["next"],blocked
+                assert str(settings) in blocked["next"] and "UserPromptSubmit" not in blocked["next"],blocked
+                assert wire(launch, ["resume-choice"])["op"] == "error"
+                assert settings.exists(), "recovery must not alter project settings"
+                settings.unlink()  # Simulate the owner reviewing and removing only the fixture hook.
+                item,=json.loads(cli(*plan))["sessions"]
+                assert item["action"]=="choose" and item["choice"]["threads"]==[native] and item["choice"]["settings"]
+                assert "settings" in item["next"] and "stopped" in item["next"],item
+                reopened,=json.loads(cli(*plan,"--apply","--thread",native,"--revision",item["revision"],
+                                         "--confirm-settings"))["sessions"]
+                assert reopened["action"]=="resumed",reopened
+                successor=source.parent/reopened["successor"].split("/")[1]
+                assert json.loads((successor/"observation.json").read_text())["conversation_id"]==native
+                assert (successor/"claude-authority.json").exists() and not (source/"claude-authority.json").exists()
+                cli("kill",reopened["successor"])
+                print("Project hook identified and blocked. Explicit confirmation of reviewed settings recovered the exact Claude history.")
+                return
             if relocate:
                 selected = root / "relocated"
                 selected.mkdir(mode=0o700)
@@ -427,11 +456,45 @@ esac
                     config.unlink()
                     if not existed: directory.rmdir()
             if through_board:
+                if not worktree:
+                    # Older shims kept the startup ID and lost /resume's target and settings.
+                    (source / "claude-authority.json").unlink()
+                    startup = "77001dfb-65cf-42c5-900a-51181f19acc7"
+                    token = initial["token"]
+                    save(source / "observation.json", dict(token=token, conversation_id=startup))
+                    save(source / "claude-thread-changed.json", dict(token=token))
+                    history = home / ".claude/history.jsonl"
+                    hint = dict(sessionId=startup, display="/resume " + native, project=str(work))
+                    save(history, hint | {"project":str(root)})
+                    assert "no matching transcript" in wire(launch, ["resume-choice"])["error"]
+                    save(history, hint)
+                    assert wire(launch)["op"] == "error"
+                    choice = wire(launch, ["resume-choice"])["choice"]
+                    assert choice["threads"] == [native] and choice["settings"] and not choice["has_original"]
+                    plan=("restore","--session",original,"--json")
+                    item,=json.loads(cli(*plan))["sessions"]
+                    assert item["action"]=="choose" and item["choice"]==choice, item
+                    accept=(*plan,"--apply","--thread",native,"--revision",item["revision"])
+                    refused=json.loads(cli(*accept,expected=1))["sessions"][0]
+                    assert "--confirm-settings" in refused["next"]
+                    settings=work/".claude/settings.local.json"
+                    settings.parent.mkdir(mode=0o700,exist_ok=True)
+                    save(settings,{"theme":"light"})
+                    try:
+                        cli(*accept,"--confirm-settings",expected=1,error_contains=b"evidence changed")
+                    finally:
+                        settings.unlink()
+                    assert not any(row["status"]["Process"]=="running" for row in json.loads(cli("ls","--json")))
+                    assert wire(changed, ["resume-choice"])["op"] == "error"
                 shutil.copy2(fixtures.__file__, tools / "driver")
                 board = fixtures.Board(guard([staged]), root, env)
                 try:
                     board.wait_bytes(b"resume fixture")
                     board.send(b"r")
+                    if not worktree:
+                        board.wait_bytes(native.encode())
+                        assert len(json.loads(cli("ls","--json"))) == 1
+                        board.send(b"y")
 
                     def successor():
                         board.drain()
@@ -549,6 +612,7 @@ if __name__=="__main__":
     parser.add_argument("--relocate", action="store_true", help="resume a stopped native conversation after its original directory disappears")
     parser.add_argument("--board", action="store_true", help="resume using the ordinary dashboard action")
     parser.add_argument("--external",action="store_true")
+    parser.add_argument("--hooks",action="store_true")
     parser.add_argument("--go-owner",type=fixtures.binary_path)
     parser.add_argument("--capacity",action="store_true")
     parser.add_argument("--subscription",action="store_true",help="log in by OAuth and change account before resuming")
@@ -559,6 +623,8 @@ if __name__=="__main__":
         parser.error("--relocate runs a separate missing-directory case")
     if args.subscription and (args.external or args.relocate or args.board or args.go_owner):
         parser.error("--subscription runs with the direct resume")
+    if args.hooks and (args.worktree or args.board or args.relocate or args.external or args.subscription):
+        parser.error("--hooks is a separate project approval case")
     if args.external and (args.worktree or args.board):
         parser.error("--external uses its own native background session")
     root=Path(tempfile.mkdtemp(prefix="cr-",dir=Path("/tmp").resolve()))
@@ -572,7 +638,7 @@ if __name__=="__main__":
     success=False
     try:
         verify(args.candidate, args.provider, root, server, worktree=args.worktree,
-               through_board=args.board, external=args.external, go_owner=args.go_owner, capacity=args.capacity, relocate=args.relocate, subscription=args.subscription)
+               through_board=args.board, external=args.external, go_owner=args.go_owner, capacity=args.capacity, relocate=args.relocate, subscription=args.subscription, hooks=args.hooks)
         assert not server.sentinel.exists()
         success=True
     finally:

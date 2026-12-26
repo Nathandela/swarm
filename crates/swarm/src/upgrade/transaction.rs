@@ -1163,10 +1163,9 @@ fn precheck_carry(
     }
     match version(latest)?.cmp(&version(installed)?) {
         Ordering::Less => {
-            if !staged.downgrade {
-                return Err(invalid("staged downgrade was not selected explicitly"));
-            }
-            reverse_allowed(root, &current.active, &old, &target)?;
+            return Err(invalid(
+                "a downgrade requires cold activation without --carry",
+            ));
         }
         Ordering::Equal => return Err(invalid("staged release is already current")),
         Ordering::Greater => (),

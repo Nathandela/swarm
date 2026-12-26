@@ -160,6 +160,9 @@ struct State {
 struct ProviderObservation {
     state: providers::claude::Observation,
     conversation: Option<String>,
+    claude_start: Option<String>,
+    claude_previous: Vec<String>,
+    claude_candidates: Vec<String>,
     agy_status: Option<Value>,
     agy_hook_status: Option<Value>,
     agy_hook_at: Option<Instant>,
@@ -507,6 +510,8 @@ fn serve(dir: &Path) -> io::Result<()> {
     let mut viewer = Vec::<String>::new();
     let mut opencode_binding = None;
     let mut rollback_claude_resumed = None;
+    // Keep the lock in the shim across daemon restarts and native startup.
+    let mut _history_lock = None;
     let (mut child, master) = (|| {
         if !matches!(
             field(provider, "name"),
@@ -521,6 +526,32 @@ fn serve(dir: &Path) -> io::Result<()> {
         if scope["launch"]["manager"]["native_cli"] == true {
             crate::discord::verify_manager_vm_scope(scope,dir.parent().and_then(Path::parent))?;
         }
+        crate::supervisor::verify_handoff_artifact(dir, &config["lineage"])?;
+        if provider["name"]=="claude" {
+            let cwd=Path::new(working_dir);
+            let profile=&config["claude_profile"];
+            let home=Path::new(field(profile,"home"));
+            if !scope.is_null() {
+                providers::claude::verify_manager_origin(scope,cwd)?;
+            }
+            match providers::claude::project_authority(home,cwd) {
+                Ok(authority) => {
+                    if config["claude_resume"].is_object() && config["claude_resume"]["project_authority"] != authority {
+                        return Err(io::Error::other("Claude project settings or ancestor identity changed"));
+                    }
+                    runtime::write_json(&dir.join("claude-authority.json"),
+                        &json!({"token":token,"home":home,"cwd":cwd,"authority":authority}))?;
+                }
+                Err(e) if !scope.is_null() || config["claude_resume"].is_object() || config["lineage"]["hands_off"].is_object() => return Err(e),
+                Err(error) => {
+                    let reason=error.get_ref().and_then(|e|e.downcast_ref::<crate::ipc::resume::Repair>())
+                        .map_or("project_authority_unavailable",|r|r.reason);
+                    eprintln!("shim: Claude project authority unavailable, retained resume requires review ({reason})");
+                    runtime::write_json(&dir.join("claude-authority-unavailable.json"),
+                        &json!({"token":token,"reason":reason}))?;
+                }
+            }
+        }
         if provider["name"]=="claude" && config["claude_resume"].is_object() {
             let saved=&config["claude_profile"];
             let live=if rollback {
@@ -531,17 +562,16 @@ fn serve(dir: &Path) -> io::Result<()> {
             let id=field(&config["claude_resume"],"conversation_id");
             let home=Path::new(field(saved,"home"));
             let cwd=Path::new(working_dir);
-            providers::claude::verify_project_authority(home,cwd,&config["claude_resume"]["project_authority"])?;
-            let transcript=if rollback {
+            let (transcript_path,transcript)=if rollback {
                 let (path, identity) = providers::claude::literal_transcript(home,cwd,id)?;
                 if json!(path) != config["claude_resume"]["path"] {
                     return Err(io::Error::other("Go Claude resume transcript path changed before exec"));
                 }
-                identity
+                (path,identity)
             } else { match config["claude_resume"].get("source_cwd") {
                 Some(value) => providers::claude::relocation::transcript(home,Path::new(value.as_str().ok_or_else(|| io::Error::other("invalid original Claude project"))?),id)?,
                 None => providers::claude::transcript(home,cwd,id)?,
-            }.1 };
+            } };
             if config["claude_resume"]["external_source"].is_object()
                 && providers::claude::external_proof(executable,cwd,&environment,home,id,true)?
                     !=config["claude_resume"]["external_source"] {
@@ -553,20 +583,9 @@ fn serve(dir: &Path) -> io::Result<()> {
             {
                 return Err(io::Error::other("Claude resume custody changed before exec"));
             }
-        }
-        crate::supervisor::verify_handoff_artifact(dir, &config["lineage"])?;
-        if provider["name"]=="claude" {
-            let cwd=Path::new(working_dir);
-            let profile=&config["claude_profile"];
-            let home=Path::new(field(profile,"home"));
-            if !scope.is_null() {
-                providers::claude::verify_manager_origin(scope,cwd)?;
-            }
-            if let Ok(authority)=providers::claude::project_authority(home,cwd) {
-                runtime::write_json(&dir.join("claude-authority.json"),
-                    &json!({"token":token,"home":home,"cwd":cwd,"authority":authority}))?;
-            } else if !scope.is_null() || config["claude_resume"].is_object() || config["lineage"]["hands_off"].is_object() {
-                return Err(io::Error::other("Claude project authority cannot be proved before exec"));
+            if !rollback {
+                let file=providers::native_writer::claude(home,id,&transcript_path,&transcript)?;
+                _history_lock=Some(providers::native_writer::hold(file)?);
             }
         }
         if provider["name"] == "codex" && provider["mode"] == "managed" {
@@ -607,6 +626,9 @@ fn serve(dir: &Path) -> io::Result<()> {
                 {
                     return Err(io::Error::other("Codex resume profile, rollout or argument custody changed"));
                 }
+                let anchor=restored.get("external_rollout").unwrap_or(&restored["rollout"]);
+                let file=providers::native_writer::codex(anchor)?;
+                _history_lock=Some(providers::native_writer::hold(file)?);
                 let sandbox=field(&profile["options"],"sandbox");
                 if !sandbox.is_empty(){
                     if !matches!(sandbox,"read-only"|"workspace-write"|"danger-full-access"){
@@ -632,7 +654,7 @@ fn serve(dir: &Path) -> io::Result<()> {
                     return Err(io::Error::other("manager resume arguments differ from retirement custody"));
                 }
                 // The remote terminal looks up the thread before requesting its own resume.
-                connection.bind_resume(native, cwd, None)?;
+                connection.bind_resume(native, cwd, None, None)?;
                 command.args(argv.drain(..2));
                 // The App Server owns this policy. Codex rejects permission overrides
                 // on the remote resume viewer.
@@ -647,7 +669,8 @@ fn serve(dir: &Path) -> io::Result<()> {
                 }
                 let rollout = restored.get("external_rollout").unwrap_or(&restored["rollout"]);
                 let relocated_path = restored["source_cwd"].is_string().then(|| Path::new(field(rollout,"path")));
-                connection.bind_resume(field(restored,"thread"),cwd,relocated_path)?;
+                let viewer = crate::supervisor::session::unrestricted_owner(&config).then(|| field(provider,"version"));
+                connection.bind_resume(field(restored,"thread"), cwd, relocated_path, viewer)?;
                 let expected = &restored["profile"];
                 if codex_continuity::profile(&environment,cwd,&config["codex_options"])?!=*expected
                     || !same_rollout(expected,false)? {
@@ -919,11 +942,8 @@ fn serve(dir: &Path) -> io::Result<()> {
         if !manager.is_null() {
             manager["session_id"] = config["id"].clone();
         }
-        let guard_version = (schedule.is_none()
-            && manager.is_null()
-            && config["worker_discussion"].is_null()
-            && field(&config, "role").is_empty())
-        .then(|| field(provider, "version").to_owned());
+        let guard_version = crate::supervisor::session::unrestricted_owner(&config)
+            .then(|| field(provider, "version").to_owned());
         let backend_state = state.clone();
         thread::spawn(move || {
             let dispatcher = !manager.is_null();
@@ -1029,10 +1049,9 @@ fn serve(dir: &Path) -> io::Result<()> {
             && binding.stop().is_ok();
         let _ = binding.detach(stopped);
     }
-    let mut exit = json!({"token":token, "code":status.code(), "signal":status.signal()});
-    if rollback {
-        exit["finished_at"] = json!(runtime::timestamp_now());
-    }
+    let exit = json!({"token":token, "code":status.code(), "signal":status.signal(),
+        "shim_shutdown":pty::SHUTDOWN_SIGNAL.load(Ordering::Relaxed),
+        "finished_at":runtime::timestamp_now()});
     persist_terminal_report(dir, &session_dir, "exit.json", &exit)?;
     let _ = unlinkat(&session_dir, "p", AtFlags::empty());
     if rollback {
@@ -2481,6 +2500,25 @@ fn hook_cwd_inside(checkout: &Path, cwd: &str) -> io::Result<bool> {
     Ok(cwd.is_empty() || fs::canonicalize(cwd)?.starts_with(checkout))
 }
 
+fn claude_switch(state: &State, event: &str, payload: &Value, id: &str) -> bool {
+    if event != "SessionStart"
+        || payload["hook_event_name"] != event
+        || !matches!(field(payload, "source"), "resume" | "clear")
+        || field(payload, "cwd").is_empty()
+        || !payload["agent_id"].is_null()
+    {
+        return false;
+    }
+    let Ok(meta) = runtime::read_json(&state.dir.join("session.json")) else {
+        return false;
+    };
+    let home = Path::new(field(&meta["claude_profile"], "home"));
+    meta["token"] == state.token
+        && crate::supervisor::session::ordinary_viewer(&meta)
+        && providers::claude::transcript_path(home, &state.working_dir, id)
+            .is_ok_and(|path| path == Path::new(field(payload, "transcript_path")))
+}
+
 fn hook_observation(stream: &mut UnixStream, state: &State, request: &Value) -> io::Result<()> {
     let event = field(request, "event");
     let payload = &request["payload"];
@@ -2501,9 +2539,29 @@ fn hook_observation(stream: &mut UnixStream, state: &State, request: &Value) -> 
     let mut observed = state.observations.lock().unwrap();
     if let Some(id) = conversation {
         if let Some(first) = &observed.conversation {
-            if first != id {
-                // A later resume cannot tell which conversation to continue, so the change is
-                // recorded once. An ordinary session keeps reporting its terminal's status.
+            if first != id && claude_switch(state, event, payload, id) {
+                let prior = first.clone();
+                observed.claude_previous.retain(|old| old != id);
+                if observed.claude_previous.len() == 32 {
+                    observed.claude_previous.remove(0);
+                }
+                observed.claude_previous.push(prior);
+                observed.conversation = Some(id.to_owned());
+            } else if first != id
+                && event != "SessionStart"
+                && observed.claude_previous.iter().any(|old| old == id)
+            {
+                // The terminal can switch before the prior turn's final hook arrives.
+                return runtime::write_control(stream, &json!({"type":"ok"}));
+            } else if first != id {
+                // Record a hint for explicit selection without redirecting the viewer.
+                if !cwd.is_empty() && payload["agent_id"].is_null() && !state.manager {
+                    observed.claude_candidates.retain(|old| old != id);
+                    if observed.claude_candidates.len() == 32 {
+                        observed.claude_candidates.remove(0);
+                    }
+                    observed.claude_candidates.push(id.to_owned());
+                }
                 let changed = state.dir.join("claude-thread-changed.json");
                 if !changed.try_exists()? {
                     runtime::write_json(&changed, &json!({"token":state.token}))?;
@@ -2513,6 +2571,7 @@ fn hook_observation(stream: &mut UnixStream, state: &State, request: &Value) -> 
                 }
             }
         } else if !cwd.is_empty() {
+            observed.claude_start = Some(id.to_owned());
             observed.conversation = Some(id.to_owned());
         }
     }
@@ -2546,6 +2605,9 @@ fn hook_observation(stream: &mut UnixStream, state: &State, request: &Value) -> 
         &json!({
             "token": state.token,
             "conversation_id": observed.conversation,
+            "claude_start": observed.claude_start,
+            "claude_previous": observed.claude_previous,
+            "claude_candidates": observed.claude_candidates,
             "status": observed.state.status(),
         }),
     )?;

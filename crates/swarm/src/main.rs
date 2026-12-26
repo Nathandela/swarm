@@ -12,6 +12,7 @@ mod json_fields;
 mod manager_mcp;
 mod manager_prompt;
 mod providers;
+mod recovery;
 mod refresh;
 mod release;
 mod schedule;
@@ -93,6 +94,20 @@ fn main() -> ExitCode {
         return ExitCode::from(upgrade::run(&args[1..]));
     }
     if args.first().is_some_and(|s| s == "restore") {
+        if args.iter().any(|s| s == "--help" || s == "-h") {
+            recovery::help();
+            return ExitCode::SUCCESS;
+        }
+        if args.iter().any(|s| {
+            s.to_str().is_some_and(|s| {
+                matches!(
+                    s.trim_start_matches('-').split('=').next(),
+                    Some("last-boot" | "session")
+                )
+            })
+        }) {
+            return ExitCode::from(recovery::run(&args));
+        }
         return ExitCode::from(upgrade::run(&args));
     }
     let read_only = args.first().is_some_and(|arg| {

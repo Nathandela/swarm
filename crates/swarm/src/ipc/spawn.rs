@@ -52,22 +52,23 @@ pub(super) fn print_id() -> CliResult {
     Ok(())
 }
 
-pub(crate) fn replayable(id: &str, now: u64) -> bool {
-    let Some((ms, random)) = id.strip_prefix("launch:").and_then(|s| s.split_once(':')) else {
-        return false;
-    };
-    let Ok(issued) = ms.parse::<u64>() else {
-        return false;
-    };
-    issued > 0
+pub(crate) fn issued_at(id: &str) -> Option<u64> {
+    let (ms, random) = id.strip_prefix("launch:")?.split_once(':')?;
+    let issued = ms.parse::<u64>().ok()?;
+    (issued > 0
         && ms.len() <= 13
         && issued.to_string() == ms
         && random.len() == 32
         && random
             .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && issued <= now.saturating_add(30_000)
-        && now.saturating_sub(issued) <= 3_600_000
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(issued)
+}
+
+pub(crate) fn replayable(id: &str, now: u64) -> bool {
+    issued_at(id).is_some_and(|issued| {
+        issued <= now.saturating_add(30_000) && now.saturating_sub(issued) <= 3_600_000
+    })
 }
 
 pub(super) fn absolute(path: &Path) -> io::Result<PathBuf> {

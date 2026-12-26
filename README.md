@@ -23,6 +23,8 @@ swarm version
 
 Run `swarm` to open the board. Press `n` to choose an installed provider and working directory, then press Enter. Swarm attaches to the worker. Closing the board leaves the supervisor and workers running. Use `swarm ls --json` from the same home and state directory to list them.
 
+For a stopped session press `r`. The Rust recovery candidate also has `R` to review interrupted sessions after a Linux reboot. [Session recovery guide](docs/operations/session-recovery.md)
+
 Swarm supports Claude Code, Codex, agy, Hermes Agent and OpenCode. Each provider has its own native controls and version requirements. [Provider workflows](docs/specifications/rust-migration/workflows.md) · [Terminal qualification](docs/verification/rust-migration.md)
 
 With [personal Discord controls](docs/ops/personal-discord.md) enabled, use `/swarm status` or `/swarm queue` in your bot DM while the manager is busy. With current VM authorization, `/swarm spawn` starts a separate CLI session. Private voice for Codex and Claude Code is experimental. [Upgrade limits](docs/ops/personal-discord.md#upgrading-an-older-installation) · [Verification results](docs/verification/personal-discord-1.1.0.md)

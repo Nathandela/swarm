@@ -158,6 +158,9 @@ mod tests {
 
     #[test]
     fn go_launcher_alias_must_identify_the_same_codex_file_and_release() -> io::Result<()> {
+        if !runtime::in_isolated_test()? {
+            return Ok(());
+        }
         let root = crate::test_temp::root().join(runtime::random_id()?);
         runtime::private_dir(&root)?;
         let launcher = root.join("codex");
