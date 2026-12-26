@@ -255,6 +255,19 @@ pub(crate) fn release_pin() {
     }
 }
 
+pub(crate) fn recovery_held() -> io::Result<bool> {
+    let root = if let Some(install) = VERIFIED.get() {
+        Some(install.root.clone())
+    } else {
+        identify()?.map(|(root, _)| root)
+    };
+    let Some(root) = root else {
+        return Ok(false);
+    };
+    Ok(live_journal::is_pending(&root)?
+        || transaction::carry::pending(&root.join(transaction::carry::MANIFEST))?)
+}
+
 pub(crate) fn live_switch_pending() -> bool {
     if let Some(install) = VERIFIED.get() {
         return live_journal::is_pending(&install.root).unwrap_or(true);

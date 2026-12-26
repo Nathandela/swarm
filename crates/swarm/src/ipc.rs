@@ -7,6 +7,7 @@ pub(crate) mod guarded;
 mod handoff;
 mod message;
 mod reattach;
+pub(crate) mod resume;
 pub(crate) mod spawn;
 pub(crate) mod wire;
 
@@ -25,6 +26,14 @@ pub(crate) fn launch_timeout(agent: &str) -> Duration {
         "hermes" | "codex" => Duration::from_secs(100),
         "opencode" => Duration::from_secs(75),
         _ => REQUEST_TIMEOUT,
+    }
+}
+
+pub(crate) fn resume_timeout(agent: &str) -> Duration {
+    if agent == "claude" || agent == "claude-code" {
+        Duration::from_secs(100)
+    } else {
+        launch_timeout(agent)
     }
 }
 
@@ -286,8 +295,16 @@ impl Client {
         self.capabilities.iter().any(|s| s == cap)
     }
     pub(crate) fn request_body(&mut self, message: Value, expected: &str) -> io::Result<Value> {
-        let timeout = if message["op"] == "launch" && message["launch"]["agent"] == "hermes" {
-            launch_timeout("hermes")
+        let timeout = if message["op"] == "launch" {
+            let launch = &message["launch"];
+            let agent = field(launch, "agent");
+            if launch["options"]["resume_from"].is_string()
+                || launch["options"]["resume_conversation_id"].is_string()
+            {
+                resume_timeout(agent)
+            } else {
+                launch_timeout(agent)
+            }
         } else {
             REQUEST_TIMEOUT
         };
@@ -321,6 +338,37 @@ impl Client {
             match field(&reply, "op") {
                 "error" => {
                     let error = field(&reply, "error");
+                    if message["op"] == "owner_launch"
+                        && (reply["operation_id"] != message["operation_id"]
+                            || reply["endpoint_id"] != self.endpoint)
+                    {
+                        return Err(io::Error::other("uncorrelated launch refusal"));
+                    }
+                    if message["op"] == "owner_launch"
+                        && self.supports(crate::supervisor::session::recovery::CAP)
+                        && reply["error_code"] == "existing_resume"
+                        && reply["resume_from"] == message["launch"]["options"]["resume_from"]
+                        && !field(&reply, "resume_from").is_empty()
+                    {
+                        let prior: resume::Existing =
+                            serde_json::from_value(reply["existing"].clone())?;
+                        if spawn::issued_at(&prior.operation_id).is_none()
+                            || !prior.successor.split_once('/').is_some_and(|(ep, id)| {
+                                ep == self.endpoint && crate::supervisor::runtime::valid_id(id)
+                            })
+                        {
+                            return Err(io::Error::other("invalid prior resume receipt"));
+                        }
+                        return Err(io::Error::other(prior));
+                    }
+                    if matches!(field(&message, "op"), "launch" | "owner_launch")
+                        && self.supports(resume::CAP)
+                        && reply["error_code"] == resume::CAP
+                        && reply["endpoint_id"] == self.endpoint
+                        && reply["resume_from"] == message["launch"]["options"]["resume_from"]
+                    {
+                        return Err(io::Error::other(resume::Choice::decode(&reply["choice"])?));
+                    }
                     if message["op"] == "manager_runtime"
                         && reply["error_code"] == ManagerHold::CODE
                     {

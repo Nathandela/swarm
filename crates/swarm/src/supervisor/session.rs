@@ -8,6 +8,7 @@ mod manager_retire;
 pub(super) use manager_retire::retire_deleted;
 mod manager_runtime;
 mod opencode_handoff;
+pub(crate) mod recovery;
 pub(super) mod roster;
 pub(crate) use roster::resume_source;
 
@@ -31,8 +32,8 @@ use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-/// How long the daemon waits for a Codex shim to answer, including its resume proof.
-pub(crate) const CODEX_READY: Duration = Duration::from_secs(85);
+/// Includes the time to load a large native conversation and prove its identity.
+pub(crate) const NATIVE_READY: Duration = Duration::from_secs(85);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -40,6 +41,15 @@ enum Phase {
     Running,
     Exited,
     Lost,
+}
+
+/// Reusable admission checks. Constructing a provider launch can execute its binary,
+/// so previews stop here and never serialize the request or its environment.
+struct CheckedResume {
+    request: Value,
+    binding: Value,
+    history: fs::File,
+    version: String,
 }
 
 pub(super) struct Prepared {
@@ -223,6 +233,7 @@ pub(super) struct Session {
     pub id: String,
     pub(super) dir: PathBuf,
     pub(super) notification_gate: Mutex<()>,
+    pub(super) recovery_gate: Mutex<()>,
     pub(super) supervision_pending: std::sync::atomic::AtomicBool,
     token: String,
     mailbox: Value,
@@ -230,6 +241,8 @@ pub(super) struct Session {
     pub(super) agent: String,
     resumed_from: Option<String>,
     reserved_conversation: Option<String>,
+    ordinary_native: bool,
+    abandoned_resume: std::sync::atomic::AtomicBool,
     stopped_hint: OnceLock<super::discussions::Hint>,
     worker_native_installation: Option<String>,
     hermes_native: bool,
@@ -258,7 +271,7 @@ pub(super) enum LiveSessionState {
 
 impl Session {
     pub(super) fn load(dir: PathBuf) -> io::Result<Self> {
-        runtime::private_dir(&dir)?;
+        runtime::check_private_dir(&dir)?;
         let data = runtime::read_json(&dir.join("session.json"))?;
         let id = field(&data, "id");
         let token = field(&data, "token");
@@ -281,6 +294,7 @@ impl Session {
         Ok(Self {
             dir,
             notification_gate: Mutex::new(()),
+            recovery_gate: Mutex::new(()),
             supervision_pending: std::sync::atomic::AtomicBool::new(false),
             id: id.into(),
             token: token.into(),
@@ -296,6 +310,9 @@ impl Session {
             .into(),
             resumed_from: resume_source(&data).map(str::to_owned),
             stopped_hint: OnceLock::new(),
+            ordinary_native: ordinary_viewer(&data)
+                && matches!(field(&data["provider"], "name"), "claude" | "codex"),
+            abandoned_resume: std::sync::atomic::AtomicBool::new(false),
             reserved_conversation: data["codex_resume"]["thread"]
                 .as_str()
                 .or_else(|| data["claude_resume"]["conversation_id"].as_str())
@@ -643,11 +660,40 @@ impl Session {
         launch: &Value,
         source: &str,
     ) -> io::Result<Prepared> {
+        let CheckedResume {
+            mut request,
+            binding,
+            version,
+            ..
+        } = self.check_claude_resume(launch, source, true)?;
+        let mut prepared = Self::prepare(&json!({"launch":request}))?;
+        request["claude_retained_conversation"] = binding["conversation_id"].clone();
+        prepared.provider.argv = providers::claude::argv(field(&request, "name"), &request)?;
+        if providers::claude::release(&prepared.provider.version)
+            .zip(providers::claude::release(&version))
+            .is_none_or(|(current, original)| current < original)
+        {
+            return Err(io::Error::other(
+                "installed Claude CLI is older than the source runtime",
+            ));
+        }
+        prepared.tag = self.labels.lock().unwrap().tag.clone();
+        prepared.claude_resume = binding;
+        Ok(prepared)
+    }
+
+    fn check_claude_resume(
+        &self,
+        launch: &Value,
+        source: &str,
+        audit: bool,
+    ) -> io::Result<CheckedResume> {
+        use crate::ipc::resume::repair;
         if self.agent != "claude"
             || !self.owner_interactive
             || self.schedule.is_some()
             || !self.stopped_exit()?["error"].is_null()
-            || !owner_gone(&self.dir, &self.token)?
+            || !writer_released(&self.dir, &self.token)?
         {
             return Err(io::Error::other(
                 "Claude resume requires a confirmed stopped ordinary worker",
@@ -655,7 +701,9 @@ impl Session {
         }
         let relocate = launch["options"].get("resume_relocate").is_some();
         if launch["options"].as_object().is_none_or(|opts| {
-            opts.len() != 1 + usize::from(relocate) || relocate && opts["resume_relocate"] != "true"
+            opts.len()
+                != 1 + usize::from(relocate) + usize::from(opts.contains_key("resume_choice"))
+                || relocate && opts["resume_relocate"] != "true"
         }) || launch.as_object().is_none_or(|fields| {
             fields.iter().any(|(key, value)| {
                 !matches!(
@@ -667,7 +715,33 @@ impl Session {
             return Err(io::Error::other("unsupported Claude resume parameters"));
         }
         let meta = runtime::read_json(&self.dir.join("session.json"))?;
-        let id = self.claude_conversation()?;
+        if meta["token"] != self.token || meta["id"] != self.id || meta["cwd"] != self.cwd {
+            return Err(io::Error::other("unproved Claude session identity"));
+        }
+        let (observed, changed) = claude_observation(&self.dir, &self.token)
+            .map_err(|_|repair("identity_unverified","Claude conversation identity is missing or inconsistent. Inspect its native sessions."))?;
+        let previous = &meta["claude_resume"];
+        let active = field(&observed, "conversation_id");
+        let mut id = observed["claude_start"]
+            .as_str()
+            .unwrap_or(active)
+            .to_owned();
+        if !providers::claude::canonical_id(&id)
+            || previous.is_object() && previous["conversation_id"] != id
+        {
+            return Err(io::Error::other("unverified Claude conversation change"));
+        }
+        let changed = changed
+            || active != id
+            || observed["claude_previous"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty());
+        let ordinary = !relocate && ordinary_viewer(&meta);
+        if changed && !ordinary {
+            return Err(io::Error::other(
+                "Claude conversation changed inside its terminal",
+            ));
+        }
         let info = &meta["claude_profile"];
         if !info.is_object() {
             return Err(io::Error::other("original Claude profile is unproven"));
@@ -677,20 +751,19 @@ impl Session {
         if !providers::claude::same_resume_profile(info, &current) {
             return Err(io::Error::other("Claude native profile changed"));
         }
-        if info["origin"] != current["origin"] {
+        if audit && info["origin"] != current["origin"] {
             eprintln!(
                 "daemon: resume accepted native account change for {} (claude)",
                 self.id
             );
         }
-        if info["settings"] != current["settings"] {
+        if audit && info["settings"] != current["settings"] {
             eprintln!(
                 "daemon: resume accepted native configuration drift for {} (claude settings)",
                 self.id
             );
         }
         let home = Path::new(field(info, "home"));
-        let previous = &meta["claude_resume"];
         let original =
             previous
                 .get("source_cwd")
@@ -724,22 +797,140 @@ impl Session {
         } else {
             self.resume_directory()?.to_owned()
         };
+        let mut missing_settings = false;
         let authority = if relocate {
             providers::claude::project_authority(home, &cwd)?
         } else {
-            self.claude_project_authority(home, &cwd)?
+            let authority = providers::claude::project_authority(home, &cwd).map_err(|err| {
+                if err.get_ref().is_some_and(|e|e.is::<crate::ipc::resume::Repair>()) {
+                    err
+                } else {
+                    repair("project_unverified",format!("Claude project settings cannot be verified. Review the checkout before resuming. {err}"))
+                }
+            })?;
+            match self.saved_claude_authority(home, &cwd) {
+                Ok(saved) if saved == authority => {}
+                Ok(_) => {
+                    return Err(repair(
+                        "project_changed",
+                        "Claude project settings or ancestor identity changed",
+                    ));
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        && meta["claude_resume"].is_null()
+                        && ordinary =>
+                {
+                    missing_settings = true
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(repair(
+                        "project_receipt_missing",
+                        "Claude has no saved project authority for this launch. Inspect the original checkout and its project settings.",
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+            authority
         };
-        let moved = relocate || previous.get("source_cwd").is_some();
-        let (_, transcript) = if moved {
-            providers::claude::relocation::transcript(home, original, &id)?
+        let mut moved = relocate || previous.get("source_cwd").is_some();
+        let record = if moved {
+            providers::claude::relocation::transcript(home, original, &id)
         } else {
-            providers::claude::transcript(home, &cwd, &id)?
+            providers::claude::transcript(home, &cwd, &id)
+        };
+        let blank = ordinary
+            && previous.is_null()
+            && record.as_ref().is_err_and(|e| {
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
+                )
+            });
+        let (mut transcript_path, mut transcript) = if blank {
+            (PathBuf::new(), Value::Null)
+        } else {
+            record.map_err(|e| if e.kind()==io::ErrorKind::NotFound {
+                repair("history_unavailable","Claude transcript missing from the original project. Check the native history and backups.")
+            }else{repair("history_unverified",e.to_string())})?
         };
         if previous.is_object() && previous["transcript"] != transcript {
-            return Err(io::Error::other(
+            return Err(repair(
+                "history_changed",
                 "original Claude transcript was replaced after acquisition",
             ));
         }
+        if changed || blank || missing_settings {
+            let mut alternatives = Vec::new();
+            if changed || blank {
+                let hints = if changed && observed.get("claude_start").is_none() {
+                    providers::claude::resume_hints(home, &cwd, &id).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                for candidate in std::iter::once(active)
+                    .chain(observed["native_registration"].as_str())
+                    .chain(
+                        ["claude_previous", "claude_candidates"]
+                            .into_iter()
+                            .flat_map(|key| {
+                                observed[key]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .rev()
+                                    .filter_map(Value::as_str)
+                            }),
+                    )
+                    .chain(hints.iter().map(String::as_str))
+                {
+                    if candidate != id
+                        && !alternatives.iter().any(|(seen, _)| *seen == candidate)
+                        && let Ok(file) = providers::claude::transcript(home, &cwd, candidate)
+                    {
+                        alternatives.push((candidate.to_owned(), file));
+                    }
+                }
+            }
+            if blank && alternatives.is_empty() {
+                return Err(repair(
+                    "history_unavailable",
+                    "Claude saved no matching transcript. Open Claude in this checkout and use /resume to choose a conversation.",
+                ));
+            }
+            let selected = crate::ipc::resume::Choice::select(
+                &launch["options"],
+                &cwd,
+                (!blank).then_some((id.as_str(), transcript_path.as_path())),
+                alternatives
+                    .iter()
+                    .map(|(id, (path, _))| (id.as_str(), path.as_path())),
+                changed || blank,
+                missing_settings,
+                &json!([
+                    observed,
+                    changed,
+                    transcript,
+                    alternatives,
+                    authority,
+                    current
+                ]),
+            )?;
+            if selected != id {
+                (transcript_path, transcript) = alternatives
+                    .into_iter()
+                    .find(|(id, _)| id == &selected)
+                    .ok_or_else(|| io::Error::other("Claude selection no longer available"))?
+                    .1;
+                id = selected;
+                moved = false;
+            }
+        } else if launch["options"].get("resume_choice").is_some() {
+            return Err(io::Error::other(
+                "Claude resume selection no longer matches this session",
+            ));
+        }
+        let history = providers::native_writer::claude(home, &id, &transcript_path, &transcript)?;
         let saved_path = info["path"]
             .as_str()
             .filter(|value| !value.is_empty())
@@ -764,30 +955,26 @@ impl Session {
         request["options"] = info["options"].clone();
         request["env"] = json!(env);
         request["name"] = json!(label);
-        let mut prepared = Self::prepare(&json!({"launch":request}))?;
-        request["claude_retained_conversation"] = json!(id);
-        prepared.provider.argv = providers::claude::argv(&label, &request)?;
-        if providers::claude::release(&prepared.provider.version)
-            .zip(providers::claude::release(field(
-                &meta["provider"],
-                "version",
-            )))
-            .is_none_or(|(current, original)| current < original)
-        {
-            return Err(io::Error::other(
-                "installed Claude CLI is older than the source runtime",
-            ));
-        }
-        prepared.tag = self.labels.lock().unwrap().tag.clone();
-        prepared.claude_resume = json!({"conversation_id":id,"resumed_from":source,"transcript":transcript,"project_authority":authority});
+        let mut binding = json!({"conversation_id":id,"resumed_from":source,"transcript":transcript,"project_authority":authority});
         if moved {
-            prepared.claude_resume["source_cwd"] = json!(original);
+            binding["source_cwd"] = json!(original);
         }
-        Ok(prepared)
+        Ok(CheckedResume {
+            request,
+            binding,
+            history,
+            version: field(&meta["provider"], "version").to_owned(),
+        })
     }
 
     pub(super) fn claude_conversation(&self) -> io::Result<String> {
-        claude_conversation(&self.dir, &self.token)
+        let (observed, changed) = claude_observation(&self.dir, &self.token)?;
+        if changed {
+            return Err(io::Error::other(
+                "Claude conversation changed inside its terminal; source is ambiguous",
+            ));
+        }
+        Ok(field(&observed, "conversation_id").to_owned())
     }
 
     fn claude_project_authority(&self, home: &Path, cwd: &Path) -> io::Result<Value> {
@@ -810,24 +997,60 @@ impl Session {
         Ok(proof["authority"].clone())
     }
 
+    fn released_native_writer(&self) -> bool {
+        match self.exit() {
+            Ok(exit) if exit["error"].is_string() => {
+                owner_gone(&self.dir, &self.token).unwrap_or(false)
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => false,
+            _ => writer_released(&self.dir, &self.token).unwrap_or(false),
+        }
+    }
+
     pub(super) fn owns_claude_conversation(&self, id: &str) -> bool {
-        if self.agent != "claude"
-            || self.stopped_exit().is_ok()
-                && owner_gone(&self.dir, &self.token).is_ok_and(|gone| gone)
-        {
+        if self.agent != "claude" || self.released_native_writer() {
             return false;
         }
-        if self
-            .claude_conversation()
-            .is_ok_and(|captured| captured == id)
+        if self.reserved_conversation.as_deref() == Some(id)
+            || runtime::read_json(&self.dir.join("observation.json")).is_ok_and(|observed| {
+                observed["token"] == self.token
+                    && (observed["conversation_id"] == id
+                        || observed["claude_start"] == id
+                        || ["claude_previous", "claude_candidates"].iter().any(|key| {
+                            observed[key]
+                                .as_array()
+                                .is_some_and(|ids| ids.iter().any(|candidate| candidate == id))
+                        }))
+            })
         {
             return true;
         }
-        runtime::read_json(&self.dir.join("session.json"))
-            .ok()
-            .is_some_and(|meta| {
-                meta["token"] == self.token && meta["claude_resume"]["conversation_id"] == id
-            })
+        // Older shims kept the startup ID after /resume. The live CLI registers its current ID.
+        self.registered_claude_thread().as_deref() == Some(id)
+            || native_claude_id(&self.dir, &self.token).is_ok_and(|v| v == id)
+    }
+
+    fn registered_claude_thread(&self) -> Option<String> {
+        let owner = runtime::read_json(&self.dir.join("owner.json")).ok()?;
+        let pid = u32::try_from(owner["worker_pid"].as_u64()?).ok()?;
+        let birth = owner["worker_birth"].as_u64()?;
+        if owner["token"] != self.token
+            || previous_boot(&owner)
+            || runtime::birth(pid).ok()? != birth
+        {
+            return None;
+        }
+        let meta = runtime::read_json(&self.dir.join("session.json")).ok()?;
+        let home = Path::new(meta["claude_profile"]["home"].as_str()?);
+        let registered =
+            runtime::read_json(&home.join(format!(".claude/sessions/{pid}.json"))).ok()?;
+        let id = field(&registered, "sessionId");
+        (meta["token"] == self.token
+            && registered["pid"] == pid
+            && registered["kind"] == "interactive"
+            && field(&registered, "procStart").parse() == Ok(birth)
+            && providers::claude::canonical_id(id))
+        .then(|| id.to_owned())
     }
 
     pub(super) fn prepare_codex_external(launch: &Value) -> io::Result<Prepared> {
@@ -881,6 +1104,7 @@ impl Session {
                 "external Codex checkout or runtime is unqualified",
             ));
         }
+        providers::native_writer::codex(&proof)?;
         prepared.provider.argv = codex_resume_args(thread, &prepared.cwd, "");
         prepared.codex_resume = json!({
             "thread":thread,"profile":profile,"external_rollout":proof,
@@ -902,12 +1126,43 @@ impl Session {
         source: &str,
         relogin: Option<&Value>,
     ) -> io::Result<Prepared> {
+        let CheckedResume {
+            request,
+            binding,
+            version,
+            ..
+        } = self.check_codex_resume(launch, source, relogin, true)?;
+        let mut prepared = Self::prepare(&json!({"launch":request}))?;
+        if !providers::codex::managed(&prepared.provider.version)
+            || !providers::codex_continuity::newer_or_same(&prepared.provider.version, &version)
+        {
+            return Err(io::Error::other(
+                "Codex resume refuses an older or unqualified runtime",
+            ));
+        }
+        prepared.provider.argv = codex_resume_args(
+            field(&binding, "thread"),
+            &prepared.cwd,
+            field(&request["options"], "model"),
+        );
+        prepared.codex_resume = binding;
+        prepared.tag = self.labels.lock().unwrap().tag.clone();
+        Ok(prepared)
+    }
+
+    fn check_codex_resume(
+        &self,
+        launch: &Value,
+        source: &str,
+        relogin: Option<&Value>,
+        audit: bool,
+    ) -> io::Result<CheckedResume> {
         use providers::codex_continuity;
         if self.agent != "codex"
             || !self.owner_interactive
             || self.schedule.is_some()
             || !self.stopped_exit()?["error"].is_null()
-            || !owner_gone(&self.dir, &self.token)?
+            || !writer_released(&self.dir, &self.token)?
         {
             return Err(io::Error::other(
                 "Codex resume requires a confirmed stopped ordinary managed viewer",
@@ -915,7 +1170,8 @@ impl Session {
         }
         let relocate = launch["options"].get("resume_relocate").is_some();
         if launch["options"].as_object().is_none_or(|options| {
-            options.len() != 1 + usize::from(relocate)
+            options.len()
+                != 1 + usize::from(relocate) + usize::from(options.contains_key("resume_choice"))
                 || relocate && (options["resume_relocate"] != "true" || relogin.is_some())
         }) || launch.as_object().is_none_or(|keys| {
             keys.iter().any(|(key, value)| {
@@ -936,7 +1192,11 @@ impl Session {
             return Err(io::Error::other("unproved Codex thread custody"));
         }
         let previous = &meta["codex_resume"];
-        let (thread, observed) = codex_continuity::resume_thread(&self.dir, &self.token, previous)?;
+        if launch["options"].get("resume_choice").is_some() && !ordinary_viewer(&meta) {
+            return Err(io::Error::other(
+                "only an ordinary viewer can select a thread",
+            ));
+        }
         let origin = runtime::read_json(&self.dir.join("codex-profile.json"))?;
         if origin["token"] != self.token || !origin["profile"].is_object() {
             return Err(io::Error::other("original Codex profile is unproven"));
@@ -981,6 +1241,19 @@ impl Session {
             self.resume_directory()?.to_owned()
         };
         let current = codex_continuity::profile(&env, &cwd, &old["options"])?;
+        let (thread, observed) = codex_continuity::resume_thread(
+            &self.dir,
+            &self.token,
+            previous,
+            &launch["options"],
+            (ordinary_viewer(&meta) && relogin.is_none()).then_some((&cwd, &current)),
+        )?;
+        // A selected second root has its own rollout proof and no relocation from the first.
+        let previous = if previous["thread"] == thread {
+            previous
+        } else {
+            &Value::Null
+        };
         let mut changes =
             codex_continuity::origin_changes(old, &current, relocate && cwd != self.effective);
         if codex_continuity::account_refused(old, &current)
@@ -995,14 +1268,14 @@ impl Session {
         if !changes.is_empty() {
             return Err(codex_continuity::origin_refusal(&changes));
         }
-        if old["account"] != current["account"] {
+        if audit && old["account"] != current["account"] {
             eprintln!(
                 "daemon: resume accepted native account change for {} (codex)",
                 self.id
             );
         }
         let drift = codex_continuity::config_drift(old, &current);
-        if !drift.is_empty() {
+        if audit && !drift.is_empty() {
             eprintln!(
                 "daemon: resume accepted native configuration drift for {} (codex {})",
                 self.id,
@@ -1019,7 +1292,21 @@ impl Session {
         let rollout = if relocate {
             codex_continuity::relocating_rollout(native_home, &self.effective, &thread, previous)?
         } else {
-            codex_continuity::retained_rollout(native_home, &cwd, &thread, previous)?
+            codex_continuity::retained_rollout(native_home, &cwd, &thread, previous).map_err(
+                |error| {
+                    if error.kind() != io::ErrorKind::NotFound {
+                        return error;
+                    }
+                    let unwritten = previous.is_null()
+                        && observed.is_null()
+                        && runtime::read_json(&self.dir.join("observation.json")).is_ok_and(|v| {
+                            v["token"] == self.token
+                                && v["conversation_id"] == thread
+                                && v["no_rollout_before_turn"] == true
+                        });
+                    codex_continuity::history_help(native_home, &thread, unwritten)
+                },
+            )?
         };
         if !observed.is_null() && !codex_continuity::matches_rollout(&observed, &rollout) {
             return Err(io::Error::other(
@@ -1031,6 +1318,7 @@ impl Session {
                 "Codex relocation requires the original rollout proof",
             ));
         }
+        let history = providers::native_writer::codex(&rollout)?;
         if relogin.is_some_and(|proof| proof["rollout"] != rollout) {
             return Err(io::Error::other(
                 "original Codex rollout changed during relogin",
@@ -1047,36 +1335,36 @@ impl Session {
         if field(&request, "name").is_empty() {
             request["name"] = json!(self.labels.lock().unwrap().name)
         }
-        let mut prepared = Self::prepare(&json!({"launch":request}))?;
-        if !providers::codex::managed(&prepared.provider.version)
-            || !codex_continuity::newer_or_same(
-                &prepared.provider.version,
-                field(&meta["provider"], "version"),
-            )
-        {
-            return Err(io::Error::other(
-                "Codex resume refuses an older or unqualified runtime",
-            ));
-        }
-        prepared.provider.argv = codex_resume_args(&thread, &cwd, field(&old["options"], "model"));
         let mut continuation = current;
         continuation["path"] = json!(path);
-        prepared.codex_resume =
+        let mut binding =
             json!({"thread":thread,"resumed_from":source,"profile":continuation,"rollout":rollout});
+        if launch["options"].get("resume_choice").is_some() {
+            binding["selected"] = json!(true);
+        }
         if relocate || previous["source_cwd"].is_string() {
-            prepared.codex_resume["source_cwd"] = previous["source_cwd"]
+            binding["source_cwd"] = previous["source_cwd"]
                 .as_str()
                 .map_or_else(|| json!(self.effective), |original| json!(original));
         }
-        prepared.tag = self.labels.lock().unwrap().tag.clone();
-        Ok(prepared)
+        Ok(CheckedResume {
+            request,
+            binding,
+            history,
+            version: field(&meta["provider"], "version").to_owned(),
+        })
     }
 
     pub(super) fn owns_codex_thread(&self, id: &str) -> bool {
         self.agent == "codex"
-            && !(self.stopped_exit().is_ok()
-                && owner_gone(&self.dir, &self.token).is_ok_and(|gone| gone))
+            && !self.released_native_writer()
             && (self.semantic_thread().is_ok_and(|thread| thread == id)
+                || runtime::read_json(&self.dir.join("observation.json")).is_ok_and(|observed| {
+                    observed["token"] == self.token
+                        && (observed["opened"].get(id).is_some()
+                            || observed["first_change"]["candidate"] == id
+                            || observed["side_chat"] == id)
+                })
                 || runtime::read_json(&self.dir.join("session.json"))
                     .ok()
                     .is_some_and(|meta| {
@@ -1347,6 +1635,9 @@ impl Session {
             "opencode_initial": initial,
 
         });
+        if guarded.is_none() && ordinary_viewer(&data) {
+            data["launch_boot"] = json!(boot_id());
+        }
         if let Some(reservation) = guarded.as_mut() {
             data["guarded_launch"] = proof;
             reservation.session_hash = codex_receipt::hash(&data.to_string());
@@ -1491,12 +1782,12 @@ impl Session {
     pub(super) fn await_ready(&self) -> io::Result<()> {
         let meta = runtime::read_json(&self.dir.join("session.json"))?;
         let resumed = meta["claude_resume"]["conversation_id"].as_str();
-        let codex = meta["codex_resume"]["thread"].as_str();
         let deadline = Instant::now()
             + match self.agent.as_str() {
-                "codex" => CODEX_READY,
+                "codex" => NATIVE_READY,
+                "claude" if resumed.is_some() && ordinary_viewer(&meta) => NATIVE_READY,
+                "claude" if resumed.is_some() => Duration::from_secs(8),
                 agent => Duration::from_secs(match agent {
-                    "claude" if resumed.is_some() => 8,
                     "opencode" => 45,
                     "hermes" if self.hermes_native => 75,
                     _ => 3,
@@ -1518,18 +1809,8 @@ impl Session {
                             field(&launch, "reason")
                         )));
                     }
-                } else if resumed
-                    .as_ref()
-                    .is_none_or(|id| self.claude_conversation().is_ok_and(|actual| &actual == id))
-                    && codex.is_none_or(|id| {
-                        runtime::read_json(&self.dir.join("observation.json")).is_ok_and(|state| {
-                            state["token"] == self.token
-                                && state["conversation_id"] == id
-                                && state["backend_available"] == true
-                                && state["requests_available"] == true
-                        })
-                    })
-                {
+                } else if self.native_ready(&meta) {
+                    self.record_ready(&meta)?;
                     self.transition(Phase::Running);
                     return Ok(());
                 }
@@ -1621,11 +1902,44 @@ impl Session {
     }
 
     pub(super) fn kill(&self) -> io::Result<()> {
+        self.stop(None)
+    }
+
+    pub(super) fn stop(&self, carry: Option<&str>) -> io::Result<()> {
         if self.hermes_native {
             return self.hermes_kill();
         }
-        if self.exit().is_ok() {
+        // An owner stop wins even when an upgrade is draining the same viewer.
+        let _gate = self
+            .ordinary_native
+            .then(|| self.recovery_gate.lock().unwrap());
+        let requested = self.dir.join("stop-intent.json");
+        if let Ok(exit) = self.exit() {
+            if self.ordinary_native
+                && carry.is_none()
+                && (exit["shim_shutdown"] == true || requested.try_exists()?)
+            {
+                self.record_intent("stop-intent.json", "owner", None)?;
+            }
             return Ok(());
+        }
+        if self.ordinary_native
+            && let Err(error) = self.record_stop(carry)
+        {
+            // Under disk pressure, revoke eligibility with an in-directory rename.
+            // If neither is durable the owner's stop must not become a batch restart.
+            match fs::rename(
+                self.dir.join("ready.json"),
+                self.dir.join("stop-pending.json"),
+            ) {
+                Ok(()) => fs::File::open(&self.dir)?.sync_all()?,
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound && self.stop_recorded_or_legacy()? =>
+                {
+                    fs::File::open(&self.dir)?.sync_all()?;
+                }
+                Err(_) => return Err(error),
+            }
         }
         let reply = self.status_exchange(&json!({"type": "signal", "sig": "term"}));
         match reply {
@@ -1764,6 +2078,26 @@ impl Session {
             io::ErrorKind::Unsupported,
             "native request inspection requires a managed OpenCode session",
         ))
+    }
+
+    fn focused_codex_thread(&self) -> io::Result<String> {
+        let record = runtime::read_json(&self.dir.join("observation.json"))?;
+        let id = field(&record, "conversation_id");
+        if record["token"] != self.token
+            || !codex_receipt::canonical_thread(id)
+            || record["primary_changed"] == true
+            || !record["side_chat"].is_null()
+            || !self
+                .dir
+                .join("codex-thread-changed.json")
+                .symlink_metadata()
+                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(io::Error::other(
+                "original Codex thread custody is ambiguous",
+            ));
+        }
+        Ok(id.to_owned())
     }
 
     fn semantic_thread(&self) -> io::Result<String> {
@@ -3169,6 +3503,9 @@ impl Session {
                 json!(format!("{endpoint}/{source}"))
             };
         }
+        if let Some(id) = self.lineage["also_resumed_from"].as_str() {
+            view["supersedes"] = json!([id]);
+        }
         if labels.scheduled_completed && labels.tag == "automation" {
             view["scheduled_completed"] = json!(true);
         }
@@ -3202,6 +3539,10 @@ impl Session {
         view
     }
 
+    fn launch_failed(&self) -> bool {
+        self.exit().is_ok_and(|exit| exit["error"].is_string()) || self.failed_resume()
+    }
+
     pub(super) fn discussion_hint(&self, view: &Value) -> super::discussions::Hint {
         let phase = self.state.lock().unwrap().0;
         let missing_owner = phase == Phase::Lost
@@ -3214,14 +3555,14 @@ impl Session {
         // receipt from a long resume chain on each status update.
         let hint = || super::discussions::Hint {
             conversation_id: self.discussion_conversation_id(view),
-            prelaunch_failed: missing_owner
-                || phase == Phase::Exited
-                    && self.exit().is_ok_and(|exit| exit["error"].is_string()),
+            prelaunch_failed: missing_owner || phase == Phase::Exited && self.launch_failed(),
             unconfirmed: phase == Phase::Lost
                 && !missing_owner
                 && !writer_released(&self.dir, &self.token).unwrap_or(false),
         };
-        if phase == Phase::Exited {
+        if phase == Phase::Exited
+            && (self.resumed_from.is_none() || self.dir.join("ready.json").is_file())
+        {
             self.stopped_hint.get_or_init(hint).clone()
         } else {
             hint()
@@ -3241,13 +3582,45 @@ impl Session {
             "codex" | "claude" | "agy" => runtime::read_json(&self.dir.join("observation.json"))
                 .ok()
                 .filter(|record| record["token"] == self.token)
-                .map(|record| field(&record, "conversation_id").to_owned())
+                .map(|record| {
+                    // A blank starter has no saved discussion of its own.
+                    if self.reserved_conversation.is_none()
+                        && (self.agent == "codex"
+                            && record["rollout"].is_null()
+                            && record["opened"]
+                                .as_object()
+                                .is_some_and(|roots| !roots.is_empty())
+                            || self.agent == "claude" && self.blank_claude_start(&record))
+                    {
+                        String::new()
+                    } else {
+                        field(&record, "conversation_id").to_owned()
+                    }
+                })
                 .filter(|id| !id.is_empty()),
             _ => None,
         };
         observed
             .or_else(|| self.reserved_conversation.clone())
             .unwrap_or_default()
+    }
+
+    fn blank_claude_start(&self, observed: &Value) -> bool {
+        let id = field(observed, "conversation_id");
+        (self.dir.join("claude-thread-changed.json").exists()
+            || observed["claude_previous"]
+                .as_array()
+                .is_some_and(|ids| !ids.is_empty()))
+            && runtime::read_json(&self.dir.join("session.json")).is_ok_and(|meta| {
+                let home = Path::new(field(&meta["claude_profile"], "home"));
+                meta["token"] == self.token
+                    && providers::claude::transcript(home, &self.effective, id).is_err_and(|e| {
+                        matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
+                        )
+                    })
+            })
     }
 }
 
@@ -3266,35 +3639,62 @@ pub(super) fn codex_resume_args(thread: &str, cwd: &Path, model: &str) -> Vec<St
     args
 }
 
-fn unrestricted_owner(data: &Value) -> bool {
+pub(crate) fn unrestricted_owner(data: &Value) -> bool {
     data["manager"].is_null()
         && data["schedule"].is_null()
         && data["worker_discussion"].is_null()
         && field(data, "role").is_empty()
 }
 
+pub(crate) fn ordinary_viewer(data: &Value) -> bool {
+    data.is_object()
+        && unrestricted_owner(data)
+        && data["lineage"]["worker_discussion"].is_null()
+        && data["lineage"]["supervision"].is_null()
+        && data["lineage"]["spawn_intent"].is_null()
+        && data["lineage"]["spawned_from"].is_null()
+        && data["mailbox"].is_null()
+        && data["go_rollback"].is_null()
+        && data["lineage"]["hands_off"].is_null()
+}
+
 fn now() -> String {
     runtime::timestamp_now()
 }
 
-fn claude_conversation(dir: &Path, token: &str) -> io::Result<String> {
-    match fs::symlink_metadata(dir.join("claude-thread-changed.json")) {
-        Ok(_) => {
-            return Err(io::Error::other(
-                "Claude conversation changed inside its terminal; source is ambiguous",
-            ));
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+fn claude_observation(dir: &Path, token: &str) -> io::Result<(Value, bool)> {
+    let changed = match runtime::read_json(&dir.join("claude-thread-changed.json")) {
+        Ok(marker) if marker == json!({"token":token}) => true,
+        Ok(_) => return Err(io::Error::other("unverified Claude conversation change")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
         Err(err) => return Err(err),
-    }
-    let proof = runtime::read_json(&dir.join("observation.json"))?;
-    let id = field(&proof, "conversation_id");
-    if proof["token"] != token || !providers::claude::canonical_id(id) {
+    };
+    let mut proof = runtime::read_json(&dir.join("observation.json"))?;
+    if proof["token"] != token || !providers::claude::canonical_id(field(&proof, "conversation_id"))
+    {
         return Err(io::Error::other(
             "no authenticated Claude conversation identity",
         ));
     }
-    Ok(id.into())
+    let native = native_claude_id(dir, token)?;
+    let native_changed = !native.is_null() && native != proof["conversation_id"];
+    proof["native_registration"] = native;
+    Ok((proof, changed || native_changed))
+}
+
+fn native_claude_id(dir: &Path, token: &str) -> io::Result<Value> {
+    match runtime::read_json(&dir.join("claude-native.json")) {
+        Ok(record)
+            if record["token"] == token
+                && providers::claude::canonical_id(field(&record, "conversation_id")) =>
+        {
+            Ok(record["conversation_id"].clone())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
+        _ => Err(io::Error::other(
+            "invalid Claude native session registration",
+        )),
+    }
 }
 
 pub(crate) fn exit_report(dir: &Path, token: &str) -> io::Result<Value> {
@@ -3318,7 +3718,7 @@ pub(crate) fn boot_id() -> Option<String> {
     fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .ok()
         .map(|id| id.trim().to_owned())
-        .filter(|id| !id.is_empty())
+        .filter(|id| providers::claude::canonical_id(id))
 }
 
 /// The record names another boot, so none of its processes can be running. Records
@@ -3326,6 +3726,7 @@ pub(crate) fn boot_id() -> Option<String> {
 fn previous_boot(owner: &Value) -> bool {
     owner["boot_id"]
         .as_str()
+        .filter(|id| providers::claude::canonical_id(id))
         .zip(boot_id())
         .is_some_and(|(recorded, current)| recorded != current)
 }
@@ -3562,6 +3963,52 @@ mod writer_hold_tests {
     }
 
     #[test]
+    fn a_live_claude_switch_keeps_the_registered_and_observed_threads_owned() -> io::Result<()> {
+        let pid = std::process::id();
+        let birth = runtime::birth(pid)?;
+        let (session, dir) = crashed((pid, birth), (pid, birth));
+        let mut meta = runtime::read_json(&dir.join("session.json"))?;
+        meta["provider"]["name"] = json!("claude");
+        meta["claude_profile"] = json!({"home":dir});
+        meta["codex_resume"] = Value::Null;
+        runtime::write_json(&dir.join("session.json"), &meta)?;
+        let first = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+        let active = "019dc0a0-6bd5-71e1-9bd7-629de956bfe5";
+        runtime::write_json(
+            &dir.join("observation.json"),
+            &json!({"token":session.token,"conversation_id":first}),
+        )?;
+        runtime::write_json(
+            &dir.join("claude-thread-changed.json"),
+            &json!({"token":session.token}),
+        )?;
+        runtime::private_dir(&dir.join(".claude/sessions"))?;
+        let path = dir.join(format!(".claude/sessions/{pid}.json"));
+        let session = Session::load(dir.clone())?;
+        assert!(session.owns_claude_conversation(first));
+        for generation in [birth + 1, birth] {
+            runtime::write_json(
+                &path,
+                &json!({"pid":pid,"procStart":generation.to_string(),"kind":"interactive","sessionId":active}),
+            )?;
+            assert_eq!(
+                session.owns_claude_conversation(active),
+                generation == birth
+            );
+        }
+        fs::remove_file(path)?;
+        runtime::write_json(
+            &dir.join("claude-native.json"),
+            &json!({"token":session.token,"conversation_id":active}),
+        )?;
+        assert!(session.owns_claude_conversation(active));
+        let (proof, changed) = claude_observation(&dir, &session.token)?;
+        assert!(changed);
+        assert_eq!(proof["native_registration"], active);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
     fn a_lost_session_can_be_retired_without_an_exit_report() {
         let (session, dir) = crashed(killed(), killed());
         session.confirm_exit().unwrap();
@@ -3610,6 +4057,9 @@ mod writer_hold_tests {
 
     #[test]
     fn an_app_server_still_listening_keeps_the_conversation() {
+        if !runtime::in_isolated_test().unwrap() {
+            return;
+        }
         let (session, dir) = crashed(killed(), killed());
         let server = UnixListener::bind(dir.join("b")).unwrap();
         assert!(session.owns_codex_thread("thread-1"));
@@ -3658,6 +4108,13 @@ mod writer_hold_tests {
     fn a_changed_boot_id_releases_only_when_the_current_boot_id_is_known() {
         let current = boot_id();
         let (session, dir) = crashed_with(me(), me(), json!({"boot_id":"previous-boot"}));
+        assert!(session.owns_codex_thread("thread-1"));
+        fs::remove_dir_all(dir).unwrap();
+        let (session, dir) = crashed_with(
+            me(),
+            me(),
+            json!({"boot_id":"12345678-abcd-4321-a321-abcde0123456"}),
+        );
         assert_eq!(session.owns_codex_thread("thread-1"), current.is_none());
         fs::remove_dir_all(dir).unwrap();
         if let Some(current) = current {
@@ -3795,8 +4252,8 @@ mod resume_account_tests {
             .arg("30")
             .spawn()
             .unwrap();
-        let owner =
-            json!({"token":token,"pid":child.id(),"birth":runtime::birth(child.id()).unwrap()});
+        let owner = json!({"token":token,"pid":child.id(),"birth":runtime::birth(child.id()).unwrap(),
+            "worker_pid":child.id(),"worker_birth":runtime::birth(child.id()).unwrap()});
         child.kill().unwrap();
         child.wait().unwrap();
         for (name, value) in [

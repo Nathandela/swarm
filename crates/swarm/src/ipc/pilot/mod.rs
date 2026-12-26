@@ -22,6 +22,8 @@ const CAPS: &[&str] = &[
     "semantic-send",
     "semantic-target",
     "owner-launch",
+    super::resume::CAP,
+    crate::supervisor::session::recovery::CAP,
 ];
 const TEN_MINUTES: Duration = Duration::from_secs(600);
 type Result<T> = std::result::Result<T, (u8, String)>;
@@ -79,7 +81,7 @@ fn execute(args: &[String]) -> Result<u8> {
     .map_err(misuse)?;
     let Some((op, args)) = rest.split_first().filter(|_| !path.is_empty()) else {
         return Err(misuse(
-            "use swarm pilot --context <path> roster|open|view|send|await|watch|create|resume|exit",
+            "use swarm pilot --context <path> roster|open|view|send|await|watch|create|recovery|resume|exit",
         ));
     };
     let path = Path::new(path);
@@ -110,6 +112,11 @@ fn execute(args: &[String]) -> Result<u8> {
             let id = one(args, op)?;
             view(&mut client, id)?
         }
+        "recovery" => {
+            let id = one(args, op)?;
+            target(&mut client, id)?;
+            json!(crate::recovery::pilot_preview(&client, id).map_err(fail)?)
+        }
         "create" | "resume" => {
             let (data, outbound, operation) = launch(&ctx, &mut client, op, args)?;
             if let Some(outbound) = outbound {
@@ -122,8 +129,9 @@ fn execute(args: &[String]) -> Result<u8> {
         "launch-status" => {
             let id = one(args, op)?;
             let data = launch_status(&mut client, id)?;
-            if data["operation"]["state"] == "applied"
-                && !field(&data["operation"], "session_id").is_empty()
+            if data["operation"]["state"] == "failed"
+                || data["operation"]["state"] == "applied"
+                    && !field(&data["operation"], "session_id").is_empty()
             {
                 settle = Some(id.to_owned());
             }
@@ -297,12 +305,20 @@ fn launch(
         Some(record) if record["settled"] != true => return Err(fail("saved launch is corrupt")),
         _ => {
             let mut request = if op == "resume" {
-                let id = one(args, op)?;
+                let id = one(&args[..args.len().min(1)], op)?;
                 let row = target(client, id)?;
                 if row["status"]["Process"] == "running" {
                     return Err(fail("discussion is already running"));
                 }
-                json!({"agent":row["agent"],"name":row["name"],"cwd":row["cwd"],"options":{"resume_from":id}})
+                if args.len() > 1 {
+                    crate::recovery::pilot_request(client, id, &args[1..]).map_err(misuse)?
+                } else if client.supports(crate::supervisor::session::recovery::CAP)
+                    && matches!(field(&row, "agent"), "codex" | "claude")
+                {
+                    crate::recovery::pilot_request(client, id, &[]).map_err(fail)?
+                } else {
+                    json!({"agent":row["agent"],"name":row["name"],"cwd":row["cwd"],"options":{"resume_from":id}})
+                }
             } else {
                 let mut flags = std::collections::BTreeMap::new();
                 let extra = options(
@@ -357,13 +373,36 @@ fn launch(
         )));
     }
     ctx.check().map_err(fail)?;
-    let reply = client
-        .exchange(
-            json!({"op":"owner_launch","operation_id":id,"launch":pending["request"]}),
-            "launch",
-            Duration::from_secs(110),
-        )
-        .map_err(|err| fail(format!("operation_id={id}: {err}")))?;
+    let reply = match client.exchange(
+        json!({"op":"owner_launch","operation_id":id,"launch":pending["request"]}),
+        "launch",
+        Duration::from_secs(110),
+    ) {
+        Ok(reply) => reply,
+        Err(err) => {
+            if let Some(prior) = super::resume::existing(&err) {
+                settle_launch(&ctx.path, id)?;
+                return Err(fail(format!(
+                    "operation_id={}: {prior}",
+                    prior.operation_id
+                )));
+            }
+            if err
+                .get_ref()
+                .is_some_and(|cause| cause.is::<super::resume::Choice>())
+            {
+                settle_launch(&ctx.path, id)?;
+                return Err(fail(format!(
+                    "{err} Inspect with pilot recovery {} before selecting a thread.",
+                    field(&pending["request"]["options"], "resume_from")
+                )));
+            }
+            if super::launch_refused(&err) {
+                settle_launch(&ctx.path, id)?;
+            }
+            return Err(fail(format!("operation_id={id}: {err}")));
+        }
+    };
     if reply["operation_id"] != id || field(&reply["session"], "id").is_empty() {
         return Err(fail(format!(
             "operation_id={id}: uncorrelated launch receipt; outcome unknown"

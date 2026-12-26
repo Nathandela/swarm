@@ -190,30 +190,48 @@ fn sessions(root: &Path, rows: &mut Vec<Finding>) {
     {
         let p = entry.path();
         if entry.file_name() == "rust-v1" {
-            match p.read_dir() {
-                Ok(list) => {
-                    for e in list.flatten().filter(|r| {
-                        r.file_name()
-                            .to_str()
-                            .is_some_and(crate::supervisor::runtime::valid_id)
-                    }) {
-                        match crate::supervisor::runtime::read_json(&e.path().join("session.json"))
-                        {
-                            Ok(meta) if meta["id"].as_str() == e.file_name().to_str() => total += 1,
-                            _ => rows.push(finding(
-                                "sessions",
+            match crate::supervisor::session::recovery::scan(root, false, None) {
+                Ok(decisions) => {
+                    total += decisions.len();
+                    let mut counts = std::collections::BTreeMap::new();
+                    for decision in decisions {
+                        *counts.entry(decision.action).or_insert(0usize) += 1;
+                        if matches!(
+                            decision.action,
+                            "pending" | "choose" | "held" | "repair" | "review"
+                        ) {
+                            if decision.reason == "live_review" {
+                                live += 1;
+                            } else {
+                                past += 1;
+                            }
+                            rows.push(finding(
+                                format!("recovery:{}", decision.id),
                                 "warn",
-                                "unreadable or inconsistent Rust session record",
-                                "inspect the affected session directory before recovery",
-                            )),
+                                format!(
+                                    "{} ({}) {}",
+                                    decision.action, decision.reason, decision.next
+                                ),
+                                "inspect with swarm restore --session ID --json",
+                            ));
                         }
                     }
+                    rows.push(finding(
+                        "recovery",
+                        "ok",
+                        counts
+                            .into_iter()
+                            .map(|(action, count)| format!("{count} {action}"))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        "",
+                    ));
                 }
-                Err(e) => rows.push(finding(
-                    "sessions",
+                Err(error) => rows.push(finding(
+                    "recovery",
                     "warn",
-                    format!("cannot read the state dir: {e}"),
-                    "",
+                    format!("Cannot verify retained sessions. {error}"),
+                    "Inspect the boot index and session records",
                 )),
             }
             continue;
@@ -240,7 +258,7 @@ fn sessions(root: &Path, rows: &mut Vec<Finding>) {
     rows.push(finding(
         "sessions",
         "ok",
-        format!("{total} persisted, {live} running degraded, {past} past degraded"),
+        format!("{total} persisted, {live} running degraded, {past} require review"),
         "",
     ));
 }

@@ -27,7 +27,7 @@ GUARD_TASK = "Warm up the isolated context guard fixture."
 
 
 def model_fixture(root, alternate_check, guard_check=False, *, answer_for_input=None,
-                  native_publication=False, fixture_tool=None):
+                  native_publication=False, fixture_tool=None, port=0):
     replies = []
     history=[]
     release_pressure=threading.Event()
@@ -119,7 +119,7 @@ def model_fixture(root, alternate_check, guard_check=False, *, answer_for_input=
             except (BrokenPipeError,ConnectionResetError):
                 pass
 
-    server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Handler)
+    server=http.server.ThreadingHTTPServer(("127.0.0.1",port),Handler)
     server.daemon_threads=True
     threading.Thread(target=server.serve_forever,daemon=True).start()
     home=root/"home"/("custom-codex" if alternate_check else ".codex")
@@ -166,6 +166,13 @@ def check_live_handoff(root, env, identity, thread, native_home, invoke):
     assert "codex" in prompt and str(root / "work") in prompt
     invoke("kill", child["id"])
     assert json.loads(invoke("watch", child["id"], "--until", "completed", "--timeout", "4s"))["group"] == "completed"
+    # Keep the keyboard resume checks independent of the order of completed rows.
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(5)
+        conn.connect(env["SWARM_DAEMON_SOCK"])
+        control(conn, "hello", endpoint_id="", protocol_version=1)
+        control(conn, "delete", endpoint_id=read_control(conn)["endpoint_id"], session_id=child["id"])
+        assert read_control(conn)["op"] == "ok"
     print("live native Codex to Claude fixture handoff preserved original rollout and checkout")
 
 def drive(root, native, guard, loopback, resume_check=False, history_check=False, alternate_check=False, reattach_check=False, guard_check=False):
@@ -187,11 +194,13 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
             env["ANTHROPIC_API_KEY"] = "synthetic-unrelated-canary"
         command = [*guard, root / "bin/swarm"]
 
-        def invoke(*args, expected=0, overrides=None):
+        def invoke(*args, expected=0, overrides=None, error_contains=None):
             effective = {**env, **(overrides or {})}
             result = subprocess.run([*command, *args], env=effective, cwd=root / "work",
-                                    capture_output=True, timeout=6)
+                                    capture_output=True, timeout=15 if args[0] == "kill" else 6)
             assert result.returncode == expected, (args, result.returncode, result.stderr)
+            if error_contains:
+                assert error_contains in result.stderr, (args, result.stderr)
             return result.stdout
 
         def start(log):
@@ -203,17 +212,20 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
             fixtures.wait_for(ready, "daemon socket")
             return process
 
-        def launch(from_id=None, expected="launch", overrides=None):
+        def launch(from_id=None, expected="launch", overrides=None, *, blank=False, choice=None):
             route = Path(env["SWARM_DAEMON_SOCK"])
             with socket.socket(socket.AF_UNIX) as conn:
                 conn.settimeout(16)
                 conn.connect(str(route))
-                control(conn, "hello", endpoint_id="", protocol_version=1)
+                control(conn, "hello", endpoint_id="", protocol_version=1,
+                        capabilities=["resume-choice"] if choice is not None else [])
                 endpoint = read_control(conn)["endpoint_id"]
                 options = {"resume_from":from_id} if from_id else {"sandbox":"read-only"}
+                if choice:
+                    options["resume_choice"] = choice
                 request = {"agent": "codex", "name": "codex fixture", "cwd": str(root / "work"),
                     "cols": 100, "rows": 30, "options": options}
-                if loopback and not from_id:
+                if loopback and not from_id and not blank:
                     # A paste during TUI startup can leave the task in the composer.
                     request["initial_prompt"] = GUARD_TASK if guard_check else TASK
                     if guard_check:
@@ -421,7 +433,7 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
                 guard=fixtures.wait_for(guard_view,"authenticated 0.151 Context Guard projection")
                 assert guard["support"]=="automatic",guard
                 fixtures.wait_for(lambda: json.loads(observation.read_text()).get("requests_available"),
-                                  "joined before raising usage")
+                                  "joined before raising usage", timeout=12)
                 current=settings("context_guard_get")
                 settings("context_guard_set",context_guard_set={"expected_revision":current["revision"],
                     "auto_compact":{"enabled":True,"threshold_percent":80}})
@@ -461,6 +473,296 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
                     (root/"effects/context-guard-view.json").write_text(json.dumps(guard_view()))
                 invoke("kill",identity)
                 invoke("watch",identity,"--until","completed","--timeout","4s")
+                return
+            if (root / "effects/recovery-case").exists():
+                import signal
+                case = (root / "effects/recovery-case").read_text()
+                assert native and loopback and sys.platform == "linux"
+
+                def snap():
+                    return json.loads(observation.read_text())
+
+                fixtures.wait_for(lambda: snap().get("requests_available") and snap().get("rollout")
+                                  and snap()["status"]["Turn"] == "idle", "verified primary")
+                origin = snap()
+                chosen, anchor = thread, origin["rollout"]
+                marker = state / "codex-thread-changed.json"
+                assert not marker.exists()
+                def competing_owner():
+                    # Independent state roots have no shared roster or operation mutex.
+                    overrides = dict(SWARM_DAEMON_STATE=str(root/"other"),SWARM_DAEMON_LOCK=str(root/"o.lock"),
+                                     SWARM_DAEMON_SOCK=str(root/"o.sock"),SWARM_DAEMON_LOG=str(root/"o.log"))
+                    process = subprocess.Popen([*command, "daemon"],env={**env,**overrides},cwd=root/"work",stderr=log)
+                    try:
+                        def listening():
+                            assert process.poll() is None
+                            check = subprocess.run([*command, "ls", "--json"], env={**env,**overrides},
+                                                   cwd=root/"work", capture_output=True, timeout=3)
+                            return check.returncode == 0
+                        fixtures.wait_for(listening, "second daemon")
+                        invoke("reattach","--cli","codex","--session",thread,"--app-server","--take-over",
+                               overrides=overrides,expected=1,error_contains=b"Another writer")
+                        assert json.loads(invoke("ls","--json",overrides=overrides))==[]
+                    finally:
+                        process.terminate()
+                        process.wait(timeout=5)
+
+                if case == "control":
+                    competing_owner()
+                def compacted():
+                    seen = False
+                    with Path(anchor["path"]).open() as file:
+                        for line in file:
+                            if not line.endswith("\n"):
+                                break
+                            event = json.loads(line)
+                            seen |= event["type"] == "compacted"
+                            if seen and event["type"] == "event_msg" and event["payload"].get("type") == "task_complete":
+                                return True
+                    return False
+
+                actions = case.removesuffix("-select")
+                for action in actions.split("-"):
+                    if action in ("control", "late", "history", "race"):
+                        continue
+                    invoke("send", identity, "--text", "/" + action, "--no-submit")
+                    time.sleep(.4)
+                    invoke("send", identity, "--key", "enter")
+                    if action == "recap":
+                        fixtures.wait_for(lambda: snap().get("ephemeral_system_helper"), "native recap")
+                        assert not marker.exists() and snap()["backend_available"] and snap()["requests_available"]
+                    elif action == "compact":
+                        fixtures.wait_for(compacted, "native manual compaction")
+                        fixtures.wait_for(lambda: snap()["status"]["Turn"] == "idle", "idle after compaction")
+                        assert not marker.exists() and snap()["backend_available"]
+                    elif action == "side":
+                        fixtures.wait_for(lambda: snap().get("side_chat"), "temporary side thread")
+                        fixtures.wait_for(lambda: b"Ask a follow-up" in invoke("peek", identity), "side pane")
+                        assert not marker.exists() and not snap()["backend_available"]
+                        invoke("send", identity, "--key", "ctrl-c")
+                        fixtures.wait_for(lambda: b"Ask a follow-up" not in invoke("peek", identity), "closed side pane")
+                    else:
+                        fixtures.wait_for(lambda: snap().get("primary_changed"), "real primary change")
+                        assert marker.exists() and not snap()["backend_available"]
+                        assert snap()["first_change"]["candidate"] != thread
+                        if case.endswith("-select"):
+                            chosen = snap()["first_change"]["candidate"]
+                            anchor = fixtures.wait_for(lambda:(snap().get("opened") or {}).get(chosen), "verified switched rollout")
+                assert snap()["conversation_id"] == thread and snap()["rollout"] == origin["rollout"]
+                # Address only the copied viewer in this private PID namespace.
+                worker = owner["worker_pid"]
+                fd = os.pidfd_open(worker)
+                try:
+                    assert (Path("/proc") / str(worker) / "exe").resolve() == root / "bin/codex"
+                    assert json.loads((state / "owner.json").read_text()) == owner
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                finally:
+                    os.close(fd)
+                fixtures.wait_for(lambda: (state / "exit.json").exists(), "viewer terminated", timeout=10)
+                exit_record = json.loads((state / "exit.json").read_text())
+                assert exit_record["token"] == session["token"] and exit_record["signal"] == 15
+                daemon.terminate()
+                daemon.wait(timeout=5)
+                daemon = start(log)
+                plan = ("restore", "--session", identity, "--json")
+                item, = json.loads(invoke(*plan))["sessions"]
+                # A worker-only signal is not a boot interruption.
+                assert not json.loads(invoke("restore", "--last-boot", "--json"))["sessions"]
+                if case == "control":
+                    # An independent writer can append and close between preview and approval.
+                    with Path(anchor["path"]).open("ab") as file:
+                        file.write(b"\n")
+                    invoke(*plan, "--apply", "--revision", item["revision"], expected=1, error_contains=b"changed")
+                    refreshed, = json.loads(invoke(*plan))["sessions"]
+                    assert refreshed["revision"] != item["revision"] and refreshed["conversation"] == thread
+                    item = refreshed
+                    broken = state.parent / ("0"*24)
+                    broken.mkdir(mode=0o700)
+                    try:
+                        assert json.loads(invoke(*plan))["sessions"] == [item], "empty pre-publication directory"
+                        # A real writer receipt without matching metadata must hold recovery.
+                        (broken/"claimed").touch(mode=0o600)
+                        blocked, = json.loads(invoke(*plan))["sessions"]
+                        assert blocked["reason"]=="incomplete_inventory", blocked
+                    finally:
+                        (broken/"claimed").unlink(missing_ok=True)
+                        broken.rmdir()
+                if actions.endswith(("new","fork")):
+                    assert item["action"] == "choose" and thread in item["choice"]["threads"], item
+                    assert launch(identity, "error")["op"] == "error"
+                    assert chosen in item["choice"]["threads"], item
+                    plan += ("--thread",chosen)
+                else:
+                    assert item["action"] == "review" and item["conversation"] == thread, item
+                invoke(*plan, "--apply", expected=1, error_contains=b"--revision")
+                invoke(*plan, "--apply", "--revision", "0"*64, expected=1, error_contains=b"changed")
+                if case == "race":
+                    import concurrent.futures
+                    import secrets
+                    # A different live viewer of the same name cannot own our thread.
+                    other = launch()
+                    other_dir = state.parent/other.split("/")[1]
+                    def other_ready():
+                        path = other_dir / "observation.json"
+                        data = json.loads(path.read_text()) if path.exists() else {}
+                        return data.get("rollout") and data["status"]["Turn"] == "idle" and data["conversation_id"]
+                    assert fixtures.wait_for(other_ready,"other Codex writer") != thread
+                    barrier = threading.Barrier(2, timeout=8)
+                    def concurrent_apply(_):
+                        with socket.socket(socket.AF_UNIX) as conn:
+                            conn.settimeout(20)
+                            conn.connect(env["SWARM_DAEMON_SOCK"])
+                            control(conn,"hello",endpoint_id="",protocol_version=1,
+                                    capabilities=["owner-launch","recovery-v1","resume-choice"])
+                            endpoint = read_control(conn)["endpoint_id"]
+                            nonce = f"launch:{time.time_ns()//1_000_000}:{secrets.token_hex(16)}"
+                            request = {"agent":"codex","cwd":str(root/"work"),"name":"codex fixture",
+                                       "options":{"resume_from":identity,"recovery_revision":item["revision"]}}
+                            barrier.wait()
+                            control(conn,"owner_launch",endpoint_id=endpoint,operation_id=nonce,launch=request)
+                            result=read_control(conn)
+                            assert result["operation_id"]==nonce
+                            return result
+                    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                        results=list(pool.map(concurrent_apply,range(2)))
+                    assert sorted(r["op"] for r in results)==["error","launch"],results
+                    accepted,=[r for r in results if r["op"]=="launch"]
+                    repeated,=[r for r in results if r["op"]=="error"]
+                    assert repeated["error_code"]=="existing_resume" and repeated["resume_from"]==identity,repeated
+                    assert repeated["existing"]["operation_id"]==accepted["operation_id"]
+                    assert repeated["existing"]["successor"]==accepted["session"]["id"]
+                    assert len(list(state.parent.glob("*/resume-attempt.json")))==1
+                    assert sum(r["task"] for r in model.history)==2
+                    assert sum(r["status"]["Process"]=="running" for r in json.loads(invoke("ls","--json")))==2
+                    invoke("kill",other)
+                    invoke("kill",accepted["session"]["id"])
+                    print("two simultaneous callers converged on one operation beside another live same-name Codex session")
+                    return
+                if case == "history":
+                    blank = launch(blank=True)
+                    viewer = state.parent/blank.split("/")[1]
+                    def no_turn():
+                        path = viewer / "observation.json"
+                        return path.exists() and json.loads(path.read_text()).get("no_rollout_before_turn")
+                    fixtures.wait_for(no_turn, "native missing rollout before first turn")
+                    invoke("kill", blank)
+                    fixtures.wait_for(lambda:(viewer/"exit.json").exists(), "unused viewer stopped")
+                    empty, = json.loads(invoke("restore", "--session", blank, "--json"))["sessions"]
+                    assert empty["reason"] == "no_turn_recorded", empty
+                    assert blank != identity and empty["name"] == item["name"]
+                    def reason(expected):
+                        decision, = json.loads(invoke(*plan))["sessions"]
+                        assert decision["action"] == "repair" and decision["reason"] == expected, decision
+                        assert not any(r["status"]["Process"] == "running" for r in json.loads(invoke("ls", "--json")))
+                    history = Path(anchor["path"])
+                    hidden = root / "effects/original"
+                    history.rename(hidden)
+                    reason("history_unavailable")
+                    archive = native_home / "archived_sessions" / history.name
+                    archive.parent.mkdir(mode=0o700, exist_ok=True)
+                    hidden.rename(archive)
+                    reason("history_archived")
+                    backup = history.with_suffix(".jsonl.zst")
+                    subprocess.run(["zstd","-q",archive,"-o",backup],check=True)
+                    archive.rename(hidden)
+                    reason("history_compressed")
+                    repair = ("reattach","--cli","codex","--session",thread,"--app-server","--restore-zstd")
+                    assert b"would restore" in invoke(*repair, "--dry-run")
+                    assert not history.exists()
+                    invoke(*repair, "--take-over")
+                    assert history.read_bytes().startswith(hidden.read_bytes()) and backup.is_file()
+                    current, = [r for r in json.loads(invoke("ls","--json")) if r["status"]["Process"]=="running"]
+                    observation = state.parent/current["id"].split("/")[1]/"observation.json"
+                    assert json.loads(observation.read_text())["conversation_id"] == thread
+                    assert sum(x["task"] for x in model.history) == 1
+                    invoke("kill", current["id"])
+                    print("blank, same-name, missing, archived and compressed separated, explicit single-thread repair passed")
+                    return
+                if case == "late":
+                    import hashlib
+                    # Pause only the new copied app-server in this private PID namespace.
+                    apply = (*plan, "--apply", "--revision", item["revision"])
+                    caller = subprocess.Popen([*command, *apply], env=env, cwd=root / "work",
+                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    def pause_server():
+                        if not any(state.parent.glob("*/resume-attempt.json")):
+                            return
+                        for proc in Path("/proc").glob("[0-9]*"):
+                            try:
+                                if ((proc/"exe").resolve(strict=True) != root/"bin/codex" or
+                                        b"app-server" not in (proc/"cmdline").read_bytes().split(b"\0")):
+                                    continue
+                                fd = os.pidfd_open(int(proc.name))
+                                assert (proc/"exe").resolve() == root/"bin/codex"
+                                signal.pidfd_send_signal(fd, signal.SIGSTOP)
+                                return fd
+                            except (FileNotFoundError, ProcessLookupError):
+                                continue
+                    fd = fixtures.wait_for(pause_server, "copied app-server before readiness")
+                    try:
+                        pending, = json.loads(invoke(*apply, expected=1))["sessions"]
+                        assert pending["action"] == "pending", pending
+                        op = pending["operation_id"]
+                        path = state.parent/"operations"/(hashlib.sha256(op.encode()).hexdigest()+".json")
+                        assert json.loads(path.read_text())["state"] == "outcome_unknown"
+                        assert caller.poll() is None
+                        daemon.kill()
+                        daemon.wait(timeout=5)
+                        out, err = caller.communicate(timeout=5)
+                        interrupted, = json.loads(out)["sessions"]
+                        assert caller.returncode == 1 and interrupted["operation_id"] == op, (interrupted,err)
+                        assert interrupted["action"] == "pending"
+                        daemon = start(log)
+                        after, = json.loads(invoke(*apply, expected=1))["sessions"]
+                        assert after["action"] == "pending" and after["operation_id"] == op, after
+                    finally:
+                        signal.pidfd_send_signal(fd, signal.SIGCONT)
+                        os.close(fd)
+                    fixtures.wait_for(lambda:json.loads(path.read_text())["state"]=="applied",
+                                      "late start settled with no status poll",timeout=15)
+                    reopened, = json.loads(invoke(*apply))["sessions"]
+                    assert reopened["action"] == "successor" and reopened["successor"] == pending["successor"], reopened
+                    assert len(list(state.parent.glob("*/resume-attempt.json"))) == 1
+                    print("duplicate apply returned the same operation across daemon death and native late readiness")
+                elif case in ("recap", "fork-select"):
+                    ctx=json.loads(invoke("--pilot"))["context"]
+                    pilot=("pilot","--context",ctx)
+                    try:
+                        invoke(*pilot,"resume",identity,expected=1,error_contains=b"pilot recovery")
+                        offered=json.loads(invoke(*pilot,"recovery",identity))["worker_data"]
+                        assert offered==item
+                        selection = ("--thread", chosen) if case == "fork-select" else ()
+                        answer = (*pilot, "resume", identity, *selection, "--revision")
+                        invoke(*answer,"0"*64,expected=2,error_contains=b"changed")
+                        result=json.loads(invoke(*answer,item["revision"]))
+                        assert result["receipt"]=="resumed"
+                        reopened={"successor":result["worker_data"]["discussion_id"]}
+                    finally:
+                        invoke(*pilot,"exit")
+                else:
+                    reopened, = json.loads(invoke(*plan, "--apply", "--revision", item["revision"]))["sessions"]
+                    assert reopened["action"] == "resumed", reopened
+                visible = json.loads(invoke("ls","--json"))
+                row, = [r for r in visible if r["status"]["Process"]=="running"]
+                assert len(visible)==(1 if chosen==thread else 2), visible
+                assert row["id"] == reopened["successor"] and row["resumed_from"] == identity
+                assert row["status"]["Process"] == "running" and row["name"] == "codex fixture"
+                actual = json.loads((state.parent / row["id"].split("/")[1] / "observation.json").read_text())
+                assert actual["conversation_id"] == chosen and actual["rollout"] == anchor
+                if case=="control":
+                    competing_owner()
+                if case=="recap":
+                    invoke("send", row["id"], "--text", "/recap", "--no-submit")
+                    time.sleep(.4)
+                    invoke("send", row["id"], "--key", "enter")
+                    resumed_state=state.parent / row["id"].split("/")[1]
+                    fixtures.wait_for(lambda:json.loads((resumed_state/"observation.json").read_text()).get("ephemeral_system_helper"),"recap on a resumed viewer")
+                    assert not (resumed_state/"codex-thread-changed.json").exists()
+                assert actual["backend_available"] and actual["requests_available"]
+                # Manual compaction includes the original task once in the summary request.
+                assert sum(x["task"] for x in model.history) == (2 if case == "compact" else 1), "unexpected task replay"
+                invoke("kill",row["id"])
+                print(f"{case} exact selected history reopened with one verified successor and no task replay")
                 return
             if history_check:
                 def history_page(limit=1, before=""):
@@ -606,15 +908,62 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
                 marker.write_text(json.dumps({"token": token, "primary_changed": True}))
                 marker.chmod(0o600)
                 assert "changed in the viewer" in launch(resumed, "error")["error"]
+                # A legacy marker cannot silently select the original. The owner can.
+                board = fixtures.Board([*guard,str(root/"bin/swarm")], root, env)
+                try:
+                    board.wait_bytes(b"codex fixture")
+                    board.send(b"r")
+                    board.wait_bytes(thread.encode())
+                    one_viewer("exited")
+                    board.send(b"y")
+                    def confirmed_thread():
+                        return next((row["id"] for row in json.loads(invoke("ls","--json"))
+                                     if row.get("resumed_from")==resumed), None)
+                    selected=fixtures.wait_for(confirmed_thread,"confirmed thread",timeout=18)
+                    board.wait_bytes(b"OpenAI Codex")
+                finally:
+                    board.close()
+                selected_state = resumed_state.parent / selected.split("/")[1]
+                assert json.loads((selected_state/"observation.json").read_text())["conversation_id"] == thread
+                assert native_turns() == 1
+                invoke("kill",selected)
+                invoke("watch",selected,"--until","completed","--timeout","4s")
+                marker = selected_state / "codex-thread-changed.json"
+                token = json.loads((selected_state / "session.json").read_text())["token"]
                 marker.write_text(json.dumps({"token": token}))
-                recovered = launch(resumed)
+                marker.chmod(0o600)
+                recovered = launch(selected)
                 restored, = [row for row in json.loads(invoke("ls", "--json"))
-                             if row["id"] in (identity, resumed, recovered)]
-                assert restored["id"] == recovered and set(restored["supersedes"]) == {identity, resumed}
+                             if row["id"] in (identity, resumed, selected, recovered)]
+                assert restored["id"] == recovered and set(restored["supersedes"]) == {identity, resumed, selected}
                 proof = resumed_state.parent / recovered.split("/")[1] / "observation.json"
                 assert json.loads(proof.read_text())["conversation_id"] == thread and native_turns() == 1
                 assert sum(row["task"] for row in model.history) == 1, model.history
                 invoke("kill", recovered)
+                # A blank terminal can load an existing root without a thread/started event.
+                starter = launch(blank=True)
+                observation = resumed_state.parent / starter.split("/")[1] / "observation.json"
+                # The shortcuts hint can disappear before the backend joins on 0.151.
+                fixtures.wait_for(lambda: b"for shortcuts" in invoke("peek", starter), "blank native terminal", 15)
+                fixtures.wait_for(lambda: observation.exists() and
+                                  json.loads(observation.read_text()).get("no_rollout_before_turn"),
+                                  "initial blank thread", 15)
+                invoke("send", starter, "--text", "/resume " + thread)
+                fixtures.wait_for(lambda: thread in (json.loads(observation.read_text()).get("opened") or {}),
+                                  "switched native viewer", 15)
+                invoke("kill", starter)
+                offer = launch(starter, "error", choice="")["choice"]
+                assert offer["threads"] == [thread] and not offer["has_original"]
+                launch(starter, "error", choice="0"*64 + ":" + thread)
+                reopened = launch(starter, choice=offer["proof"] + ":" + thread)
+                assert native_turns() == 1
+                invoke("kill", reopened)
+                daemon.terminate()
+                daemon.wait(timeout=5)
+                daemon = start(log)
+                survivor, = json.loads(invoke("ls", "--json"))
+                assert survivor["id"] == reopened
+                assert set(survivor["supersedes"]) == {identity, resumed, selected, recovered, starter}
                 if alternate_check:
                     args=("spawn","--cli","codex","--dir",str(root/"work"),"--name","alternate reliable","--prompt","A disposable reliable launch.")
                     operation=invoke("spawn","--new-operation-id").decode().strip()
@@ -675,7 +1024,7 @@ def drive(root, native, guard, loopback, resume_check=False, history_check=False
         if cleanup["remaining"]:
             raise RuntimeError(f"fixture processes survived cleanup at {root}")
 
-def verify(candidate, provider, native, scratch, loopback, resume_check=False, history_check=False, alternate_check=False, reattach_check=False, guard_check=False):
+def verify(candidate, provider, native, scratch, loopback, resume_check=False, history_check=False, alternate_check=False, reattach_check=False, guard_check=False, recovery_case=None):
     root = Path(tempfile.mkdtemp(prefix="sc-", dir=scratch))
     success = False
     try:
@@ -701,6 +1050,8 @@ def verify(candidate, provider, native, scratch, loopback, resume_check=False, h
             home = root/"home"/("custom-codex" if alternate_check else ".codex")
             home.mkdir(mode=0o700)
             (home / "config.toml").write_text(f'[projects."{root}/work"]\ntrust_level = "trusted"\n')
+        if recovery_case:
+            (root / "effects/recovery-case").write_text(recovery_case)
         guard = fixtures.guard(root)
         if sys.platform == "darwin":
             drive(root, native, guard, loopback, resume_check, history_check, alternate_check, reattach_check, guard_check)
@@ -746,11 +1097,14 @@ if __name__ == "__main__":
     parser.add_argument("--scratch", type=Path, default=Path("/tmp").resolve())
     parser.add_argument("--isolated-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--resume-check",action="store_true")
+    parser.add_argument("--recovery-case",choices=["control","recap","compact","side","new","fork","recap-new","side-fork","fork-select","late","history","race"])
     parser.add_argument("--history-check",action="store_true")
     parser.add_argument("--alternate-check",action="store_true")
     parser.add_argument("--reattach-check",action="store_true")
     parser.add_argument("--context-guard-check",action="store_true")
     args = parser.parse_args()
+    if args.recovery_case and (not args.loopback_model or sys.platform!="linux" or args.resume_check or args.reattach_check or args.context_guard_check):
+        parser.error("--recovery-case requires its own isolated Linux native loopback run")
     if args.context_guard_check and not args.loopback_model:
         parser.error("--context-guard-check requires --loopback-model")
     if args.reattach_check and (not args.loopback_model or sys.platform!="linux"):
@@ -766,6 +1120,6 @@ if __name__ == "__main__":
     if args.isolated_root and not args.candidate and Path(__file__).resolve().parent == args.isolated_root/"bin":
         drive(args.isolated_root, args.native, [], args.loopback_model,args.resume_check,args.history_check,args.alternate_check,args.reattach_check,args.context_guard_check)
     elif args.candidate and args.provider and not args.isolated_root:
-        verify(args.candidate, args.provider, args.native, args.scratch.resolve(), args.loopback_model,args.resume_check,args.history_check,args.alternate_check,args.reattach_check,args.context_guard_check)
+        verify(args.candidate, args.provider, args.native, args.scratch.resolve(), args.loopback_model,args.resume_check,args.history_check,args.alternate_check,args.reattach_check,args.context_guard_check,args.recovery_case)
     else:
         parser.error("--candidate and --provider are required")

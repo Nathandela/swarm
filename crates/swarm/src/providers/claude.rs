@@ -1419,6 +1419,58 @@ pub(crate) fn transcript(
     transcript_record(home, cwd, id, false)
 }
 
+/// Older shims kept only the startup ID after /resume. A typed ID is a hint for
+/// the owner, never permission to attach. Ignore free text and picker commands.
+pub(crate) fn resume_hints(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    startup: &str,
+) -> io::Result<Vec<String>> {
+    use std::io::{BufRead, BufReader, Seek};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let directory = home.join(".claude");
+    let parent = directory.symlink_metadata()?;
+    let uid = crate::supervisor::runtime::uid();
+    if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o022 != 0 {
+        return Ok(Vec::new());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join("history.jsonl"))?;
+    let stat = file.metadata()?;
+    if !stat.is_file() || stat.uid() != uid || stat.nlink() != 1 || stat.mode() & 0o022 != 0 {
+        return Ok(Vec::new());
+    }
+    // Bound the cost even for a long-lived account. Never copy history into Swarm.
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let start = stat.len().saturating_sub(LIMIT);
+    file.seek(std::io::SeekFrom::Start(start))?;
+    let mut hints: Vec<String> = Vec::new();
+    for line in BufReader::new(file.take(LIMIT))
+        .lines()
+        .skip(usize::from(start > 0))
+    {
+        let line = line?;
+        if line.contains("/resume ")
+            && let Ok(row) = serde_json::from_str::<Value>(&line)
+            && (row["sessionId"] == startup || hints.iter().any(|id| row["sessionId"] == *id))
+            && row["project"].as_str() == cwd.to_str()
+            && let Some(id) = crate::ipc::field(&row, "display").strip_prefix("/resume ")
+            && canonical_id(id)
+            && id != startup
+        {
+            hints.retain(|old| old != id);
+            if hints.len() == 32 {
+                hints.remove(0);
+            }
+            hints.push(id.to_owned());
+        }
+    }
+    hints.reverse();
+    Ok(hints)
+}
+
 pub(crate) fn literal_transcript(
     home: &std::path::Path,
     cwd: &std::path::Path,
@@ -1427,15 +1479,11 @@ pub(crate) fn literal_transcript(
     transcript_record(home, cwd, id, true)
 }
 
-fn transcript_record(
+pub(crate) fn transcript_path(
     home: &std::path::Path,
     cwd: &std::path::Path,
     id: &str,
-    literal: bool,
-) -> io::Result<(std::path::PathBuf, Value)> {
-    use std::fs::{self, OpenOptions};
-    use std::io::{BufRead, BufReader};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+) -> io::Result<std::path::PathBuf> {
     if !canonical_id(id) || !home.is_absolute() || !cwd.is_absolute() {
         return Err(io::Error::other(
             "unqualified Claude transcript coordinates",
@@ -1451,13 +1499,25 @@ fn transcript_record(
     let mut parent = home.to_owned();
     for part in [".claude", "projects", &project] {
         parent.push(part);
-        if !fs::symlink_metadata(&parent)?.is_dir() {
+        if !std::fs::symlink_metadata(&parent)?.is_dir() {
             return Err(io::Error::other(
                 "Claude transcript directory is not an anchored directory",
             ));
         }
     }
-    let path = parent.join(format!("{id}.jsonl"));
+    Ok(parent.join(format!("{id}.jsonl")))
+}
+
+fn transcript_record(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    id: &str,
+    literal: bool,
+) -> io::Result<(std::path::PathBuf, Value)> {
+    use std::fs::OpenOptions;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = transcript_path(home, cwd, id)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -1488,7 +1548,7 @@ fn transcript_record(
             let recorded = std::path::Path::new(location);
             if thread != id
                 || if literal {
-                    location != cwd_text
+                    Some(location) != cwd.to_str()
                 } else {
                     recorded != cwd && recorded.canonicalize().ok().as_deref() != Some(cwd)
                 }
@@ -1667,18 +1727,25 @@ fn settings_authority(
         if source.is_null() {
             return Ok(Value::Null);
         }
-        if dynamic_settings(&source)
-            || [
-                "apiKeyHelper",
-                "primaryApiKey",
-                "awsAuthRefresh",
-                "awsCredentialExport",
-                "forceLoginMethod",
-                "forceLoginOrgUUID",
-                "modelProviders",
-            ]
-            .into_iter()
-            .any(|key| !source[key].is_null() && source[key] != "")
+        if dynamic_settings(&source) {
+            return Err(crate::ipc::resume::repair(
+                "project_active_settings",
+                format!(
+                    "Claude hooks or plugins prevent verified resume. Review the settings in {path:?}."
+                ),
+            ));
+        }
+        if [
+            "apiKeyHelper",
+            "primaryApiKey",
+            "awsAuthRefresh",
+            "awsCredentialExport",
+            "forceLoginMethod",
+            "forceLoginOrgUUID",
+            "modelProviders",
+        ]
+        .into_iter()
+        .any(|key| !source[key].is_null() && source[key] != "")
             || source.get("env").is_some_and(|env| {
                 env.as_object().is_none_or(|vars| {
                     vars.keys().any(|key| {

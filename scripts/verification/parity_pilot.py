@@ -264,6 +264,9 @@ def interrupted_requests(binary):
     row = {"id":worker,"endpoint_id":endpoint,"name":"amber","agent":"claude",
            "cwd":str(root / "work"),"status":{"Process":"running","Turn":"idle","Interaction":"none"},
            "group":"ready_for_review","group_entered_at":"2026-01-01T00:00:00Z"}
+    stopped = dict(row, id=f"{endpoint}/123456789abcdef012345678",
+                   status={"Process":"exited","Turn":"idle","Interaction":"none"}, group="completed")
+    settled = threading.Event()
     fast = {"cursor":8,"type":"interaction","session_id":worker,
             "item":{"kind":"agent_message","status":"completed","text":REPLY}}
 
@@ -282,14 +285,20 @@ def interrupted_requests(binary):
                         command = read_control(conn)
                         op = command["op"]
                         if op == "hello":
-                            result = {"op":op,"protocol_version":1,"capabilities":command.get("capabilities",[])}
+                            # The simulated owner has a launch journal but no local recovery store.
+                            caps = [c for c in command.get("capabilities", []) if c != "recovery-v1"]
+                            result = {"op":op,"protocol_version":1,"capabilities":caps}
                         elif op == "list":
-                            result = {"op":op,"sessions":[row]}
+                            result = {"op":op,"sessions":[row, stopped]}
                         elif op == "owner_launch":
                             launches.append((command["operation_id"],command["launch"]))
-                            if len(launches) == 1:
+                            if len(launches) in (1, 3):
                                 break
                             result = {"op":"launch","operation_id":command["operation_id"],"session":row}
+                        elif op == "owner_launch_status":
+                            assert command["subject_operation_id"] == launches[-1][0]
+                            outcome = {"state":"applied","session_id":worker} if settled.is_set() else {"state":"outcome_unknown"}
+                            result = {"op":op,"subject_operation_id":launches[-1][0],"operation_outcome":outcome}
                         elif op == "semantic_target":
                             result = {"op":op,"session_id":worker,"semantic_target_instance":instance}
                         elif op == "interaction_history":
@@ -346,6 +355,18 @@ def interrupted_requests(binary):
         assert json.loads(pilot(*create))["receipt"]=="created"
         assert len(launches)==2 and launches[0]==launches[1]
         assert launches[0][1]["initial_prompt"]=="authorized task"
+
+        pilot("resume", stopped["id"], expected=1)
+        operation, request = launches[-1]
+        assert request["options"] == {"resume_from":stopped["id"]} and "initial_prompt" not in request
+        def launch_status():
+            return json.loads(pilot("launch-status", operation))["worker_data"]["operation"]
+        assert launch_status() == {"state":"outcome_unknown"}
+        pilot(*create,expected=1)
+        assert len(launches) == 3 and not json.loads((context/"launch-pending").read_text())["settled"]
+        settled.set()
+        assert launch_status() == {"state":"applied","session_id":worker}
+        assert len(launches) == 3 and json.loads((context/"launch-pending").read_text())["settled"]
 
         pilot("send",worker,"--text","exact instruction",expected=1)
         pilot("send",worker,"--text","different instruction",expected=1)

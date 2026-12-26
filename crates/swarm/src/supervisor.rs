@@ -199,6 +199,7 @@ struct State {
     launch_gate: Mutex<Option<guarded::Reservation>>,
     maintenance_gate: Mutex<String>,
     operation_locks: [Mutex<()>; 64],
+    pending_resumes: Mutex<Vec<String>>,
     transactions: RwLock<()>,
     deletion_gate: Mutex<()>,
     handoff_wake: SyncSender<()>,
@@ -207,6 +208,17 @@ struct State {
     live_switch: Mutex<Option<LiveSwitchLock>>,
     adopted_ready: Option<AdoptedReadiness>,
     schedule_socket: Option<PathBuf>,
+}
+
+fn project_sessions(endpoint: &str, sessions: &[Arc<Session>], rows: &mut [Value]) {
+    let linked = discussions::linked_locals(endpoint, rows);
+    let hints = sessions
+        .iter()
+        .zip(rows.iter())
+        .filter(|(session, _)| linked.contains(&session.id))
+        .map(|(session, row)| (session.id.clone(), session.discussion_hint(row)))
+        .collect();
+    discussions::project(endpoint, rows, &hints);
 }
 
 impl State {
@@ -254,14 +266,7 @@ impl State {
                 row
             }));
         }
-        let linked = discussions::linked_locals(&self.endpoint, &rows);
-        let hints = sessions
-            .iter()
-            .zip(&rows)
-            .filter(|(session, _)| linked.contains(&session.id))
-            .map(|(session, row)| (session.id.clone(), session.discussion_hint(row)))
-            .collect();
-        discussions::project(&self.endpoint, &mut rows, &hints);
+        project_sessions(&self.endpoint, &sessions, &mut rows);
         if self.stopped_go.is_some() {
             rows.sort_by_key(|row| std::cmp::Reverse(stopped_go::timestamp(&row["created_at"])));
         } else {
@@ -439,8 +444,40 @@ impl State {
         if let Some(fields) = request.as_object_mut() {
             fields.remove("resolved_agy_source");
         }
+        let (recovery_revision, carry_stop) = request
+            .get_mut("launch")
+            .and_then(|launch| launch.get_mut("options"))
+            .and_then(Value::as_object_mut)
+            .map(|opts| {
+                (
+                    opts.shift_remove("recovery_revision"),
+                    opts.shift_remove("carry_stop"),
+                )
+            })
+            .unwrap_or_default();
+        let checked = recovery_revision.is_some() || carry_stop.is_some();
         let launch = &request["launch"];
         let options = &launch["options"];
+        if (options.get("resume_choice").is_some() || checked)
+            && (!caps.contains(&ipc::resume::CAP)
+                || checked && !caps.contains(&session::recovery::CAP)
+                || carry_stop.is_some()
+                    && (recovery_revision.is_some()
+                        || options.as_object().is_none_or(|opts| opts.len() != 1))
+                || managed.is_some()
+                || mailbox.is_some()
+                || expected_nonce.is_some()
+                || self.stopped_go.is_some()
+                || !matches!(field(launch, "agent"), "claude" | "codex")
+                || field(options, "resume_from").is_empty()
+                || options.get("resume_relocate").is_some()
+                || options.get("resume_conversation_id").is_some()
+                || options.get("handoff_from").is_some())
+        {
+            return Err(io::Error::other(
+                "resume choice requires a stopped local owner session",
+            ));
+        }
         if options.get("handoff_from").is_some() {
             if !caps.contains(&"hands-off-handoff") || managed.is_some() {
                 return Err(io::Error::other(
@@ -494,11 +531,7 @@ impl State {
                 .rsplit('/')
                 .next()
                 .unwrap_or_default();
-            let journal = match crate::refresh::records(root) {
-                Ok(journal) => journal,
-                Err(_) if expected_nonce.is_none() => Value::Null,
-                Err(error) => return Err(error),
-            };
+            let journal = crate::refresh::records(root)?;
             let row = &journal["records"][id];
             if matches!(field(row, "state"), "claimed" | "waiting")
                 && row["nonce"].as_str() != expected_nonce
@@ -550,6 +583,27 @@ impl State {
                 return self.reserve_locked(prepared, false, None, None, None, &mut reservation);
             }
             let session = self.session(&json!({"session_id":qualified}))?;
+            if let Some(stop) = carry_stop {
+                if !stop.is_null() && !stop.as_str().is_some_and(runtime::valid_id) {
+                    return Err(io::Error::other("invalid carry stop"));
+                }
+                let view = self
+                    .rows()
+                    .into_iter()
+                    .find(|row| row["id"] == qualified)
+                    .ok_or_else(|| io::Error::other("carry source no longer exists"))?;
+                if let Some(reason) =
+                    session::recovery::carry::hold(&session.dir, &qualified, stop.as_str(), &view)?
+                {
+                    return Err(io::Error::other(reason));
+                }
+            }
+            if let Some(revision) = &recovery_revision {
+                let row = self.check_preview(&session, launch, revision)?;
+                if !row.actionable() {
+                    return Err(io::Error::other(row.next));
+                }
+            }
             if matches!(field(launch, "agent"), "claude" | "claude-code") {
                 if managed.is_some() {
                     return Err(io::Error::other("unsupported Claude resume role"));
@@ -798,7 +852,10 @@ impl State {
                 "Codex thread already has a live or unconfirmed writer",
             ));
         }
-        if prepared.codex_resume["external_rollout"].is_object() && self.stopped_go.is_none() {
+        if (prepared.codex_resume["external_rollout"].is_object()
+            || prepared.codex_resume["selected"] == true)
+            && self.stopped_go.is_none()
+        {
             prepared.link_reattachment(&self.endpoint, &self.sessions.read().unwrap());
         }
         if !prepared.resume.is_null()
@@ -967,8 +1024,17 @@ impl State {
     }
 
     fn start(&self, session: &Session) -> io::Result<Value> {
-        let (mut shim, bootstrap) = self.prepare_shim(session, None)?;
-        self.finish_start(session, shim.spawn()?, &bootstrap)
+        let spawn = self
+            .prepare_shim(session, None)
+            .and_then(|(mut shim, bootstrap)| Ok((shim.spawn()?, bootstrap)));
+        let (child, bootstrap) = match spawn {
+            Ok(pair) => pair,
+            Err(error) => {
+                session.fail_before_spawn()?;
+                return Err(error);
+            }
+        };
+        self.finish_start(session, child, &bootstrap)
     }
 
     fn prepare_shim(
@@ -1007,14 +1073,47 @@ impl State {
     }
 }
 
-/// One daemon log line per refused resume; the source is quoted so it cannot forge a line.
-fn resume_refusal(source: &str, error: impl std::fmt::Display) -> String {
-    format!("daemon: resume refused for {source:?}: {error}")
+/// Keep provider output, paths, titles and caller-supplied fields out of the daemon log.
+fn resume_event(
+    source: &str,
+    operation: &str,
+    successor: &str,
+    stage: &'static str,
+    reason: &'static str,
+) -> String {
+    let source = if runtime::valid_id(source)
+        || source.split_once('/').is_some_and(|(ep, id)| {
+            ep.strip_prefix("ep-")
+                .is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                && runtime::valid_id(id)
+        }) {
+        source
+    } else {
+        "redacted"
+    };
+    let operation = if ipc::spawn::issued_at(operation).is_some() {
+        operation
+    } else {
+        "-"
+    };
+    let successor = if runtime::valid_id(successor) {
+        successor
+    } else {
+        "-"
+    };
+    let boot = session::boot_id().unwrap_or_else(|| "-".into());
+    format!(
+        "{} daemon: resume {stage} for {source:?}: {reason} boot={boot} operation={operation} successor={successor}",
+        runtime::timestamp_now()
+    )
 }
 
-fn log_resume_refusal(source: &str, error: impl std::fmt::Display) {
+fn log_resume_refusal(source: &str, error: &io::Error) {
     if !source.is_empty() {
-        eprintln!("{}", resume_refusal(source, error));
+        eprintln!(
+            "{}",
+            resume_event(source, "", "", "refused", ipc::resume::reason(error))
+        );
     }
 }
 
@@ -1148,6 +1247,9 @@ fn serve(configured: PathBuf, adopt_tx: Option<&str>) -> io::Result<()> {
             {
                 match Session::load(entry.path()) {
                     Ok(session) => {
+                        if let Err(error) = session.settle_unregistered() {
+                            eprintln!("daemon: unsettled resume {}: {error}", session.id);
+                        }
                         if let Err(error) = session.repair_checkout_reservation() {
                             eprintln!("daemon: worktree reservation {}: {error}", session.id);
                         }
@@ -1270,6 +1372,7 @@ fn serve(configured: PathBuf, adopt_tx: Option<&str>) -> io::Result<()> {
         launch_gate: Mutex::new(None),
         maintenance_gate: Mutex::new(String::new()),
         operation_locks: std::array::from_fn(|_| Mutex::new(())),
+        pending_resumes: Mutex::new(Vec::new()),
         transactions: RwLock::new(()),
         deletion_gate: Mutex::new(()),
         generation: AtomicU64::new(1),
@@ -1288,7 +1391,18 @@ fn serve(configured: PathBuf, adopt_tx: Option<&str>) -> io::Result<()> {
             scheduling::receipts(listener, state.clone());
         }
     }
+    if state.stopped_go.is_none() {
+        for session in state.sessions.read().unwrap().values() {
+            if let Ok(Some(id)) = session.resume_operation() {
+                state.pending_resumes.lock().unwrap().push(id);
+            }
+        }
+        reliable::settle_pending(&state);
+    }
     let monitor = state.clone();
+    let mut retry_resumes = std::time::Instant::now();
+    let mut boots = session::recovery::Boots::start(&state);
+    let mut retry_inventory = std::time::Instant::now() + Duration::from_secs(5);
     thread::spawn(move || {
         let mut adopted = monitor
             .stopped_go
@@ -1310,12 +1424,30 @@ fn serve(configured: PathBuf, adopt_tx: Option<&str>) -> io::Result<()> {
                 });
             }
             let sessions: Vec<_> = monitor.sessions.read().unwrap().values().cloned().collect();
-            for session in sessions {
-                if session.reconcile() {
-                    monitor.publish(&session);
-                } else {
-                    monitor.pilot_refresh(&session);
+            let retry = std::time::Instant::now() >= retry_resumes;
+            for session in &sessions {
+                if retry {
+                    session.retry_abandoned();
                 }
+                if session.reconcile() {
+                    monitor.publish(session);
+                } else {
+                    monitor.pilot_refresh(session);
+                }
+            }
+            if retry {
+                reliable::settle_pending(&monitor);
+                retry_resumes = std::time::Instant::now() + Duration::from_secs(1);
+            }
+            if let Some(index) = &mut boots {
+                if let Err(error) = index.save(&monitor.root, sessions.iter(), false) {
+                    eprintln!("daemon: reboot inventory degraded: {error}");
+                    boots = None;
+                    retry_inventory = std::time::Instant::now() + Duration::from_secs(5);
+                }
+            } else if std::time::Instant::now() >= retry_inventory {
+                retry_inventory = std::time::Instant::now() + Duration::from_secs(5);
+                boots = session::recovery::Boots::start(&monitor);
             }
         }
     });
@@ -1420,6 +1552,8 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
                         | context_guard::CAPABILITY
                         | "external-resume"
                         | "resume-relocate"
+                        | ipc::resume::CAP
+                        | session::recovery::CAP
                         | "semantic-send"
                         | "journal"
                         | "journal-subscribe-from"
@@ -1728,20 +1862,22 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
                     .and_then(|v| reply(&writer, state, v))
             }
             "launch" => {
+                let source=field(&request["launch"]["options"],"resume_from");
                 let message = match state.reserve(&request,&caps,None,None) {
                     Err(e) => {
-                        json!({"op":"error","error_code":"invalid_field","error":e.to_string()})
+                        log_resume_refusal(source, &e);
+                        reliable::launch_error(source, &caps, &e)
                     }
                     Ok(s) => match state.start(&s) {
                         Ok(view) => json!({"op":"launch","session":view}),
                         Err(e) => {
+                            if !source.is_empty() {
+                                eprintln!("{}",resume_event(source,"",&s.id,"pending","outcome_unknown"));
+                            }
                             json!({"op":"error","error_code":"outcome_unknown","error":e.to_string()})
                         }
                     },
                 };
-                if message["op"] == "error" {
-                    log_resume_refusal(field(&request["launch"]["options"], "resume_from"), field(&message, "error"));
-                }
                 reply(&writer, state, message)
             }
             "rename" | "set_tag" => (|| {
@@ -1773,6 +1909,10 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
                     json!({"op":"ok","session_id":request["session_id"]}),
                 )
             })(),
+            "recovery_dismiss" if caps.contains(&session::recovery::CAP) && state.stopped_go.is_none() => {
+                let message=state.dismiss(&request).unwrap_or_else(|err|json!({"op":"error","error_code":"invalid_field","error":err.to_string()}));
+                reply(&writer,state,message)
+            }
             "delete" => removal::delete(state, &request).and_then(|()| {
                 if let Some((_, local)) = field(&request, "session_id").split_once('/')
                     && let Some(journal) = &state.pilot_journal
@@ -1786,7 +1926,16 @@ fn connection(mut stream: UnixStream, state: &Arc<State>) -> io::Result<()> {
                 )
             }),
             "kill" => state.session(&request).and_then(|session| {
-                if let Err(err) = session.kill() {
+                let stop = if request["stop_reason"] == "upgrade" {
+                    let id = field(&request, "carry_id");
+                    if !caps.contains(&session::recovery::CAP) || !runtime::valid_id(id) {
+                        return Err(io::Error::other("upgrade stop requires a carry ID"));
+                    }
+                    session.stop(Some(id))
+                } else {
+                    session.kill()
+                };
+                if let Err(err) = stop {
                     return if session.is_shared_hermes() {
                         reply(&writer,state,json!({"op":"error","error_code":"outcome_unknown","error":err.to_string()}))
                     } else {
@@ -2397,8 +2546,8 @@ fn handle_live_switch(
         ));
     }
     let _drained = state.transactions.write().unwrap();
-    let _launch = state.launch_gate.lock().unwrap();
     let _delete = state.deletion_gate.lock().unwrap();
+    let _launch = state.launch_gate.lock().unwrap();
     let maint = state.maintenance_gate.lock().unwrap();
     let defer = |reason: String| {
         Ok(json!({
@@ -2553,14 +2702,32 @@ mod manager_reservation_tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn resume_refusal_log_line_quotes_the_source() {
-        assert_eq!(
-            resume_refusal("ep-1/abc", "native authority changed"),
-            "daemon: resume refused for \"ep-1/abc\": native authority changed"
+    fn resume_events_include_only_validated_identifiers_and_safe_reasons() {
+        let id = "123456789abcdef012345678";
+        let op = ipc::spawn::new_id().unwrap();
+        let source = format!("ep-abcd1234/{id}");
+        let line = resume_event(&source, &op, id, "applied", "native_ready");
+        assert!(line.contains(&source) && line.contains(&op) && line.contains("boot="));
+        assert!(
+            time::OffsetDateTime::parse(
+                line.split_whitespace().next().unwrap(),
+                &time::format_description::well_known::Rfc3339
+            )
+            .is_ok()
         );
-        assert_eq!(
-            resume_refusal("x\ndaemon: forged", "e"),
-            "daemon: resume refused for \"x\\ndaemon: forged\": e"
+        let secret = "credential\ndaemon: forged";
+        let error = ipc::resume::repair("history_unavailable", secret);
+        let line = resume_event(
+            secret,
+            secret,
+            secret,
+            "refused",
+            ipc::resume::reason(&error),
+        );
+        assert!(
+            line.contains("history_unavailable")
+                && !line.contains("credential")
+                && !line.contains('\n')
         );
     }
 
@@ -2586,6 +2753,7 @@ mod manager_reservation_tests {
             launch_gate: Mutex::new(None),
             maintenance_gate: Mutex::new(String::new()),
             operation_locks: std::array::from_fn(|_| Mutex::new(())),
+            pending_resumes: Mutex::new(Vec::new()),
             transactions: RwLock::new(()),
             deletion_gate: Mutex::new(()),
             generation: AtomicU64::new(1),

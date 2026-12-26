@@ -62,6 +62,7 @@ pub(super) struct Request {
     cwd: PathBuf,
     geometry: (u16, u16),
     pub(super) relocate: bool,
+    choice: Option<String>,
 }
 
 impl Request {
@@ -72,6 +73,7 @@ impl Request {
             cwd,
             geometry,
             relocate: false,
+            choice: None,
         }
     }
 
@@ -79,6 +81,9 @@ impl Request {
         let mut options = json!({"resume_from":self.source.id});
         if self.relocate {
             options["resume_relocate"] = json!("true");
+        }
+        if let Some(answer) = &self.choice {
+            options["resume_choice"] = json!(answer);
         }
         let (cols, rows) = super::term::launch_size(self.geometry);
         json!({"op":"launch", "launch":{
@@ -97,6 +102,128 @@ impl Request {
             &self.cwd.to_string_lossy(),
             format!("launch failed: {reason}"),
         )
+    }
+}
+
+pub(super) struct Selection {
+    pub(super) source: Source,
+    choice: crate::ipc::resume::Choice,
+    selected: Option<usize>,
+    painted: Option<(u16, u16)>,
+}
+
+impl Selection {
+    pub(super) fn new(source: Source, choice: crate::ipc::resume::Choice) -> Self {
+        Self {
+            source,
+            selected: (choice.threads.len() == 1).then_some(0),
+            painted: None,
+            choice,
+        }
+    }
+
+    pub(super) fn painted(&mut self, geometry: (u16, u16)) {
+        self.painted = Some(geometry);
+    }
+
+    fn header(&self, viewport: FormViewport<'_>) -> Vec<String> {
+        let mut lines = vec![format!("Resume {}", self.source.label)];
+        let width = viewport.geometry.0.saturating_sub(2).max(1);
+        lines.extend(word_wrap(&self.choice.directory, width));
+        if self.choice.changed {
+            lines.extend(word_wrap("This terminal changed conversations. Only verified histories in this checkout are shown.", width));
+        }
+        if self.choice.settings {
+            lines.extend(word_wrap("Claude project settings were not saved. Confirm only if you trust the current checkout and settings.", width));
+        }
+        lines
+    }
+
+    fn readable(&self, viewport: FormViewport<'_>) -> bool {
+        viewport.geometry.0 >= 40
+            && self.header(viewport).len() + 2 <= usize::from(viewport.body_rows())
+    }
+
+    pub(super) fn view(&self, out: &mut String, viewport: FormViewport<'_>) {
+        let (cols, _) = viewport.geometry;
+        if !self.readable(viewport) {
+            super::line(out, 1, cols, PLAIN, "Resize to see the resume choice");
+            viewport.footer(out, "esc back");
+            return;
+        }
+        let header = self.header(viewport);
+        for (y, line) in header.iter().enumerate() {
+            super::line(out, y as u16 + 1, cols, PLAIN, line);
+        }
+        let count = self.choice.threads.len();
+        let page = (usize::from(viewport.body_rows()) - header.len()) / 2;
+        let top = (self.selected.unwrap_or(0) + 1).saturating_sub(page);
+        for (i, id) in self.choice.threads.iter().enumerate().skip(top).take(page) {
+            let row = (header.len() + (i - top) * 2 + 1) as u16;
+            let (mark, style) = if Some(i) == self.selected {
+                ("›", PLAIN)
+            } else {
+                (" ", DIM)
+            };
+            let label = if i == 0 && self.choice.has_original {
+                "Original"
+            } else {
+                "Other history"
+            };
+            let modified = self.choice.modified(i);
+            let mut title = format!("{mark} {label} ({}/{count}) · modified {modified}", i + 1);
+            if title.width() > usize::from(cols) {
+                title = format!("{mark} {label} · {modified}");
+            }
+            super::line(out, row, cols, style, &title);
+            super::line(out, row + 1, cols, style, &format!("  {id}"));
+        }
+        viewport.footer(
+            out,
+            if count > 1 {
+                "↑/↓ choose · y resume · esc back"
+            } else {
+                "y resume · esc back"
+            },
+        );
+    }
+
+    pub(super) fn update(
+        &mut self,
+        key: Key,
+        viewport: FormViewport<'_>,
+        current: Option<&Value>,
+        online: bool,
+    ) -> Action {
+        match key {
+            Key::Down => {
+                self.painted = None;
+                self.selected = Some(
+                    self.selected
+                        .map_or(0, |i| (i + 1).min(self.choice.threads.len() - 1)),
+                )
+            }
+            Key::Up => {
+                self.painted = None;
+                self.selected = Some(
+                    self.selected
+                        .map_or(self.choice.threads.len() - 1, |i| i.saturating_sub(1)),
+                )
+            }
+            Key::Text('y')
+                if let Some(selected) = self.selected
+                    && self.painted == Some(viewport.geometry)
+                    && online
+                    && self.readable(viewport)
+                    && current.is_some_and(|row| self.source.matches(row)) =>
+            {
+                let mut request = Request::original(self.source.clone(), viewport.geometry);
+                request.choice = Some(self.choice.answer(&self.choice.threads[selected]));
+                return Action::Resume(Box::new(request));
+            }
+            _ => {}
+        }
+        Action::None
     }
 }
 
@@ -175,6 +302,7 @@ impl Relocation {
                         cwd,
                         geometry,
                         relocate: true,
+                        choice: None,
                     }));
                 }
                 Err(error) => self.reject(&error.to_string()),
@@ -384,5 +512,58 @@ impl Relocation {
             )
         };
         viewport.footer(out, &hint);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_buffered_enter_never_accepts_a_thread_or_settings() {
+        let row = json!({"id":"e/source","agent":"claude","cwd":"/tmp","name":"test"});
+        let first = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+        let other = "019dc0a0-6bd5-71e1-9bd7-629de956bfe5";
+        let viewport = FormViewport {
+            geometry: (100, 20),
+            notice: None,
+        };
+        for ids in [vec![first], vec![first, other]] {
+            let choice = crate::ipc::resume::Choice::decode(&json!({
+                "threads":ids, "modified_unix":vec![0;ids.len()], "directory":"/work/tree",
+                "has_original":true,"changed":true,"settings":true,"proof":"0".repeat(64)
+            }))
+            .unwrap();
+            let mut form = Selection::new(Source::from_row(&row), choice);
+            let mut out = String::new();
+            form.view(&mut out, viewport);
+            assert!(out.contains("changed conversations") && out.contains("project settings"));
+            assert!(out.contains("/work/tree") && out.contains("modified 1970-01-01 00:00Z"));
+            out.clear();
+            form.view(
+                &mut out,
+                FormViewport {
+                    geometry: (40, 24),
+                    notice: None,
+                },
+            );
+            assert_eq!(out.matches("1970-01-01 00:00Z").count(), ids.len());
+            assert!(ids.iter().all(|id| out.contains(id)));
+            let key = |form: &mut Selection, key| form.update(key, viewport, Some(&row), true);
+            assert!(matches!(key(&mut form, Key::Enter), Action::None));
+            assert!(matches!(key(&mut form, Key::Text('y')), Action::None));
+            form.painted(viewport.geometry);
+            if ids.len() > 1 {
+                assert!(matches!(key(&mut form, Key::Text('y')), Action::None));
+                key(&mut form, Key::Down);
+                key(&mut form, Key::Down);
+                assert!(matches!(key(&mut form, Key::Text('y')), Action::None));
+                form.painted(viewport.geometry);
+            }
+            let Action::Resume(request) = key(&mut form, Key::Text('y')) else {
+                panic!()
+            };
+            assert!(request.choice.unwrap().ends_with(ids.last().unwrap()));
+        }
     }
 }
