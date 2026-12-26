@@ -23,6 +23,7 @@
 | Need | Reference |
 |---|---|
 | Launch and navigation | [Launch-form verification](verification/rust-launch-form-2026-11-26.md) · [Operator trials](specifications/rust-migration/operator-trials.md) |
+| Reopening conversations after a reboot | [Operator guide](operations/session-recovery.md) · [Session continuity](specifications/rust-migration/session-continuity.md) · [Linux verification](verification/rust-session-recovery.md) |
 | Sessions across a Go–Rust transition | [Live terminal adoption](verification/rust-live-go-shim.md) · [Stopped-state rollback](verification/rust-stopped-go-state.md) |
 | Scheduling and Pilot | [Scheduling](verification/rust-schedules.md) · [Pilot](verification/rust-pilot.md) |
 | Diagnostics and cleanup | [Storage qualification](verification/rust-storage-cleanup.md) |
