@@ -3196,7 +3196,7 @@ impl Session {
             check(&repo, &self.id, &record)?;
         } else {
             let meta = runtime::read_json(&self.dir.join("session.json"))?;
-            let actual = self.effective.metadata()?;
+            let actual = saved_directory(&self.effective, self.schedule.is_some())?;
             if self.effective.canonicalize()? != self.effective
                 || !actual.is_dir()
                 || !crate::workspace::matches_path(
@@ -3842,9 +3842,31 @@ pub(crate) fn owner_gone(dir: &Path, token: &str) -> io::Result<bool> {
     process_gone(pid as u32, Some(birth))
 }
 
+fn saved_directory(path: &Path, scheduled: bool) -> io::Result<fs::Metadata> {
+    path.metadata().map_err(|err| {
+        if scheduled && err.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                err.kind(),
+                "the scheduled run's worktree was removed; its branch and history were kept",
+            )
+        } else {
+            err
+        }
+    })
+}
+
 #[cfg(test)]
 mod schedule_custody_tests {
     use super::*;
+
+    #[test]
+    fn a_removed_scheduled_worktree_is_named_as_removed() {
+        let gone = std::env::temp_dir().join("swarm-no-such-worktree");
+        let scheduled = saved_directory(&gone, true).unwrap_err().to_string();
+        assert!(scheduled.contains("worktree was removed"), "{scheduled}");
+        let other = saved_directory(&gone, false).unwrap_err().to_string();
+        assert!(!other.contains("worktree"), "{other}");
+    }
 
     #[test]
     fn lost_session_keeps_workspace_until_verified_exit() {

@@ -312,13 +312,14 @@ fn receipt_text(out: &mut impl Write, lead: &str, r: &Value) -> io::Result<()> {
     )
 }
 fn inspect(
+    state: PathBuf,
     supervisors: Vec<PathBuf>,
     connectors: Vec<PathBuf>,
     mut paths: Vec<PathBuf>,
 ) -> io::Result<Report> {
     let end = Instant::now() + Duration::from_secs(15);
     let mut report = Report::default();
-    let mut roots = vec![ipc::state_path()?];
+    let mut roots = vec![state];
     roots.extend(supervisors);
     let mut rows = BTreeMap::new();
     let mut additional = state::connectors(&mut roots, connectors, &mut report, end);
@@ -491,6 +492,27 @@ fn inspect(
         });
     Ok(report)
 }
+/// Whether a recorded session or discussion may still use this checkout. Only a verified exit
+/// counts as finished. An unreadable state root is an error.
+pub(crate) fn in_use(state: &Path, path: &Path) -> io::Result<bool> {
+    let report = inspect(
+        state.to_owned(),
+        Vec::new(),
+        Vec::new(),
+        vec![path.to_owned()],
+    )?;
+    if !report.unknowns.is_empty() {
+        return Err(io::Error::other("ownership inventory is incomplete"));
+    }
+    let item = report
+        .paths
+        .iter()
+        .find(|item| item.path == path)
+        .ok_or_else(|| io::Error::other("ownership inventory omitted the checkout"))?;
+    Ok(!item.unknowns.is_empty()
+        || !item.discussions.is_empty()
+        || item.linked_sessions.iter().any(|s| s.state != "exited"))
+}
 pub(crate) fn run(args: &[String]) -> u8 {
     let Some((verb, args)) = args.split_first() else {
         eprintln!("{USAGE}");
@@ -536,16 +558,18 @@ pub(crate) fn run(args: &[String]) -> u8 {
             return if e.is_empty() { 0 } else { 2 };
         }
     };
-    match inspect(roots, connectors, paths).and_then(|r| {
-        let mut out = io::stdout().lock();
-        if json {
-            serde_json::to_writer_pretty(&mut out, &r)?;
-            writeln!(out)?;
-        } else {
-            r.text(out)?;
-        }
-        Ok(r.complete)
-    }) {
+    match ipc::state_path()
+        .and_then(|state| inspect(state, roots, connectors, paths))
+        .and_then(|r| {
+            let mut out = io::stdout().lock();
+            if json {
+                serde_json::to_writer_pretty(&mut out, &r)?;
+                writeln!(out)?;
+            } else {
+                r.text(out)?;
+            }
+            Ok(r.complete)
+        }) {
         Ok(true) => 0,
         Ok(false) => 1,
         Err(e) => {

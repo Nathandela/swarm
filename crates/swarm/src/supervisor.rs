@@ -208,6 +208,9 @@ struct State {
     live_switch: Mutex<Option<LiveSwitchLock>>,
     adopted_ready: Option<AdoptedReadiness>,
     schedule_socket: Option<PathBuf>,
+    /// The scheduled worktree being removed. No session may start in it.
+    reclaiming: Mutex<Option<PathBuf>>,
+    reclaim_after: Mutex<Option<Instant>>,
 }
 
 fn project_sessions(endpoint: &str, sessions: &[Arc<Session>], rows: &mut [Value]) {
@@ -1380,6 +1383,8 @@ fn serve(configured: PathBuf, adopt_tx: Option<&str>) -> io::Result<()> {
         live_switch: Mutex::new(None),
         adopted_ready,
         schedule_socket: receipt.as_ref().map(|(path, _)| path.clone()),
+        reclaiming: Mutex::new(None),
+        reclaim_after: Mutex::new(None),
     });
     if state.stopped_go.is_none() {
         let watcher = state.clone();
@@ -2741,6 +2746,8 @@ mod manager_reservation_tests {
             go_hermes: None,
             handoff_wake: mpsc::sync_channel(1).0,
             schedule_socket: None,
+            reclaiming: Mutex::new(None),
+            reclaim_after: Mutex::new(None),
             pilot_journal: Some(pilot_journal::Journal::load(
                 root,
                 rows.values().map(|session| session.view("fixture")),

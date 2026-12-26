@@ -12,3 +12,4 @@ The original numbered ADRs document decisions for the shipped Go system. Use the
 | [040](ADR-040-handoff-lands-in-successor.md) | A handoff lands the board in its successor | Accepted | 2026-12-15 |
 | [041](ADR-041-saved-receipt-completes-idle-run.md) | A saved receipt completes an idle scheduled run | Accepted | 2026-12-22 |
 | [042](ADR-042-manager-gateway-credentials.md) | A Claude dispatcher may use an enrolled gateway | Accepted | 2026-12-22 |
+| [043](ADR-043-scheduled-worktree-cleanup.md) | Finished scheduled worktrees can be removed automatically | Proposed | 2026-12-22 |
