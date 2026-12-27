@@ -33,7 +33,15 @@ With [personal Discord controls](docs/ops/personal-discord.md) enabled, use `/sw
 
 The session list shows a named profile as a badge such as `[work]` beside the agent, or before the session name in compact terminals. Default sessions have no badge.
 
-For a named profile, install your executable or symlink at `~/.config/swarm/profile-launcher`. Swarm passes it `run --config <absolute TOML path> -- <Claude executable> [arguments...]`. The launcher interprets the file. Resuming a session requires the original profile contents. The default launch needs no profile file or launcher.
+Each named profile supplies settings for the Claude child process only. For example, `work.toml` can contain
+
+```toml
+[claude]
+base_url = "https://api.example.com"
+auth_token_file = "/home/me/.config/example/token"
+```
+
+Use an absolute path to a private token file (mode `0600`). Swarm sets `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` when starting Claude. It stores only the profile name and digest in the session record. A profile may instead reference a private TOML file containing the same section with `config = { path = "/absolute/path/client.toml", sha256 = "<file digest>" }`. A changed profile or referenced configuration prevents resume. Missing credentials stop the launch. Default sessions keep their usual settings.
 
 ## Working on Swarm
 

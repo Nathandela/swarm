@@ -7,7 +7,7 @@ use std::{
     process::Command,
 };
 
-pub(crate) const CAP: &str = "launch-profile-v1";
+pub(crate) const CAP: &str = "launch-profile-v2";
 pub(crate) const DEFAULT: &str = "default";
 
 fn root() -> io::Result<PathBuf> {
@@ -56,16 +56,72 @@ pub(crate) fn choices(provider: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn binding(root: &Path, name: &str) -> io::Result<(Value, PathBuf)> {
+#[derive(serde::Deserialize)]
+struct Profile {
+    config: Option<Reference>,
+    claude: Option<Claude>,
+}
+
+#[derive(serde::Deserialize)]
+struct Reference {
+    path: PathBuf,
+    sha256: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Claude {
+    base_url: String,
+    auth_token_file: PathBuf,
+}
+
+fn parse(text: &str) -> io::Result<Profile> {
+    toml::from_str(text).map_err(|_| io::Error::other("invalid profile TOML"))
+}
+
+fn binding(root: &Path, name: &str) -> io::Result<(Value, Claude)> {
     if !valid(name) {
         return Err(io::Error::other("invalid launch profile name"));
     }
     let path = root.join("profiles/claude").join(format!("{name}.toml"));
-    let contents = crate::environment::private_text(&path).map_err(|err| {
-        io::Error::other(format!("cannot read profile {name} (use chmod 600): {err}"))
-    })?;
+    let contents = crate::environment::private_text(&path)?;
+    let mut profile = parse(&contents)?;
+    if let Some(reference) = profile.config {
+        if profile.claude.is_some() || !reference.path.is_absolute() {
+            return Err(io::Error::other(
+                "expected a single absolute profile reference",
+            ));
+        }
+        let target = crate::environment::private_text(&reference.path)?;
+        if format!("{:x}", Sha256::digest(&target)) != reference.sha256 {
+            return Err(io::Error::other("referenced configuration changed"));
+        }
+        profile = parse(&target)?;
+        if profile.config.is_some() {
+            return Err(io::Error::other(
+                "nested profile references are unsupported",
+            ));
+        }
+    }
+    let settings = profile
+        .claude
+        .ok_or_else(|| io::Error::other("missing Claude profile settings"))?;
+    let uri = settings
+        .base_url
+        .parse::<ureq::http::Uri>()
+        .map_err(|_| io::Error::other("invalid profile endpoint"))?;
+    let local = matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(uri.scheme_str() == Some("https") || local && uri.scheme_str() == Some("http"))
+        || uri.host().is_none()
+        || uri.authority().is_some_and(|a| a.as_str().contains('@'))
+        || uri.query().is_some()
+        || !settings.auth_token_file.is_absolute()
+    {
+        return Err(io::Error::other(
+            "use HTTPS or loopback and an absolute token file path",
+        ));
+    }
     let hash = format!("{:x}", Sha256::digest(contents));
-    Ok((json!({"name":name,"sha256":hash}), path))
+    Ok((json!({"name":name,"sha256":hash}), settings))
 }
 
 pub(crate) fn bind(
@@ -87,34 +143,38 @@ pub(crate) fn bind(
             "profile requires the supervisor's home directory",
         ));
     }
-    let launcher = root.join("profile-launcher");
-    if !launcher.is_file() {
-        return Err(io::Error::other("missing ~/.config/swarm/profile-launcher"));
-    }
     Ok(binding(&root, name)?.0)
 }
 
-fn checked_path(root: &Path, saved: &Value) -> io::Result<PathBuf> {
-    let (current, path) = binding(root, crate::ipc::field(saved, "name"))?;
+// Set credentials only on the final child, after its environment is rebuilt.
+// Session records and arguments contain neither the endpoint nor the token.
+pub(crate) fn apply(saved: &Value, child: &mut Command) -> io::Result<()> {
+    apply_at(&root()?, saved, child)
+}
+
+fn apply_at(root: &Path, saved: &Value, child: &mut Command) -> io::Result<()> {
+    let (current, settings) = binding(root, crate::ipc::field(saved, "name"))?;
     if current != *saved {
         return Err(io::Error::other("launch profile changed since selection"));
     }
-    Ok(path)
-}
-
-pub(crate) fn command(saved: &Value, executable: &Path) -> io::Result<Command> {
-    build_command(&root()?, saved, executable)
-}
-
-fn build_command(root: &Path, saved: &Value, executable: &Path) -> io::Result<Command> {
-    let path = checked_path(root, saved)?;
-    let mut child = Command::new(root.join("profile-launcher"));
+    let token = crate::environment::private_text(&settings.auth_token_file)?;
+    let token = token.trim();
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(io::Error::other("invalid profile token file"));
+    }
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ] {
+        child.env_remove(key);
+    }
     child
-        .args(["run", "--config"])
-        .arg(path)
-        .arg("--")
-        .arg(executable);
-    Ok(child)
+        .env("ANTHROPIC_BASE_URL", settings.base_url)
+        .env("ANTHROPIC_AUTH_TOKEN", token);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -145,25 +205,50 @@ mod tests {
         }
         let file = dir.join("work.toml");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
-        let (saved, _) = binding(&root, "work")?;
-        assert!(!saved.to_string().contains("mode"));
-        let exe = Path::new("/path with space/claude");
-        let cmd = build_command(&root, &saved, exe)?;
-        assert_eq!(cmd.get_program(), root.join("profile-launcher"));
-        assert_eq!(
-            cmd.get_args().collect::<Vec<_>>(),
-            [
-                "run",
-                "--config",
-                file.to_str().unwrap(),
-                "--",
-                exe.to_str().unwrap()
-            ]
+        let key = root.join("token");
+        fs::write(&key, "test-token\n")?;
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+        let config = root.join("client.toml");
+        let text = format!(
+            "[claude]\nbase_url = 'https://example.test/api'\nauth_token_file = '{}'\n",
+            key.display()
         );
-        fs::write(&file, "mode = 2")?;
-        assert!(build_command(&root, &saved, exe).is_err());
+        fs::write(&config, &text)?;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+        fs::write(
+            &file,
+            format!(
+                "config = {{path = '{}', sha256 = '{:x}'}}\n",
+                config.display(),
+                Sha256::digest(&text)
+            ),
+        )?;
+        let (saved, _) = binding(&root, "work")?;
+        assert!(!saved.to_string().contains("test-token"));
+        let mut cmd = Command::new("claude");
+        cmd.env("ANTHROPIC_API_KEY", "old");
+        apply_at(&root, &saved, &mut cmd)?;
+        assert!(cmd.get_args().next().is_none());
+        let env = cmd.get_envs().collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(env[std::ffi::OsStr::new("ANTHROPIC_API_KEY")], None);
+        assert_eq!(
+            env[std::ffi::OsStr::new("ANTHROPIC_AUTH_TOKEN")].unwrap(),
+            "test-token"
+        );
+        assert_eq!(
+            env[std::ffi::OsStr::new("ANTHROPIC_BASE_URL")].unwrap(),
+            "https://example.test/api"
+        );
+        fs::write(&key, " ")?;
+        assert!(apply_at(&root, &saved, &mut cmd).is_err());
+        fs::write(&key, "test-token")?;
+        fs::write(&config, format!("{text}\n"))?;
+        assert!(apply_at(&root, &saved, &mut cmd).is_err());
+        fs::write(&file, &text)?;
+        assert!(binding(&root, "work").is_ok());
+        assert!(apply_at(&root, &saved, &mut cmd).is_err());
         fs::remove_file(file)?;
-        assert!(build_command(&root, &saved, exe).is_err());
+        assert!(apply_at(&root, &saved, &mut cmd).is_err());
         fs::remove_dir_all(root)
     }
 }
