@@ -31,6 +31,8 @@ With [personal Discord controls](docs/ops/personal-discord.md) enabled, use `/sw
 
 **default** launches Claude with its usual settings in `~/.claude`. To add a choice, place a private file such as `work.toml` in `~/.config/swarm/profiles/claude/` and set its permissions to `0600`. The **Profile** field appears when the directory contains additional profiles. Use the arrow keys to choose one, or run `swarm spawn --cli claude --profile work --prompt "Review the changes"`.
 
+The session list shows a named profile as a badge such as `[work]` beside the agent, or before the session name in compact terminals. Default sessions have no badge.
+
 For a named profile, install your executable or symlink at `~/.config/swarm/profile-launcher`. Swarm passes it `run --config <absolute TOML path> -- <Claude executable> [arguments...]`. The launcher interprets the file. Resuming a session requires the original profile contents. The default launch needs no profile file or launcher.
 
 ## Working on Swarm
