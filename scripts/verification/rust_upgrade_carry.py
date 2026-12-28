@@ -3,9 +3,9 @@
 A private managed installation holds two stamped builds. A Claude and a Codex session
 ran a turn and a Claude session never did. `swarm upgrade --activate --carry` must stop them,
 reap a dead writer marker, switch the release, restart the daemon on the new build and
-reopen all three with the same name and tag, the first two on their conversations.
-After the owner stops one successor and every Swarm process is killed, as in a crash,
-`swarm restore` must resume the other two conversations and leave the stopped one alone.
+reopen only the two saved conversations with the same name and tag, and report the
+blank viewer as unresolved. Crash recovery must not fork a replacement, send another
+turn, or reopen a conversation after its owner stops it.
 """
 import hashlib
 import http.server
@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -81,7 +82,7 @@ def managed(root, old, new):
     return install, second
 
 
-def verify(old, new, installed, codex, root, server):
+def verify(old, new, installed, codex, root, server, *, legacy):
     home, work, state, tools = [root / name for name in ("home", "work", "s", "bin")]
     for directory in (home, work, state, tools, home / ".claude", home / ".codex"):
         directory.mkdir(mode=0o700)
@@ -164,18 +165,22 @@ def verify(old, new, installed, codex, root, server):
         return proof.exists() and json.loads(proof.read_text()).get("conversation_id")
 
     def crash():
-        """Kill every process in this sandbox except this witness and its ancestors."""
+        """Stop only executable copies in this private fixture, even inside the PID namespace."""
         require_private_pids()
-        keep, pid = {os.getpid()}, os.getpid()
-        while pid > 1:
-            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[1])
-            keep.add(pid)
-        for entry in Path("/proc").iterdir():
-            if entry.name.isdigit() and int(entry.name) not in keep:
+        killed = set()
+        for proc in Path("/proc").glob("[0-9]*"):
+            try:
+                fd = os.pidfd_open(int(proc.name))
                 try:
-                    os.kill(int(entry.name), 9)
-                except ProcessLookupError:
-                    pass
+                    exe = (proc / "exe").resolve(strict=True)
+                    if exe.is_relative_to(root) and exe.name in {"swarm", "codex", "claude"}:
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                        killed.add(exe.name)
+                finally:
+                    os.close(fd)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        assert killed == {"swarm", "codex", "claude"}, killed
 
     subprocess.Popen(guard([swarm, "daemon"]), env=env, cwd=work, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
@@ -201,16 +206,17 @@ def verify(old, new, installed, codex, root, server):
     run = subprocess.run(guard([swarm, "upgrade", "--activate", "--carry"]), env=env, cwd=work,
                          capture_output=True, timeout=900)
     print(run.stdout.decode(errors="replace"))
-    assert run.returncode == 0, run.stderr.decode(errors="replace")
+    # An outgoing 1.1.0 carry worker still owns the first transition.
+    assert run.returncode == (0 if legacy else 1), run.stderr.decode(errors="replace")
     print(f"activation with carry took {time.monotonic() - start:.1f}s")
     assert cli("version").decode().split()[1] == target.split("-")[0]
     hello, _ = request("list")
     assert hello["build_version"] == target.split("-")[0], hello
     assert not (install / "inflight" / "2147483647-1").exists(), "dead writer marker was reaped"
     after = live()
-    assert set(after) == set(tags), after
+    assert set(after) == (set(tags) if legacy else set(before)), after
     assert set(before.values()).isdisjoint(rows()), "old viewers remained on the board after carry"
-    assert all(after[name]["tag"] == tag for name, tag in tags.items()), after
+    assert all(after[name]["tag"] == tags[name] for name in before), after
     for name, original in before.items():
         assert after[name]["resumed_from"] == original, after[name]
         eventually(lambda: conversation(after[name]["id"]) == native[name], f"{name} conversation kept", 90)
@@ -218,11 +224,27 @@ def verify(old, new, installed, codex, root, server):
     assert carry["phase"] == "done" and not carry["activation"], carry
     assert "env" not in json.dumps(carry["sessions"]), "printed manifest omits environments"
     assert {e["name"]: e["outcome"] for e in carry["sessions"]} == {
-        "carry claude": "resumed", "carry codex": "resumed", "carry fresh": "fresh"}, carry
+        "carry claude": "resumed", "carry codex": "resumed", "carry fresh": "fresh" if legacy else "failed"}, carry
+    if legacy:
+        assert after["carry fresh"]["id"] != fresh
+        print("Outgoing legacy carry replaced its unused viewer. Subsequent restores run on the candidate.")
 
-    # The owner stops one agent, then the host crashes: every Swarm process dies.
-    cli("kill", after["carry fresh"]["id"])
-    eventually(lambda: "carry fresh" not in live(), "owner stop")
+    # An older daemon cannot validate a new stop ID. Refuse before the first signal.
+    route = os.readlink(install / "current")
+    previous = json.loads((install / route / "record.json").read_text())["previous"]
+    staged = install / "staged.json"
+    private(staged, json.dumps(dict(route=route, **{"from": target}, to=previous, downgrade=True)).encode())
+    for operation, detail in [("--rollback", b"--carry"), ("--activate", b"cold activation")]:
+        refused = subprocess.run(guard([swarm, "upgrade", operation, "--carry"]), env=env,
+                                 cwd=work, capture_output=True, timeout=30)
+        assert refused.returncode != 0 and detail in refused.stderr, refused
+        assert {r["id"] for r in live().values()} == {r["id"] for r in after.values()}
+        assert json.loads(cli("upgrade", "status"))["carry"] == carry
+    staged.unlink()
+    print("Rollback and staged downgrade refused carry before touching any viewer.")
+
+    # No replacement for a blank terminal, even when the manifest is replayed.
+    assert fresh in rows(), "retained blank viewer disappeared"
     crash()
     time.sleep(1)
     plan = cli("restore", "--dry-run").decode()
@@ -230,9 +252,9 @@ def verify(old, new, installed, codex, root, server):
     assert "carry manifest recorded" in plan, plan
     restored = subprocess.run(guard([swarm, "restore"]), env=env, cwd=work, capture_output=True, timeout=600)
     print(restored.stdout.decode(errors="replace"))
-    assert restored.returncode == 0, restored.stderr.decode(errors="replace")
+    assert restored.returncode == 1, restored.stderr.decode(errors="replace")
     report = restored.stdout.decode()
-    assert "skipped" in report and "carry fresh" in report, report
+    assert "failed" in report and "carry fresh" in report, report
     again = live()
     assert set(again) == {"carry claude", "carry codex"}, again
     assert {after[name]["id"] for name in before}.isdisjoint(rows()), "crashed viewers remained on the board"
@@ -244,10 +266,17 @@ def verify(old, new, installed, codex, root, server):
         assert again[name]["resumed_from"] == after[name]["id"], again[name]
         eventually(lambda: conversation(again[name]["id"]) == native[name], f"{name} restored", 90)
     second = subprocess.run(guard([swarm, "restore"]), env=env, cwd=work, capture_output=True, timeout=300)
-    assert second.returncode == 0 and set(live()) == set(again), second.stdout
+    assert second.returncode == 1 and set(live()) == set(again), second.stdout
     assert {r["id"] for r in live().values()} == {r["id"] for r in again.values()}, "restore is idempotent"
-    print(f"Claude {version} and Codex carried with name, tag and conversation; restore after a crash"
-          " resumed both conversations once and left the owner-stopped agent alone")
+    cli("kill", again["carry codex"]["id"])
+    eventually(lambda: "carry codex" not in live(), "owner stop")
+    third = subprocess.run(guard([swarm, "restore"]), env=env, cwd=work, capture_output=True, timeout=300)
+    assert third.returncode == 1 and set(live()) == {"carry claude"}, third.stdout
+    latest = json.loads(cli("upgrade", "status"))["carry"]
+    assert {e["name"]: e["outcome"] for e in latest["sessions"]} == {
+        "carry claude": "running", "carry codex": "skipped", "carry fresh": "failed"}, latest
+    print(f"Claude {version} and Codex carried with name, tag and conversation. Restore after a crash"
+          " resumed both once. The new restore held the blank viewer and respected the owner stop.")
 
 
 if __name__ == "__main__":
@@ -260,7 +289,7 @@ if __name__ == "__main__":
     server.sentinel = root / "must-not-exist"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        verify(old, new, provider, codex, root, server)
+        verify(old, new, provider, codex, root, server, legacy=sys.argv[5:] == ["legacy-codex"])
     finally:
         server.shutdown()
         for log in ("install/carry.log", "owner.log"):

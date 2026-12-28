@@ -180,6 +180,7 @@ def drive(root, guard, exit_receipt_fault=False):
             worker_path = root / "effects/worker"
             fixtures.wait_for(worker_path.exists, "fixture worker")
             worker = int(worker_path.read_text())
+            worker_birth = fixtures.generation(worker)
             descendant_path = root / "effects/child"
             fixtures.wait_for(descendant_path.exists, "TERM-resistant child")
             child_pid = int(descendant_path.read_text())
@@ -226,14 +227,25 @@ def drive(root, guard, exit_receipt_fault=False):
             assert json.loads(invoke("watch", identity, "--until", "needs_input", "--timeout", "4s"))["status"]["Interaction"] == "permission"
             fire("Notification", notification_type="unrecognized")
             assert json.loads(invoke("ls", "--json"))[0]["status"]["Interaction"] == "permission"
-            # Ordinary viewers accept status updates but flag a changed conversation as ambiguous.
-            fire("Stop", session_id="a903fef7-3d8d-4ae3-b86c-d8631eaf90de")
+            project = "".join(c if c.isalnum() else "-" for c in str(root / "work"))
+            transcripts = root / "home/.claude/projects" / project
+            transcripts.mkdir(parents=True, mode=0o700, exist_ok=True)
+            other = "a903fef7-3d8d-4ae3-b86c-d8631eaf90de"
+            for target, prior, reason in [(other, native, "clear"), (native, other, "resume")]:
+                fire("SessionStart", hook_event_name="SessionStart", source=reason, session_id=target,
+                     transcript_path=str(transcripts / (target + ".jsonl")))
+                fire("Stop", session_id=prior)  # Delayed end of the previous turn.
+                observation = json.loads((state / "observation.json").read_text())
+                assert observation["conversation_id"] == target and observation["claude_previous"] == [prior]
+                assert not (state / "claude-thread-changed.json").exists()
+            # A stray hook cannot redirect the terminal to an unrelated thread.
+            fire("Stop", session_id="aa03fef7-3d8d-4ae3-b86c-d8631eaf90de")
             changed = json.loads((state / "claude-thread-changed.json").read_text())
             assert changed == {"token": json.loads((state / "session.json").read_text())["token"]}
             fire("Stop")
             assert json.loads(invoke("watch", identity, "--until", "ready_for_review", "--timeout", "4s"))["group"] == "ready_for_review"
             assert json.loads((state / "observation.json").read_text())["conversation_id"] == native
-            print("injected hooks published typed status and write-once native conversation identity")
+            print("verified Claude switches kept the active thread and refused stray hooks")
 
             first, fields, snapshot = attach(address, identity)
             with first:
@@ -308,10 +320,27 @@ def drive(root, guard, exit_receipt_fault=False):
             if exit_receipt_fault:
                 shim_birth = fixtures.generation(owner["pid"])
                 original = (state / "session.json").read_bytes()
+                # Reset the earlier mismatched-owner stop for this independent storage fault.
+                intent = state / "stop-intent.json"
+                assert json.loads(intent.read_text())["reason"] == "owner"
+                intent.unlink()
+                # Before the intent is durable a stop could look like a reboot casualty.
                 state.chmod(0o500)
+                try:
+                    invoke("kill", identity, expected=1)
+                    assert (state / "ready.json").exists() and not intent.exists()
+                    assert worker_birth is not None and fixtures.generation(worker) == worker_birth
+                finally:
+                    state.chmod(0o700)
+                # Pause the fixture so storage fails after the intent, before exit.
+                os.kill(worker, signal.SIGSTOP)
                 try:
                     pending = subprocess.Popen([*command, "kill", identity], env=env, cwd=root / "work",
                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    fixtures.wait_for(intent.exists, "owner stop intent")
+                    assert json.loads(intent.read_text())["reason"] == "owner"
+                    state.chmod(0o500)
+                    os.kill(worker, signal.SIGCONT)
                     fixtures.wait_for(lambda: fixtures.generation(worker) is None, "provider reaped with receipt blocked")
                     time.sleep(0.15)
                     assert pending.poll() is None, "kill acknowledged before shutdown was confirmed"
@@ -327,7 +356,9 @@ def drive(root, guard, exit_receipt_fault=False):
             assert json.loads(invoke("watch", identity, "--until", "completed", "--timeout", "4s"))["group"] == "completed"
             if exit_receipt_fault:
                 exit_report = json.loads((state / "exit.json").read_text())
-                assert exit_report == {"token": owner["token"], "code": None, "signal": int(signal.SIGTERM)}
+                assert exit_report.pop("finished_at")
+                assert exit_report == {"token": owner["token"], "code": None,
+                                       "signal": int(signal.SIGTERM), "shim_shutdown": False}
                 assert (state / "session.json").read_bytes() == original
                 assert not list(state.glob(".save-*"))
                 print("restored storage published the original reaped provider exit receipt")

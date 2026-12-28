@@ -351,6 +351,9 @@ mod tests {
 
     #[test]
     fn exact_inert_listener_requires_an_unchanged_owner_socket_and_free_lock() -> io::Result<()> {
+        if !runtime::in_isolated_test()? {
+            return Ok(());
+        }
         let root = crate::test_temp::root().join(format!("go-inert-{}", runtime::random_id()?));
         runtime::private_dir(&root)?;
         let path = root.join("listener");

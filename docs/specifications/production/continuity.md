@@ -29,7 +29,7 @@ These rules apply to a participating **outgoing** bridge. Earlier binaries retai
 | Command on a participating bridge | Behavior |
 |---|---|
 | `--activate` | With no holders use cold exclusive activation. Otherwise only the qualified hot path may proceed. Missing forward approval or an active blocker returns a deferred outcome with an actionable reason and exit 2. Corrupt evidence or permission failure returns an error. Neither can fall through to stopping a session. |
-| `--activate --carry` | Explicit restart-and-resume request, with the existing warning and fresh fallback rules. Validate both slots and the signed operation before the first stop. Hold rather than stop active voice or interrupt unresolved publication. |
+| `--activate --carry` | Explicit restart-and-resume request. Keep unresolved histories for review without creating replacement conversations. Validate both slots and the signed operation before the first stop. Hold rather than stop active voice or interrupt unresolved publication. |
 | `--unattended` | Stage, then switch only when cold. Otherwise remain staged and return the existing defer outcome. |
 | `--unattended --carry` | Explicitly stage and run restart-and-resume for that exact destination under the same blockers. No downgrade. |
 | `--rollback` | No hot reverse. Require exclusive cold custody on the bridge, including all borrowed generations. Retain held-version and post-effect refusal semantics. |

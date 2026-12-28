@@ -35,7 +35,7 @@ fn viewers(sessions: &Sessions) -> Vec<&Session> {
 
 // Look backwards from the import. Most conversations only need one receipt read.
 fn prior_viewer<'a>(older: &[&'a Session], resume: &Value) -> Option<&'a Session> {
-    let proof = &resume["external_rollout"];
+    let proof = resume.get("external_rollout").unwrap_or(&resume["rollout"]);
     let thread = field(resume, "thread");
     if !codex_receipt::canonical_thread(thread) || !proof["header"].is_string() {
         return None;
@@ -55,6 +55,13 @@ impl Prepared {
         let Some(prior) = prior_viewer(&viewers(sessions), &self.codex_resume) else {
             return;
         };
+        if self.codex_resume["selected"] == true {
+            let id = format!("{endpoint}/{}", prior.id);
+            if self.codex_resume["resumed_from"] != id {
+                self.lineage["also_resumed_from"] = json!(id);
+            }
+            return;
+        }
         self.codex_resume["resumed_from"] = json!(format!("{endpoint}/{}", prior.id));
         let labels = prior.labels.lock().unwrap();
         if self.label.is_empty()

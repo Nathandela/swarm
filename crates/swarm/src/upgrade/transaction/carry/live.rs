@@ -1,5 +1,5 @@
 //! The carry's process control on a real host.
-use super::{Entry, Host, source};
+use super::{Entry, Host, Manifest, source};
 use crate::ipc::{self, Client, field};
 use crate::supervisor::runtime;
 use serde_json::{Value, json};
@@ -17,7 +17,11 @@ use std::time::{Duration, Instant};
 const IDLE_WAIT: Duration = Duration::from_secs(300);
 const EXIT_WAIT: Duration = Duration::from_secs(90);
 const CONNECTOR: &str = "swarm-discord.service";
-const CAPS: &[&str] = &["external-resume", "claude-external-resume-v1"];
+const CAPS: &[&str] = &[
+    "owner-launch",
+    ipc::resume::CAP,
+    crate::supervisor::session::recovery::CAP,
+];
 
 fn dial() -> io::Result<Client> {
     Client::dial(&ipc::socket_path()?, CAPS)
@@ -84,6 +88,7 @@ pub(super) fn snapshot() -> io::Result<Option<Vec<Entry>>> {
             _ => false,
         };
         entries.push(Entry {
+            stop_id: runtime::random_id()?,
             caller: !caller.is_empty() && (id == caller || local == caller),
             manager: field(&row, "role") == "manager",
             name: field(&row, "name").into(),
@@ -181,7 +186,10 @@ pub(super) struct Live {
 impl Live {
     fn kill(client: &mut Client, entry: &mut Entry, busy: bool) -> io::Result<()> {
         eprintln!("carry: stopping {} ({})", entry.name, entry.id);
-        client.request("kill", Some(&entry.id), "ok")?;
+        client.request_body(
+            json!({"op":"kill","session_id":entry.id,"stop_reason":"upgrade","carry_id":entry.stop_id}),
+            "ok",
+        )?;
         entry.stopped = true;
         entry.busy = busy;
         Ok(())
@@ -209,7 +217,7 @@ impl Host for Live {
         Ok(())
     }
 
-    fn stop(&mut self, sessions: &mut Vec<Entry>) -> io::Result<()> {
+    fn stop(&mut self, path: &Path, manifest: &mut Manifest) -> io::Result<()> {
         let mut client = dial()?;
         let deadline = Instant::now() + IDLE_WAIT;
         // Idle sessions stop at once; running turns get until the deadline. The caller
@@ -217,7 +225,11 @@ impl Host for Live {
         loop {
             let live = rows(&mut client)?;
             let mut waiting = false;
-            for entry in sessions.iter_mut().filter(|e| !e.stopped && !e.caller) {
+            for entry in manifest
+                .sessions
+                .iter_mut()
+                .filter(|e| !e.stopped && !e.caller)
+            {
                 let Some(row) = live.get(&entry.id).filter(|row| running(row)) else {
                     entry.stopped = true;
                     continue;
@@ -236,8 +248,9 @@ impl Host for Live {
         }
         // Sessions launched during the wait are carried too.
         if let Some(found) = snapshot()? {
-            include(sessions, found);
+            manifest.include(path, found)?;
         }
+        let sessions = &mut manifest.sessions;
         let live = rows(&mut client)?;
         for entry in sessions.iter_mut().filter(|e| !e.stopped) {
             match live.get(&entry.id).filter(|row| running(row)) {
@@ -310,80 +323,68 @@ impl Host for Live {
         Ok(())
     }
 
-    fn launch(&mut self, entry: &Entry, options: Value) -> io::Result<String> {
-        let reply = dial()?.exchange(
-            json!({"op":"launch","launch":{
+    fn launch(&mut self, entry: &Entry, mut options: Value) -> io::Result<String> {
+        let mut client = dial()?;
+        if matches!(entry.agent.as_str(), "claude" | "codex") {
+            if !client.supports(crate::supervisor::session::recovery::CAP) {
+                return Err(io::Error::other(
+                    "The target daemon cannot verify the carry. Inspect the session before reopening.",
+                ));
+            }
+            options["carry_stop"] = json!(entry.session.is_empty().then_some(&entry.stop_id));
+        }
+        let reply = ipc::resume::launch(
+            &mut client,
+            &entry.operation,
+            &json!({
                 "agent":entry.agent,"name":entry.name,"cwd":entry.cwd,"env":entry.env,
-                "cols":entry.cols,"rows":entry.rows,"options":options,
-            }}),
-            "launch",
-            ipc::launch_timeout(&entry.agent),
+                "cols":entry.cols,"rows":entry.rows,"options":options
+            }),
         )?;
         let id = field(&reply["session"], "id");
-        if id.is_empty() {
-            return Err(io::Error::other("launch returned no session"));
-        }
         eprintln!("carry: relaunched {} ({}) as {id}", entry.name, entry.id);
         Ok(id.into())
     }
 
-    fn set_tag(&mut self, session: &str, tag: &str) -> io::Result<()> {
-        dial()?
-            .request_body(json!({"op":"set_tag","session_id":session,"tag":tag}), "ok")
-            .map(drop)
+    fn status(&mut self, operation: &str) -> io::Result<Value> {
+        ipc::resume::status(&mut dial()?, operation)
     }
 
     fn running(&mut self, entry: &Entry) -> io::Result<Option<String>> {
         let Some(mut client) = dial_running()? else {
             return Ok(None);
         };
-        let state = ipc::state_path()?.join("rust-v1");
         Ok(rows(&mut client)?
             .into_values()
-            .filter(running)
-            .find_map(|row| {
-                let id = field(&row, "id");
-                let local = id.rsplit('/').next().unwrap_or_default();
-                let conversation = runtime::read_json(&state.join(local).join("observation.json"))
-                    .map(|seen| field(&seen, "conversation_id").to_owned())
-                    .unwrap_or_default();
-                same_agent(&row, &conversation, entry).then(|| id.to_owned())
-            }))
+            .find(|row| running(row) && same_agent(row, entry))
+            .map(|row| field(&row, "id").to_owned()))
     }
 
-    fn ended(&mut self, session: &str) -> io::Result<Option<String>> {
-        let Some(mut client) = dial_running()? else {
+    fn ended(&mut self, entry: &Entry) -> io::Result<Option<String>> {
+        if entry.manager
+            || entry.session.is_empty() && !matches!(entry.agent.as_str(), "codex" | "claude")
+        {
             return Ok(None);
-        };
-        if !rows(&mut client)?.contains_key(session) {
+        }
+        let id = source(entry);
+        let local = id.rsplit('/').next().unwrap_or_default();
+        if !runtime::valid_id(local) {
+            return Ok(Some("unverified carry source".into()));
+        }
+        let dir = ipc::state_path()?.join("rust-v1").join(local);
+        if !dir.try_exists()? {
             return Ok(Some("deleted after the carry".into()));
         }
-        // A crash or reboot leaves no exit record; an owner stop or a provider exit does.
-        let local = session.rsplit('/').next().unwrap_or_default();
-        let exit = ipc::state_path()?
-            .join("rust-v1")
-            .join(local)
-            .join("exit.json");
-        Ok(exit.exists().then(|| "stopped after the carry".to_owned()))
-    }
-
-    fn nudge(&mut self, session: &str, text: &str) -> io::Result<()> {
-        // Input sent before the provider is ready would be lost.
-        let mut client = dial()?;
-        let deadline = Instant::now() + Duration::from_secs(90);
-        while Instant::now() < deadline
-            && rows(&mut client)?
-                .get(session)
-                .is_none_or(|row| row["status"]["Turn"] != "idle")
-        {
-            sleep(Duration::from_secs(2));
-        }
-        client
-            .request_body(
-                json!({"op":"send_input","session_id":session,"send_input":{"text":text,"submit":true}}),
-                "ok",
-            )
-            .map(drop)
+        let row = if let Some(mut client) = dial_running()? {
+            let Some(source) = rows(&mut client)?.remove(id) else {
+                return Ok(Some("deleted after the carry".into()));
+            };
+            source
+        } else {
+            Value::Null
+        };
+        let stop = entry.session.is_empty().then_some(entry.stop_id.as_str());
+        crate::supervisor::session::recovery::carry::hold(&dir, id, stop, &row)
     }
 }
 
@@ -472,19 +473,6 @@ fn working(row: &Value, entry: &Entry) -> bool {
     row["status"]["Turn"] != "idle" && !entry.fresh
 }
 
-/// Adds sessions launched while the carry waited, ahead of the caller.
-fn include(sessions: &mut Vec<Entry>, found: Vec<Entry>) {
-    for entry in found {
-        if sessions.iter().all(|known| known.id != entry.id) {
-            let at = sessions
-                .iter()
-                .position(|known| known.caller)
-                .unwrap_or(sessions.len());
-            sessions.insert(at, entry);
-        }
-    }
-}
-
 /// Lease holders the carry cannot stop: long-lived clients everywhere, and boards and the
 /// connector where it cannot close them.
 fn blocking(args: &[&str], linux: bool) -> bool {
@@ -516,18 +504,17 @@ fn launch_env(meta: &Value, agent: &str, saved: Option<Vec<String>>) -> Vec<Stri
     }
 }
 
-/// Whether a running row is this agent: its recorded session, its conversation, a
-/// successor resumed from it, or, after an interrupted launch, the same name and place.
-fn same_agent(row: &Value, conversation: &str, entry: &Entry) -> bool {
+/// Names, directories and native IDs can all be reused by independent sessions.
+fn same_agent(row: &Value, entry: &Entry) -> bool {
     let id = field(row, "id");
-    id == entry.id
-        || id == entry.session
-        || !entry.conversation.is_empty() && conversation == entry.conversation
-        || field(row, "resumed_from") == source(entry)
-        || entry.outcome == "launching"
-            && field(row, "name") == entry.name
-            && field(row, "agent") == entry.agent
-            && field(row, "cwd") == entry.cwd
+    !id.is_empty()
+        && field(row, "agent") == entry.agent
+        && (id == entry.id
+            || id == entry.session
+            || field(row, "resumed_from") == source(entry)
+            || row["supersedes"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == source(entry))))
 }
 
 /// A command in its own session and, if `scoped`, its own systemd user scope.
@@ -595,22 +582,6 @@ mod tests {
     }
 
     #[test]
-    fn sessions_launched_during_the_wait_join_before_the_caller() {
-        let named = |id: &str, caller| Entry {
-            id: id.into(),
-            caller,
-            ..Entry::default()
-        };
-        let mut sessions = vec![named("a", false), named("me", true)];
-        include(
-            &mut sessions,
-            vec![named("a", false), named("late", false), named("me", true)],
-        );
-        let ids: Vec<_> = sessions.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["a", "late", "me"]);
-    }
-
-    #[test]
     fn only_writers_the_carry_cannot_stop_block_it() {
         for args in [
             &["shim", "--rust-session", "x"][..],
@@ -663,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn a_successor_is_recognised_by_conversation_lineage_or_an_interrupted_launch() {
+    fn only_the_recorded_provider_and_lineage_match() {
         let entry = Entry {
             id: "e/a".into(),
             session: "e/a1".into(),
@@ -673,20 +644,23 @@ mod tests {
             conversation: "c".into(),
             ..Entry::default()
         };
-        assert!(same_agent(&json!({"id":"e/a1"}), "", &entry));
-        assert!(same_agent(&json!({"id":"e/x"}), "c", &entry));
+        assert!(same_agent(&json!({"id":"e/a1","agent":"agy"}), &entry));
+        assert!(!same_agent(&json!({"id":"e/a1","agent":"claude"}), &entry));
         assert!(same_agent(
-            &json!({"id":"e/x","resumed_from":"e/a1"}),
-            "",
+            &json!({"id":"e/x","agent":"agy","resumed_from":"e/a1"}),
+            &entry
+        ));
+        assert!(same_agent(
+            &json!({"id":"e/c","agent":"agy","supersedes":["e/a","e/a1","e/b"]}),
             &entry
         ));
         let other = json!({"id":"e/x","name":"n","agent":"agy","cwd":"/w"});
-        assert!(!same_agent(&other, "", &entry));
+        assert!(!same_agent(&other, &entry));
         let launching = Entry {
             outcome: "launching".into(),
             ..entry
         };
-        assert!(same_agent(&other, "", &launching));
+        assert!(!same_agent(&other, &launching));
     }
 
     /// Runs inside the oneshot unit started by `a_scoped_child_outlives_a_oneshot_unit`.

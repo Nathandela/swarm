@@ -126,11 +126,20 @@ impl Channel {
         Err(io::Error::other("Codex external identity proof timed out"))
     }
 
+    fn viewer_version<'a>(&self, viewer: Option<&'a str>) -> Option<&'a str> {
+        viewer.filter(|version| {
+            self.user_agent
+                .split(['/', ' ', '(', ')', ';', '\t'])
+                .any(|part| part == *version)
+        })
+    }
+
     pub(super) fn bind_resume(
         &mut self,
         thread: &str,
         cwd: &Path,
         relocated_path: Option<&Path>,
+        viewer: Option<&str>,
     ) -> io::Result<()> {
         let mut params = json!({"threadId":thread,"excludeTurns":true});
         if relocated_path.is_some() {
@@ -146,6 +155,7 @@ impl Channel {
             joined: true,
             ..Observation::default()
         };
+        observation.viewer_version = self.viewer_version(viewer).map(str::to_owned);
         let deadline = Instant::now() + RESUME_PROOF;
         while Instant::now() < deadline {
             let Some(frame) = read(&mut self.connection)? else {
@@ -384,7 +394,10 @@ fn read(ws: &mut WebSocket<UnixStream>) -> io::Result<Option<Value>> {
 #[derive(Default)]
 struct Observation {
     guard: Option<context_guard::Guard>,
-    legacy_system_helper: bool,
+    viewer_version: Option<String>,
+    side_chat: Option<String>,
+    first_change: Value,
+    recap_seen: bool,
     proof: Option<codex_proof::Ledger>,
     thread: String,
     rollout: Value,
@@ -392,6 +405,7 @@ struct Observation {
     requests: std::collections::BTreeSet<String>,
     joined: bool,
     missing_rollout: bool,
+    saw_turn: bool,
     scheduled_turn: Option<ScheduledTurn>,
     requests_unverified: bool,
     /// Server requests the observer cannot classify, held until Codex reports them resolved.
@@ -400,6 +414,7 @@ struct Observation {
     pilot_user: Option<Value>,
     idle: bool,
     ambiguous: bool,
+    opened: Value,
 }
 
 /// Holds a server request id until resolved; refuses a full set or an id that is not a number or
@@ -413,9 +428,60 @@ fn hold(requests: &mut std::collections::BTreeSet<String>, id: &Value) -> bool {
 }
 
 impl Observation {
+    // In 0.151.0 the TUI can announce a thread just before the observer can join it.
+    fn retry_initial_join(&self, frame: &Value, retries: u8) -> bool {
+        retries < 3
+            && self.viewer_version.as_deref() == Some("0.151.0")
+            && frame.get("result").is_none()
+            && frame["error"] == json!({"code":-32601,"message":"list_turns is not supported yet"})
+    }
+
+    fn input_blocked(&self) -> bool {
+        self.ambiguous || self.side_chat.is_some()
+    }
+
+    fn change(&mut self, id: &str, event: &str, thread: &Value) {
+        if !self.ambiguous {
+            let fork = field(thread, "forkedFromId");
+            self.first_change = json!({
+                "schema":1, "at":runtime::timestamp_now(), "viewer":self.viewer_version,
+                "original":self.thread, "candidate":id, "event":event,
+                "ephemeral":thread["ephemeral"].as_bool(),
+                "forked_from":codex_receipt::canonical_thread(fork).then_some(fork),
+                "reason":match event {
+                    "thread/started" if id.is_empty() => "unknown_thread",
+                    "thread/started" if fork == self.thread => "primary_fork",
+                    "thread/started" => "different_thread",
+                    _ => "opened_history",
+                }
+            });
+        }
+        self.ambiguous = true;
+        self.idle = false;
+    }
+
+    // The primary can still be reopened after a temporary split. Without a
+    // positive focus event, never send a turn or approval on its behalf.
+    fn project_binding(&self, view: &mut Value) {
+        if self.missing_rollout && !self.saw_turn && self.rollout.is_null() {
+            view["no_rollout_before_turn"] = json!(true);
+        }
+        if self.recap_seen {
+            view["ephemeral_system_helper"] = json!(true);
+        }
+        if let Some(id) = &self.side_chat {
+            view["side_chat"] = json!(id);
+        }
+        if self.ambiguous {
+            view["primary_changed"] = json!(true);
+            view["opened"] = self.opened.clone();
+            view["first_change"] = self.first_change.clone();
+        }
+    }
+
     fn schedule_ready(&self) -> bool {
         (self.joined || self.missing_rollout)
-            && !self.ambiguous
+            && !self.input_blocked()
             && !self.unverified()
             && self.idle
             && self.turn.is_none()
@@ -425,7 +491,7 @@ impl Observation {
 
     fn quota_retirement_turn(&self) -> Option<Value> {
         if !self.joined
-            || self.ambiguous
+            || self.input_blocked()
             || self.unverified()
             || self.turn.is_some()
             || !self.requests.is_empty()
@@ -468,7 +534,7 @@ impl Observation {
     fn manager_ingress_ready(&self) -> bool {
         self.joined
             && self.idle
-            && !self.ambiguous
+            && !self.input_blocked()
             && !self.unverified()
             && self.requests.is_empty()
     }
@@ -476,6 +542,15 @@ impl Observation {
     fn apply(&mut self, message: &Value, cwd: &Path) -> bool {
         let payload = &message["params"];
         let method = field(message, "method");
+        if method == "thread/closed"
+            && self
+                .side_chat
+                .as_deref()
+                .is_some_and(|id| payload["threadId"] == id)
+        {
+            self.side_chat = None;
+            return true;
+        }
         if method == "thread/started" {
             let thread = &payload["thread"];
             let id = field(thread, "id");
@@ -485,25 +560,58 @@ impl Observation {
             {
                 return false;
             }
-            // The installed viewer starts a proven ephemeral title generator
-            // after a reply. It never owns the native rollout or the PTY.
+            // These two helper signatures are qualified against the native viewer.
+            if self.viewer_version.as_deref() == Some("0.179.0")
+                && thread["ephemeral"] == true
+                && thread["source"] == "vscode"
+                && codex_receipt::canonical_thread(id)
+                && ["path", "parentThreadId", "attachedToThreadId"]
+                    .iter()
+                    .all(|key| thread.get(*key) == Some(&Value::Null))
+            {
+                if thread["threadSource"] == "system"
+                    && thread.get("forkedFromId") == Some(&Value::Null)
+                {
+                    self.recap_seen = true;
+                    return true;
+                }
+                if thread["threadSource"] == "tui_side_chat"
+                    && !self.thread.is_empty()
+                    && id != self.thread
+                    && thread["forkedFromId"] == self.thread
+                {
+                    if self.side_chat.as_deref().is_some_and(|prior| prior != id) {
+                        self.change(id, method, thread);
+                    }
+                    self.side_chat = Some(id.to_owned());
+                    return true;
+                }
+            }
             if thread["ephemeral"] == true
                 && thread["source"] == "vscode"
                 && (thread["threadSource"] == "thread_title"
-                    || self.legacy_system_helper
+                    || self.viewer_version.as_deref() == Some("0.151.0")
                         && thread["threadSource"] == "system"
                         && thread["path"].is_null()
                         && thread["parentThreadId"].is_null())
             {
                 return false;
             }
-            if !self.thread.is_empty() && codex_receipt::canonical_thread(id) && self.thread != id {
-                self.ambiguous = true;
-                self.idle = false;
+            if !self.thread.is_empty() && self.thread != id {
+                self.change(
+                    if codex_receipt::canonical_thread(id) {
+                        id
+                    } else {
+                        ""
+                    },
+                    method,
+                    thread,
+                );
                 return true;
             }
             let root = field(thread, "cwd");
             if self.thread.is_empty()
+                && thread["ephemeral"] != true
                 && codex_receipt::canonical_thread(id)
                 && !root.is_empty()
                 && std::fs::canonicalize(root).ok().as_deref() == Some(cwd)
@@ -523,6 +631,7 @@ impl Observation {
         if self.thread.is_empty() || field(payload, "threadId") != self.thread {
             return false;
         }
+        self.saw_turn |= matches!(method, "turn/started" | "turn/completed");
         let turn = field(&payload["turn"], "id");
         let parent = field(&payload["turn"], "rootTurnId");
         match method {
@@ -620,15 +729,19 @@ struct SemanticTarget<'a> {
 }
 
 fn persist_observation(observation: &mut Observation, target: &SemanticTarget<'_>) {
-    if observation.ambiguous {
-        let _ = runtime::write_json(
-            &target.dir.join("codex-thread-changed.json"),
+    let changed = target.dir.join("codex-thread-changed.json");
+    if observation.ambiguous
+        && !changed.exists()
+        && let Err(err) = runtime::write_json(
+            &changed,
             &json!({"token":target.token, "primary_changed":true}),
-        );
+        )
+    {
+        eprintln!("shim: cannot record Codex conversation change: {err}");
     }
     if observation.rollout.is_null()
         && observation.joined
-        && !observation.ambiguous
+        && !observation.input_blocked()
         && target.schedule.is_none()
         && target.manager.is_null()
         && let Ok(profile) = runtime::read_json(&target.dir.join("codex-profile.json"))
@@ -647,16 +760,19 @@ fn persist_observation(observation: &mut Observation, target: &SemanticTarget<'_
     let mut view = json!({
         "token":target.token, "conversation_id":observation.thread, "status":observation.status(),
         "rollout":observation.rollout,
-        "backend_available":!observation.ambiguous, "requests_available":observation.joined && !observation.ambiguous && !observation.unverified(),
+        "backend_available":!observation.input_blocked(), "requests_available":observation.joined && !observation.input_blocked() && !observation.unverified(),
         "schedule_ready":target.schedule.is_some() && observation.schedule_ready(),
         "manager_quota_turn":observation.quota_retirement_turn(),
         "manager_ingress_ready": observation.manager_ingress_ready(),
     });
+    observation.project_binding(&mut view);
     if let Some(guard) = &observation.guard {
         view["context_guard"] = guard.view();
     }
-    if let Some(state) = target.state {
-        let _ = super::manager_terminal::observe(state, &view);
+    if let Some(state) = target.state
+        && let Err(error) = super::manager_terminal::observe(state, &view)
+    {
+        eprintln!("shim: cannot persist Codex observation: {error}");
     }
 }
 
@@ -756,11 +872,44 @@ fn observe_frame(observation: &mut Observation, message: &Value, target: &Semant
     if unscoped_request {
         observation.hold_unverified(message);
     }
-    let changed = observation.apply(message, target.cwd);
+    let mut changed = observation.apply(message, target.cwd);
+    // /resume can load a thread without thread/started. Only offer a durable user root
+    // from this app-server and checkout, never route live input based on a status event.
+    let method = field(message, "method");
+    let id = if method == "thread/started" {
+        field(&message["params"]["thread"], "id")
+    } else {
+        field(&message["params"], "threadId")
+    };
+    if (method == "thread/started" && changed && observation.ambiguous
+        || matches!(method, "thread/status/changed" | "thread/readState/changed"))
+        && observation.side_chat.as_deref() != Some(id)
+        && target.manager.is_null()
+        && target.schedule.is_none()
+        && !observation.thread.is_empty()
+        && id != observation.thread
+        && observation.opened.get(id).is_none()
+        && codex_receipt::canonical_thread(id)
+        && let Ok(meta) = runtime::read_json(&target.dir.join("session.json"))
+        && meta["token"] == target.token
+        && crate::supervisor::session::ordinary_viewer(&meta)
+        && let Ok(profile) = runtime::read_json(&target.dir.join("codex-profile.json"))
+        && profile["token"] == target.token
+        && let Ok(rollout) = crate::providers::codex_continuity::viewer_rollout(
+            Path::new(field(&profile["profile"], "native_home")),
+            target.cwd,
+            id,
+        )
+    {
+        observation.change(id, method, &message["params"]["thread"]);
+        observation.opened[id] = rollout;
+        changed = true;
+    }
+    let blocked = observation.input_blocked();
     let updated = observation.guard.as_mut().is_some_and(|guard| {
         let before = guard.view();
         guard.frame(message);
-        if observation.ambiguous {
+        if blocked {
             guard.disconnected();
         }
         before != guard.view()
@@ -881,7 +1030,7 @@ fn submit(
         ));
     }
     if observation.thread.is_empty()
-        || observation.ambiguous
+        || observation.input_blocked()
         || !(observation.joined
             || launch.is_some() && observation.missing_rollout && manager_nonce.is_none())
         || observation.unverified()
@@ -1207,18 +1356,14 @@ pub(super) fn observe(
     let mut history = None;
     let mut next_history = Instant::now();
     let mut next_join = Some(Instant::now());
+    let mut join_retries = 0;
     let mut quiet = false;
-    let guard_version = guard_version.filter(|version| {
-        channel
-            .user_agent
-            .split(['/', ' ', '(', ')', ';', '\t'])
-            .any(|part| part == version)
-            && crate::providers::codex_context_guard::support(version)
-                != crate::providers::codex_context_guard::Support::Unsupported
+    let viewer = channel.viewer_version(guard_version.as_deref());
+    observation.viewer_version = viewer.map(str::to_owned);
+    let guard_version = viewer.filter(|version| {
+        crate::providers::codex_context_guard::support(version)
+            != crate::providers::codex_context_guard::Support::Unsupported
     });
-    // 0.151.0's hidden title turn has the native ephemeral system tag;
-    // current builds name it thread_title explicitly.
-    observation.legacy_system_helper = guard_version.as_deref() == Some("0.151.0");
     loop {
         if observation.guard.is_none()
             && let Some(version) = &guard_version
@@ -1230,7 +1375,7 @@ pub(super) fn observe(
         }
 
         if !observation.thread.is_empty()
-            && !observation.ambiguous
+            && !observation.input_blocked()
             && !observation.joined
             && join.is_none()
             && next_join.is_some_and(|at| Instant::now() >= at)
@@ -1256,7 +1401,7 @@ pub(super) fn observe(
             history = None;
         }
         if observation.scheduled_turn.is_some()
-            && !observation.ambiguous
+            && !observation.input_blocked()
             && history.is_none()
             && Instant::now() >= next_history
         {
@@ -1356,8 +1501,8 @@ pub(super) fn observe(
                             && message["result"]
                                 .as_object()
                                 .is_some_and(|result| result.is_empty())
-                            && !observation.ambiguous)
-                            .then(Instant::now);
+                            && !observation.input_blocked())
+                        .then(Instant::now);
                     } else if message["error"].is_null()
                         && field(&message["result"]["thread"], "id") == observation.thread
                     {
@@ -1398,6 +1543,9 @@ pub(super) fn observe(
                             ));
                         }
                         persist_observation(&mut observation, &target);
+                    } else if observation.retry_initial_join(&message, join_retries) {
+                        join_retries += 1;
+                        next_join = Some(Instant::now() + Duration::from_secs(1));
                     } else {
                         next_join = None;
                     }
@@ -1426,8 +1574,11 @@ pub(super) fn observe(
     let mut terminal = json!({
         "token":token,"conversation_id":observation.thread,"rollout":observation.rollout,
         "status":{"Process":"running","Turn":"unknown","Interaction":"none"},
+        "last_status":observation.status(),
+        "last_requests_verified":observation.joined && !observation.input_blocked() && !observation.unverified(),
         "backend_available":false,
     });
+    observation.project_binding(&mut terminal);
     if let Some(guard) = observation.guard.as_mut() {
         guard.disconnected();
         terminal["context_guard"] = guard.view();
@@ -1527,6 +1678,26 @@ mod tests {
     }
 
     #[test]
+    fn initial_observer_join_retries_only_the_transient_151_reply() {
+        let mut observation = Observation::default();
+        let mut frame =
+            json!({"id":11,"error":{"code":-32601,"message":"list_turns is not supported yet"}});
+        for version in [None, Some("0.179.0"), Some("0.151.0-dev")] {
+            observation.viewer_version = version.map(str::to_owned);
+            assert!(!observation.retry_initial_join(&frame, 0));
+        }
+        observation.viewer_version = Some("0.151.0".into());
+        assert!(observation.retry_initial_join(&frame, 2));
+        assert!(!observation.retry_initial_join(&frame, 3));
+        assert!(!observation.joined && !observation.missing_rollout);
+        frame["error"]["code"] = json!(-32600);
+        assert!(!observation.retry_initial_join(&frame, 0));
+        frame["error"]["code"] = json!(-32601);
+        frame["result"] = json!({});
+        assert!(!observation.retry_initial_join(&frame, 0));
+    }
+
+    #[test]
     fn only_an_exact_uncontested_missing_rollout_is_a_resume_refusal() {
         let id = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
         let exact = json!({"id":2,"error":{"code":-32600,"message":format!("no rollout found for thread id {id}")}});
@@ -1577,7 +1748,9 @@ mod tests {
                 restored: None,
                 clean_start: true,
             };
-            let error = channel.bind_resume(id, Path::new("/"), None).unwrap_err();
+            let error = channel
+                .bind_resume(id, Path::new("/"), None, None)
+                .unwrap_err();
             assert_eq!(
                 error.get_ref().is_some_and(|e| e.is::<MissingRollout>()),
                 expected,
@@ -1590,11 +1763,13 @@ mod tests {
     /// A caller must never give up while a successor may still start: the shim's resume proof
     /// fits inside the daemon's readiness wait, which fits inside the client launch timeout.
     #[test]
-    fn codex_resume_deadlines_nest_and_cover_large_threads() {
-        use crate::supervisor::session::CODEX_READY;
+    fn native_resume_deadlines_nest_and_cover_large_threads() {
+        use crate::supervisor::session::NATIVE_READY;
         assert!(RESUME_PROOF > Duration::from_secs(40), "{RESUME_PROOF:?}");
-        assert!(RESUME_PROOF < CODEX_READY);
-        assert!(CODEX_READY < crate::ipc::launch_timeout("codex"));
+        assert!(RESUME_PROOF < NATIVE_READY);
+        for agent in ["codex", "claude"] {
+            assert!(NATIVE_READY < crate::ipc::resume_timeout(agent));
+        }
     }
 
     #[test]
@@ -1969,6 +2144,96 @@ mod tests {
         assert!(native.ambiguous);
         assert!(!native.schedule_ready());
         assert_eq!(native.thread, root);
+    }
+
+    #[test]
+    fn helper_shapes_preserve_only_the_proven_primary_and_require_positive_focus() {
+        let cwd = Path::new("/");
+        let root = "019dc0a0-6bd5-71e1-9bd7-629de956bfe4";
+        let other = "019dc0a0-6bd5-71e1-9bd7-629de956bfe5";
+        let viewer = || {
+            let mut o = Observation {
+                thread: root.into(),
+                joined: true,
+                idle: true,
+                ..Default::default()
+            };
+            o.viewer_version = Some("0.179.0".into());
+            o
+        };
+        let recap = json!({"method":"thread/started","params":{"thread":{"id":other,"source":"vscode",
+            "threadSource":"system","path":null,"ephemeral":true,"parentThreadId":null,"attachedToThreadId":null,"forkedFromId":null}}});
+        let mut before_primary = Observation {
+            viewer_version: Some("0.179.0".into()),
+            ..Default::default()
+        };
+        assert!(before_primary.apply(&recap, cwd));
+        assert!(before_primary.thread.is_empty() && !before_primary.schedule_ready());
+        let mut title = recap.clone();
+        title["params"]["thread"]["threadSource"] = json!("thread_title");
+        let mut o = viewer();
+        assert!(!o.apply(&title, cwd));
+        assert!(o.schedule_ready());
+        let mut legacy = viewer();
+        legacy.viewer_version = Some("0.151.0".into());
+        assert!(!legacy.apply(&recap, cwd));
+        assert!(legacy.schedule_ready());
+        assert!(o.apply(&recap, cwd));
+        assert!(o.recap_seen);
+        assert!(o.schedule_ready());
+        let mut side = recap.clone();
+        side["params"]["thread"]["threadSource"] = json!("tui_side_chat");
+        side["params"]["thread"]["forkedFromId"] = json!(root);
+        assert!(o.apply(&side, cwd));
+        assert!(!o.schedule_ready() && o.input_blocked() && !o.ambiguous);
+        let close = |id: &str| json!({"method":"thread/closed","params":{"threadId":id}});
+        o.apply(&close(root), cwd);
+        assert!(o.input_blocked());
+        assert!(o.apply(&close(other), cwd));
+        assert!(o.schedule_ready() && !o.input_blocked());
+        for field in [
+            "id",
+            "path",
+            "source",
+            "threadSource",
+            "ephemeral",
+            "parentThreadId",
+            "attachedToThreadId",
+            "forkedFromId",
+        ] {
+            let mut event = recap.clone();
+            event["params"]["thread"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            let mut invalid = viewer();
+            invalid.apply(&event, cwd);
+            assert!(invalid.ambiguous, "{field}");
+        }
+        let mut unknown = viewer();
+        unknown.viewer_version = None;
+        unknown.apply(&recap, cwd);
+        assert!(unknown.ambiguous);
+        o.apply(&side, cwd);
+        let mut fork = side;
+        fork["params"]["thread"]["ephemeral"] = json!(false);
+        assert!(o.apply(&fork, cwd));
+        assert!(o.apply(&close(other), cwd));
+        assert!(o.input_blocked() && o.ambiguous);
+        assert_eq!(o.first_change["candidate"], other);
+        assert_eq!(o.first_change["forked_from"], root);
+        assert_eq!(o.first_change["viewer"], "0.179.0");
+        assert_eq!(o.first_change["ephemeral"], false);
+        assert_eq!(o.first_change["reason"], "primary_fork");
+        let first = o.first_change.clone();
+        o.apply(&recap, cwd);
+        o.apply(
+            &json!({"method":"thread/started","params":{"thread":{}}}),
+            cwd,
+        );
+        assert_eq!(o.first_change, first);
+        assert!(o.input_blocked());
+        assert_eq!(o.thread, root);
     }
 
     #[test]

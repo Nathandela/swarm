@@ -2109,6 +2109,8 @@ while read -r line; do :; done
             let (release, wait) = mpsc::sync_channel::<()>(0);
             let thread = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
+                // The one-shot bridge must stop listening before it releases its lease.
+                drop(listener);
                 // The normal text bridge cannot answer until the native operation returns.
                 wait.recv_timeout(Duration::from_secs(4)).unwrap();
                 let identity = Sha256::digest(b"test");

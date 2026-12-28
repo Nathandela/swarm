@@ -9,6 +9,7 @@ pub(crate) mod codex_proof;
 pub(crate) mod codex_receipt;
 pub(crate) mod codex_routing;
 pub(crate) mod hermes;
+pub(crate) mod native_writer;
 pub(crate) mod opencode;
 pub(crate) mod opencode_handoff;
 

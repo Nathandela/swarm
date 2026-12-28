@@ -96,12 +96,7 @@ impl Session {
             "codex" => {
                 if meta["provider"]["mode"] != "managed"
                     || !providers::codex::managed(&target.version)
-                    || self.semantic_thread()? != thread
-                    || self
-                        .dir
-                        .join("codex-thread-changed.json")
-                        .symlink_metadata()
-                        .is_ok()
+                    || self.focused_codex_thread()? != thread
                 {
                     return Err(io::Error::other(
                         "original Codex thread custody is ambiguous",

@@ -9,6 +9,7 @@ mod menu;
 mod navigation;
 mod options;
 mod preferences;
+mod recovery;
 mod resume;
 mod roster;
 mod session_form;
@@ -16,6 +17,7 @@ mod term;
 mod touch;
 mod version;
 
+use crate::environment::caller_launch_environment;
 use crate::ipc::{self, Client, field};
 use crate::schedule::catalog::{
     CAP as CATALOG_CAP, CONTROL as CATALOG_CONTROL, Change as CatalogChange,
@@ -30,6 +32,7 @@ use navigation::{Focus, Row, usable};
 use preferences::Layout;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+#[cfg(test)]
 use std::env;
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -43,6 +46,9 @@ const ROSTER_CAPS: &[&str] = &[
     "subscribe",
     "opencode-observation",
     resume::CAP,
+    ipc::resume::CAP,
+    crate::supervisor::session::recovery::CAP,
+    "owner-launch",
     handoff::CAP,
     crate::launch_profiles::CAP,
     context_settings::CAP,
@@ -93,6 +99,8 @@ fn board(path: &Path) -> io::Result<()> {
     let mut client = Client::dial(path, ROSTER_CAPS)?;
     let mut board = Board::load(path, &mut client)?;
     board.availability.refresh();
+    let mut work = recovery::Work::default();
+    work.scan(&client, false);
     let mut upgrade;
     let _terminal = term::Terminal::raw()?;
     let mut output = io::stdout().lock();
@@ -153,6 +161,24 @@ fn board(path: &Path) -> io::Result<()> {
             && let Some(snapshot) = linked_poll.update(path, client.endpoint())
         {
             needs_paint |= board.update_linked(snapshot, dimensions.1);
+        }
+        if let Some(result) = work.poll() {
+            if !matches!(result, recovery::Result::Preview(_))
+                && let Some(client) = &mut connection
+                && board.refresh(client, dimensions.1).is_err()
+            {
+                connection = None;
+                work.follow = false;
+            }
+            if let Some((id, name)) = board.finish_recovery(result, &work) {
+                board.reveal_focus(dimensions.1);
+                board.attach(path, &id, &name, &mut output)?;
+                previous_menu = None;
+                previous_editor = None;
+                previous_options = None;
+                previous_roster = None;
+            }
+            needs_paint = true;
         }
         if let Some(snapshot) = board.availability.poll() {
             match &mut board.modal {
@@ -307,6 +333,12 @@ fn board(path: &Path) -> io::Result<()> {
             if let Some(Modal::Automation(view)) = &mut board.modal {
                 view.note_confirmation_paint(geometry);
             }
+            if let Some(Modal::Recovery(review)) = &mut board.modal {
+                review.painted(geometry);
+            }
+            if let Some(Modal::ChooseResume(form)) = &mut board.modal {
+                form.painted(geometry);
+            }
             painted = true;
         }
         needs_paint = false;
@@ -379,6 +411,10 @@ fn board(path: &Path) -> io::Result<()> {
                     }
                     board.hands_off = client.supports(handoff::CAP);
                     board.can_relocate = client.supports(resume::CAP);
+                    if !board.can_recover {
+                        work.scan(&client, false);
+                    }
+                    board.can_recover = client.supports(crate::supervisor::session::recovery::CAP);
                     board.context_owner = context_settings::Owner::from_connection(path, &client);
                     if let Some(Modal::Options(form)) = &mut board.modal {
                         form.reconnected(board.context_owner.as_ref());
@@ -422,7 +458,10 @@ fn board(path: &Path) -> io::Result<()> {
                 continue;
             }
             let needs_current_size = match (&board.modal, &key) {
-                (Some(Modal::Handoff(_)), Key::Enter | Key::Text('y')) => true,
+                (
+                    Some(Modal::Handoff(_) | Modal::Recovery(_) | Modal::ChooseResume(_)),
+                    Key::Enter | Key::Text('y'),
+                ) => true,
                 (Some(Modal::Automation(view)), Key::Text('y') | Key::Mouse(_)) => {
                     view.confirmation_pending() || view.has_draft()
                 }
@@ -437,16 +476,29 @@ fn board(path: &Path) -> io::Result<()> {
             } else {
                 geometry
             };
-            let (action, resume) = match board.update(key, action_geometry, connection.is_some()) {
-                Action::Resume(resume) => {
-                    (Action::Request(resume.message(), "launch"), Some(resume))
+            if !matches!(key, Key::Mouse(_)) {
+                work.follow = false;
+            }
+            match board.update(key, action_geometry, connection.is_some()) {
+                action @ (Action::Resume(_) | Action::Recover(_, _)) => {
+                    if let Some(client) = &connection {
+                        board.notice = work.begin(action, path, client);
+                    }
                 }
-                other => (other, None),
-            };
-            match action {
-                Action::Resume(_) => unreachable!("resume normalized to owner request"),
+                Action::Review => {
+                    if let Some(client) = &connection {
+                        work.scan(client, true);
+                        board.notice = "Checking interrupted sessions…".into();
+                    }
+                }
                 Action::None => {}
-                Action::Quit => return Ok(()),
+                Action::Quit => {
+                    if work.can_quit(&mut board.notice) {
+                        return Ok(());
+                    }
+                    needs_paint = true;
+                    break;
+                }
                 Action::Retry => {
                     retry = Instant::now();
                     delay = Duration::from_secs(1);
@@ -619,13 +671,7 @@ fn board(path: &Path) -> io::Result<()> {
                     // The board's only send_input is the supervised handoff instruction.
                     let handoff_source = (field(&message, "op") == "send_input")
                         .then(|| field(&message, "session_id").to_owned());
-                    let response = if target == "launch" {
-                        let timeout = ipc::launch_timeout(field(&message["launch"], "agent"));
-                        client.exchange(message, target, timeout)
-                    } else {
-                        client.request_body(message, target)
-                    };
-                    match response {
+                    match client.request_body(message, target) {
                         Ok(reply) => {
                             if let Some(source) = handoff_source {
                                 board.following = Some(source);
@@ -657,13 +703,7 @@ fn board(path: &Path) -> io::Result<()> {
                                 break;
                             }
                         }
-                        Err(error) => {
-                            if let Some(attempt) = resume {
-                                board.resume_failed(*attempt, &error.to_string());
-                            } else {
-                                board.notice = error.to_string();
-                            }
-                        }
+                        Err(error) => board.notice = error.to_string(),
                     }
                 }
             }
@@ -691,6 +731,7 @@ struct Board {
     hands_off: bool,
     availability: Availability,
     can_relocate: bool,
+    can_recover: bool,
     context_owner: Option<context_settings::Owner>,
     second: u64,
     selected: String,
@@ -739,6 +780,8 @@ enum Modal {
     Handoff(Box<Handoff>),
     Automation(Box<Automation>),
     Relocate(Box<resume::Relocation>),
+    ChooseResume(Box<resume::Selection>),
+    Recovery(recovery::Review),
     Options(Box<options::Form>),
     More {
         target: String,
@@ -796,6 +839,8 @@ enum Action {
     },
     Request(Value, &'static str),
     Resume(Box<resume::Request>),
+    Review,
+    Recover(Vec<crate::supervisor::session::recovery::Row>, bool),
 }
 
 impl Board {
@@ -806,6 +851,7 @@ impl Board {
             daemon_version: client.build_version().to_owned(),
             skew_notice: version::notice(client.build_version()),
             can_relocate: client.supports(resume::CAP),
+            can_recover: client.supports(crate::supervisor::session::recovery::CAP),
             context_owner: context_settings::Owner::from_connection(path, client),
             ..Self::default()
         };
@@ -1031,6 +1077,7 @@ impl Board {
                 return Action::None;
             }
             Key::Text('r') if !online => return Action::Retry,
+            Key::Text('R') if online && self.can_recover => return Action::Review,
             _ => None,
         };
         if let Some((offset, wrap)) = navigation {
@@ -1278,6 +1325,27 @@ impl Board {
                 form.update(key, source, viewport, self.hands_off, online)
             }
             Modal::Relocate(form) => {
+                form.update(key, viewport, self.by_id(&form.source.id), online)
+            }
+            Modal::Recovery(review) => {
+                if key == Key::Enter {
+                    let row = review.current();
+                    if self.by_id(&row.id).is_some() {
+                        self.set_focus(Focus::Session(row.id.clone()));
+                        self.reveal_focus(rows);
+                        self.notice = if row.actionable() {
+                            "r reopen this session".into()
+                        } else {
+                            row.next.clone()
+                        };
+                    } else {
+                        self.notice = format!("Inspect with swarm restore --session {}", row.id);
+                    }
+                    return Action::None;
+                }
+                review.update(key, viewport, online)
+            }
+            Modal::ChooseResume(form) => {
                 form.update(key, viewport, self.by_id(&form.source.id), online)
             }
             Modal::Automation(view) => {
@@ -1560,6 +1628,9 @@ impl Board {
             }
         }
         buttons.push(("More (m)", 'm'));
+        if self.can_recover && cols >= 57 {
+            buttons.push(("Recovery (R)", 'R'));
+        }
         let required = buttons
             .iter()
             .map(|(label, _)| label.width() + 3)
@@ -1918,6 +1989,8 @@ impl Board {
             }
             Some(Modal::Automation(view)) => view.view(&mut screen, cols, rows),
             Some(Modal::Relocate(form)) => form.view(&mut screen, viewport),
+            Some(Modal::ChooseResume(form)) => form.view(&mut screen, viewport),
+            Some(Modal::Recovery(review)) => review.view(&mut screen, viewport),
             Some(Modal::Options(form)) => form.frame(viewport).paint(&mut screen, None),
             Some(Modal::More { .. }) => {
                 self.build_menu_frame((cols, rows))
@@ -2265,13 +2338,6 @@ fn clip(text: &str, columns: u16) -> String {
         clipped.push(ch);
     }
     clipped
-}
-
-fn caller_launch_environment(agent: &str) -> Vec<String> {
-    let entries = env::vars_os()
-        .filter_map(|(key, value)| Some(format!("{}={}", key.to_str()?, value.to_str()?)))
-        .collect();
-    crate::environment::reliable(agent, entries)
 }
 
 #[cfg(test)]

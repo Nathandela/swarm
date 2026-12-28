@@ -49,6 +49,7 @@ case "$witness" in
   rust_claude_resume.py)
     case "${4:-direct}" in
       direct|internal) set -- ;;
+      hooks) set -- --hooks ;;
       subscription) set -- --subscription ;;
       external) set -- --external ;;
       external-go) set -- --external --go-owner /fixture/go-owner ;;
@@ -82,11 +83,11 @@ case "$witness" in
     set -- ;;
   rust_upgrade_carry.py)
     test "$#" -eq 5
-    test "$4" = codex
+    case "$4" in codex|legacy-codex) mode=$4 ;; *) exit 2 ;; esac
     test -x "$fixture_dir/swarm-next"
     extra_provider=$(realpath "$5")
     test -x "$extra_provider"
-    set -- /fixture/swarm /fixture/swarm-next /native/claude /native/codex ;;
+    set -- /fixture/swarm /fixture/swarm-next /native/claude /native/codex "$mode" ;;
   rust_claude_worker_input.py)
     test -x "$fixture_dir/producer"
     case "${4:-personal}" in

@@ -1,5 +1,9 @@
 # Rust migration qualification
 
+## December 26 · Reboot recovery candidate
+
+[Linux recovery verification](rust-session-recovery.md) covers two three-boot sequences, Codex and Claude native histories, lost launch acknowledgements, concurrent resumes, owner stops, deletion and upgrade carry. The [operator guide](../operations/session-recovery.md) explains preview, explicit recovery and repair on the candidate. The installed 1.1.0 release lacks these controls.
+
 ## December 19 · Kill, resume and reattach
 
 On Linux x86_64, `8580f0ec` passed formatting, the locked workspace build, warnings-denied Clippy and 549 default tests. The suite skipped 31 opt-in cases. These results cover the [session continuity changes](../specifications/rust-migration/session-continuity.md).

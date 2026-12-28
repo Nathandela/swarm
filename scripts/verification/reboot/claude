@@ -1,0 +1,33 @@
+#!/bin/sh
+# Synthetic Claude hook producer for the Linux reboot witness.
+set -eu
+if [ "$1" = --version ]; then echo "2.1.100 (Claude Code)"; exit; fi
+umask 077
+name=unknown
+uid=
+prompt=no
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --name) shift; name=$1;;
+        --resume) shift; uid=$1;;
+        *fixture-task*) prompt=yes;;
+    esac
+    shift
+done
+if [ -z "$uid" ]; then
+    uid=$(cat /proc/sys/kernel/random/uuid)
+    printf '{"cwd":"/fixture/work","sessionId":"%s","type":"user"}\n' "$uid" > "$HOME/.claude/projects/-fixture-work/$uid.jsonl"
+else
+    test "$prompt" = no
+    test -f "$HOME/.claude/projects/-fixture-work/$uid.jsonl"
+fi
+echo "$name $uid $prompt" >> /proof/launches
+hook() {
+    printf '{"session_id":"%s","cwd":"/fixture/work","hook_event_name":"%s"}\n' "$uid" "$1" | /bin/swarm hook "$1" >> /proof/hook.log 2>&1
+}
+sleep .4
+hook SessionStart
+hook UserPromptSubmit
+if [ "$name" = pending ]; then hook PermissionRequest; else hook Stop; fi
+touch /proof/ready-"$name"
+while true; do sleep 10; done

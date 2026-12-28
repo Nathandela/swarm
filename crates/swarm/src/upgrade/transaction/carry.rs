@@ -1,4 +1,4 @@
-//! Carry running sessions through an activation or rollback.
+//! Carry running sessions through a forward activation.
 //!
 //! The manifest is written before anything stops. Each step records its result, so a
 //! rerun finishes from the manifest without stopping or launching a session twice.
@@ -10,11 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fs, io, path::Path};
 
-pub(super) const MANIFEST: &str = "carry.json";
-const NUDGE: &str = "The Swarm host was upgraded and this session was restarted while you were working. Please continue where you left off.";
-const CALLER_NUDGE: &str = "The Swarm upgrade you started has finished and this session was restarted. Run `swarm upgrade status` to read the carry report, then continue.";
-/// Outcomes a rerun of the carry reconsiders.
-const PENDING: [&str; 3] = ["", "failed", "launching"];
+pub(in crate::upgrade) const MANIFEST: &str = "carry.json";
+const PENDING: [&str; 3] = ["", "pending", "launching"];
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 #[serde(default)]
@@ -35,9 +32,12 @@ pub(super) struct Entry {
     /// The session that started the upgrade.
     pub caller: bool,
     pub stopped: bool,
+    /// One stop belongs to one manifest, even if the viewer survives a failed upgrade.
+    pub stop_id: String,
     /// The session was mid-turn when it was stopped.
     pub busy: bool,
-    /// Empty until relaunched: resumed, resumed-external, fresh, connector or failed.
+    /// Persisted before sending a resume so that a disconnected launch is never replayed.
+    pub operation: String,
     pub outcome: String,
     pub session: String,
     pub detail: String,
@@ -62,6 +62,27 @@ pub(super) struct Manifest {
     pub sessions: Vec<Entry>,
 }
 
+impl Manifest {
+    /// Persist late arrivals and their stop IDs before sending the first new stop.
+    fn include(&mut self, path: &Path, found: Vec<Entry>) -> io::Result<()> {
+        let before = self.sessions.len();
+        for entry in found {
+            if self.sessions.iter().all(|known| known.id != entry.id) {
+                let at = self
+                    .sessions
+                    .iter()
+                    .position(|known| known.caller)
+                    .unwrap_or(self.sessions.len());
+                self.sessions.insert(at, entry);
+            }
+        }
+        if self.sessions.len() != before {
+            save(path, self)?;
+        }
+        Ok(())
+    }
+}
+
 /// Process control used by the carry. Tests substitute a recording fake.
 pub(super) trait Host {
     /// Whether this installation's Discord connector runs.
@@ -69,7 +90,7 @@ pub(super) trait Host {
     fn stop_connector(&mut self) -> io::Result<()>;
     /// Stops every session not yet stopped, waiting a bounded time for idle turns, and
     /// adds sessions launched meanwhile.
-    fn stop(&mut self, sessions: &mut Vec<Entry>) -> io::Result<()>;
+    fn stop(&mut self, path: &Path, manifest: &mut Manifest) -> io::Result<()>;
     /// Closes the remaining writers, stops the daemon and switches away from `from`,
     /// unless that already happened.
     fn switch(&mut self, step: &str, from: &str) -> io::Result<()>;
@@ -77,12 +98,11 @@ pub(super) trait Host {
     fn start(&mut self) -> io::Result<()>;
     fn start_connector(&mut self) -> io::Result<()>;
     fn launch(&mut self, entry: &Entry, options: Value) -> io::Result<String>;
-    fn set_tag(&mut self, session: &str, tag: &str) -> io::Result<()>;
-    fn nudge(&mut self, session: &str, text: &str) -> io::Result<()>;
-    /// A running session of this agent: its recorded session, conversation or successor.
+    fn status(&mut self, operation: &str) -> io::Result<Value>;
+    /// A running session of this agent: its recorded session or successor.
     fn running(&mut self, entry: &Entry) -> io::Result<Option<String>>;
-    /// Why the owner ended this session, if the daemon records it as stopped or deleted.
-    fn ended(&mut self, session: &str) -> io::Result<Option<String>>;
+    /// Why an original session or a successor is no longer eligible for this carry.
+    fn ended(&mut self, entry: &Entry) -> io::Result<Option<String>>;
 }
 
 pub(super) fn load(path: &Path) -> io::Result<Manifest> {
@@ -90,7 +110,7 @@ pub(super) fn load(path: &Path) -> io::Result<Manifest> {
 }
 
 /// An unfinished carry must complete before another one starts.
-pub(super) fn pending(path: &Path) -> io::Result<bool> {
+pub(in crate::upgrade) fn pending(path: &Path) -> io::Result<bool> {
     match load(path) {
         Ok(manifest) => Ok(manifest.phase != "done"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -200,26 +220,37 @@ pub(super) fn work(root: &Path, exe: &Path, restore: bool) -> io::Result<u8> {
     Ok(u8::from(failed(&manifest)))
 }
 
-/// `swarm restore`: reopens the recorded agents that are not running, for example after
-/// an interrupted carry, a crash or a reboot. It never stops a session or switches.
+/// Finish a carry or resume its same-boot crash survivors. Reboots have their own inventory.
 pub(super) fn restore(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result<u8> {
     let path = root.join(MANIFEST);
     if !exists(&path)? {
-        return Err(io::Error::other("no carry manifest to restore from"));
+        return Err(io::Error::other(
+            "no upgrade carry manifest found. To inspect interrupted sessions use swarm restore --last-boot",
+        ));
     }
     if opts.dry_run {
         let manifest = load(&path)?;
         let mut host = live(root, exe);
         println!("carry manifest recorded {}", manifest.recorded_at);
+        let mut failed = false;
         for entry in &manifest.sessions {
-            let running = host.running(entry)?;
-            let ended = match (&running, entry.session.is_empty()) {
-                (None, false) => host.ended(&entry.session)?,
-                _ => None,
-            };
-            println!("{}", plan(entry, running, ended));
+            let line = host.running(entry).and_then(|running| {
+                let ended = if running.is_none() {
+                    host.ended(entry)?
+                } else {
+                    None
+                };
+                Ok(plan(entry, running, ended))
+            });
+            match line {
+                Ok(line) => println!("{line}"),
+                Err(_) => {
+                    failed = true;
+                    println!("failed   {}: could not verify carry state", entry.name);
+                }
+            }
         }
-        return Ok(0);
+        return Ok(u8::from(failed));
     }
     {
         let _carry = carry_lock(root)?;
@@ -230,7 +261,9 @@ pub(super) fn restore(root: &Path, exe: &Path, opts: &Options<'_>) -> io::Result
             ));
         }
         if !exists(&path)? {
-            return Err(io::Error::other("no carry manifest to restore from"));
+            return Err(io::Error::other(
+                "no upgrade carry manifest found. To inspect interrupted sessions use swarm restore --last-boot",
+            ));
         }
     }
     finish(root, exe, "carry-restore", false).map(Option::unwrap_or_default)
@@ -249,7 +282,7 @@ pub(super) fn carry(path: &Path, host: &mut impl Host) -> io::Result<Manifest> {
             if manifest.connector {
                 host.stop_connector()?;
             }
-            let stopped = host.stop(&mut manifest.sessions);
+            let stopped = host.stop(path, &mut manifest);
             save(path, &manifest)?;
             stopped?;
             host.switch(&manifest.step, &manifest.release)
@@ -264,17 +297,9 @@ pub(super) fn carry(path: &Path, host: &mut impl Host) -> io::Result<Manifest> {
         return Ok(manifest);
     }
     restart(path, host, &mut manifest)?;
-    for _ in 0..2 {
-        for index in 0..manifest.sessions.len() {
-            if PENDING.contains(&manifest.sessions[index].outcome.as_str()) {
-                reopen_saved(path, host, &mut manifest, index)?;
-            }
-        }
-    }
-    for entry in &mut manifest.sessions {
-        if (entry.busy || entry.caller) && !entry.session.is_empty() && !entry.nudged {
-            let text = if entry.caller { CALLER_NUDGE } else { NUDGE };
-            entry.nudged = host.nudge(&entry.session, text).is_ok();
+    for index in 0..manifest.sessions.len() {
+        if PENDING.contains(&manifest.sessions[index].outcome.as_str()) {
+            reopen_saved(path, host, &mut manifest, index)?;
         }
     }
     manifest.phase = "done".into();
@@ -296,6 +321,45 @@ fn restart(path: &Path, host: &mut impl Host, manifest: &mut Manifest) -> io::Re
     Ok(())
 }
 
+/// A missing operation can be sent. Every other result must settle or stay pending.
+fn reconcile(host: &mut impl Host, entry: &mut Entry) -> io::Result<bool> {
+    entry.outcome = "pending".into();
+    match host.status(&entry.operation) {
+        // Only an authoritative absence (not an uncertain outcome) permits a retry.
+        Ok(status)
+            if status["state"] == "unknown_operation"
+                && crate::ipc::spawn::issued_at(&entry.operation).is_some_and(|issued| {
+                    issued <= crate::ipc::spawn::now_ms().saturating_add(30_000)
+                }) =>
+        {
+            return Ok(false);
+        }
+        Ok(status) if status["state"] == "applied" && status["session_id"].is_string() => {
+            entry.session = status["session_id"].as_str().unwrap().into();
+            if let Some(reason) = host.ended(entry)? {
+                entry.outcome = "skipped".into();
+                entry.detail = reason;
+            } else if host.running(entry)?.is_some() {
+                entry.outcome = "resumed".into();
+            } else {
+                entry.outcome = "failed".into();
+                entry.detail="The acknowledged session has since stopped. Review its current state before restoring.".into();
+            }
+        }
+        Ok(status) if status["state"] == "failed" => {
+            entry.outcome = "failed".into();
+            entry.detail = "Previous launch exited before it was ready. Inspect the source.".into();
+        }
+        _ => {
+            entry.detail = format!(
+                "Check swarm spawn --status {} before retrying",
+                entry.operation
+            )
+        }
+    }
+    Ok(true)
+}
+
 /// Marks the attempt durable before launching, so a rerun checks for its successor.
 fn reopen_saved(
     path: &Path,
@@ -303,10 +367,80 @@ fn reopen_saved(
     manifest: &mut Manifest,
     index: usize,
 ) -> io::Result<()> {
-    manifest.sessions[index].outcome = "launching".into();
-    save(path, manifest)?;
-    reopen(host, &mut manifest.sessions[index])?;
+    // Per-session evidence may fail independently. A manifest write must still abort.
+    let entry = &mut manifest.sessions[index];
+    match prepare_reopen(host, entry) {
+        Ok(true) => {
+            save(path, manifest)?;
+            launch_saved(host, &mut manifest.sessions[index]);
+        }
+        Ok(false) => {}
+        Err(_) => {
+            entry.outcome = if matches!(entry.outcome.as_str(), "launching" | "pending") {
+                "pending"
+            } else {
+                "failed"
+            }
+            .into();
+            entry.detail =
+                "Could not verify carry state. Inspect the session and retry restore.".into();
+        }
+    }
     save(path, manifest)
+}
+
+fn prepare_reopen(host: &mut impl Host, entry: &mut Entry) -> io::Result<bool> {
+    entry.detail.clear();
+    let retry =
+        matches!(entry.outcome.as_str(), "launching" | "pending") && !entry.operation.is_empty();
+    if retry && reconcile(host, entry)? {
+        return Ok(false);
+    }
+    if let Some(id) = host.running(entry)? {
+        entry.outcome = "running".into();
+        entry.detail = format!("already running as {id}");
+        entry.session = id;
+    } else if !retry && matches!(entry.outcome.as_str(), "launching" | "pending") {
+        entry.outcome = "pending".into();
+        entry.detail =
+            "Legacy attempt without a receipt. Inspect the board before retrying.".into();
+    } else if entry.manager {
+        entry.outcome = "connector".into();
+    } else if let Some(reason) = host.ended(entry)? {
+        entry.outcome = "skipped".into();
+        entry.detail = reason;
+    } else if !Path::new(&entry.cwd).is_dir() {
+        entry.outcome = "failed".into();
+        entry.detail = format!("directory missing: {}", entry.cwd);
+    } else if entry.fresh {
+        entry.outcome = "failed".into();
+        entry.detail = "No saved conversation. Start a new one explicitly if needed.".into();
+    } else {
+        if !retry || !crate::ipc::spawn::replayable(&entry.operation, crate::ipc::spawn::now_ms()) {
+            entry.operation = crate::ipc::spawn::new_id()?;
+        }
+        entry.outcome = "launching".into();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn launch_saved(host: &mut impl Host, entry: &mut Entry) {
+    match host.launch(entry, json!({"resume_from": source(entry)})) {
+        Ok(session) => {
+            entry.outcome = "resumed".into();
+            entry.session = session;
+        }
+        Err(error) => {
+            entry.outcome = if crate::ipc::resume::pending(&error) {
+                "pending"
+            } else {
+                "failed"
+            }
+            .into();
+            entry.detail = error.to_string();
+        }
+    }
 }
 
 /// The session to resume from: the latest successor, else the original.
@@ -316,64 +450,6 @@ fn source(entry: &Entry) -> &str {
     } else {
         &entry.session
     }
-}
-
-fn reopen(host: &mut impl Host, entry: &mut Entry) -> io::Result<()> {
-    if let Some(id) = host.running(entry)? {
-        entry.outcome = "running".into();
-        entry.detail = format!("already running as {id}");
-        entry.session = id;
-        return Ok(());
-    }
-    if entry.manager {
-        entry.outcome = "connector".into();
-        return Ok(());
-    }
-    // Never relocate: a missing checkout is reported and retried after it is restored.
-    if !Path::new(&entry.cwd).is_dir() {
-        entry.outcome = "failed".into();
-        entry.detail = format!("directory missing: {}", entry.cwd);
-        return Ok(());
-    }
-    let mut attempts = Vec::new();
-    if !entry.fresh {
-        // resume_from keeps name, tag and lineage; external resume keeps the conversation.
-        attempts.push(("resumed", json!({"resume_from": source(entry)})));
-        if matches!(entry.agent.as_str(), "codex" | "claude") && !entry.conversation.is_empty() {
-            let mut options = if entry.agent == "codex" {
-                json!({"resume_app_server": "true"})
-            } else {
-                json!({})
-            };
-            options["resume_conversation_id"] = json!(entry.conversation);
-            if entry.agent == "codex" && !entry.sandbox.is_empty() {
-                options["sandbox"] = json!(entry.sandbox);
-            }
-            attempts.push(("resumed-external", options));
-        }
-    }
-    attempts.push(("fresh", json!({})));
-    let mut errors = Vec::new();
-    for (outcome, options) in attempts {
-        match host.launch(entry, options) {
-            Ok(session) => {
-                entry.outcome = outcome.into();
-                entry.session = session;
-                if outcome != "resumed"
-                    && !entry.tag.is_empty()
-                    && let Err(error) = host.set_tag(&entry.session, &entry.tag)
-                {
-                    errors.push(format!("tag not restored: {error}"));
-                }
-                entry.detail = errors.join("; ");
-                return Ok(());
-            }
-            Err(error) => errors.push(format!("{outcome}: {error}")),
-        }
-    }
-    entry.outcome = "failed".into();
-    entry.detail = errors.join("; ");
-    Ok(())
 }
 
 /// Reopens every recorded agent that is not running; the core of `swarm restore`.
@@ -387,17 +463,6 @@ pub(super) fn restore_with(path: &Path, host: &mut impl Host) -> io::Result<Mani
     }
     restart(path, host, &mut manifest)?;
     for index in 0..manifest.sessions.len() {
-        let entry = &manifest.sessions[index];
-        if !entry.session.is_empty()
-            && host.running(entry)?.is_none()
-            && let Some(reason) = host.ended(&entry.session)?
-        {
-            let entry = &mut manifest.sessions[index];
-            entry.outcome = "skipped".into();
-            entry.detail = reason;
-            save(path, &manifest)?;
-            continue;
-        }
         reopen_saved(path, host, &mut manifest, index)?;
     }
     manifest.phase = "done".into();
@@ -408,7 +473,11 @@ pub(super) fn restore_with(path: &Path, host: &mut impl Host) -> io::Result<Mani
 /// What `swarm restore --dry-run` would do for one agent.
 pub(super) fn plan(entry: &Entry, running: Option<String>, ended: Option<String>) -> String {
     let name = &entry.name;
-    if let Some(id) = running {
+    if matches!(entry.outcome.as_str(), "pending" | "launching")
+        && (!entry.operation.is_empty() || running.is_none())
+    {
+        format!("pending  {name} inspect launch receipt {}", entry.operation)
+    } else if let Some(id) = running {
         format!("running  {name}: already running as {id}")
     } else if let Some(reason) = ended {
         format!("skip     {name}: {reason}")
@@ -417,7 +486,7 @@ pub(super) fn plan(entry: &Entry, running: Option<String>, ended: Option<String>
     } else if !Path::new(&entry.cwd).is_dir() {
         format!("failed   {name}: directory missing: {}", entry.cwd)
     } else if entry.fresh {
-        format!("fresh    {name} in {}", entry.cwd)
+        format!("review   {name} has no saved conversation")
     } else {
         format!("resume   {name} from {}", source(entry))
     }
@@ -435,7 +504,10 @@ pub(super) fn shown(manifest: &Manifest) -> Value {
 pub(super) fn failed(manifest: &Manifest) -> bool {
     !manifest.activation.is_empty()
         || !manifest.connector_error.is_empty()
-        || manifest.sessions.iter().any(|e| e.outcome == "failed")
+        || manifest
+            .sessions
+            .iter()
+            .any(|e| matches!(e.outcome.as_str(), "failed" | "pending" | "launching"))
 }
 
 pub(super) fn summary(manifest: &Manifest) -> String {
@@ -484,11 +556,14 @@ mod tests {
         manifest: PathBuf,
         calls: Vec<String>,
         refuse: Vec<String>,
+        pending: bool,
+        status: Value,
         switch_error: Option<String>,
         connector_error: Option<String>,
         no_connector: bool,
         running: Vec<String>,
         ended: Vec<(String, String)>,
+        unreadable: Vec<String>,
     }
 
     impl Host for Fake {
@@ -502,8 +577,8 @@ mod tests {
             self.calls.push("stop-connector".into());
             Ok(())
         }
-        fn stop(&mut self, sessions: &mut Vec<Entry>) -> io::Result<()> {
-            for entry in sessions.iter_mut().filter(|entry| !entry.stopped) {
+        fn stop(&mut self, _: &Path, manifest: &mut Manifest) -> io::Result<()> {
+            for entry in manifest.sessions.iter_mut().filter(|entry| !entry.stopped) {
                 self.calls.push(format!("stop {}", entry.id));
                 entry.stopped = true;
                 entry.busy = entry.name.starts_with("busy");
@@ -533,6 +608,12 @@ mod tests {
             assert_eq!(saved.outcome, "launching", "the attempt is durable first");
             let call = format!("launch {} {options}", entry.id);
             self.calls.push(call.clone());
+            assert!(!entry.operation.is_empty() && saved.operation == entry.operation);
+            if self.pending {
+                return Err(io::Error::other(crate::ipc::resume::Pending(
+                    entry.operation.clone(),
+                )));
+            }
             if self
                 .refuse
                 .iter()
@@ -542,18 +623,9 @@ mod tests {
             }
             Ok(format!("new-{}", entry.id))
         }
-        fn set_tag(&mut self, session: &str, tag: &str) -> io::Result<()> {
-            self.calls.push(format!("tag {session} {tag}"));
-            Ok(())
-        }
-        fn nudge(&mut self, session: &str, text: &str) -> io::Result<()> {
-            let kind = if text == CALLER_NUDGE {
-                "caller"
-            } else {
-                "work"
-            };
-            self.calls.push(format!("nudge {session} {kind}"));
-            Ok(())
+        fn status(&mut self, operation: &str) -> io::Result<Value> {
+            self.calls.push(format!("status {operation}"));
+            Ok(self.status.clone())
         }
         fn running(&mut self, entry: &Entry) -> io::Result<Option<String>> {
             Ok([&entry.session, &entry.id]
@@ -561,11 +633,14 @@ mod tests {
                 .find(|id| self.running.contains(id))
                 .cloned())
         }
-        fn ended(&mut self, session: &str) -> io::Result<Option<String>> {
+        fn ended(&mut self, entry: &Entry) -> io::Result<Option<String>> {
+            if self.unreadable.contains(&entry.id) {
+                return Err(io::Error::other("unreadable receipt"));
+            }
             Ok(self
                 .ended
                 .iter()
-                .find(|(id, _)| id == session)
+                .find(|(id, _)| id == source(entry))
                 .map(|(_, reason)| reason.clone()))
         }
     }
@@ -611,6 +686,35 @@ mod tests {
     }
 
     #[test]
+    fn a_late_session_survives_a_crash_during_the_final_stops() {
+        let mut caller = entry("me", "claude");
+        caller.caller = true;
+        let mut fake = fixture(vec![entry("a", "codex"), caller]);
+        let mut late = entry("late", "codex");
+        late.stop_id = crate::supervisor::runtime::random_id().unwrap();
+        let mut pending = load(&fake.manifest).unwrap();
+        pending
+            .include(
+                &fake.manifest,
+                vec![entry("a", "codex"), late.clone(), entry("me", "claude")],
+            )
+            .unwrap();
+        drop(pending);
+        let saved = load(&fake.manifest).unwrap();
+        assert_eq!(saved.sessions[1].stop_id, late.stop_id);
+        let result = run(&mut fake);
+        assert_eq!(
+            result
+                .sessions
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "late", "me"]
+        );
+        assert_eq!(result.sessions[1].outcome, "resumed");
+    }
+
+    #[test]
     fn carry_stops_switches_and_resumes_every_session_with_the_caller_last() {
         let mut caller = entry("me", "claude");
         caller.caller = true;
@@ -629,7 +733,6 @@ mod tests {
                 r#"launch a {"resume_from":"a"}"#,
                 r#"launch b {"resume_from":"b"}"#,
                 r#"launch me {"resume_from":"me"}"#,
-                "nudge new-me caller",
             ]
         );
         assert!(manifest.sessions.iter().all(|e| e.outcome == "resumed"));
@@ -637,38 +740,84 @@ mod tests {
     }
 
     #[test]
-    fn refused_resume_falls_back_to_external_resume_and_restores_the_tag() {
-        let mut codex = entry("a", "codex");
-        codex.sandbox = "workspace-write".into();
-        let mut fake = fixture(vec![codex, entry("b", "claude")]);
+    fn refused_resumes_never_bypass_retained_authority() {
+        let mut fake = fixture(vec![entry("a", "codex"), entry("b", "claude")]);
         fake.refuse = vec!["resume_from".into()];
         let manifest = run(&mut fake);
-        assert!(fake.calls.contains(
-            &r#"launch a {"resume_app_server":"true","resume_conversation_id":"conversation-a","sandbox":"workspace-write"}"#.into()
-        ));
-        assert!(
-            fake.calls
-                .contains(&r#"launch b {"resume_conversation_id":"conversation-b"}"#.into())
+        let launches: Vec<_> = fake
+            .calls
+            .iter()
+            .filter(|c| c.starts_with("launch"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            launches,
+            [
+                r#"launch a {"resume_from":"a"}"#,
+                r#"launch b {"resume_from":"b"}"#
+            ]
         );
-        assert!(fake.calls.contains(&"tag new-a WIP".into()));
-        assert!(fake.calls.contains(&"tag new-b WIP".into()));
         assert!(
             manifest
                 .sessions
                 .iter()
-                .all(|e| e.outcome == "resumed-external")
+                .all(|e| e.outcome == "failed" && e.session.is_empty())
+        );
+        assert!(failed(&manifest));
+    }
+
+    #[test]
+    fn unreadable_carry_evidence_cannot_block_an_independent_reopen() {
+        let mut waiting = entry("waiting", "codex");
+        waiting.outcome = "launching".into();
+        waiting.operation = crate::ipc::spawn::new_id().unwrap();
+        let mut fake = fixture(vec![
+            entry("bad", "claude"),
+            waiting.clone(),
+            entry("healthy", "codex"),
+        ]);
+        fake.unreadable = vec!["bad".into(), "waiting".into()];
+        fake.status = json!({"state":"applied","session_id":"new-waiting"});
+        let manifest = run(&mut fake);
+        assert!(failed(&manifest));
+        assert_eq!(manifest.sessions[0].outcome, "failed");
+        assert_eq!(manifest.sessions[1].outcome, "pending");
+        assert_eq!(manifest.sessions[1].operation, waiting.operation);
+        assert_eq!(manifest.sessions[2].outcome, "resumed");
+        assert_eq!(
+            fake.calls
+                .iter()
+                .filter(|call| call.starts_with("launch "))
+                .count(),
+            1
+        );
+        fake.unreadable.clear();
+        fake.running = vec!["new-healthy".into(), "new-waiting".into()];
+        let restored = restore_with(&fake.manifest.clone(), &mut fake).unwrap();
+        assert!(!failed(&restored));
+        assert_eq!(restored.sessions[1].session, "new-waiting");
+        assert_eq!(
+            fake.calls
+                .iter()
+                .filter(|call| call.starts_with("launch "))
+                .count(),
+            2
         );
     }
 
     #[test]
-    fn a_conversation_without_transcript_is_relaunched_fresh_with_its_name_and_tag() {
+    fn a_missing_transcript_requires_an_explicit_new_conversation() {
         let mut never_ran = entry("a", "claude");
         never_ran.fresh = true;
         let mut fake = fixture(vec![never_ran]);
         let manifest = run(&mut fake);
-        assert!(fake.calls.contains(&"launch a {}".into()));
-        assert!(fake.calls.contains(&"tag new-a WIP".into()));
-        assert_eq!(manifest.sessions[0].outcome, "fresh");
+        assert!(!fake.calls.iter().any(|c| c.starts_with("launch")));
+        assert_eq!(manifest.sessions[0].outcome, "failed");
+        assert!(
+            manifest.sessions[0]
+                .detail
+                .contains("No saved conversation")
+        );
     }
 
     #[test]
@@ -685,13 +834,14 @@ mod tests {
     }
 
     #[test]
-    fn sessions_stopped_mid_turn_are_nudged_after_relaunch() {
+    fn mid_turn_restore_preserves_busy_without_prompt_replay() {
         let mut busy = entry("a", "codex");
         busy.name = "busy worker".into();
         let mut fake = fixture(vec![busy, entry("b", "codex")]);
-        run(&mut fake);
-        assert!(fake.calls.contains(&"nudge new-a work".into()));
-        assert!(!fake.calls.contains(&"nudge new-b work".into()));
+        let manifest = run(&mut fake);
+        assert!(manifest.sessions[0].busy);
+        assert!(!manifest.sessions[1].busy);
+        assert!(manifest.sessions.iter().all(|e| !e.nudged));
     }
 
     #[test]
@@ -726,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_that_cannot_reopen_is_retried_once_then_reported() {
+    fn a_session_that_cannot_reopen_is_reported_once() {
         let mut fake = fixture(vec![entry("a", "agy")]);
         fake.refuse = vec!["launch a".into()];
         let manifest = run(&mut fake);
@@ -735,10 +885,7 @@ mod tests {
             .iter()
             .filter(|c| c.starts_with("launch a"))
             .count();
-        assert_eq!(
-            launches, 4,
-            "agy: resume_from then fresh, in each of two passes"
-        );
+        assert_eq!(launches, 1);
         assert_eq!(manifest.sessions[0].outcome, "failed");
         assert!(manifest.sessions[0].detail.contains("refused"));
         assert!(failed(&manifest));
@@ -760,20 +907,87 @@ mod tests {
     }
 
     #[test]
-    fn refused_resumes_fall_back_to_a_fresh_launch_in_the_recorded_directory() {
-        let mut fake = fixture(vec![entry("a", "claude")]);
-        fake.refuse = vec!["resume_".into()];
-        let manifest = run(&mut fake);
-        assert!(fake.calls.contains(&"launch a {}".into()));
-        assert!(fake.calls.contains(&"tag new-a WIP".into()));
-        let carried = &manifest.sessions[0];
-        assert_eq!(carried.outcome, "fresh");
-        assert!(
-            carried.detail.contains("resumed: refused"),
-            "{}",
-            carried.detail
+    fn lost_replies_reconcile_the_same_attempt_even_after_a_second_interruption() {
+        let mut fake = fixture(vec![entry("a", "codex")]);
+        fake.pending = true;
+        let first = run(&mut fake);
+        let operation = &first.sessions[0].operation;
+        assert!(failed(&first));
+        assert_eq!(first.sessions[0].outcome, "pending");
+        let path = fake.manifest.clone();
+        fake.calls.clear();
+        fake.pending = false;
+        let unresolved = restore_with(&path, &mut fake).unwrap();
+        assert_eq!(unresolved.sessions[0].outcome, "pending");
+        fake.status = json!({"state":"applied","session_id":"new-a"});
+        fake.running = vec!["new-a".into()];
+        let settled = restore_with(&path, &mut fake).unwrap();
+        assert_eq!(settled.sessions[0].session, "new-a");
+        assert_eq!(settled.sessions[0].outcome, "resumed");
+        assert_eq!(
+            fake.calls,
+            [
+                "start".into(),
+                format!("status {operation}"),
+                "start".into(),
+                format!("status {operation}")
+            ]
         );
-        assert!(carried.detail.contains("resumed-external: refused"));
+    }
+
+    #[test]
+    fn a_crash_before_send_reuses_the_persisted_id_only_while_replayable() {
+        let mut fake = fixture(vec![entry("a", "claude")]);
+        let path = fake.manifest.clone();
+        let mut manifest = load(&path).unwrap();
+        let id = crate::ipc::spawn::new_id().unwrap();
+        manifest.sessions[0].outcome = "launching".into();
+        manifest.sessions[0].operation = id.clone();
+        manifest.phase = "switched".into();
+        save(&path, &manifest).unwrap();
+        fake.status = json!({"state":"unknown_operation"});
+        let done = run(&mut fake);
+        assert_eq!(done.sessions[0].outcome, "resumed");
+        assert_eq!(done.sessions[0].operation, id);
+        assert_eq!(
+            fake.calls
+                .iter()
+                .filter(|c| c.starts_with("launch"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_unsent_attempt_survives_a_status_outage_and_expiry() {
+        for expired in [false, true] {
+            let mut fake = fixture(vec![entry("a", "codex")]);
+            let path = fake.manifest.clone();
+            let mut manifest = load(&path).unwrap();
+            let id = if expired {
+                format!("launch:1:{}", "0".repeat(32))
+            } else {
+                crate::ipc::spawn::new_id().unwrap()
+            };
+            manifest.sessions[0].outcome = "launching".into();
+            manifest.sessions[0].operation = id.clone();
+            manifest.phase = "switched".into();
+            save(&path, &manifest).unwrap();
+            fake.status = json!({"state":"outcome_unknown"});
+            assert_eq!(run(&mut fake).sessions[0].outcome, "pending");
+            assert!(!fake.calls.iter().any(|c| c.starts_with("launch")));
+            fake.status = json!({"state":"unknown_operation"});
+            let recovered = restore_with(&path, &mut fake).unwrap();
+            assert_eq!(recovered.sessions[0].outcome, "resumed");
+            assert_eq!(recovered.sessions[0].operation != id, expired);
+            assert_eq!(
+                fake.calls
+                    .iter()
+                    .filter(|c| c.starts_with("launch"))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]
@@ -804,7 +1018,10 @@ mod tests {
         assert_eq!(plan(&resumable, None, None), "resume   a from a");
         let mut never_ran = entry("b", "claude");
         never_ran.fresh = true;
-        assert_eq!(plan(&never_ran, None, None), "fresh    b in /");
+        assert_eq!(
+            plan(&never_ran, None, None),
+            "review   b has no saved conversation"
+        );
         never_ran.cwd = "/nonexistent/x".into();
         assert_eq!(
             plan(&never_ran, None, None),
@@ -845,6 +1062,18 @@ mod tests {
         assert_eq!(manifest.activation, "interrupted");
         assert_eq!(manifest.sessions[1].outcome, "running");
         assert_eq!(load(&path).unwrap().phase, "done");
+    }
+
+    #[test]
+    fn neither_initial_carry_nor_restore_can_override_a_concurrent_owner_stop() {
+        let mut fake = fixture(vec![entry("a", "codex")]);
+        fake.ended = vec![("a".into(), "owner stopped during carry".into())];
+        let path = fake.manifest.clone();
+        for manifest in [run(&mut fake), restore_with(&path, &mut fake).unwrap()] {
+            assert_eq!(manifest.sessions[0].outcome, "skipped");
+            assert!(manifest.sessions[0].operation.is_empty());
+        }
+        assert!(!fake.calls.iter().any(|call| call.starts_with("launch")));
     }
 
     #[test]

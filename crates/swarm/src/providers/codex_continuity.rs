@@ -558,7 +558,13 @@ pub(crate) fn discover_external(
 }
 
 pub(crate) fn rollout(home: &Path, cwd: &Path, thread: &str) -> io::Result<Value> {
-    read_rollout(home, cwd, thread, false, None)
+    read_rollout(home, cwd, thread, false, None, false)
+}
+
+/// A verified viewer root in another directory invalidates focus but cannot be selected here.
+/// Return a null anchor so its writer still holds that conversation.
+pub(crate) fn viewer_rollout(home: &Path, cwd: &Path, thread: &str) -> io::Result<Value> {
+    read_rollout(home, cwd, thread, false, None, true)
 }
 
 pub(crate) fn go_rollout(
@@ -567,7 +573,7 @@ pub(crate) fn go_rollout(
     thread: &str,
     version: &str,
 ) -> io::Result<Value> {
-    read_rollout(home, cwd, thread, true, Some(version))
+    read_rollout(home, cwd, thread, true, Some(version), false)
 }
 
 fn read_rollout(
@@ -576,6 +582,7 @@ fn read_rollout(
     thread: &str,
     literal: bool,
     go_version: Option<&str>,
+    user_root: bool,
 ) -> io::Result<Value> {
     if !codex_receipt::canonical_thread(thread) || thread.as_bytes().get(14) != Some(&b'7') {
         return Err(io::Error::other(
@@ -605,7 +612,12 @@ fn read_rollout(
             ));
         }
     }
-    let path = found.ok_or_else(|| io::Error::other("exact Codex native rollout not found"))?;
+    let path = found.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "exact Codex native rollout not found",
+        )
+    })?;
     let file = owned(&path)?;
     let stat = file.metadata()?;
     let mut line = Vec::new();
@@ -619,16 +631,27 @@ fn read_rollout(
         && if literal {
             recorded == cwd
         } else {
-            recorded.canonicalize()? == cwd
+            recorded
+                .canonicalize()
+                .is_ok_and(|directory| directory == cwd)
         };
     if row["type"] != "session_meta"
         || row["payload"]["id"] != thread
-        || !matches
+        || !user_root && !matches
+        || user_root
+            && (!recorded.is_absolute()
+                || !row["payload"]["thread_source"].is_null()
+                    && row["payload"]["thread_source"] != "user"
+                || !matches!(field(&row["payload"], "source"), "cli" | "vscode")
+                || !row["payload"]["parent_thread_id"].is_null())
         || go_version.is_some_and(|version| {
             row["payload"]["source"] != "vscode" || row["payload"]["cli_version"] != version
         })
     {
         return Err(io::Error::other("Codex rollout root or checkout differs"));
+    }
+    if !matches {
+        return Ok(Value::Null);
     }
     Ok(
         json!({"path":path,"identity":[stat.dev(),stat.ino()],"volume":crate::workspace::volume(&path,&stat),
@@ -648,11 +671,49 @@ pub(crate) fn matches_rollout(anchor: &Value, current: &Value) -> bool {
         && (anchor["header"].is_null() || anchor["header"] == current["header"])
 }
 
-/// Select only the recorded thread. The caller revalidates both anchors against native history.
+/// File names locate possible repairs, never authorize importing or replacing a history.
+pub(crate) fn history_help(home: &Path, thread: &str, unwritten: bool) -> io::Error {
+    use crate::ipc::resume::repair;
+    if let Ok(files) = external_files(home, true, thread) {
+        match files.as_slice() {
+            [file] if file.archived => {
+                return repair(
+                    "history_archived",
+                    "An archived Codex rollout was found. Unarchive the chosen thread in Codex before reopening.",
+                );
+            }
+            [file] if file.path.extension().is_some_and(|ext| ext == "zst") => {
+                return repair(
+                    "history_compressed",
+                    format!(
+                        "A compressed Codex rollout was found. Inspect with swarm reattach --cli codex --app-server --session {thread} --restore-zstd --dry-run"
+                    ),
+                );
+            }
+            [] if unwritten => {
+                return repair(
+                    "no_turn_recorded",
+                    "Codex reported no saved rollout before the first observed turn. Check native history or start a separate conversation with n.",
+                );
+            }
+            _ => (),
+        }
+    }
+    repair(
+        "history_unavailable",
+        format!(
+            "Codex rollout for {thread} is missing or unavailable. Check the original Codex home and its backups."
+        ),
+    )
+}
+
+/// Offer only histories still bound to the observed file and checkout.
 pub(crate) fn resume_thread(
     session: &Path,
     token: &str,
     previous: &Value,
+    options: &Value,
+    viewer: Option<(&Path, &Value)>,
 ) -> io::Result<(String, Value)> {
     use crate::supervisor::runtime;
     let saved = previous
@@ -666,29 +727,87 @@ pub(crate) fn resume_thread(
         }
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {
-            return Err(io::Error::other(
+            return Err(crate::ipc::resume::repair(
+                "identity_unverified",
                 "source has no verified Codex conversation",
             ));
         }
     };
     let thread = field(&observed, "conversation_id");
     if !codex_receipt::canonical_thread(thread) || !previous.is_null() && pinned != thread {
-        return Err(io::Error::other("unverified Codex thread identity"));
+        return Err(crate::ipc::resume::repair(
+            "identity_unverified",
+            "unverified Codex thread identity",
+        ));
     }
-    match runtime::read_json(&session.join("codex-thread-changed.json")) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    let changed = match runtime::read_json(&session.join("codex-thread-changed.json")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => observed["primary_changed"] == true,
         Err(e) => return Err(e),
         // Older shims also wrote this token-only marker for subagents.
         Ok(marker)
             if marker == json!({"token":token})
                 && pinned == thread
                 && saved["header"].is_string()
-                && matches_rollout(saved, &observed["rollout"]) => {}
-        Ok(_) => {
-            return Err(io::Error::other(
-                "Codex conversation changed in the viewer; reattach the intended thread by ID",
-            ));
+                && matches_rollout(saved, &observed["rollout"])
+                && observed["primary_changed"] != true =>
+        {
+            false
         }
+        Ok(marker) if marker == json!({"token":token,"primary_changed":true}) => true,
+        Ok(_) => return Err(io::Error::other("unverified Codex conversation change")),
+    };
+    if changed {
+        let refused = || {
+            io::Error::other(
+                "Codex conversation changed in the viewer; reattach the intended thread by ID",
+            )
+        };
+        let (cwd, profile) = viewer
+            .filter(|_| options.get("resume_relocate").is_none())
+            .ok_or_else(refused)?;
+        let home = Path::new(field(profile, "native_home"));
+        let original = (observed["rollout"]["header"].is_string()
+            && retained_rollout(home, cwd, thread, previous)
+                .is_ok_and(|current| matches_rollout(&observed["rollout"], &current))
+            && (previous.is_null()
+                || saved["header"].is_string() && matches_rollout(saved, &observed["rollout"])))
+        .then_some((thread, Path::new(field(&observed["rollout"], "path"))));
+        let opened: Vec<_> = observed["opened"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(id, file)| {
+                id.as_str() != thread
+                    && codex_receipt::canonical_thread(id)
+                    && file["header"].is_string()
+                    && viewer_rollout(home, cwd, id)
+                        .is_ok_and(|current| matches_rollout(file, &current))
+            })
+            .map(|(id, file)| (id.as_str(), Path::new(field(file, "path"))))
+            .collect();
+        if original.is_none() && opened.is_empty() {
+            return Err(refused());
+        }
+        let chosen = crate::ipc::resume::Choice::select(
+            options,
+            cwd,
+            original,
+            opened,
+            true,
+            false,
+            &json!([token, previous, observed, profile]),
+        )?;
+        let rollout = if chosen == thread {
+            &observed["rollout"]
+        } else {
+            &observed["opened"][&chosen]
+        };
+        return Ok((chosen, rollout.clone()));
+    }
+    if options.get("resume_choice").is_some() {
+        return Err(io::Error::other(
+            "Codex resume choice no longer matches this session",
+        ));
     }
     Ok((thread.to_owned(), observed["rollout"].clone()))
 }
@@ -743,6 +862,7 @@ fn checked_rollout(
         thread,
         relocate || original.is_some(),
         None,
+        false,
     )?;
     if !reservation.is_null() {
         let original = reservation
@@ -1499,15 +1619,15 @@ mod tests {
         let known = json!({"thread":thread,"external_rollout":file});
         let observation = root.join("observation.json");
         let marker = root.join("codex-thread-changed.json");
-        let read = || resume_thread(&root, token, &known);
+        let read = || resume_thread(&root, token, &known, &Value::Null, None);
         assert_eq!(read().unwrap(), (thread.into(), Value::Null));
-        assert!(resume_thread(&root, token, &Value::Null).is_err());
+        assert!(resume_thread(&root, token, &Value::Null, &Value::Null, None).is_err());
         runtime::write_json(&marker, &json!({"token":token})).unwrap();
         assert!(read().is_err());
         let mut record = json!({"token":token,"conversation_id":thread,"rollout":file});
         runtime::write_json(&observation, &record).unwrap();
         assert_eq!(read().unwrap(), (thread.into(), file));
-        assert!(resume_thread(&root, token, &Value::Null).is_err());
+        assert!(resume_thread(&root, token, &Value::Null, &Value::Null, None).is_err());
         for bad in [
             json!({"token":"other"}),
             json!({"token":token,"primary_changed":true}),
@@ -1524,6 +1644,99 @@ mod tests {
         runtime::write_json(&observation, &record).unwrap();
         assert!(read().is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn switching_threads_requires_a_current_choice_of_a_recorded_rollout() -> io::Result<()> {
+        use crate::ipc::resume::Choice;
+        let dir = crate::test_temp::root().join(runtime::random_id()?);
+        runtime::private_dir(&dir)?;
+        let first = "01a21552-fdc6-7e60-94f0-3311a05424eb";
+        let second = "01a21552-fdc6-7e60-94f0-3311a05424ec";
+        let third = "01a21552-fdc6-7e60-94f0-3311a05424ed";
+        let path = dir.join("observation.json");
+        let home = dir.canonicalize()?;
+        let folder = home.join("sessions/2026/11/26");
+        runtime::private_dir(&folder)?;
+        let profile = json!({"native_home":home});
+        let anchor = |id: &str| -> io::Result<Value> {
+            runtime::write_json(
+                &folder.join(format!("rollout-2026-11-26T00-48-10-{id}.jsonl")),
+                &json!({"type":"session_meta","payload":{"cwd":home,"id":id,"source":"vscode","thread_source":"user"}}),
+            )?;
+            viewer_rollout(&home, &home, id)
+        };
+        let mut observed = json!({"token":"owned","conversation_id":first,"primary_changed":true,
+            "rollout":anchor(first)?,"opened":{second:anchor(second)?,third:anchor(third)?}});
+        runtime::write_json(&path, &observed)?;
+        let read = |options: &Value| {
+            resume_thread(
+                &dir,
+                "owned",
+                &Value::Null,
+                options,
+                Some((&home, &profile)),
+            )
+        };
+        let mut opts = json!({"resume_from":"ep/a"});
+        let error = read(&opts).unwrap_err();
+        let choice = error.get_ref().unwrap().downcast_ref::<Choice>().unwrap();
+        assert_eq!(choice.threads, [first, second, third]);
+        let refusal = resume_thread(&dir, "owned", &Value::Null, &opts, None).unwrap_err();
+        assert!(refusal.to_string().contains("reattach"));
+        opts["resume_choice"] = json!(choice.answer(third));
+        assert_eq!(
+            read(&opts)?,
+            (third.to_owned(), observed["opened"][third].clone())
+        );
+        opts["resume_from"] = json!("ep/b");
+        assert!(read(&opts).is_err());
+        opts["resume_from"] = json!("ep/a");
+        assert_eq!(choice.directory, home.to_string_lossy());
+        assert_eq!(choice.modified_unix.len(), 3);
+        let path_to_third = field(&observed["opened"][third], "path");
+        use std::io::Write;
+        writeln!(
+            fs::OpenOptions::new().append(true).open(path_to_third)?,
+            "{{}}"
+        )?;
+        assert!(
+            read(&opts)
+                .unwrap_err()
+                .to_string()
+                .contains("selection changed")
+        );
+        fs::rename(
+            Path::new(field(&observed["opened"][third], "path")),
+            dir.join("moved"),
+        )?;
+        assert!(read(&opts).is_err());
+        let error = read(&json!({"resume_from":"ep/a"})).unwrap_err();
+        assert_eq!(
+            error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<Choice>()
+                .unwrap()
+                .threads,
+            [first, second]
+        );
+        observed["opened"][third]["header"] = json!("replacement");
+        runtime::write_json(&path, &observed)?;
+        assert!(read(&opts).is_err());
+        runtime::write_json(
+            &dir.join("codex-thread-changed.json"),
+            &json!({"token":"other","primary_changed":true}),
+        )?;
+        assert!(
+            read(&Value::Null)
+                .unwrap_err()
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<Choice>()
+                .is_none()
+        );
+        fs::remove_dir_all(dir)
     }
 
     #[test]
@@ -1549,6 +1762,23 @@ mod tests {
             file.to_str().unwrap()
         );
         assert!(rollout(&home, &root, id).is_err());
+        assert!(viewer_rollout(&home, &cwd, id).is_err());
+        let mut row = json!({"type":"session_meta","payload":{"cwd":cwd,"id":id,
+            "thread_source":"user","source":"vscode","parent_thread_id":"parent"}});
+        runtime::write_json(&file, &row).unwrap();
+        assert!(viewer_rollout(&home, &cwd, id).is_err());
+        row["payload"]["parent_thread_id"] = Value::Null;
+        runtime::write_json(&file, &row).unwrap();
+        assert!(viewer_rollout(&home, &cwd, id).unwrap().is_object());
+        row["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("thread_source");
+        runtime::write_json(&file, &row).unwrap();
+        assert!(viewer_rollout(&home, &cwd, id).unwrap().is_object());
+        assert!(viewer_rollout(&home, &root, id).unwrap().is_null());
+        row["payload"]["thread_source"] = json!("user");
+        runtime::write_json(&file, &row).unwrap();
         let anchor = rollout(&home, &cwd, id).unwrap();
         for key in ["rollout", "external_rollout"] {
             let reservation = json!({"thread":id, key:anchor});

@@ -26,6 +26,10 @@ pub(crate) const SNAPSHOT: u8 = 4;
 
 pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).recursive(true).create(path)?;
+    check_private_dir(path)
+}
+
+pub(crate) fn check_private_dir(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != uid() {
         return Err(io::Error::other(format!(
@@ -241,6 +245,29 @@ pub(crate) fn write_json(path: &Path, data: &Value) -> io::Result<()> {
     })
 }
 
+/// Other tests fork providers. Until exec, a child can still hold a CLOEXEC
+/// listener or the write end of an executable the test is about to launch.
+#[cfg(test)]
+pub(crate) fn in_isolated_test() -> io::Result<bool> {
+    const CHILD: &str = "SWARM_ISOLATED_FD_TEST";
+    let current = std::thread::current();
+    let name = current.name().expect("test name");
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return Ok(true);
+    }
+    let result = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", name])
+        .env(CHILD, name)
+        .output()?;
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && output.contains("1 passed"),
+        "{output}\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(false)
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static FAIL_WRITE: std::cell::RefCell<Option<(std::path::PathBuf,bool)>> = const { std::cell::RefCell::new(None) };
@@ -321,6 +348,37 @@ pub(crate) fn dims(value: &Value) -> (u16, u16) {
         _ => default,
     };
     (dimension("cols", 80), dimension("rows", 24))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_zombie(pid: u32) -> io::Result<bool> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    Ok(stat
+        .rsplit_once(") ")
+        .and_then(|(_, fields)| fields.as_bytes().first().copied())
+        .is_some_and(|state| matches!(state, b'Z' | b'X')))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_zombie(pid: u32) -> io::Result<bool> {
+    let size = std::mem::size_of::<libc::proc_bsdinfo>();
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    // SAFETY: proc_pidinfo populates the provided proc_bsdinfo buffer for pid.
+    let received = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size as i32,
+        )
+    };
+    if received != size as i32 {
+        return Err(io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    // SZOMB == 5 in <sys/proc.h>.
+    Ok(info.pbi_status == 5)
 }
 
 #[cfg(target_os = "macos")]

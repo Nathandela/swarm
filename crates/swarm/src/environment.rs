@@ -18,6 +18,13 @@ pub(crate) fn child_key(key: &str) -> bool {
     ) || key.starts_with("LC_")
 }
 
+pub(crate) fn caller_launch_environment(agent: &str) -> Vec<String> {
+    let entries = std::env::vars_os()
+        .filter_map(|(key, value)| Some(format!("{}={}", key.to_str()?, value.to_str()?)))
+        .collect();
+    reliable(agent, entries)
+}
+
 pub(crate) fn reliable(agent: &str, environment: Vec<String>) -> Vec<String> {
     let mut admitted = Vec::new();
     let mut unsupported_opencode = false;

@@ -55,6 +55,10 @@ fn post(args: &[String]) -> io::Result<()> {
                     | "interaction"
                     | "cwd"
                     | "session_id"
+                    | "source"
+                    | "agent_id"
+                    | "transcript_path"
+                    | "hook_event_name"
                     | "last_assistant_message"
                     | "scheduled_paste_hash"
             )

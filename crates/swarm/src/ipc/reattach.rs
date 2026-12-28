@@ -309,7 +309,7 @@ fn claude_reattach(client: &mut Client, all: bool, takeover: bool, dry: bool) ->
             let result = client.exchange(
                 json!({"op":"launch","launch":launch(row,cwd)}),
                 "launch",
-                std::time::Duration::from_secs(45),
+                super::resume_timeout("claude"),
             );
             match result {
                 Ok(reply) if !field(&reply["session"], "id").is_empty() => println!(

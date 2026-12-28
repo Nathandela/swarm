@@ -86,17 +86,10 @@ impl Session {
         meta: &Value,
     ) -> io::Result<(PathBuf, PathBuf, String, Value)> {
         use providers::codex_continuity;
-        if meta["token"] != self.token
-            || meta["provider"]["mode"] != "managed"
-            || !self
-                .dir
-                .join("codex-thread-changed.json")
-                .symlink_metadata()
-                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
-        {
+        if meta["token"] != self.token || meta["provider"]["mode"] != "managed" {
             return Err(io::Error::other("unproved Codex thread custody"));
         }
-        let thread = self.semantic_thread()?;
+        let thread = self.focused_codex_thread()?;
         let record = runtime::read_json(&self.dir.join("codex-profile.json"))?;
         if record["token"] != self.token || !record["profile"].is_object() {
             return Err(io::Error::other("original Codex profile is unproven"));

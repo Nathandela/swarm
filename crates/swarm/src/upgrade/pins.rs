@@ -284,37 +284,6 @@ fn validate_record(record: &PinRecord) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn is_zombie(pid: u32) -> io::Result<bool> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    Ok(stat
-        .rsplit_once(") ")
-        .and_then(|(_, fields)| fields.as_bytes().first().copied())
-        .is_some_and(|state| matches!(state, b'Z' | b'X')))
-}
-
-#[cfg(target_os = "macos")]
-fn is_zombie(pid: u32) -> io::Result<bool> {
-    let size = std::mem::size_of::<libc::proc_bsdinfo>();
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-    // SAFETY: proc_pidinfo populates the provided proc_bsdinfo buffer for pid.
-    let received = unsafe {
-        libc::proc_pidinfo(
-            pid as i32,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size as i32,
-        )
-    };
-    if received != size as i32 {
-        return Err(io::Error::last_os_error());
-    }
-    let info = unsafe { info.assume_init() };
-    // SZOMB == 5 in <sys/proc.h>.
-    Ok(info.pbi_status == 5)
-}
-
 /// Checks whether `(pid, birth, boot_id)` is provably live, provably dead, or unproved.
 /// Returns `Ok(true)` if live, `Ok(false)` if provably dead (including exited zombies),
 /// and `Err` if unproved.
@@ -332,7 +301,7 @@ pub(crate) fn process_liveness(
     }
     match runtime::birth(pid) {
         Ok(current) if current != birth => Ok(false),
-        Ok(_) => match is_zombie(pid) {
+        Ok(_) => match runtime::is_zombie(pid) {
             Ok(zombie) => Ok(!zombie),
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound

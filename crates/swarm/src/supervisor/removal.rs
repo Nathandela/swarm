@@ -132,6 +132,12 @@ pub(super) fn delete(state: &State, request: &Value) -> io::Result<()> {
         return Ok(());
     }
     stopped?;
+    // A lost reply can still need the shim evidence in the directory we are retiring.
+    if let Some(op) = session.resume_operation()?
+        && super::reliable::receipt(state, &op)?.is_some_and(|r| r["state"] == "outcome_unknown")
+    {
+        super::reliable::settle_one(state, &op)?;
+    }
     // Freeze new session reservations while checking which ones still reference this checkout.
     let _reservation = state.launch_gate.lock().unwrap();
     if let Some((repo, record)) = session.checkout_record()? {
@@ -165,6 +171,8 @@ pub(super) fn delete(state: &State, request: &Value) -> io::Result<()> {
     if !sessions.get(id).is_some_and(|s| Arc::ptr_eq(s, &session)) {
         return Err(io::Error::other("session changed during deletion"));
     }
+    // Once this directory is gone the roster can no longer prove supersession.
+    session.retire_predecessors(&state.endpoint, &sessions)?;
     fs::rename(
         state.root.join(id),
         state.root.join(format!(".deleting-{id}")),
