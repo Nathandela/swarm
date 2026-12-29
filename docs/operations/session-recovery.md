@@ -12,6 +12,14 @@ If the terminal switched conversations, review the checkout, file modification t
 
 **Recovery opens a conversation.** It sends no task, continuation message or approval. Check the last turn and any effects it may already have had before giving further instructions.
 
+## Antigravity conversation names
+
+Swarm keeps an explicit launch or board name across resume and CLI refresh. A verified agy title can fill a default name such as `agy` or `agy-<directory>`. A repeated status update or a recognized placeholder such as “Read Handoff Instructions” cannot displace a meaningful name. A later distinct native title updates the board. If the two names agreed before stopping, Swarm also accepts a meaningful native edit made while stopped.
+
+On agy 1.6.4 and 1.6.5, an ordinary interactive session can apply a board name through agy's local `/rename` command. The terminal must be detached, idle and empty, with a fresh status-line report for the same conversation. Swarm checks that the command fits on one line and verifies its echo before pressing Enter. If that check fails, the command may remain unsubmitted. Swarm waits for a native title change before sending another rename. If agy never confirms the command, later board edits stay local until a native title change or a new session. Swarm never edits agy's private files.
+
+Other versions, disabled status hooks, a draft, or an unfamiliar prompt can leave the two names different. Use `/rename` in agy to set the native title in those cases. If both sides already saved a placeholder, supply the intended name once. Swarm cannot reconstruct a lost name from the placeholder.
+
 ## Inspect from the command line
 
 ```sh

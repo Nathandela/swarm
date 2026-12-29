@@ -1,4 +1,5 @@
 mod agy_permission;
+mod agy_title;
 mod codex_backend;
 pub(crate) mod manager_terminal;
 pub(crate) mod opencode_backend;
@@ -169,6 +170,8 @@ struct ProviderObservation {
     agy_title: Option<Value>,
     agy_latest: u64,
     agy_thread_confirmed: bool,
+    agy_rename_ready: bool,
+    agy_rename_sent: Option<String>,
     claude_paste_attempted: bool,
     claude_dispatch: Option<(String, String)>,
     claude_prompt: Option<String>,
@@ -994,12 +997,26 @@ fn serve(dir: &Path) -> io::Result<()> {
         .and_then(|path| crate::clean::DiagnosticLog::from_stderr(&path).ok());
     let unattended_claude = state.provider == "claude"
         && (state.manager || config["mailbox"]["discussion"].is_string() || schedule.is_some());
+    let mut rename = (state.provider == "agy"
+        && !state.hook_token.is_empty()
+        // Only use /rename on releases verified against the real composer.
+        && matches!(field(provider, "version"), "1.6.4" | "1.6.5")
+        && crate::supervisor::session::ordinary_viewer(&config)
+        && state.agy_broker.is_none())
+    .then(agy_title::Rename::default);
     let mut next_offer_check = Instant::now();
     let mut offer = Offer::default();
     let status = loop {
-        if unattended_claude && Instant::now() >= next_offer_check {
+        if Instant::now() >= next_offer_check {
             next_offer_check = Instant::now() + Duration::from_secs(1);
-            offer.check(&state);
+            if unattended_claude {
+                offer.check(&state);
+            }
+            if let Some(rename) = &mut rename
+                && let Err(e) = rename.check(&state)
+            {
+                eprintln!("shim: Antigravity title synchronization failed: {e}");
+            }
         }
         if let Some(log) = &mut diagnostic_log {
             log.tick();
@@ -2664,6 +2681,7 @@ fn receive_agy_hook(stream: &mut UnixStream, state: &State) -> io::Result<()> {
 fn agy_hook_observation(stream: &mut UnixStream, state: &State, payload: &Value) -> io::Result<()> {
     let mut observed = state.observations.lock().unwrap();
     let at = payload["observed_ns"].as_u64().unwrap_or_default();
+    observed.agy_rename_ready = false;
     let id = agy::status_conversation(payload)?;
     if at <= observed.agy_latest {
         return Err(io::Error::other("stale Antigravity status line"));
@@ -2695,13 +2713,21 @@ fn agy_hook_observation(stream: &mut UnixStream, state: &State, payload: &Value)
         }
     }
     let title = field(payload, "conversation_title");
-    if !title.is_empty()
+    observed.agy_rename_ready =
+        id.is_some() && !title.is_empty() && payload["agent_state"] == "idle";
+    if id.is_some()
+        && !title.is_empty()
         && observed
             .agy_title
             .as_ref()
             .is_none_or(|old| old["name"] != title)
     {
-        observed.agy_title = Some(json!({"name": title, "observed_ns": at}));
+        let mut sample = json!({"name": title, "observed_ns": at});
+        // A late echo of our own command must never undo a newer board edit.
+        if observed.agy_rename_sent.take().as_deref() == Some(title) {
+            sample["rename_ack"] = json!(true);
+        }
+        observed.agy_title = Some(sample);
         changed = true;
     }
     if changed {

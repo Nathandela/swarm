@@ -37,7 +37,41 @@ if args[:1] == ["--settings"]:
     setting = json.loads(args[1])["statusLine"]
     def status(state, conversation, title):
         payload = {"agent_state": state, "conversation_id": conversation, "conversation_title": title}
-        subprocess.run(setting["command"], shell=True, input=json.dumps(payload).encode(), check=True)
+        subprocess.run(setting["command"], shell=True, input=json.dumps(payload).encode(),
+                       stdout=subprocess.PIPE, check=True)
+    if "$VERSION" in ("1.6.4", "1.6.5"):
+        # A detached native composer, including a draft that must survive.
+        import select, tty
+        tty.setraw(0)
+        bar = "─" * os.get_terminal_size().columns
+        def draw(text):
+            print(f"\033[?2004h\033[2J\033[H{bar}\033[3;1H{bar}\033[2;1H> {text}",
+                  end="", flush=True)
+
+        draw("unfinished draft")
+        status("idle", "$CONVERSATION", "Read Handoff Instructions")
+        assert not select.select([0], [], [], 1.5)[0], "input over draft"
+        draw("")
+        while True:
+            command = bytearray()
+            while (byte := os.read(0, 1)) != b"\r":
+                assert byte, "unexpected EOF"
+                command.extend(byte)
+                os.write(1, byte)
+            assert command.startswith(b"/rename "), command
+            title = command.decode().removeprefix("/rename ")
+            with open("native-renames", "a") as log:
+                print(title, file=log)
+            draw("")
+            # Deliver the initial confirmation only after the second board edit.
+            while not Path("release-confirmation").exists():
+                time.sleep(.02)
+            if not Path("confirmed-title").exists():
+                # Wait through another shim tick with the first command still outstanding.
+                assert not select.select([0], [], [], 1.5)[0], "overlapping native renames"
+            status("idle", "$CONVERSATION", title)
+            Path("confirmed-title").write_text(title)
+
     if hook_socket := os.environ.get("SWARM_RUST_HOOK_SOCKET"):
         def frame(conversation, state, title, stamp):
             body = b"" + json.dumps({
@@ -81,6 +115,9 @@ if args[:1] == ["--settings"]:
         Path("negative-probes-complete").touch()
 print("\033[2J\033[HAGY READY\n>\n-----\n", flush=True)
 for line in sys.stdin:
+    if line.startswith("set-title "):
+        status("idle", "$CONVERSATION", line.strip().split(" ", 1)[1])
+        continue
     if "finish" in line:
         print("Resume with -c:\nagy --conversation=$CONVERSATION\n", flush=True)
         raise SystemExit(0)
@@ -163,6 +200,20 @@ def run_fixture(binary, version, *, settings=False, rust=False):
             sid = cli("spawn", "--cli", "agy", "--name", "fixture agy", "--dir", work,
                       "--model", "Synthetic model", "--prompt", "ordinary launch").stdout.decode().strip()
             active.append(sid)
+            if version in ("1.6.4", "1.6.5"):
+                log = work / "native-renames"
+                wait_for(lambda: log.exists() and log.read_text(), "initial native rename")
+                assert log.read_text().splitlines() == ["fixture agy"]
+                label = "🟠 Orchid next generation"
+                assert request({"op": "rename", "session_id": sid, "name": label})["op"] == "ok"
+                (work / "release-confirmation").touch()
+                wait_for(lambda: log.read_text().splitlines() == ["fixture agy", label],
+                         "native rename after board edit")
+                confirmed = work / "confirmed-title"
+                wait_for(lambda: confirmed.exists() and confirmed.read_text() == label,
+                         "native acknowledgement")
+                assert row()["name"] == label
+                return
             expected = {
                 "Process": "running", "Turn": "idle",
                 "Interaction": "permission" if settings else "none",
@@ -179,11 +230,17 @@ def run_fixture(binary, version, *, settings=False, rust=False):
                 assert "hook AgyStatusLine" in wrapper["command"]
                 argv = argv[2:]
                 wait_for(lambda: (work / "original-status.json").exists(), "preserved status command")
-                wait_for(lambda: row().get("name") == "Provider title", "owned title")
+                expected_name = "fixture agy" if rust else "Provider title"
+                wait_for(lambda: row().get("name") == expected_name, "initial title")
                 if rust:
                     wait_for(lambda: (work / "negative-probes-complete").exists(), "hook refusal controls")
                     assert (work / "saved-command-env").read_bytes() == b""
-                    assert row()["status"] == expected and row()["name"] == "Provider title"
+                    assert row()["status"] == expected and row()["name"] == expected_name
+                    label = "🟠 Orchid next generation"
+                    assert request({"op": "rename", "session_id": sid, "name": label})["op"] == "ok"
+                    cli("send", sid, "--text", "set-title Read Handoff Instructions")
+                    wait_for(lambda: row()["status"]["Interaction"] == "none", "handoff title tick")
+                    assert row()["name"] == label, row()
             else:
                 assert not (work / "original-status.json").exists()
             assert argv == ["--model", "Synthetic model", "--prompt-interactive", "ordinary launch"], argv
@@ -212,7 +269,7 @@ def run_fixture(binary, version, *, settings=False, rust=False):
                 def board_ready():
                     if select.select([master], [], [], .05)[0]:
                         capture.extend(os.read(master, 8192))
-                    return b"fixture agy" in capture or b"Provider title" in capture
+                    return any(name in capture for name in (b"fixture agy", b"Provider title", b"Orchid"))
 
                 try:
                     wait_for(board_ready, "dashboard roster")
@@ -235,8 +292,16 @@ def run_fixture(binary, version, *, settings=False, rust=False):
             args = wait_for(resumed_argv, "resumed agy argv")
             assert args[-4:] == ["--model", "Synthetic model", "--conversation", CONVERSATION], args
             if rust:
+                if settings:
+                    wait_for(lambda: any(r["id"] == resumed["id"] and
+                                         r["status"]["Interaction"] == "permission" for r in roster()),
+                             "resumed title tick")
                 current, = roster()
                 assert current["id"] == resumed["id"] and current["supersedes"] == [sid]
+                if settings:
+                    assert current["name"] == label, current
+                    cli("send", current["id"], "--text", "set-title New native name")
+                    wait_for(lambda: roster()[0]["name"] == "New native name", "native rename")
         finally:
             for sid in set(active) | {row["id"] for row in roster() or []}:
                 cli("kill", sid, ok=False)
@@ -259,7 +324,9 @@ def main():
     run_fixture(candidate, "1.4.7", rust=True)
     run_fixture(reference, "1.4.7", settings=True)
     run_fixture(candidate, "1.4.7", settings=True, rust=True)
-    print("agy classic launch, owned title/status, semantic refusal and dashboard resume passed.")
+    run_fixture(candidate, "1.6.4", settings=True, rust=True)
+    run_fixture(candidate, "1.6.5", settings=True, rust=True)
+    print("agy classic launch, title sync, semantic refusal and dashboard resume passed.")
 
 
 if __name__ == "__main__":
