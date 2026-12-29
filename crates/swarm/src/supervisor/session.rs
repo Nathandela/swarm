@@ -1,4 +1,5 @@
 pub(crate) mod agy_handoff;
+mod agy_title;
 mod handoff;
 mod hermes;
 pub(super) use hermes::unknown_native_status as hermes_viewer_unavailable_status;
@@ -29,8 +30,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// Includes the time to load a large native conversation and prove its identity.
 pub(crate) const NATIVE_READY: Duration = Duration::from_secs(85);
@@ -52,6 +52,12 @@ struct CheckedResume {
     version: String,
 }
 
+pub(super) enum AgyName {
+    Default,
+    Explicit,
+    Confirmed,
+}
+
 pub(super) struct Prepared {
     pub(super) lineage: Value,
     isolated: bool,
@@ -68,6 +74,7 @@ pub(super) struct Prepared {
     pub(super) codex_resume: Value,
     codex_options: Value,
     agy_launch: Value,
+    pub(super) agy_name: AgyName,
     pub(super) go_rollback: Value,
     scheduled: Option<(worker::Binding, Value)>,
     mailbox: Value,
@@ -469,6 +476,9 @@ impl Session {
             return Err(io::Error::other("cwd is not representable as UTF-8"));
         }
         let mut label = sanitize_name(field(req, "name"));
+        if req["agent"] == "agy" {
+            label = label.trim().to_owned();
+        }
         let mut launch = req.clone();
         if let Some(source) = source {
             if field(req, "agent") != "hermes" || source.agent != "hermes" {
@@ -525,6 +535,14 @@ impl Session {
             isolated,
             durable_checkout: false,
             tag,
+            agy_name: if provider.agent == "agy"
+                && agy_title::meaningful(&label, requested)
+                && agy_title::meaningful(&label, &cwd)
+            {
+                AgyName::Explicit
+            } else {
+                AgyName::Default
+            },
             cwd,
             label,
             cols,
@@ -1491,6 +1509,7 @@ impl Session {
             rows,
             provider,
             agy_launch,
+            agy_name,
             scheduled,
             manager,
             mailbox,
@@ -1637,6 +1656,14 @@ impl Session {
         });
         if guarded.is_none() && ordinary_viewer(&data) {
             data["launch_boot"] = json!(boot_id());
+        }
+        if !matches!(agy_name, AgyName::Default) && scheduled.is_none() {
+            data["name_set_at"] = data["created_at"].clone();
+            // If both sides agreed at stop, a different meaningful title on
+            // rejoin is a native edit. Require a fresh observation in this shim.
+            if matches!(agy_name, AgyName::Confirmed) {
+                data["agy_title"] = json!({"name":label, "observed_ns":0});
+            }
         }
         if let Some(reservation) = guarded.as_mut() {
             data["guarded_launch"] = proof;
@@ -3046,46 +3073,11 @@ impl Session {
         true
     }
 
-    fn observe_agy_title(&self, title: &Value) -> io::Result<bool> {
-        let name = sanitize_name(field(title, "name"));
-        let Some(observed) = title["observed_ns"].as_u64() else {
-            return Ok(false);
-        };
-        let mut labels = self.labels.lock().unwrap();
-        if name.is_empty() {
-            return Ok(false);
-        }
-        let path = self.dir.join("session.json");
-        let mut meta = runtime::read_json(&path)?;
-        if field(&meta, "token") != self.token || field(&meta, "id") != self.id {
-            return Err(io::Error::other("session reservation identity changed"));
-        }
-        let previous = &meta["agy_title"];
-        if previous["observed_ns"].as_u64().unwrap_or(0) >= observed || previous["name"] == name {
-            return Ok(false);
-        }
-        let set_at = OffsetDateTime::parse(field(&meta, "name_set_at"), &Rfc3339)
-            .map(|at| at.unix_timestamp_nanos())
-            .unwrap_or(0);
-        let baseline = previous.is_null() && set_at != 0;
-        let changed = !baseline && i128::from(observed) > set_at && labels.name != name;
-        meta["agy_title"] = json!({"name": name, "observed_ns": observed});
-        if changed {
-            let timestamp = OffsetDateTime::from_unix_timestamp_nanos(i128::from(observed))
-                .map_err(io::Error::other)?
-                .format(&Rfc3339)
-                .map_err(io::Error::other)?;
-            meta["name_set_at"] = json!(timestamp);
-            meta["name"] = json!(name);
-        }
-        runtime::write_json(&path, &meta)?;
-        if changed {
-            labels.name = name;
-        }
-        Ok(changed)
-    }
-
-    pub(super) fn expand_agy_resume(&self, request: &mut Value, source: &str) -> io::Result<()> {
+    pub(super) fn expand_agy_resume(
+        &self,
+        request: &mut Value,
+        source: &str,
+    ) -> io::Result<Option<AgyName>> {
         if self.agent != "agy" || self.exit().is_err() {
             return Err(io::Error::other(
                 "resume requires an exited Antigravity session",
@@ -3141,12 +3133,23 @@ impl Session {
                 "resume relocation requires an absolute directory",
             ));
         }
-        if field(launch, "name").is_empty() {
+        let requested = sanitize_name(field(launch, "name"));
+        let saved = field(&meta, "name");
+        let inherit = requested == saved || !agy_title::meaningful(&requested, &self.effective);
+        if inherit {
             launch["name"] = meta["name"].clone();
         }
         launch["tag"] = meta["tag"].clone();
         request["resolved_agy_source"] = json!(source);
-        Ok(())
+        if !inherit || agy_title::placeholder(saved) || saved.is_empty() {
+            return Ok(None);
+        }
+        // A manual rename can deliberately match the board's default.
+        if meta["agy_title"]["name"] == saved {
+            Ok(Some(AgyName::Confirmed))
+        } else {
+            Ok(meta["name_set_at"].is_string().then_some(AgyName::Explicit))
+        }
     }
 
     fn transition(&self, next: Phase) -> bool {
@@ -3237,7 +3240,7 @@ impl Session {
     pub(super) fn set_label(&self, key: &str, input: &str) -> io::Result<bool> {
         let mut labels = self.labels.lock().unwrap();
         let mut value = sanitize_name(input);
-        if key == "tag" {
+        if key == "tag" || self.agent == "agy" {
             value = value.trim().to_owned();
         }
         if (key == "name" && labels.name == value) || (key == "tag" && labels.tag == value) {

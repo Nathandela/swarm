@@ -521,6 +521,7 @@ impl State {
             let prepared = Session::prepare_codex_external(launch)?;
             return self.reserve_prepared(prepared, false, None, None);
         }
+        let mut inherited_agy_name = None;
         let resume = matches!(
             field(launch, "agent"),
             "agy" | "opencode" | "hermes" | "claude" | "claude-code" | "codex"
@@ -656,7 +657,7 @@ impl State {
                 let prepared = session.prepare_opencode_resume(launch, &source)?;
                 return self.reserve_prepared(prepared, false, None, None);
             }
-            session.expand_agy_resume(&mut request, &source)?;
+            inherited_agy_name = session.expand_agy_resume(&mut request, &source)?;
         }
         let (mut bound, source) = if mailbox.is_some() {
             (request, None)
@@ -678,6 +679,9 @@ impl State {
             mail::name_dispatcher_worker(&mut bound["launch"], mailbox.as_ref());
         }
         let mut prepared = Session::prepare(&bound)?;
+        if let Some(name) = inherited_agy_name {
+            prepared.agy_name = name;
+        }
         prepared.durable_checkout = source.is_some();
         if let Some(scope) = mailbox {
             prepared.bind_mail(scope);

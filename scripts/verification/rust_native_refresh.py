@@ -42,7 +42,8 @@ else:
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop)
 subprocess.run(json.loads(args[1])["statusLine"]["command"], shell=True, check=True,
-               input=json.dumps({"agent_state":"idle","conversation_id":"THREAD"}).encode())
+               input=json.dumps({"agent_state":"idle","conversation_id":"THREAD",
+                                 "conversation_title":"Read Handoff Instructions"}).encode())
 print("Provider ready", flush=True)
 while True:
     time.sleep(.1)
@@ -258,6 +259,7 @@ def run(binary, codex_fixture=None, changed=False):
             source = plain_launch()
             wait_for(lambda: next((r for r in rows() if r["id"] == source
                                    and r["status"]["Turn"] == "idle"), None), "idle source")
+            assert rows()[0]["name"] == "source"
             install("1.4.1")
             wait_for(lambda: refresh() and refresh()[0]["state"] == "pending", "observed newer candidate", timeout=40)
             assert not (work / "resumes").exists()
@@ -279,6 +281,7 @@ def run(binary, codex_fixture=None, changed=False):
             assert complete["target_version"] == "1.4.1"
             successors = [r for r in rows() if r.get("resumed_from") == source]
             assert len(successors) == 1 and successors[0]["id"].endswith(complete["replacement_id"])
+            assert successors[0]["name"] == "source", successors
             assert (work / "resumes").read_text() == "1.4.1\n"
         except Exception:
             print("report", refresh(), "rows", rows(), file=sys.stderr)
