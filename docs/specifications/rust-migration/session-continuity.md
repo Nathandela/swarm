@@ -28,6 +28,8 @@ Transcript reviews of Claude and Codex sessions found the same manual remedies a
 
 ## Stopping and reopening a discussion
 
+An optional named Claude profile binds the private TOML and the effective bearer token. A referenced file must match its SHA-256 before use. This credential replaces the ambient login for the selected child. The saved binding is checked at recovery preview, admission and child startup. A Claude-to-Claude handoff inherits the source selection. The supervisor rejects a conflicting selection and checks the digest again before reserving a child. Named profile changes also block upgrade carry before the manifest is recorded and are checked again before stopping that worker. Ordinary sessions from earlier versions keep their existing native account rules.
+
 After a successful `swarm kill`, press `r` on the stopped row to continue. The daemon waits for the exit record and the original shim process to disappear before acknowledging termination. If it cannot confirm shutdown within six seconds, it reports an unknown outcome. Shared-native Hermes cancellation retains its separate native completion rules.
 
 A branch switch or detached HEAD in a Swarm worktree is acceptable on resume when the physical checkout, Git registration, repository and ownership marker still match. Swarm leaves the current branch and local changes in place. Launch and deletion keep their own checks.

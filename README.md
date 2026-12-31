@@ -31,7 +31,7 @@ With [personal Discord controls](docs/ops/personal-discord.md) enabled, use `/sw
 
 ### Optional Claude profiles
 
-**default** launches Claude with its usual settings in `~/.claude`. To add a choice, place a private file such as `work.toml` in `~/.config/swarm/profiles/claude/` and set its permissions to `0600`. The **Profile** field appears when the directory contains additional profiles. Use the arrow keys to choose one, or run `swarm spawn --cli claude --profile work --prompt "Review the changes"`.
+**default** launches Claude with its usual settings. To add a choice, place a private file such as `work.toml` in `~/.config/swarm/profiles/claude/` and set its permissions to `0600`. The **Profile** field appears when the directory contains additional profiles. Use the arrow keys to choose one, or run `swarm spawn --cli claude --profile work --prompt "Review the changes"`.
 
 The session list shows a named profile as a badge such as `[work]` beside the agent, or before the session name in compact terminals. Default sessions have no badge.
 
@@ -43,7 +43,11 @@ base_url = "https://api.example.com"
 auth_token_file = "/home/me/.config/example/token"
 ```
 
-Use an absolute path to a private token file (mode `0600`). Swarm sets `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` when starting Claude. It stores only the profile name and digest in the session record. A profile may instead reference a private TOML file containing the same section with `config = { path = "/absolute/path/client.toml", sha256 = "<file digest>" }`. A changed profile or referenced configuration prevents resume. Missing credentials stop the launch. Default sessions keep their usual settings.
+Use HTTPS for a remote gateway or HTTP for a loopback server. Use an absolute path to a private token file (mode `0600`). Alternatively, the profile can contain only `config = { path = "/absolute/path/client.toml", sha256 = "<file digest>" }` pointing to a private file with the same Claude section.
+
+Swarm sets `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` on the Claude child. The name and a digest identify the selection in Swarm. A named profile uses its own token and needs no separate Claude login. It still uses your normal Claude history directory. Conflicting credential routes, unverified project settings and active hooks or plugins can prevent a named launch.
+
+**Resume and Claude-to-Claude handoff keep the named profile.** Keep the original profile, referenced configuration and token available. After a change, Swarm holds the conversation for [repair](docs/operations/session-recovery.md#common-repairs). A fresh session can use the new credential. Discord managers, schedules and other providers keep their own settings.
 
 ## Working on Swarm
 

@@ -75,7 +75,7 @@ fixture=$scratch/fixture
 mkdir "$fixture"
 cp -R "$v"/*.py "$v/parity" "$fixture/"
 cp "$candidate" "$fixture/swarm"
-for mode in direct hooks subscription board worktree-board relocate external; do
+for mode in direct hooks subscription board worktree-board relocate external profile; do
     sh "$v/provider_native_linux.sh" "$fixture" "$claude" rust_claude_resume.py "$mode"
 done
 sh "$v/provider_native_linux.sh" "$fixture" "$codex" codex_relocation.py rust-subscription
@@ -93,9 +93,12 @@ for n in 1 2; do
 done
 cargo build --workspace --locked
 sh "$v/provider_native_linux.sh" "$fixture" "$claude" rust_upgrade_carry.py codex "$codex"
+sh "$v/provider_native_linux.sh" "$fixture" "$claude" rust_upgrade_carry.py profile "$codex"
 cp "$legacy" "$fixture/swarm"
 sh "$v/provider_native_linux.sh" "$fixture" "$claude" rust_upgrade_carry.py legacy-codex "$codex"
 ```
+
+The `profile` case uses a private loopback token. It starts without a native login, checks refusals for missing and changed credentials, restarts the owner, resumes the exact history, and verifies hands-off, supervised and repeatable launches. The named carry trial requires two builds with profile support. A replaced token must block the upgrade with all original viewers still running. After restoring the credential the saved Claude conversation must contain one copy of the original user turn, including after crash recovery.
 
 ## Reboot evidence
 

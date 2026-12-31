@@ -1,6 +1,6 @@
 # Recover a stopped conversation
 
-These instructions describe the Rust recovery candidate. Released 1.1.0 and 1.1.1 lack the reboot inventory and the new conversation chooser. Check `swarm restore --help` on the installed build.
+These instructions apply to Swarm Rust 1.1.2 and later. Versions 1.1.0 and 1.1.1 lack the reboot inventory and the conversation chooser. Named Claude profiles require 1.1.3 or later. Check `swarm restore --help` on the installed build.
 
 ## Start on the board
 
@@ -44,6 +44,8 @@ swarm restore --session "$session_id" --dismiss
 In a local Pilot context use `swarm pilot --context "$context" recovery "$session_id"` to inspect a decision. For `review` and `choose`, the matching `resume` command requires the revision. Use the same thread and settings flags when requested. Obtain the owner's decision before selecting a history or accepting settings. Use `launch-status` with the operation ID to reconcile an interrupted response.
 
 ## Common repairs
+
+* For `launch_profile_changed`, check the named file in `~/.config/swarm/profiles/claude/`, any referenced file and its SHA-256, and the private token file. Restore the original files and permissions, then repeat the preview. If the credential was revoked, leave the retained history in place and use a separate new session with the approved replacement. Never put a token in a prompt or a command argument.
 
 * A recent Codex `/recap` or temporary side chat can leave an older viewer marked as changed. Choose the verified original if that is the history you intended. A real `/new`, `/fork` or `/resume` may leave more than one saved history. Swarm preserves the old marker.
 * For a missing checkout, restore the original worktree or use the board's relocation flow when offered. For missing history, check the original native home, archive and backups. An unused viewer can have an ID before any history exists. Use `n` only if you want a separate new session.
