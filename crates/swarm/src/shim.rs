@@ -289,6 +289,16 @@ fn serve(dir: &Path) -> io::Result<()> {
         Path::new(working_dir)
     };
     let agy_acp = provider["name"] == "agy" && provider["mode"] == "acp" && schedule.is_some();
+    let selected_profile = config["lineage"].get("launch_profile");
+    if selected_profile.is_some()
+        && (provider["name"] != "claude"
+            || !scope.is_null()
+            || !config["mailbox"].is_null()
+            || schedule.is_some()
+            || !config["guarded_launch"].is_null())
+    {
+        return Err(io::Error::other("unsupported launch profile"));
+    }
     let mut command = if agy_acp {
         let mut relay = Command::new(std::env::current_exe()?);
         relay.arg("schedule-agy-worker").arg(dir);
@@ -772,6 +782,9 @@ fn serve(dir: &Path) -> io::Result<()> {
             rollback_claude_resumed = Some(providers::claude::has_resume_flag(&argv));
         }
         command.args(agy_args).args(&manager_args).args(argv).args(&viewer);
+        if let Some(profile) = selected_profile {
+            crate::launch_profiles::apply(profile, &mut command)?;
+        }
         pty::start(command, cols, rows)
     })()
     .inspect_err(|err| {

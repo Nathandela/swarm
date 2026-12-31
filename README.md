@@ -29,6 +29,22 @@ Swarm supports Claude Code, Codex, agy, Hermes Agent and OpenCode. Each provider
 
 With [personal Discord controls](docs/ops/personal-discord.md) enabled, use `/swarm status` or `/swarm queue` in your bot DM while the manager is busy. With current VM authorization, `/swarm spawn` starts a separate CLI session. Private voice for Codex and Claude Code is experimental. [Upgrade limits](docs/ops/personal-discord.md#upgrading-an-older-installation) · [Verification results](docs/verification/personal-discord-1.1.0.md)
 
+### Optional Claude profiles
+
+**default** launches Claude with its usual settings in `~/.claude`. To add a choice, place a private file such as `work.toml` in `~/.config/swarm/profiles/claude/` and set its permissions to `0600`. The **Profile** field appears when the directory contains additional profiles. Use the arrow keys to choose one, or run `swarm spawn --cli claude --profile work --prompt "Review the changes"`.
+
+The session list shows a named profile as a badge such as `[work]` beside the agent, or before the session name in compact terminals. Default sessions have no badge.
+
+Each named profile supplies settings for the Claude child process only. For example, `work.toml` can contain
+
+```toml
+[claude]
+base_url = "https://api.example.com"
+auth_token_file = "/home/me/.config/example/token"
+```
+
+Use an absolute path to a private token file (mode `0600`). Swarm sets `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` when starting Claude. It stores only the profile name and digest in the session record. A profile may instead reference a private TOML file containing the same section with `config = { path = "/absolute/path/client.toml", sha256 = "<file digest>" }`. A changed profile or referenced configuration prevents resume. Missing credentials stop the launch. Default sessions keep their usual settings.
+
 ## Working on Swarm
 
 | Area | Where to start |

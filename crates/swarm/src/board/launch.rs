@@ -246,6 +246,7 @@ fn longest_common_path(paths: &[String]) -> &str {
 enum OptionInput {
     Text(&'static [&'static str]),
     Choice(&'static [&'static str]),
+    Profiles(Vec<String>),
     Toggle,
 }
 
@@ -254,6 +255,18 @@ pub(super) struct LaunchOption {
     label: &'static str,
     input: OptionInput,
     pub(super) value: Editor,
+}
+
+fn cycle<T: AsRef<str>>(choices: &[T], current: &str, key: Key) -> Editor {
+    let index = choices.iter().position(|value| value.as_ref() == current);
+    let count = choices.len();
+    let selected = match (index, matches!(key, Key::Right)) {
+        (None, true) => 0,
+        (None, false) => count - 1,
+        (Some(i), true) => (i + 1) % count,
+        (Some(i), false) => (i + count - 1) % count,
+    };
+    Editor::new(choices[selected].as_ref())
 }
 
 impl LaunchOption {
@@ -269,6 +282,7 @@ impl LaunchOption {
     pub(super) fn suggestions(&self) -> usize {
         match self.input {
             OptionInput::Text(choices) | OptionInput::Choice(choices) => choices.len(),
+            OptionInput::Profiles(ref names) => names.len(),
             OptionInput::Toggle => 0,
         }
     }
@@ -285,16 +299,10 @@ impl LaunchOption {
             (OptionInput::Choice(choices) | OptionInput::Text(choices), Key::Left | Key::Right)
                 if !choices.is_empty() =>
             {
-                let forward = matches!(key, Key::Right);
-                let index = choices.iter().position(|value| *value == self.value.text);
-                let count = choices.len();
-                let selected = match (index, forward) {
-                    (None, true) => 0,
-                    (None, false) => count - 1,
-                    (Some(i), true) => (i + 1) % count,
-                    (Some(i), false) => (i + count - 1) % count,
-                };
-                self.value = Editor::new(choices[selected]);
+                self.value = cycle(choices, &self.value.text, key);
+            }
+            (OptionInput::Profiles(choices), Key::Left | Key::Right) => {
+                self.value = cycle(choices, &self.value.text, key);
             }
             (OptionInput::Text(_), _) => self.value.apply(key),
             _ => {}
@@ -309,7 +317,7 @@ impl LaunchOption {
                 "[ ] space"
             }
             .into(),
-            OptionInput::Choice(_) => format!("{} ▾", self.value.text),
+            OptionInput::Choice(_) | OptionInput::Profiles(_) => format!("{} ▾", self.value.text),
             OptionInput::Text(_) if self.value.text.is_empty() => "(default)".into(),
             OptionInput::Text(_) => self.value.text.clone(),
         }
@@ -362,10 +370,22 @@ fn provider_options(agent: &str) -> Vec<LaunchOption> {
             ),
             skip(),
         ],
-        "claude" => vec![
-            field("model", "Model", Text(&["sonnet", "opus", "haiku"]), ""),
-            skip(),
-        ],
+        "claude" => {
+            let mut fields = vec![
+                field("model", "Model", Text(&["sonnet", "opus", "haiku"]), ""),
+                skip(),
+            ];
+            let names = crate::launch_profiles::choices(agent);
+            if !names.is_empty() {
+                fields.push(field(
+                    "launch_profile",
+                    "Profile",
+                    OptionInput::Profiles(names),
+                    crate::launch_profiles::DEFAULT,
+                ));
+            }
+            fields
+        }
         "codex" => vec![
             model(),
             field(
@@ -580,6 +600,7 @@ impl Launch {
         let options: Map<_, _> = self
             .options
             .iter()
+            .filter(|field| field.key != "launch_profile")
             .map(|field| (field.key.to_owned(), json!(field.value.text)))
             .collect();
         let name = self.name.text.trim();
@@ -593,6 +614,14 @@ impl Launch {
             "options":options, "env":caller_launch_environment(agent), "cols":cols, "rows":rows,
             "initial_prompt":self.prompt.text,
         });
+        if let Some(option) = self
+            .options
+            .iter()
+            .find(|field| field.key == "launch_profile")
+            && option.value.text != crate::launch_profiles::DEFAULT
+        {
+            launch["profile"] = json!(option.value.text);
+        }
         if !self.tag.text.trim().is_empty() {
             launch["tag"] = json!(self.tag.text.trim());
         }
@@ -808,7 +837,9 @@ impl Launch {
             let active = self.focus == index + 4;
             let value = match option.input {
                 OptionInput::Toggle => toggle(option.value.text == "true", "space"),
-                OptionInput::Choice(_) => vec![(PLAIN, option.display())],
+                OptionInput::Choice(_) | OptionInput::Profiles(_) => {
+                    vec![(PLAIN, option.display())]
+                }
                 OptionInput::Text(_) => edited(option.label, &option.value, active, "(default)"),
             };
             fields.push((option.label, value));
@@ -954,7 +985,7 @@ impl Launch {
             3 => "arrows change",
             n if n == self.options.len() + 5 => "space toggle",
             n if n >= 4 && n < self.options.len() + 4 => match self.options[n - 4].input {
-                OptionInput::Choice(_) => "arrows change",
+                OptionInput::Choice(_) | OptionInput::Profiles(_) => "arrows change",
                 OptionInput::Toggle => "space toggle",
                 OptionInput::Text(choices) if !choices.is_empty() => {
                     "type or paste · ←→ suggest · ⌘←/→ home/end · ⌘⌫/ctrl+u clear-left"
@@ -1224,6 +1255,37 @@ mod tests {
             assert_eq!(payload["launch"]["agent"], "claude");
             assert_eq!(payload["launch"]["cols"], expected.0);
             assert_eq!(payload["launch"]["rows"], expected.1);
+        }
+    }
+
+    #[test]
+    fn profile_selector_keeps_the_native_default_and_separates_provider_options() {
+        let detected = PROVIDERS.map(|provider| {
+            if provider == "claude" {
+                Detection::Ready
+            } else {
+                Detection::Checking
+            }
+        });
+        let mut form = Launch::with_detection(env::temp_dir(), Some(&detected));
+        form.options.retain(|opt| opt.key != "launch_profile");
+        form.options.push(LaunchOption::new(
+            "launch_profile",
+            "Profile",
+            OptionInput::Profiles(vec!["default".into(), "work".into()]),
+            "default",
+        ));
+        for (key, expected) in [
+            (Key::Text('x'), None),
+            (Key::Right, Some("work")),
+            (Key::Left, None),
+        ] {
+            form.options.last_mut().unwrap().apply(key);
+            let Action::Request(payload, _) = form.submit(80, 24).unwrap() else {
+                panic!("expected launch")
+            };
+            assert_eq!(payload["launch"]["profile"].as_str(), expected);
+            assert!(payload["launch"]["options"].get("launch_profile").is_none());
         }
     }
 

@@ -383,6 +383,7 @@ impl Session {
             "cwd",
             "name",
             "tag",
+            "profile",
             "initial_prompt",
             "resume_from",
         ]
@@ -419,6 +420,7 @@ impl Session {
                         | "supervision"
                         | "name"
                         | "tag"
+                        | "profile"
                         | "env"
                         | "initial_prompt"
                         | "cols"
@@ -502,6 +504,10 @@ impl Session {
         }
         let mut tag = sanitize_name(field(req, "tag")).trim().to_owned();
         let mut lineage = json!({});
+        if let Some(name) = req["profile"].as_str() {
+            lineage["launch_profile"] =
+                crate::launch_profiles::bind(provider.agent, &provider.env, name)?;
+        }
         if let Some(original) = source {
             if tag.is_empty() {
                 tag = original.labels.lock().unwrap().tag.clone();
@@ -667,6 +673,17 @@ impl Session {
             ..
         } = self.check_claude_resume(launch, source, true)?;
         let mut prepared = Self::prepare(&json!({"launch":request}))?;
+        if let Some(saved) = self.lineage.get("launch_profile") {
+            let profile = crate::launch_profiles::bind(
+                "claude",
+                &prepared.provider.env,
+                field(saved, "name"),
+            )?;
+            if profile != *saved {
+                return Err(io::Error::other("original launch profile changed"));
+            }
+            prepared.lineage["launch_profile"] = profile;
+        }
         request["claude_retained_conversation"] = binding["conversation_id"].clone();
         prepared.provider.argv = providers::claude::argv(field(&request, "name"), &request)?;
         if providers::claude::release(&prepared.provider.version)
@@ -3483,6 +3500,9 @@ impl Session {
             "group": group, "group_entered_at": state.1, "last_activity": state.1,
             "created_at": self.created, "summary": "",
         });
+        if let Some(profile) = self.lineage.get("launch_profile") {
+            view["profile"] = profile["name"].clone();
+        }
         if let Some(lineage) = self.lineage.as_object() {
             for key in ["spawned_from", "spawn_intent", "supervision"] {
                 if let Some(value) = lineage.get(key) {

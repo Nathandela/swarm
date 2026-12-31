@@ -141,6 +141,17 @@ pub(super) fn fixed_icon(row: &Value) -> Option<&'static str> {
     }
 }
 
+fn profile_badge(row: &Value, width: u16) -> String {
+    let profile = field(row, "profile");
+    if profile.is_empty() || profile == crate::launch_profiles::DEFAULT || width < 4 {
+        return String::new();
+    }
+    format!(
+        "[{}] ",
+        truncation(profile, width.saturating_sub(3).min(16))
+    )
+}
+
 fn session(
     board: &Board,
     parents: &Parents,
@@ -203,7 +214,9 @@ fn session(
     ];
     if compact(cols) {
         let (state, name_width) = compact_layout(row, cols, prefix_width);
-        let original = truncation(&label, name_width);
+        let badge = profile_badge(row, name_width.saturating_sub(5));
+        let profile_badge_width = badge.width() as u16;
+        let original = badge + &truncation(&label, name_width.saturating_sub(profile_badge_width));
         let label = edit.map_or_else(
             || original.clone(),
             |(tag, draft)| editor_label(draft, tag, name_width),
@@ -245,9 +258,14 @@ fn session(
         let padding = " ".repeat(usize::from(widths.name).saturating_sub(label.width()));
         spans.extend([(BOLD, label), (PLAIN, padding)]);
         let summary = summary(parents, row, widths.summary);
+        let badge = profile_badge(row, widths.cwd.saturating_sub(6));
+        let cwd_width = widths.cwd.saturating_sub(badge.width() as u16);
+        spans.push((DIM, clipped(field(row, "agent"), 9)));
+        if !badge.is_empty() {
+            spans.push((ACCENT, badge));
+        }
         spans.extend([
-            (DIM, clipped(field(row, "agent"), 9)),
-            (DIM, clipped(cwd, widths.cwd)),
+            (DIM, clipped(cwd, cwd_width)),
             (style, pad(status(row, false), 17)),
             (DIM, pad(&elapsed(row), 6) + &summary.0),
         ]);
@@ -801,6 +819,34 @@ mod tests {
             attention_change(std::slice::from_ref(&next), std::slice::from_ref(&next)),
             None
         );
+    }
+
+    #[test]
+    fn named_profiles_fit_wide_and_compact_session_rows() {
+        let board = Board::default();
+        let row = json!({"agent":"claude","name":"Review","cwd":"/project","group":"working"});
+        for cols in [40, 84, 120] {
+            let render = |r: &Value| {
+                session(&board, &Parents::new(), r, false, cols, 1)
+                    .into_iter()
+                    .map(|(_, text)| text)
+                    .collect::<String>()
+            };
+            let plain = render(&row);
+            let mut named = row.clone();
+            named["profile"] = json!("default");
+            assert_eq!(render(&named), plain);
+            named["profile"] = json!("work");
+            let line = render(&named);
+            assert!(line.contains("[work] ") && line.contains("Review"));
+            if !compact(cols) {
+                assert!(line.contains("claude   [work] "));
+            }
+            named["profile"] = json!("a-very-long-custom-profile-name");
+            let long = render(&named);
+            assert!(long.contains("…] "));
+            assert_eq!(long.width(), plain.width());
+        }
     }
 
     #[test]

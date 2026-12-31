@@ -50,6 +50,7 @@ const ROSTER_CAPS: &[&str] = &[
     crate::supervisor::session::recovery::CAP,
     "owner-launch",
     handoff::CAP,
+    crate::launch_profiles::CAP,
     context_settings::CAP,
     CATALOG_CAP,
     CATALOG_CONTROL,

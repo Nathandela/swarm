@@ -9,6 +9,7 @@ mod flags;
 mod hook;
 mod ipc;
 mod json_fields;
+mod launch_profiles;
 mod manager_mcp;
 mod manager_prompt;
 mod providers;
