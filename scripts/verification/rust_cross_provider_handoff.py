@@ -35,9 +35,16 @@ def text_parts(content):
 class ClaudeModel(Provider):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
-        for message in json.loads(body).get("messages", []):
+        request = json.loads(body)
+        for message in request.get("messages", []):
             if message.get("role") == "user":
-                self.server.prompts.extend(text_parts(message.get("content", [])))
+                parts = text_parts(message.get("content", []))
+                self.server.prompts.extend(parts)
+                # Claude also makes auxiliary requests that flatten newlines.
+                # Keep those for the privacy assertions, but verify all five
+                # literal pointer lines on the tool-enabled agent request.
+                if request.get("stream") and request.get("tools"):
+                    self.server.agent_prompts.extend(parts)
         stream, self.rfile = self.rfile, io.BytesIO(body)
         try:
             super().do_POST()
@@ -279,7 +286,8 @@ def verify(root, candidate, claude, codex, anthropic, source_agent, subscription
 
             def pointer():
                 replied(child["id"], target_agent)
-                return next((text for text in received if f"conversation uid: {native}" in text), None)
+                agent_prompts = anthropic.agent_prompts if target_agent == "claude" else received
+                return next((text for text in agent_prompts if f"conversation uid: {native}" in text), None)
 
             prompt = fixtures.wait_for(pointer, "native destination loopback opening prompt", timeout=25)
             pointers = "\n".join(("<pointers>", f"conversation uid: {native}",
@@ -362,6 +370,7 @@ if __name__ == "__main__":
     model.daemon_threads = True
     model.observed = []
     model.prompts = []
+    model.agent_prompts = []
     model.sentinel = root / "must-not-exist"
     threading.Thread(target=model.serve_forever, daemon=True).start()
     success = False
