@@ -566,6 +566,19 @@ mod tests {
         unreadable: Vec<String>,
     }
 
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            // Leave failures available for inspection, and only remove the
+            // exact files created by this test on success.
+            if !std::thread::panicking()
+                && let Some(dir) = self.manifest.parent()
+            {
+                let _ = fs::remove_file(&self.manifest);
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+
     impl Host for Fake {
         fn connector(&mut self) -> io::Result<bool> {
             Ok(!self.no_connector)
@@ -662,20 +675,18 @@ mod tests {
             "swarm-carry-{}",
             crate::supervisor::runtime::random_id().unwrap()
         ));
-        fs::create_dir_all(&dir).unwrap();
-        let manifest = dir.join(MANIFEST);
+        fs::create_dir(&dir).unwrap();
+        let mut fake = Fake::default();
+        fake.manifest = dir.join(MANIFEST);
         record(
-            &manifest,
+            &fake.manifest,
             "activate",
             "old-release",
             "new-release",
             sessions,
         )
         .unwrap();
-        Fake {
-            manifest,
-            ..Fake::default()
-        }
+        fake
     }
 
     fn run(fake: &mut Fake) -> Manifest {

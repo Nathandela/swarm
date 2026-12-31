@@ -77,7 +77,11 @@ def main():
     subprocess.run(["scp", "-q", "-o", "BatchMode=yes", *binaries, f"{host}:{root}/"], check=True)
     failed = []
     for name in tests:
-        result = subprocess.run([*ssh, f"cd {root} && TMPDIR={scratch} SWARM_TEST_BIN={root}/swarm ./{name}"])
+        # SSH can inherit a group-writable umask. Native custody tests require
+        # private fixtures. Keep the remote shell alive so the test binary is
+        # not itself a group leader in the PID-reuse test.
+        result = subprocess.run([*ssh, f"umask 077 && cd {root} && "
+                                 f"TMPDIR={scratch} SWARM_TEST_BIN={root}/swarm ./{name}; exit $?"])
         if result.returncode:
             failed.append(name)
     if failed:
