@@ -72,6 +72,16 @@ pub(super) fn snapshot() -> io::Result<Option<Vec<Entry>>> {
         let observed = runtime::read_json(&dir.join("observation.json")).unwrap_or(Value::Null);
         let agent = field(&row, "agent").to_owned();
         let cwd = field(&row, "cwd").to_owned();
+        if agent == "claude"
+            && (!row["profile"].is_null() || !meta["lineage"]["launch_profile"].is_null())
+        {
+            crate::supervisor::session::recovery::carry::check_profile(
+                &dir,
+                &meta,
+                field(&row, "profile"),
+                Path::new(&cwd),
+            )?;
+        }
         let conversation = field(&observed, "conversation_id").to_owned();
         let env = launch_env(&meta, &agent, saved.clone());
         let fresh = match agent.as_str() {

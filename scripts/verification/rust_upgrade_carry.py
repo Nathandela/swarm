@@ -82,7 +82,7 @@ def managed(root, old, new):
     return install, second
 
 
-def verify(old, new, installed, codex, root, server, *, legacy):
+def verify(old, new, installed, codex, root, server, *, legacy, named=False):
     home, work, state, tools = [root / name for name in ("home", "work", "s", "bin")]
     for directory in (home, work, state, tools, home / ".claude", home / ".codex"):
         directory.mkdir(mode=0o700)
@@ -107,6 +107,19 @@ def verify(old, new, installed, codex, root, server, *, legacy):
         ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
         CLAUDE_CODE_TMPDIR=str(root), CLAUDE_CODE_MAX_RETRIES="0")))
+    profile = []
+    if named:
+        profile = ["--profile", "work"]
+        settings = home / ".claude/settings.json"
+        content = json.loads(settings.read_text())
+        endpoint = content["env"].pop("ANTHROPIC_BASE_URL")
+        save(settings, content)
+        profile_dir = home / ".config/swarm/profiles/claude"
+        profile_dir.mkdir(mode=0o700, parents=True)
+        key = home / "profile-token"
+        private(key, b"synthetic-carry-token")
+        private(profile_dir / "work.toml",
+                f"[claude]\nbase_url='{endpoint}'\nauth_token_file='{key}'\n".encode())
     check_guards(root, ports)
 
     def cli(*args, timeout=15):
@@ -185,7 +198,7 @@ def verify(old, new, installed, codex, root, server, *, legacy):
     subprocess.Popen(guard([swarm, "daemon"]), env=env, cwd=work, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
     eventually(lambda: Path(sock).exists(), "daemon")
-    claude = cli("spawn", "--cli", "claude", "--name", "carry claude", "--dir", str(work),
+    claude = cli("spawn", "--cli", "claude", *profile, "--name", "carry claude", "--dir", str(work),
                  "--prompt", TASK).decode().strip()
     eventually(lambda: answered(claude), "Claude loopback turn")
     codex = cli("spawn", "--cli", "codex", "--name", "carry codex", "--dir", str(work),
@@ -201,6 +214,17 @@ def verify(old, new, installed, codex, root, server, *, legacy):
     for sid, name in ((claude, "carry claude"), (codex, "carry codex"), (fresh, "carry fresh")):
         assert request("set_tag", session_id=sid, tag=tags[name])[1]["op"] == "ok"
     before = {"carry claude": claude, "carry codex": codex}
+
+    if named:
+        assert live()["carry claude"]["profile"] == "work"
+        key.write_bytes(b"different-credential")
+        refused = subprocess.run(guard([swarm, "upgrade", "--activate", "--carry"]),
+                                 env=env, cwd=work, capture_output=True, timeout=30)
+        assert refused.returncode != 0 and b"launch profile" in refused.stderr, refused
+        assert not (install / "carry.json").exists()
+        assert {row["id"] for row in live().values()} == {claude, codex, fresh}
+        key.write_bytes(b"synthetic-carry-token")
+        print("Changed profile credential stopped the upgrade before any viewer was signalled.")
 
     start = time.monotonic()
     run = subprocess.run(guard([swarm, "upgrade", "--activate", "--carry"]), env=env, cwd=work,
@@ -221,6 +245,9 @@ def verify(old, new, installed, codex, root, server, *, legacy):
         assert after[name]["resumed_from"] == original, after[name]
         eventually(lambda: conversation(after[name]["id"]) == native[name], f"{name} conversation kept", 90)
     carry = json.loads(cli("upgrade", "status"))["carry"]
+    if named:
+        assert after["carry claude"]["profile"] == "work"
+        assert b"synthetic-carry-token" not in (install / "carry.json").read_bytes()
     assert carry["phase"] == "done" and not carry["activation"], carry
     assert "env" not in json.dumps(carry["sessions"]), "printed manifest omits environments"
     assert {e["name"]: e["outcome"] for e in carry["sessions"]} == {
@@ -256,6 +283,11 @@ def verify(old, new, installed, codex, root, server, *, legacy):
     report = restored.stdout.decode()
     assert "failed" in report and "carry fresh" in report, report
     again = live()
+    if named:
+        assert again["carry claude"]["profile"] == "work"
+        transcript, = (home / ".claude/projects").rglob(native["carry claude"] + ".jsonl")
+        assert sum(json.loads(line).get("type") == "user" and TASK in line
+                   for line in transcript.read_text().splitlines()) == 1
     assert set(again) == {"carry claude", "carry codex"}, again
     assert {after[name]["id"] for name in before}.isdisjoint(rows()), "crashed viewers remained on the board"
     outcomes = {e["name"]: e for e in json.loads(cli("upgrade", "status"))["carry"]["sessions"]}
@@ -289,7 +321,8 @@ if __name__ == "__main__":
     server.sentinel = root / "must-not-exist"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        verify(old, new, provider, codex, root, server, legacy=sys.argv[5:] == ["legacy-codex"])
+        verify(old, new, provider, codex, root, server, legacy=sys.argv[5:] == ["legacy-codex"],
+               named=sys.argv[5:] == ["profile"])
     finally:
         server.shutdown()
         for log in ("install/carry.log", "owner.log"):

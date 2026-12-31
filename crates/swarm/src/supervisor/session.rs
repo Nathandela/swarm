@@ -1971,6 +1971,22 @@ impl Session {
             }
             return Ok(());
         }
+        if carry.is_some()
+            && let Some(saved) = self.lineage.get("launch_profile")
+        {
+            let meta = runtime::read_json(&self.dir.join("session.json"))?;
+            if meta["token"] != self.token || meta["lineage"]["launch_profile"] != *saved {
+                return Err(io::Error::other(
+                    "Claude profile record changed before upgrade",
+                ));
+            }
+            recovery::carry::check_profile(
+                &self.dir,
+                &meta,
+                field(saved, "name"),
+                &self.effective,
+            )?;
+        }
         if self.ordinary_native
             && let Err(error) = self.record_stop(carry)
         {

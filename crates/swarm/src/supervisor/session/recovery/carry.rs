@@ -1,6 +1,35 @@
 //! Check both the upgrade preview and the final reservation against the same stop.
 use super::*;
 
+/// Check a named route before recording a carry and again just before
+/// signalling its worker. A credential may have changed during the idle wait.
+pub(crate) fn check_profile(dir: &Path, meta: &Value, name: &str, cwd: &Path) -> io::Result<()> {
+    let saved = &meta["lineage"]["launch_profile"];
+    let info = &meta["claude_profile"];
+    if name.is_empty() || saved["name"] != name || info["origin"]["kind"] != "launch-profile" {
+        return Err(io::Error::other(
+            "unverified Claude launch profile for upgrade",
+        ));
+    }
+    let supplied = &meta["maintenance_env"];
+    let env = runtime::launch_env(supplied);
+    crate::launch_profiles::verify(&env, saved)?;
+    let current = providers::claude::launch_profile(&env, supplied, &info["options"], Some(saved))?;
+    let home = Path::new(field(info, "home"));
+    let authority = runtime::read_json(&dir.join("claude-authority.json"))?;
+    if !providers::claude::same_resume_profile(info, &current)
+        || authority["token"] != meta["token"]
+        || authority["home"] != info["home"]
+        || authority["cwd"] != json!(cwd)
+        || authority["authority"] != providers::claude::settings_authority(home, cwd, true)?
+    {
+        return Err(io::Error::other(
+            "Claude profile or project changed before upgrade",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn hold(
     dir: &Path,
     id: &str,

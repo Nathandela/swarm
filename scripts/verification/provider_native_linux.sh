@@ -84,7 +84,7 @@ case "$witness" in
     set -- ;;
   rust_upgrade_carry.py)
     test "$#" -eq 5
-    case "$4" in codex|legacy-codex) mode=$4 ;; *) exit 2 ;; esac
+    case "$4" in codex|legacy-codex|profile) mode=$4 ;; *) exit 2 ;; esac
     test -x "$fixture_dir/swarm-next"
     extra_provider=$(realpath "$5")
     test -x "$extra_provider"
