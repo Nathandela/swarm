@@ -483,15 +483,33 @@ impl Session {
                 label = source.labels.lock().unwrap().name.clone();
             }
         }
+        let mut environment = runtime::launch_env(&req["env"]);
+        let mut lineage = json!({});
+        if let Some(name) = req["profile"].as_str() {
+            if !matches!(field(req, "agent"), "claude" | "claude-code") {
+                return Err(io::Error::other("launch profiles require Claude"));
+            }
+            environment.retain(|(key, _)| key != "ANTHROPIC_API_KEY");
+            lineage["launch_profile"] = crate::launch_profiles::bind(&environment, name)?;
+        }
         let provider = providers::prepare_with_executable(
             field(req, "agent"),
             &cwd,
             &label,
             &launch,
-            runtime::launch_env(&req["env"]),
+            environment,
             executable,
         )?;
-        let claude_profile = if provider.agent == "claude" {
+        let claude_profile = if let Some(saved) = lineage.get("launch_profile") {
+            let profile = providers::claude::launch_profile(
+                &provider.env,
+                &req["env"],
+                &req["options"],
+                Some(saved),
+            )?;
+            providers::claude::settings_authority(Path::new(field(&profile, "home")), &cwd, true)?;
+            profile
+        } else if provider.agent == "claude" {
             providers::claude::profile(&provider.env, &req["env"], &req["options"])
                 .unwrap_or(Value::Null)
         } else {
@@ -503,11 +521,6 @@ impl Session {
             return Err(io::Error::other("worktree: cwd is not a git repository"));
         }
         let mut tag = sanitize_name(field(req, "tag")).trim().to_owned();
-        let mut lineage = json!({});
-        if let Some(name) = req["profile"].as_str() {
-            lineage["launch_profile"] =
-                crate::launch_profiles::bind(provider.agent, &provider.env, name)?;
-        }
         if let Some(original) = source {
             if tag.is_empty() {
                 tag = original.labels.lock().unwrap().tag.clone();
@@ -672,17 +685,23 @@ impl Session {
             version,
             ..
         } = self.check_claude_resume(launch, source, true)?;
+        let selected = self.lineage.get("launch_profile");
+        if let Some(saved) = selected {
+            // Only the checked predecessor can select the profile on resume.
+            request["profile"] = saved["name"].clone();
+        }
         let mut prepared = Self::prepare(&json!({"launch":request}))?;
-        if let Some(saved) = self.lineage.get("launch_profile") {
-            let profile = crate::launch_profiles::bind(
-                "claude",
-                &prepared.provider.env,
-                field(saved, "name"),
-            )?;
-            if profile != *saved {
+        if let Some(saved) = selected {
+            if prepared.lineage["launch_profile"] != *saved {
                 return Err(io::Error::other("original launch profile changed"));
             }
-            prepared.lineage["launch_profile"] = profile;
+            // Keep the link without reissuing the old handoff prompt or
+            // re-enrolling the successor in a delivery workflow.
+            for key in ["spawned_from", "spawn_intent", "source_instance"] {
+                if let Some(value) = self.lineage.get(key) {
+                    prepared.lineage[key] = value.clone();
+                }
+            }
         }
         request["claude_retained_conversation"] = binding["conversation_id"].clone();
         prepared.provider.argv = providers::claude::argv(field(&request, "name"), &request)?;
@@ -764,7 +783,19 @@ impl Session {
             return Err(io::Error::other("original Claude profile is unproven"));
         }
         let mut environment = runtime::launch_env(&launch["env"]);
-        let current = providers::claude::profile(&environment, &launch["env"], &info["options"])?;
+        let selected = self.lineage.get("launch_profile");
+        if meta["lineage"].get("launch_profile") != selected {
+            return Err(io::Error::other("Claude launch profile record changed"));
+        }
+        if let Some(saved) = selected {
+            crate::launch_profiles::verify(&environment, saved)?;
+        }
+        let current = providers::claude::launch_profile(
+            &environment,
+            &launch["env"],
+            &info["options"],
+            selected,
+        )?;
         if !providers::claude::same_resume_profile(info, &current) {
             return Err(io::Error::other("Claude native profile changed"));
         }
@@ -816,9 +847,9 @@ impl Session {
         };
         let mut missing_settings = false;
         let authority = if relocate {
-            providers::claude::project_authority(home, &cwd)?
+            providers::claude::settings_authority(home, &cwd, selected.is_some())?
         } else {
-            let authority = providers::claude::project_authority(home, &cwd).map_err(|err| {
+            let authority = providers::claude::settings_authority(home, &cwd, selected.is_some()).map_err(|err| {
                 if err.get_ref().is_some_and(|e|e.is::<crate::ipc::resume::Repair>()) {
                     err
                 } else {

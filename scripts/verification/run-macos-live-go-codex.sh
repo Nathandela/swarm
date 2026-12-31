@@ -44,14 +44,14 @@ if not cross_provider:
     if id := os.Getenv("SWARM_FIXTURE_SESSION_ID"); id != "" { return id }
 ''', 1))
 source = rust.read_text()
-allocation = "let id = runtime::random_id()?;"
+allocation = "None => (runtime::random_id()?, runtime::random_id()?, Value::Null),"
 assert source.count(allocation) == 1
 variable = "SWARM_FIXTURE_CODEX_ID" if cross_provider else "SWARM_FIXTURE_SESSION_ID"
 guard = 'provider.agent == "codex" && ' if cross_provider else ""
-rust.write_text(source.replace(allocation, f'''let id = match std::env::var("{variable}") {{
+rust.write_text(source.replace(allocation, f'''None => (match std::env::var("{variable}") {{
                 Ok(id) if {guard}runtime::valid_id(&id) => id,
                 _ => runtime::random_id()?,
-            }};''', 1))
+            }}, runtime::random_id()?, Value::Null),''', 1))
 PY
 target=$build/target
 (cd "$build/rust" && CARGO_TARGET_DIR="$target" cargo build --offline --locked -p swarm)

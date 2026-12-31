@@ -46,20 +46,34 @@ impl Session {
                 "Claude transcript is outside the daemon's trusted native profile",
             ));
         }
-        let current = providers::claude::profile(
-            &runtime::launch_env(&Value::Null),
+        let selected = self.lineage.get("launch_profile");
+        let environment = runtime::launch_env(&Value::Null);
+        if meta["token"] != self.token || meta["lineage"].get("launch_profile") != selected {
+            return Err(io::Error::other("Claude handoff source changed"));
+        }
+        if let Some(saved) = selected {
+            crate::launch_profiles::verify(&environment, saved)?;
+        }
+        let current = providers::claude::launch_profile(
+            &environment,
             &Value::Null,
             &profile["options"],
+            selected,
         )?;
-        if ["home", "home_id", "settings"]
-            .iter()
-            .any(|key| current[*key] != profile[*key])
-            || !providers::claude::same_account(profile, &current)
+        if !providers::claude::same_resume_profile(profile, &current)
+            || selected.is_none() && current["settings"] != profile["settings"]
         {
             return Err(io::Error::other("Claude source profile or account changed"));
         }
         let id = self.claude_conversation()?;
         let authority = self.claude_project_authority(&home, &cwd)?;
+        if selected.is_some()
+            && providers::claude::settings_authority(&home, &cwd, true)? != authority
+        {
+            return Err(io::Error::other(
+                "Claude launch profile project settings changed",
+            ));
+        }
         let previous = &meta["claude_resume"];
         let (transcript, identity) = if let Some(recorded) = previous["source_cwd"].as_str() {
             providers::claude::relocation::transcript(&home, Path::new(recorded), &id)?

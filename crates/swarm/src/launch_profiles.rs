@@ -78,7 +78,27 @@ fn parse(text: &str) -> io::Result<Profile> {
     toml::from_str(text).map_err(|_| io::Error::other("invalid profile TOML"))
 }
 
-fn binding(root: &Path, name: &str) -> io::Result<(Value, Claude)> {
+fn endpoint(url: &str) -> bool {
+    if crate::providers::claude::gateway_url(url) {
+        return true;
+    }
+    // Accept plaintext only for an exact loopback host. Reuse the gateway
+    // checks for ports and paths, including for bracketed IPv6 loopback.
+    let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    ["localhost", "127.0.0.1", "[::1]"].into_iter().any(|host| {
+        rest.strip_prefix(host).is_some_and(|suffix| {
+            (suffix.is_empty() || suffix.starts_with([':', '/']))
+                && crate::providers::claude::gateway_url(&format!("https://localhost{suffix}"))
+        })
+    })
+}
+
+fn binding(root: &Path, name: &str) -> io::Result<(Value, String, String)> {
     if !valid(name) {
         return Err(io::Error::other("invalid launch profile name"));
     }
@@ -105,33 +125,30 @@ fn binding(root: &Path, name: &str) -> io::Result<(Value, Claude)> {
     let settings = profile
         .claude
         .ok_or_else(|| io::Error::other("missing Claude profile settings"))?;
-    let uri = settings
-        .base_url
-        .parse::<ureq::http::Uri>()
-        .map_err(|_| io::Error::other("invalid profile endpoint"))?;
-    let local = matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    if !(uri.scheme_str() == Some("https") || local && uri.scheme_str() == Some("http"))
-        || uri.host().is_none()
-        || uri.authority().is_some_and(|a| a.as_str().contains('@'))
-        || uri.query().is_some()
-        || !settings.auth_token_file.is_absolute()
-    {
+    if !endpoint(&settings.base_url) || !settings.auth_token_file.is_absolute() {
         return Err(io::Error::other(
             "use HTTPS or loopback and an absolute token file path",
         ));
     }
-    let hash = format!("{:x}", Sha256::digest(contents));
-    Ok((json!({"name":name,"sha256":hash}), settings))
+    let secret = crate::environment::private_text(&settings.auth_token_file)?;
+    let token = secret.trim();
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(io::Error::other("invalid profile token file"));
+    }
+    // A path alone does not bind the billing identity. The referenced
+    // configuration is already pinned by its digest in the outer file.
+    let mut proof = Sha256::new();
+    proof.update(Sha256::digest(contents));
+    proof.update(token);
+    let hash = format!("{:x}", proof.finalize());
+    Ok((
+        json!({"name":name,"sha256":hash}),
+        settings.base_url,
+        token.to_owned(),
+    ))
 }
 
-pub(crate) fn bind(
-    provider: &str,
-    environment: &[(String, String)],
-    name: &str,
-) -> io::Result<Value> {
-    if provider != "claude" {
-        return Err(io::Error::other("launch profiles require Claude"));
-    }
+pub(crate) fn bind(environment: &[(String, String)], name: &str) -> io::Result<Value> {
     let root = root()?;
     if environment
         .iter()
@@ -143,7 +160,21 @@ pub(crate) fn bind(
             "profile requires the supervisor's home directory",
         ));
     }
-    Ok(binding(&root, name)?.0)
+    binding(&root, name).map(|value| value.0).map_err(|e| {
+        io::Error::other(format!(
+            "cannot load Claude launch profile or private token: {e}"
+        ))
+    })
+}
+
+pub(crate) fn verify(environment: &[(String, String)], saved: &Value) -> io::Result<()> {
+    if !bind(environment, crate::ipc::field(saved, "name")).is_ok_and(|current| current == *saved) {
+        return Err(crate::ipc::resume::repair(
+            "launch_profile_changed",
+            "Restore the original private Claude launch profile, referenced configuration and token before continuing.",
+        ));
+    }
+    Ok(())
 }
 
 // Set credentials only on the final child, after its environment is rebuilt.
@@ -153,14 +184,9 @@ pub(crate) fn apply(saved: &Value, child: &mut Command) -> io::Result<()> {
 }
 
 fn apply_at(root: &Path, saved: &Value, child: &mut Command) -> io::Result<()> {
-    let (current, settings) = binding(root, crate::ipc::field(saved, "name"))?;
+    let (current, base_url, token) = binding(root, crate::ipc::field(saved, "name"))?;
     if current != *saved {
         return Err(io::Error::other("launch profile changed since selection"));
-    }
-    let token = crate::environment::private_text(&settings.auth_token_file)?;
-    let token = token.trim();
-    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(io::Error::other("invalid profile token file"));
     }
     for key in [
         "ANTHROPIC_API_KEY",
@@ -172,7 +198,7 @@ fn apply_at(root: &Path, saved: &Value, child: &mut Command) -> io::Result<()> {
         child.env_remove(key);
     }
     child
-        .env("ANTHROPIC_BASE_URL", settings.base_url)
+        .env("ANTHROPIC_BASE_URL", base_url)
         .env("ANTHROPIC_AUTH_TOKEN", token);
     Ok(())
 }
@@ -223,7 +249,7 @@ mod tests {
                 Sha256::digest(&text)
             ),
         )?;
-        let (saved, _) = binding(&root, "work")?;
+        let (saved, ..) = binding(&root, "work")?;
         assert!(!saved.to_string().contains("test-token"));
         let mut cmd = Command::new("claude");
         cmd.env("ANTHROPIC_API_KEY", "old");
@@ -241,7 +267,10 @@ mod tests {
         );
         fs::write(&key, " ")?;
         assert!(apply_at(&root, &saved, &mut cmd).is_err());
+        fs::write(&key, "replaced-token")?;
+        assert!(apply_at(&root, &saved, &mut cmd).is_err());
         fs::write(&key, "test-token")?;
+        apply_at(&root, &saved, &mut cmd)?;
         fs::write(&config, format!("{text}\n"))?;
         assert!(apply_at(&root, &saved, &mut cmd).is_err());
         fs::write(&file, &text)?;
@@ -250,5 +279,28 @@ mod tests {
         fs::remove_file(file)?;
         assert!(apply_at(&root, &saved, &mut cmd).is_err());
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn only_plain_https_or_loopback_endpoints_are_accepted() {
+        for url in [
+            "https://example.org/v1",
+            "http://127.0.0.1:8000",
+            "http://localhost",
+            "http://[::1]:3000/api",
+        ] {
+            assert!(endpoint(url), "{url}");
+        }
+        for url in [
+            "https://host:0",
+            "http://127.0.0.1.example",
+            "http://localhost@other",
+            "http://[::1]host",
+            "https://host/#secret",
+            "https://host/?key=x",
+            "https://host:bad",
+        ] {
+            assert!(!endpoint(url), "{url}");
+        }
     }
 }

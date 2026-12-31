@@ -29,6 +29,71 @@ fn reply(stream: &mut UnixStream, value: Value) {
     stream.write_all(&data).unwrap();
 }
 
+fn accept(listener: &UnixListener) -> UnixStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => panic!("candidate did not connect: {e}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+}
+
+#[test]
+fn named_handoff_refuses_an_old_owner_before_copying_or_sending() {
+    let tmp = std::env::temp_dir().join(format!("sp-{}", std::process::id()));
+    fs::create_dir(&tmp).unwrap();
+    let socket = tmp.join("sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let source = tmp.join("instructions");
+    fs::write(&source, b"fixture").unwrap();
+    let child = Command::new(support::executable())
+        .env_clear()
+        .env("HOME", &tmp)
+        .env("TMPDIR", &tmp)
+        .env("SWARM_DAEMON_SOCK", &socket)
+        .args([
+            "spawn",
+            "--cli",
+            "claude",
+            "--profile",
+            "work",
+            "--worktree=false",
+            "--handoff",
+        ])
+        .arg(&source)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stream = accept(&listener);
+    let hello = read(&mut stream);
+    assert!(
+        hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("launch-profile-v2"))
+    );
+    reply(
+        &mut stream,
+        json!({"op":"hello","endpoint_id":"fixture","protocol_version":1}),
+    );
+    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("updated daemon"));
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 2);
+    fs::remove_dir_all(tmp).unwrap();
+}
+
 #[test]
 fn handoff_snapshot_lifetime_matches_observed_outcome() {
     let tmp = std::env::temp_dir().join(format!("st-{}", std::process::id()));
@@ -45,24 +110,7 @@ fn handoff_snapshot_lifetime_matches_observed_outcome() {
     ] {
         let socket_server = listener.try_clone().unwrap();
         let observer = thread::spawn(move || {
-            socket_server.set_nonblocking(true).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut stream = loop {
-                match socket_server.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            && Instant::now() < deadline =>
-                    {
-                        thread::sleep(Duration::from_millis(5))
-                    }
-                    Err(e) => panic!("candidate did not connect: {e}"),
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
+            let mut stream = accept(&socket_server);
             assert_eq!(read(&mut stream)["op"], "hello");
             reply(
                 &mut stream,

@@ -764,6 +764,11 @@ impl State {
         if let Some((local, instance)) = source {
             if !self.sessions.read().unwrap().get(&local).is_some_and(|s| {
                 s.incarnation() == instance
+                    && !(prepared.provider.agent == "claude"
+                        && prepared.lineage["spawn_intent"] == "handoff"
+                        && s.lineage
+                            .get("launch_profile")
+                            .is_some_and(|saved| prepared.lineage["launch_profile"] != *saved))
                     && if prepared.lineage["hands_off"].is_object() {
                         if prepared.lineage["hands_off"]["kind"] == "opencode" {
                             s.verify_opencode_handoff(&prepared.lineage["hands_off"])

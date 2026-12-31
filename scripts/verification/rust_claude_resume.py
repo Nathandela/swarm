@@ -580,7 +580,11 @@ esac
                     board.wait_bytes(b"Claude Code")
                     mark = len(board.capture)
                     board.send(b"\x11")
-                    board.wait_bytes(b"resume fixture", mark)
+                    # The attached terminal footer also includes the session
+                    # name. Wait for the board to re-enter before sending Esc.
+                    board.wait_bytes(b"\x1b]2;swarm\x07", mark)
+                    returned = board.capture.index(b"\x1b]2;swarm\x07", mark)
+                    board.wait_bytes(b"resume fixture", returned)
                     board.send(b"\x1b[27u")
                     fixtures.wait_for(lambda: (board.drain(), board.child.poll())[1] is not None, "board exit")
                     assert board.child.returncode == 0
@@ -678,6 +682,32 @@ esac
                 assert any(row["id"]==new_id and row["status"]["Process"]=="running" for row in json.loads(cli("ls","--json")))
                 cli("kill",successor)
                 cli("watch",successor,"--until","completed","--timeout","5s")
+                if named:
+                    context = work / "handoff.md"
+                    context.write_text("Synthetic context for the next session.\n")
+                    inherited = dict(SWARM_SESSION_ID=directory.name,
+                                     ANTHROPIC_AUTH_TOKEN="fixture-profile-token",
+                                     ANTHROPIC_BASE_URL=endpoint)
+                    delegate = ("spawn", "--cli", "claude", "--handoff", str(context))
+                    cli(*delegate, "--profile", "default", overrides=inherited, expected=1,
+                        error_contains=b"cannot change Claude profile")
+                    op = cli("spawn","--new-operation-id").decode().strip()
+                    for args in [
+                        ("handoff", "--cli", "claude", "--supervision", "none", "--context-file", str(context)),
+                        (*delegate, "--operation-id", op),
+                    ]:
+                        sid = cli(*args, overrides=inherited).decode().strip()
+                        if args[0] == "spawn":
+                            assert cli(*args, overrides=inherited).decode().strip() == sid
+                        linked, = [r for r in json.loads(cli("ls","--json"))
+                                   if r["id"] == sid and r["status"]["Process"] == "running"]
+                        assert linked["profile"] == "work" and linked["spawned_from"] == directory.name
+                        assert linked["spawn_intent"] == "handoff"
+                        eventually(lambda: b"Synthetic native input processed" in cli("peek",sid),
+                                   "named handoff completed with the same credential")
+                        assert count_original_turns() == 1 and all(server.authorized)
+                        cli("kill",sid)
+                    print("Supervised and reliable named handoffs kept the profile. Retry reused the same child.")
                 print("Claude hands-off ignored caller prompt and cwd, followed exact transcript, and left source alive")
             cli("kill",new_id)
             cli("watch",new_id,"--until","completed","--timeout","5s")

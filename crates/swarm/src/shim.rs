@@ -291,11 +291,13 @@ fn serve(dir: &Path) -> io::Result<()> {
     let agy_acp = provider["name"] == "agy" && provider["mode"] == "acp" && schedule.is_some();
     let selected_profile = config["lineage"].get("launch_profile");
     if selected_profile.is_some()
-        && (provider["name"] != "claude"
-            || !scope.is_null()
-            || !config["mailbox"].is_null()
-            || schedule.is_some()
-            || !config["guarded_launch"].is_null())
+        != (config["claude_profile"]["origin"]["kind"] == "launch-profile")
+        || selected_profile.is_some()
+            && (provider["name"] != "claude"
+                || !scope.is_null()
+                || !config["mailbox"].is_null()
+                || schedule.is_some()
+                || !config["guarded_launch"].is_null())
     {
         return Err(io::Error::other("unsupported launch profile"));
     }
@@ -544,7 +546,11 @@ fn serve(dir: &Path) -> io::Result<()> {
             if !scope.is_null() {
                 providers::claude::verify_manager_origin(scope,cwd)?;
             }
-            match providers::claude::project_authority(home,cwd) {
+            if selected_profile.is_some() && !config["claude_resume"].is_object()
+                && providers::claude::launch_profile(&environment, &Value::Null, &profile["options"], selected_profile)? != *profile {
+                return Err(io::Error::other("Claude launch profile authority changed before exec"));
+            }
+            match providers::claude::settings_authority(home,cwd,selected_profile.is_some()) {
                 Ok(authority) => {
                     if config["claude_resume"].is_object() && config["claude_resume"]["project_authority"] != authority {
                         return Err(io::Error::other("Claude project settings or ancestor identity changed"));
@@ -552,7 +558,7 @@ fn serve(dir: &Path) -> io::Result<()> {
                     runtime::write_json(&dir.join("claude-authority.json"),
                         &json!({"token":token,"home":home,"cwd":cwd,"authority":authority}))?;
                 }
-                Err(e) if !scope.is_null() || config["claude_resume"].is_object() || config["lineage"]["hands_off"].is_object() => return Err(e),
+                Err(e) if selected_profile.is_some() || !scope.is_null() || config["claude_resume"].is_object() || config["lineage"]["hands_off"].is_object() => return Err(e),
                 Err(error) => {
                     let reason=error.get_ref().and_then(|e|e.downcast_ref::<crate::ipc::resume::Repair>())
                         .map_or("project_authority_unavailable",|r|r.reason);
@@ -567,7 +573,7 @@ fn serve(dir: &Path) -> io::Result<()> {
             let live=if rollback {
                 providers::claude::go_api_profile(&environment,&Value::Null,&saved["options"])?
             } else {
-                providers::claude::profile(&environment,&Value::Null,&saved["options"])?
+                providers::claude::launch_profile(&environment,&Value::Null,&saved["options"],selected_profile)?
             };
             let id=field(&config["claude_resume"],"conversation_id");
             let home=Path::new(field(saved,"home"));

@@ -83,6 +83,10 @@ pub(super) fn run(client: &mut Client, args: &[String]) -> CliResult {
         doc.display()
     );
     let environment: Vec<_> = env::vars_os()
+        .filter(|(key, _)| {
+            row["profile"].is_null()
+                || (key != "ANTHROPIC_AUTH_TOKEN" && key != "ANTHROPIC_BASE_URL")
+        })
         .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy()))
         .collect();
     let opts = if model.is_empty() {

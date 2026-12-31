@@ -49,6 +49,7 @@ case "$witness" in
   rust_claude_resume.py)
     case "${4:-direct}" in
       direct|internal) set -- ;;
+      profile) set -- --profile ;;
       hooks) set -- --hooks ;;
       subscription) set -- --subscription ;;
       external) set -- --external ;;

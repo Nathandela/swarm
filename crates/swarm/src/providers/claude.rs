@@ -1010,7 +1010,18 @@ pub(crate) fn profile(
     supplied: &Value,
     options: &Value,
 ) -> io::Result<Value> {
-    Ok(profile_settings(env, supplied, options)?.0)
+    launch_profile(env, supplied, options, None)
+}
+
+/// For a named launch the selected bearer credential is the authority. A
+/// separate login in the same home must neither grant nor prevent recovery.
+pub(crate) fn launch_profile(
+    env: &[(String, String)],
+    supplied: &Value,
+    options: &Value,
+    selected: Option<&Value>,
+) -> io::Result<Value> {
+    Ok(profile_settings(env, supplied, options, selected)?.0)
 }
 
 /// The profile with the user settings it was computed from and that file's mode, so a caller
@@ -1019,6 +1030,7 @@ fn profile_settings(
     env: &[(String, String)],
     supplied: &Value,
     options: &Value,
+    selected: Option<&Value>,
 ) -> io::Result<(Value, Value, u32)> {
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
@@ -1087,11 +1099,32 @@ fn profile_settings(
             "unqualified dynamic Claude credential helper",
         ));
     }
+    let routing = settings_routing(&settings);
+    let origin = if let Some(binding) = selected {
+        if routing != DEFAULT_ROUTING || !settings["env"]["NODE_TLS_REJECT_UNAUTHORIZED"].is_null()
+        {
+            return Err(io::Error::other(
+                "Claude user settings conflict with the selected launch profile",
+            ));
+        }
+        json!({"kind":"launch-profile","fingerprint":binding["sha256"]})
+    } else {
+        native_origin(&home, &settings, env_value("ANTHROPIC_API_KEY"))?
+    };
+    let profile = json!({
+        "home":home,"home_id":[info.dev(),info.ino()],"path":env_value("PATH"),
+        "origin":origin,"settings":text_hash(&settings.to_string()),
+        "routing":routing,
+        "options":options.as_object().cloned().unwrap_or_default(),
+    });
+    Ok((profile, settings, mode))
+}
+
+fn native_origin(home: &std::path::Path, settings: &Value, key: &str) -> io::Result<Value> {
     let account_file = read_private_optional(&home.join(".claude.json"))?;
     let account = &account_file["oauthAccount"];
     let account_id = account["accountUuid"].as_str().filter(|id| !id.is_empty());
     let organization = account["organizationUuid"].as_str().unwrap_or_default();
-    let key = env_value("ANTHROPIC_API_KEY");
     let config_key = settings["env"]["ANTHROPIC_API_KEY"]
         .as_str()
         .or_else(|| settings["env"]["ANTHROPIC_AUTH_TOKEN"].as_str())
@@ -1105,13 +1138,7 @@ fn profile_settings(
     } else {
         return Err(io::Error::other("Claude native account is not proved"));
     };
-    let profile = json!({
-        "home":home,"home_id":[info.dev(),info.ino()],"path":env_value("PATH"),
-        "origin":origin,"settings":text_hash(&settings.to_string()),
-        "routing":settings_routing(&settings),
-        "options":options.as_object().cloned().unwrap_or_default(),
-    });
-    Ok((profile, settings, mode))
+    Ok(origin)
 }
 
 /// Resume keeps the native home. Claude and its user rewrite settings.json, so a settings change
@@ -1245,6 +1272,7 @@ pub(crate) fn manager_account(home: &std::path::Path, gateway: &Value) -> io::Re
         &[("HOME".into(), home.to_string_lossy().into_owned())],
         &Value::Null,
         &Value::Null,
+        None,
     )?;
     let override_name = |key: &str| {
         matches!(
@@ -1674,7 +1702,7 @@ pub(crate) fn manager_project_authority(
     settings_authority(home, cwd, !gateway.is_null())
 }
 
-fn settings_authority(
+pub(crate) fn settings_authority(
     home: &std::path::Path,
     cwd: &std::path::Path,
     trust: bool,

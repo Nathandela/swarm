@@ -491,11 +491,22 @@ impl Launch {
         }
     }
 
+    fn named_profile(&self) -> Option<&str> {
+        self.options
+            .iter()
+            .find(|option| {
+                option.key == "launch_profile"
+                    && option.value.text != crate::launch_profiles::DEFAULT
+            })
+            .map(|option| option.value.text.as_str())
+    }
+
     fn agent_note(&self) -> Option<&'static str> {
         if !self.detection_complete {
             return None;
         }
         match PROVIDERS[self.agent] {
+            "claude" if self.named_profile().is_some() => Some("auth: selected profile token"),
             "claude" if self.api_key_present => {
                 Some("auth: ANTHROPIC_API_KEY from env (API billing)")
             }
@@ -614,13 +625,8 @@ impl Launch {
             "options":options, "env":caller_launch_environment(agent), "cols":cols, "rows":rows,
             "initial_prompt":self.prompt.text,
         });
-        if let Some(option) = self
-            .options
-            .iter()
-            .find(|field| field.key == "launch_profile")
-            && option.value.text != crate::launch_profiles::DEFAULT
-        {
-            launch["profile"] = json!(option.value.text);
+        if let Some(name) = self.named_profile() {
+            launch["profile"] = json!(name);
         }
         if !self.tag.text.trim().is_empty() {
             launch["tag"] = json!(self.tag.text.trim());
@@ -1268,6 +1274,7 @@ mod tests {
             }
         });
         let mut form = Launch::with_detection(env::temp_dir(), Some(&detected));
+        form.api_key_present = true;
         form.options.retain(|opt| opt.key != "launch_profile");
         form.options.push(LaunchOption::new(
             "launch_profile",
@@ -1281,6 +1288,10 @@ mod tests {
             (Key::Left, None),
         ] {
             form.options.last_mut().unwrap().apply(key);
+            assert_eq!(
+                form.agent_note().unwrap().contains("selected profile"),
+                expected.is_some()
+            );
             let Action::Request(payload, _) = form.submit(80, 24).unwrap() else {
                 panic!("expected launch")
             };

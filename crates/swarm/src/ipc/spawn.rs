@@ -366,6 +366,13 @@ pub(super) fn run(client: &mut Client, args: &[String]) -> CliResult {
                 .is_ok_and(|r| r.status.success() && r.stdout == b"true\n")
     };
     let parent = env_value("SWARM_SESSION_ID");
+    let named = !matches!(get("profile"), "" | crate::launch_profiles::DEFAULT);
+    if named && !client.supports(crate::launch_profiles::CAP) {
+        // Refuse before making a private copy of the handoff document.
+        return Err((1, "launch profiles require an updated daemon".into()));
+    }
+    let claude_handoff =
+        intent == "handoff" && !parent.is_empty() && matches!(agent, "claude" | "claude-code");
     let dispatcher = env_value("SWARM_MANAGER_VM_CLI") == "1"
         || !env_value("SWARM_DISPATCHER_SPAWN_PROOF").is_empty();
     let mut proof = String::new();
@@ -411,13 +418,17 @@ pub(super) fn run(client: &mut Client, args: &[String]) -> CliResult {
     if agent == "codex" {
         crate::providers::codex::refuse_unqualified_origin(&json!(env)).map_err(report)?;
     }
-    let env = if id.is_empty() {
+    let env = if id.is_empty() && !named && !claude_handoff {
         env
     } else {
         crate::environment::reliable(agent, env)
     };
     let mut launch = json!({"agent":agent,"cwd":cwd.to_string_lossy(),"options":options,"env":env,"cols":80,"rows":24,"initial_prompt":prompt});
-    if !get("profile").is_empty() && get("profile") != crate::launch_profiles::DEFAULT {
+    if named
+        || (claude_handoff
+            && get("profile") == crate::launch_profiles::DEFAULT
+            && client.supports(crate::launch_profiles::CAP))
+    {
         launch["profile"] = json!(get("profile"));
     }
     if !get("name").is_empty() {

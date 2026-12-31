@@ -47,7 +47,21 @@ pub(super) fn bind(
             "handoff: restricted source requires its bound manager or worker route",
         ));
     }
-    if !mode.is_empty() {
+    // A same-provider handoff carries the parent's credential route. The
+    // digest is checked again under the reservation lock after preparation.
+    if intent == "handoff" && matches!(field(launch, "agent"), "claude" | "claude-code") {
+        if let Some(saved) = parent.lineage.get("launch_profile") {
+            if !launch["profile"].is_null() && launch["profile"] != saved["name"] {
+                return Err(io::Error::other(
+                    "cannot change Claude profile during handoff",
+                ));
+            }
+            launch["profile"] = saved["name"].clone();
+        } else if launch["profile"] == crate::launch_profiles::DEFAULT {
+            launch["profile"] = Value::Null;
+        }
+    }
+    if !field(launch, "supervision").is_empty() {
         let cwd = parent.verify_effective()?;
         if !parent.is_live() || !cwd.is_dir() {
             return Err(io::Error::other(
