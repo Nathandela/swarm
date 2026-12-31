@@ -24,6 +24,14 @@ from rust_claude_worker_input import Provider, save
 TASK = "Reply with a short synthetic test answer."
 
 
+class ProfileModel(Provider):
+    """Observe only synthetic traffic inside the private loopback fixture."""
+    def do_POST(self):
+        if "/messages" in self.path:
+            self.server.authorized.append(self.headers.get("Authorization") == "Bearer fixture-profile-token")
+        super().do_POST()
+
+
 RELOCATED_PROMPT = "Synthetic followup from the explicitly relocated checkout."
 
 class RelocationModel(Provider):
@@ -50,7 +58,7 @@ def subscription_login(home, account, organization):
         scopes=["user:inference", "user:profile"], subscriptionType="max")})
 
 
-def verify(swarm, installed, root, server, *, worktree=False, through_board=False, external=False, go_owner=None, capacity=False, relocate=False, subscription=False, hooks=False):
+def verify(swarm, installed, root, server, *, worktree=False, through_board=False, external=False, go_owner=None, capacity=False, relocate=False, subscription=False, hooks=False, named=False):
     home, work, state, tools = [root / name for name in ("home", "work", "s", "bin")]
     for directory in (home, work, state, tools, home / ".claude"):
         directory.mkdir(mode=0o700)
@@ -78,6 +86,20 @@ def verify(swarm, installed, root, server, *, worktree=False, through_board=Fals
         ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
         CLAUDE_CODE_TMPDIR=str(root), CLAUDE_CODE_MAX_RETRIES="0")))
+    if named:
+        del env["ANTHROPIC_API_KEY"]
+        settings = home / ".claude/settings.json"
+        content = json.loads(settings.read_text())
+        endpoint = content["env"].pop("ANTHROPIC_BASE_URL")
+        save(settings, content)
+        profile_dir = home / ".config/swarm/profiles/claude"
+        profile_dir.mkdir(mode=0o700, parents=True)
+        secret = home / "token"
+        secret.write_text("fixture-profile-token\n")
+        secret.chmod(0o600)
+        selection = profile_dir / "work.toml"
+        selection.write_text(f"[claude]\nbase_url='{endpoint}'\nauth_token_file='{secret}'\n")
+        selection.chmod(0o600)
     if subscription:
         del env["ANTHROPIC_API_KEY"]
         subscription_login(home, "account-before", "organization-before")
@@ -349,7 +371,8 @@ esac
                 assert created["op"]=="launch",created
                 original=created["session"]["id"]
             else:
-                original=cli("spawn","--cli","claude","--name","resume fixture","--dir",str(work),"--prompt",TASK).decode().strip()
+                flags = ["--profile", "work"] if named else []
+                original=cli("spawn","--cli","claude",*flags,"--name","resume fixture","--dir",str(work),"--prompt",TASK).decode().strip()
             source=state / "rust-v1" / original.split("/")[1]
             initial=json.loads((source/"session.json").read_text())
             effective=Path(initial["checkout"]["path"]) if worktree else work
@@ -367,6 +390,11 @@ esac
             proof=json.loads((source/"observation.json").read_text())
             native=proof["conversation_id"]
             profile=json.loads((source/"session.json").read_text())["claude_profile"]
+            if named:
+                assert profile and profile["origin"]["kind"] == "launch-profile", "missing named credential proof"
+                assert server.authorized and all(server.authorized)
+                assert initial["lineage"]["launch_profile"]["name"] == "work"
+                assert "fixture-profile-token" not in json.dumps(initial) and endpoint not in json.dumps(initial)
             assert profile["home"]==str(home) and "synthetic-resume" not in json.dumps(profile)
             fixtures.owned(root,None,previous)
             launch=dict(agent="claude",name="resume fixture",cwd=str(work),
@@ -386,6 +414,33 @@ esac
                 if isinstance(actual,tuple): actual=actual[0]*1_000_000+actual[1]
                 return actual is None or int(actual)!=exited["birth"]
             eventually(reaped,"shim reaped")
+            if named:
+                plan = ("restore", "--session", original, "--json")
+                def preview():
+                    item, = json.loads(cli(*plan))["sessions"]
+                    return item
+                before = preview()
+                assert before["action"] == "review" and before["conversation"] == native, before
+                apply = (*plan, "--apply", "--revision", before["revision"])
+                for path in (selection, secret):
+                    saved = path.read_text()
+                    for replacement in (None, saved+"changed" if path == secret else saved+"\n"):
+                        if replacement is None:
+                            path.unlink()
+                        else:
+                            path.write_text(replacement)
+                            path.chmod(0o600)
+                        try:
+                            item = preview()
+                            assert item["action"] == "repair" and item["reason"] == "launch_profile_changed", item
+                            assert wire(launch)["op"] == "error"
+                            cli(*apply, expected=1)
+                            assert {p for p in source.parent.iterdir() if len(p.name)==24 and p.is_dir()} == {source}
+                        finally:
+                            path.write_text(saved)
+                            path.chmod(0o600)
+                assert wire(launch | {"profile":"work"}, ["launch-profile-v2"])["op"] == "error"
+                print("Changed and missing profile or credential blocked preview and launch without a successor")
             if hooks:
                 blocked,=json.loads(cli(*plan))["sessions"]
                 assert blocked["reason"]=="project_active_settings" and "hooks" in blocked["next"],blocked
@@ -438,8 +493,9 @@ esac
                 eventually(lambda:(resumed/"exit.json").exists(),"relocated worker exit")
                 print("native Claude resumed the original transcript at the selected checkout; duplicate transcript and unsafe destination refused")
                 return
-            changed=launch | {"env":[f"{key}={value}" for key,value in (env | {"ANTHROPIC_API_KEY":"unauthorized-other"}).items()]}
-            assert wire(changed)["op"]=="error"
+            if not named:
+                changed=launch | {"env":[f"{key}={value}" for key,value in (env | {"ANTHROPIC_API_KEY":"unauthorized-other"}).items()]}
+                assert wire(changed)["op"]=="error"
             for base,name in [(effective,"settings.local.json"),(root,"settings.json")]:
                 directory=base/".claude"
                 existed=directory.exists()
@@ -455,7 +511,26 @@ esac
                 finally:
                     config.unlink()
                     if not existed: directory.rmdir()
-            if through_board:
+            if named:
+                # Re-load the source from disk with no second Claude login.
+                daemon.terminate()
+                daemon.wait(timeout=5)
+                daemon=subprocess.Popen(guard([owner,"daemon"]),env=env,cwd=work,stderr=log,stdout=log)
+                eventually(listening, "restarted owner")
+                item = preview()
+                assert item["action"] == "review" and item["conversation"] == native, item
+                def count_original_turns():
+                    transcript, = (home / ".claude/projects").rglob(native + ".jsonl")
+                    return sum(json.loads(line).get("type") == "user" and TASK in line
+                               for line in transcript.read_text().splitlines())
+                assert count_original_turns() == 1
+                applied, = json.loads(cli(*plan, "--apply", "--revision", item["revision"]))["sessions"]
+                assert applied["action"] == "resumed", applied
+                row, = [r for r in json.loads(cli("ls","--json")) if r["id"] == applied["successor"]]
+                assert row["profile"] == "work" and row["name"] == "resume fixture"
+                resumed = {"op":"launch", "session":row}
+                assert count_original_turns() == 1
+            elif through_board:
                 if not worktree:
                     # Older shims kept the startup ID and lost /resume's target and settings.
                     (source / "claude-authority.json").unlink()
@@ -571,8 +646,17 @@ esac
                 finally:
                     source_file.unlink()
                     backup.rename(source_file)
+                if named:
+                    assert wire(forged | {"profile":"other"}, [*caps,"launch-profile-v2"])["op"]=="error"
+                    secret.write_text("different")
+                    assert wire(forged,caps)["op"]=="error"
+                    secret.write_text("fixture-profile-token\n")
                 offered=wire(forged,caps)
                 assert offered["op"]=="launch",offered
+                if named:
+                    assert offered["session"]["profile"]=="work"
+                    assert len([r for r in json.loads(cli("ls","--json"))
+                                if r["status"]["Process"]=="running"]) == 2
                 successor=offered["session"]["id"]
                 assert offered["session"]["spawned_from"]==new_id.split("/")[1] and offered["session"]["cwd"]==str(work)
                 child=state / "rust-v1" / successor.split("/")[1]
@@ -586,6 +670,10 @@ esac
                     text=path.read_text()
                     return text if f"conversation uid: {native}" in text else None
                 prompt=eventually(pointer_prompt,"verified original transcript pointers in successor")
+                if named:
+                    assert count_original_turns() == 1 and all(server.authorized)
+                    assert initial["lineage"]["launch_profile"] == json.loads((child/"session.json").read_text())["lineage"]["launch_profile"]
+                    print("Named profile survived daemon restart, exact restore and hands-off without replay")
                 assert str(source_file) in prompt and "CLIENT_FORGED_PROMPT" not in prompt
                 assert any(row["id"]==new_id and row["status"]["Process"]=="running" for row in json.loads(cli("ls","--json")))
                 cli("kill",successor)
@@ -613,6 +701,7 @@ if __name__=="__main__":
     parser.add_argument("--board", action="store_true", help="resume using the ordinary dashboard action")
     parser.add_argument("--external",action="store_true")
     parser.add_argument("--hooks",action="store_true")
+    parser.add_argument("--profile",action="store_true",help="exercise a named credential without a native login")
     parser.add_argument("--go-owner",type=fixtures.binary_path)
     parser.add_argument("--capacity",action="store_true")
     parser.add_argument("--subscription",action="store_true",help="log in by OAuth and change account before resuming")
@@ -627,8 +716,12 @@ if __name__=="__main__":
         parser.error("--hooks is a separate project approval case")
     if args.external and (args.worktree or args.board):
         parser.error("--external uses its own native background session")
+    if args.profile and (args.hooks or args.worktree or args.board or args.external or args.relocate or args.subscription or args.go_owner):
+        parser.error("--profile runs its own resume and handoff scenario")
     root=Path(tempfile.mkdtemp(prefix="cr-",dir=Path("/tmp").resolve()))
-    server=http.server.ThreadingHTTPServer(("127.0.0.1",0),RelocationModel if args.relocate else Provider)
+    model = ProfileModel if args.profile else RelocationModel if args.relocate else Provider
+    server=http.server.ThreadingHTTPServer(("127.0.0.1",0),model)
+    server.authorized=[]
     server.joined_relocation = False
     server.daemon_threads=True
     server.observed=[]
@@ -638,7 +731,7 @@ if __name__=="__main__":
     success=False
     try:
         verify(args.candidate, args.provider, root, server, worktree=args.worktree,
-               through_board=args.board, external=args.external, go_owner=args.go_owner, capacity=args.capacity, relocate=args.relocate, subscription=args.subscription, hooks=args.hooks)
+               through_board=args.board, external=args.external, go_owner=args.go_owner, capacity=args.capacity, relocate=args.relocate, subscription=args.subscription, hooks=args.hooks, named=args.profile)
         assert not server.sentinel.exists()
         success=True
     finally:
